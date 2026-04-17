@@ -10,6 +10,7 @@ from tracecc.sketch import (
     build_sketches,
     cosine_distance,
     detect_drift,
+    normalized_l1_against_baseline,
     normalized_l1_distance,
     vector_signatures,
 )
@@ -54,6 +55,16 @@ def test_cosine_distance() -> None:
 def test_normalized_l1_distance_ignores_scale() -> None:
     assert normalized_l1_distance({"a": 1}, {"a": 100}) == 0.0
     assert normalized_l1_distance({"a": 1}, {"b": 1}) == 1.0
+
+
+def test_normalized_l1_against_baseline_matches_full_distance() -> None:
+    baseline = {"a": 10, "b": 30, "c": 60}
+    current = {"a": 4, "d": 6}
+
+    assert np.isclose(
+        normalized_l1_against_baseline(baseline, current),
+        normalized_l1_distance(baseline, current),
+    )
 
 
 def test_build_sketches_and_detect_drift(tmp_path: Path) -> None:

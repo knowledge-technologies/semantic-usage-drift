@@ -154,6 +154,32 @@ def normalized_l1_distance(left: Mapping[str, int], right: Mapping[str, int]) ->
     return float(0.5 * distance)
 
 
+def normalized_l1_against_baseline(
+    baseline: Mapping[str, int],
+    current: Mapping[str, int],
+) -> float:
+    """Compute total variation distance by iterating only over current keys.
+
+    This is exact when ``baseline`` is the full historical distribution and ``current`` is
+    the active comparison window. Keys present in the baseline but absent from the current
+    window contribute the remaining baseline probability mass.
+    """
+    baseline_total = sum(baseline.values())
+    current_total = sum(current.values())
+    if baseline_total == 0 or current_total == 0:
+        return 0.0
+
+    baseline_mass_on_current = 0
+    current_terms = 0.0
+    for key, current_count in current.items():
+        baseline_count = baseline.get(key, 0)
+        baseline_mass_on_current += baseline_count
+        current_terms += abs((baseline_count / baseline_total) - (current_count / current_total))
+
+    baseline_only_mass = 1.0 - (baseline_mass_on_current / baseline_total)
+    return float(0.5 * (current_terms + baseline_only_mass))
+
+
 def _aggregate(rows: pd.DataFrame) -> Counter[str]:
     counts: Counter[str] = Counter()
     for table_index, signature, count in rows[["table_index", "signature", "count"]].itertuples(
@@ -341,7 +367,7 @@ def _detect_concept_drift(
                 "window_end": window_end,
                 "comparison_start": first_date,
                 "comparison_end": window_start,
-                "score": normalized_l1_distance(previous_counts, current_counts),
+                "score": normalized_l1_against_baseline(previous_counts, current_counts),
                 "left_count": previous_count,
                 "right_count": current_count,
                 "method": "lsh_previous_normalized_l1",
