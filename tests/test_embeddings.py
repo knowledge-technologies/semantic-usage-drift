@@ -7,6 +7,8 @@ import pandas as pd
 from tracecc.db import ensure_schema
 from tracecc.embeddings import (
     OccurrenceContext,
+    TransformerSpanEmbedder,
+    centered_token_slice,
     embed_occurrences_with_embedder,
     get_word_token_mapping,
     l2_normalize,
@@ -28,6 +30,40 @@ class FakeEmbedder:
         return vectors, [None] * len(contexts)
 
 
+class RecordingTokenizer:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, object] = {}
+        self.pad_token_id = 0
+
+    def __call__(self, text: str, **kwargs: object) -> dict[str, object]:
+        self.kwargs = kwargs
+        return {
+            "offset_mapping": [(0, 0), (0, 7), (0, 0)],
+            "input_ids": [101, 200, 102],
+            "attention_mask": [1, 1, 1],
+        }
+
+
+class FakeHiddenState:
+    def detach(self) -> "FakeHiddenState":
+        return self
+
+    def cpu(self) -> "FakeHiddenState":
+        return self
+
+    def numpy(self) -> np.ndarray:
+        return np.array([[[0.0, 0.0], [3.0, 4.0], [0.0, 0.0], *[[0.0, 0.0]] * 125]])
+
+
+class FakeModelOutput:
+    last_hidden_state = FakeHiddenState()
+
+
+class FakeModel:
+    def __call__(self, **_kwargs: object) -> FakeModelOutput:
+        return FakeModelOutput()
+
+
 def test_get_word_token_mapping_uses_overlapping_offsets() -> None:
     mapping = get_word_token_mapping(
         "climate",
@@ -43,6 +79,59 @@ def test_l2_normalize() -> None:
     normalized = l2_normalize(np.array([3.0, 4.0]))
 
     assert np.allclose(normalized, np.array([0.6, 0.8]))
+
+
+def test_centered_token_slice_keeps_target_and_pads_to_max_length() -> None:
+    class Tokenizer:
+        pad_token_id = 0
+
+        def __call__(self, text: str, **kwargs: object) -> dict[str, object]:
+            _ = (text, kwargs)
+            offsets = [(index, index + 1) for index in range(20)]
+            return {
+                "input_ids": list(range(20)),
+                "attention_mask": [1] * 20,
+                "offset_mapping": offsets,
+            }
+
+    token_slice = centered_token_slice(
+        "x" * 20,
+        TextSpan(12, 13),
+        tokenizer=Tokenizer(),
+        max_length=8,
+    )
+
+    assert not isinstance(token_slice, str)
+    assert len(token_slice.input_ids) == 8
+    assert len(token_slice.attention_mask) == 8
+    assert token_slice.target_token_ids == [4]
+    assert token_slice.input_ids == [8, 9, 10, 11, 12, 13, 14, 15]
+
+
+def test_transformer_span_embedder_passes_max_length() -> None:
+    embedder = TransformerSpanEmbedder.__new__(TransformerSpanEmbedder)
+    tokenizer = RecordingTokenizer()
+    embedder.tokenizer = tokenizer
+    embedder.model = FakeModel()
+    embedder.device = "cpu"
+    embedder.max_length = 128
+
+    vectors, failures = embedder.encode(
+        [
+            OccurrenceContext(
+                occurrence_id="o1",
+                document_id="d1",
+                concept_id="c1",
+                timestamp=None,
+                text="climate",
+                target_span=TextSpan(0, 7),
+            )
+        ]
+    )
+
+    assert tokenizer.kwargs["truncation"] is False
+    assert failures == [None]
+    assert np.allclose(vectors[0], [0.6, 0.8])
 
 
 def test_embed_occurrences_with_fake_embedder(tmp_path: Path) -> None:

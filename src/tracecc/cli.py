@@ -6,7 +6,7 @@ from typing import Annotated
 import typer
 
 from tracecc.db import connect
-from tracecc.embeddings import DEFAULT_MODEL, embed_occurrences
+from tracecc.embeddings import DEFAULT_MAX_LENGTH, DEFAULT_MODEL, embed_occurrences
 from tracecc.ingest import ingest_corpus
 from tracecc.sketch import build_sketches, detect_drift
 from tracecc.targets import load_targets, materialize_occurrences
@@ -105,6 +105,10 @@ def embed(
         bool,
         typer.Option("--local-files-only", help="Only use locally cached Hugging Face files."),
     ] = False,
+    max_length: Annotated[
+        int,
+        typer.Option("--max-length", help="Maximum tokenizer sequence length."),
+    ] = DEFAULT_MAX_LENGTH,
 ) -> None:
     """Embed target spans using a transformer final hidden layer."""
     connection = connect(db)
@@ -116,6 +120,7 @@ def embed(
             batch_size=batch_size,
             device=device,
             local_files_only=local_files_only,
+            max_length=max_length,
         )
     finally:
         connection.close()
@@ -189,6 +194,10 @@ def run(
         bool,
         typer.Option("--local-files-only", help="Only use locally cached Hugging Face files."),
     ] = False,
+    max_length: Annotated[
+        int,
+        typer.Option("--max-length", help="Maximum tokenizer sequence length."),
+    ] = DEFAULT_MAX_LENGTH,
     num_tables: Annotated[int, typer.Option("--num-tables", help="Number of LSH tables.")] = 16,
     num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
@@ -220,6 +229,7 @@ def run(
             batch_size=batch_size,
             device=device,
             local_files_only=local_files_only,
+            max_length=max_length,
         )
         sketch_count = build_sketches(
             connection,

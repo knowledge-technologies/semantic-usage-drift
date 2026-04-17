@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Protocol
 
 import duckdb
 import numpy as np
@@ -13,6 +14,16 @@ from transformers import AutoModel, AutoTokenizer
 from tracecc.text import TextSpan, context_slice
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+DEFAULT_MAX_LENGTH = 128
+
+
+class TokenizerLike(Protocol):
+    """Minimal tokenizer interface used by centered target slicing."""
+
+    @property
+    def pad_token_id(self) -> int | None: ...
+
+    def __call__(self, text: str, **kwargs: object) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -34,6 +45,17 @@ class OccurrenceContext:
     timestamp: object
     text: str
     target_span: TextSpan
+
+
+@dataclass(frozen=True)
+class CenteredTokenSlice:
+    """Tokenizer output sliced around a target span and padded to max length."""
+
+    input_ids: list[int]
+    attention_mask: list[int]
+    offset_mapping: list[tuple[int, int]]
+    target_token_ids: list[int]
+    token_type_ids: list[int] | None = None
 
 
 def get_word_token_mapping(
@@ -67,6 +89,71 @@ def l2_normalize(vector: np.ndarray) -> np.ndarray:
     return (vector / norm).astype(float)
 
 
+def centered_token_slice(
+    text: str,
+    span: TextSpan,
+    *,
+    tokenizer: TokenizerLike,
+    max_length: int,
+) -> CenteredTokenSlice | str:
+    """Tokenize text and take a fixed-width token slice centered on the target."""
+    encoded = tokenizer(
+        text,
+        padding=False,
+        truncation=False,
+        return_offsets_mapping=True,
+    )
+    offsets: list[tuple[int, int]] = [
+        (int(start), int(end)) for start, end in encoded["offset_mapping"]
+    ]
+    mapping = get_word_token_mapping(text, offsets, span)
+    if mapping is None:
+        return "target span did not map to tokenizer subtokens"
+
+    input_ids = [int(value) for value in encoded["input_ids"]]
+    attention_mask = [int(value) for value in encoded["attention_mask"]]
+    token_type_ids = (
+        [int(value) for value in encoded["token_type_ids"]] if "token_type_ids" in encoded else None
+    )
+
+    target_start = min(mapping.token_ids)
+    target_end = max(mapping.token_ids) + 1
+    if len(input_ids) > max_length:
+        target_center = (target_start + target_end) // 2
+        start = target_center - (max_length // 2)
+        start = max(0, min(start, len(input_ids) - max_length))
+        end = start + max_length
+    else:
+        start = 0
+        end = len(input_ids)
+
+    sliced_target_ids = [index - start for index in mapping.token_ids if start <= index < end]
+    if len(sliced_target_ids) != len(mapping.token_ids):
+        return "target span did not fit inside centered tokenizer slice"
+
+    sliced_input_ids = input_ids[start:end]
+    sliced_attention_mask = attention_mask[start:end]
+    sliced_offsets = offsets[start:end]
+    sliced_token_type_ids = token_type_ids[start:end] if token_type_ids is not None else None
+
+    pad_length = max_length - len(sliced_input_ids)
+    if pad_length > 0:
+        pad_token_id = getattr(tokenizer, "pad_token_id", 0) or 0
+        sliced_input_ids.extend([int(pad_token_id)] * pad_length)
+        sliced_attention_mask.extend([0] * pad_length)
+        sliced_offsets.extend([(0, 0)] * pad_length)
+        if sliced_token_type_ids is not None:
+            sliced_token_type_ids.extend([0] * pad_length)
+
+    return CenteredTokenSlice(
+        input_ids=sliced_input_ids,
+        attention_mask=sliced_attention_mask,
+        offset_mapping=sliced_offsets,
+        target_token_ids=sliced_target_ids,
+        token_type_ids=sliced_token_type_ids,
+    )
+
+
 class TransformerSpanEmbedder:
     """Embed target spans by averaging final-layer overlapping subtokens."""
 
@@ -76,8 +163,10 @@ class TransformerSpanEmbedder:
         *,
         device: str | None = None,
         local_files_only: bool = False,
+        max_length: int = DEFAULT_MAX_LENGTH,
     ) -> None:
         self.model_name = model_name
+        self.max_length = max_length
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_name,
@@ -96,33 +185,57 @@ class TransformerSpanEmbedder:
         if not contexts:
             return [], []
 
-        encoded = self.tokenizer(
-            [context.text for context in contexts],
-            padding=True,
-            truncation=True,
-            return_offsets_mapping=True,
-            return_tensors="pt",
-        )
-        offset_mappings = encoded.pop("offset_mapping")
-        model_inputs = {key: value.to(self.device) for key, value in encoded.items()}
+        vectors: list[list[float]] = [[] for _ in contexts]
+        failures: list[str | None] = [None for _ in contexts]
+        token_slices: list[CenteredTokenSlice] = []
+        context_indexes: list[int] = []
+        for index, context in enumerate(contexts):
+            token_slice = centered_token_slice(
+                context.text,
+                context.target_span,
+                tokenizer=self.tokenizer,
+                max_length=self.max_length,
+            )
+            if isinstance(token_slice, str):
+                failures[index] = token_slice
+                continue
+            token_slices.append(token_slice)
+            context_indexes.append(index)
+
+        if not token_slices:
+            return vectors, failures
+
+        model_inputs = {
+            "input_ids": torch.tensor(
+                [token_slice.input_ids for token_slice in token_slices],
+                dtype=torch.long,
+                device=self.device,
+            ),
+            "attention_mask": torch.tensor(
+                [token_slice.attention_mask for token_slice in token_slices],
+                dtype=torch.long,
+                device=self.device,
+            ),
+        }
+        if token_slices[0].token_type_ids is not None:
+            model_inputs["token_type_ids"] = torch.tensor(
+                [
+                    token_slice.token_type_ids
+                    for token_slice in token_slices
+                    if token_slice.token_type_ids is not None
+                ],
+                dtype=torch.long,
+                device=self.device,
+            )
+
         with torch.no_grad():
             output = self.model(**model_inputs)
         hidden_states = output.last_hidden_state.detach().cpu().numpy()
 
-        vectors: list[list[float]] = []
-        failures: list[str | None] = []
-        for row_index, context in enumerate(contexts):
-            offsets: list[tuple[int, int]] = [
-                (int(start), int(end)) for start, end in offset_mappings[row_index].tolist()
-            ]
-            mapping = get_word_token_mapping(context.text, offsets, context.target_span)
-            if mapping is None:
-                vectors.append([])
-                failures.append("target span did not map to tokenizer subtokens")
-                continue
-            pooled = hidden_states[row_index, mapping.token_ids, :].mean(axis=0)
-            vectors.append(l2_normalize(pooled).tolist())
-            failures.append(None)
+        for row_index, token_slice in enumerate(token_slices):
+            context_index = context_indexes[row_index]
+            pooled = hidden_states[row_index, token_slice.target_token_ids, :].mean(axis=0)
+            vectors[context_index] = l2_normalize(pooled).tolist()
         return vectors, failures
 
 
@@ -174,12 +287,14 @@ def embed_occurrences(
     batch_size: int = 16,
     device: str | None = None,
     local_files_only: bool = False,
+    max_length: int = DEFAULT_MAX_LENGTH,
 ) -> int:
     """Embed all currently unembedded occurrences."""
     embedder = TransformerSpanEmbedder(
         model_name,
         device=device,
         local_files_only=local_files_only,
+        max_length=max_length,
     )
     return embed_occurrences_with_embedder(
         connection,
