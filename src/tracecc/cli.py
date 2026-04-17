@@ -7,6 +7,7 @@ import typer
 
 from tracecc.db import connect
 from tracecc.ingest import ingest_corpus
+from tracecc.targets import load_targets, materialize_occurrences
 
 app = typer.Typer(help="Diachronic concept change detection pipeline.")
 
@@ -66,3 +67,23 @@ def ingest(
     finally:
         connection.close()
     typer.echo(f"Ingested {count} documents")
+
+
+@app.command()
+def targets(
+    target_file: Annotated[Path, typer.Argument(help="CSV or Parquet target file.")],
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    context_tokens: Annotated[
+        int,
+        typer.Option("--context-tokens", help="Token radius to store around each occurrence."),
+    ] = 64,
+) -> None:
+    """Load targets and materialize exact occurrences."""
+    connection = connect(db)
+    try:
+        target_count = load_targets(connection, target_file)
+        occurrence_count = materialize_occurrences(connection, context_tokens=context_tokens)
+    finally:
+        connection.close()
+    typer.echo(f"Loaded {target_count} targets")
+    typer.echo(f"Materialized {occurrence_count} occurrences")
