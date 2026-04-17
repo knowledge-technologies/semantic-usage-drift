@@ -164,6 +164,35 @@ def _aggregate(rows: pd.DataFrame) -> Counter[str]:
     return counts
 
 
+def _daily_counters(rows: pd.DataFrame) -> dict[pd.Timestamp, Counter[str]]:
+    daily: dict[pd.Timestamp, Counter[str]] = {}
+    for temporal_unit, table_index, signature, count in rows[
+        ["temporal_unit", "table_index", "signature", "count"]
+    ].itertuples(index=False, name=None):
+        date = cast(pd.Timestamp, pd.Timestamp(temporal_unit))
+        counter = daily.setdefault(date, Counter())
+        counter[f"{table_index}:{signature}"] += int(count)
+    return daily
+
+
+def _counter_total(counter: Mapping[str, int]) -> int:
+    return sum(counter.values())
+
+
+def _add_counter(target: Counter[str], source: Mapping[str, int]) -> None:
+    for key, value in source.items():
+        target[key] += value
+
+
+def _subtract_counter(target: Counter[str], source: Mapping[str, int]) -> None:
+    for key, value in source.items():
+        next_value = target[key] - value
+        if next_value > 0:
+            target[key] = next_value
+        else:
+            target.pop(key, None)
+
+
 def detect_drift(
     connection: duckdb.DuckDBPyConnection,
     *,
@@ -272,6 +301,14 @@ def _detect_concept_drift(
             )
         return records
 
+    daily = _daily_counters(concept_rows)
+    first_date = min(dates)
+    previous_counts: Counter[str] = Counter()
+    current_counts: Counter[str] = Counter()
+    previous_index = 0
+    current_start_index = 0
+    current_end_index = 0
+
     for window_start in progress_iter(
         dates,
         enabled=show_progress,
@@ -280,13 +317,21 @@ def _detect_concept_drift(
         unit="windows",
     ):
         window_end = window_start + window_delta
-        previous_rows = cast(
-            pd.DataFrame,
-            concept_rows[concept_rows["temporal_unit"] < window_start],
-        )
-        current_rows = _rows_between(concept_rows, window_start, window_end)
-        previous_count = sum(int(value) for value in previous_rows["count"].to_list())
-        current_count = sum(int(value) for value in current_rows["count"].to_list())
+
+        while previous_index < len(dates) and dates[previous_index] < window_start:
+            _add_counter(previous_counts, daily[dates[previous_index]])
+            previous_index += 1
+
+        while current_start_index < len(dates) and dates[current_start_index] < window_start:
+            _subtract_counter(current_counts, daily[dates[current_start_index]])
+            current_start_index += 1
+
+        while current_end_index < len(dates) and dates[current_end_index] < window_end:
+            _add_counter(current_counts, daily[dates[current_end_index]])
+            current_end_index += 1
+
+        previous_count = _counter_total(previous_counts)
+        current_count = _counter_total(current_counts)
         if previous_count == 0 or current_count == 0:
             continue
         records.append(
@@ -294,12 +339,9 @@ def _detect_concept_drift(
                 "concept_id": concept_id,
                 "window_start": window_start,
                 "window_end": window_end,
-                "comparison_start": concept_rows["temporal_unit"].min(),
+                "comparison_start": first_date,
                 "comparison_end": window_start,
-                "score": normalized_l1_distance(
-                    _aggregate(previous_rows),
-                    _aggregate(current_rows),
-                ),
+                "score": normalized_l1_distance(previous_counts, current_counts),
                 "left_count": previous_count,
                 "right_count": current_count,
                 "method": "lsh_previous_normalized_l1",

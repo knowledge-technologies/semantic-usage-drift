@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 
 import duckdb
@@ -102,6 +103,49 @@ def test_detect_drift_against_previous_baseline(tmp_path: Path) -> None:
     assert not scores.empty
     assert set(scores["method"]) == {"lsh_previous_normalized_l1"}
     assert (scores["left_count"] > scores["right_count"]).any()
+
+
+def test_previous_baseline_scores_match_naive_aggregation() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
+    _insert_vector(connection, "b", "2020-01-02", [1.0, 0.0])
+    _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
+    _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
+    build_sketches(connection, num_tables=4, num_bits=8, seed=7)
+
+    scores = detect_drift(
+        connection,
+        window="2D",
+        num_tables=4,
+        num_bits=8,
+        seed=7,
+        baseline="previous",
+    )
+    sketches = connection.execute(
+        """
+        SELECT temporal_unit, table_index, signature, count
+        FROM sketches
+        WHERE concept_id = 'concept'
+        """
+    ).fetchdf()
+    sketches["temporal_unit"] = pd.to_datetime(sketches["temporal_unit"])
+
+    for row in scores.itertuples(index=False, name=None):
+        concept_id, window_start, window_end, *_rest = row
+        score = row[5]
+        previous = sketches[sketches["temporal_unit"] < window_start]
+        current = sketches[
+            (sketches["temporal_unit"] >= window_start) & (sketches["temporal_unit"] < window_end)
+        ]
+        previous_counts: Counter[str] = Counter()
+        current_counts: Counter[str] = Counter()
+        for _date, table, signature, count in previous.itertuples(index=False, name=None):
+            previous_counts[f"{table}:{signature}"] += int(count)
+        for _date, table, signature, count in current.itertuples(index=False, name=None):
+            current_counts[f"{table}:{signature}"] += int(count)
+        assert concept_id == "concept"
+        assert np.isclose(score, normalized_l1_distance(previous_counts, current_counts))
 
 
 def test_detect_drift_empty_sketches() -> None:
