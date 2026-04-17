@@ -10,6 +10,7 @@ dependencies = [
     "pandas>=2.2",
     "pyarrow>=17.0",
     "torch>=2.4",
+    "tqdm>=4.66",
     "transformers>=4.45",
     "typer>=0.12",
 ]

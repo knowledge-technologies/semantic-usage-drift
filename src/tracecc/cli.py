@@ -8,6 +8,7 @@ import typer
 from tracecc.clean import clean_corpus_file
 from tracecc.db import connect
 from tracecc.ingest import ingest_corpus
+from tracecc.progress import StageProgress
 from tracecc.targets import load_targets, materialize_occurrences
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -50,6 +51,10 @@ def clean_corpus(
         int,
         typer.Option("--clean-tolerance", help="Clean tokens allowed inside a suspicious run."),
     ] = 1,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show progress bars."),
+    ] = True,
 ) -> None:
     """Delete OCR image-artifact spans from a corpus before ingestion."""
     changed_rows, deleted_spans, deleted_chars = clean_corpus_file(
@@ -58,6 +63,7 @@ def clean_corpus(
         text_col=text_col,
         min_run_tokens=min_run_tokens,
         clean_tolerance=clean_tolerance,
+        show_progress=progress,
     )
     typer.echo(f"Wrote {output}")
     typer.echo(f"Changed {changed_rows} rows")
@@ -138,6 +144,10 @@ def embed(
         int,
         typer.Option("--max-length", help="Maximum tokenizer sequence length."),
     ] = DEFAULT_MAX_LENGTH,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show progress bars."),
+    ] = True,
 ) -> None:
     """Embed target spans using a transformer final hidden layer."""
     from tracecc.embeddings import embed_occurrences
@@ -152,6 +162,7 @@ def embed(
             device=device,
             local_files_only=local_files_only,
             max_length=max_length,
+            show_progress=progress,
         )
     finally:
         connection.close()
@@ -238,6 +249,10 @@ def run(
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show stage and embedding progress bars."),
+    ] = True,
 ) -> None:
     """Run the phase-one batch pipeline from corpus files to drift reports."""
     from tracecc.embeddings import embed_occurrences
@@ -249,6 +264,7 @@ def run(
         else None
     )
     connection = connect(db)
+    stage_progress = StageProgress(enabled=progress, total=6, desc="Pipeline")
     try:
         document_count = ingest_corpus(
             connection,
@@ -258,8 +274,11 @@ def run(
             timestamp_col=timestamp_col,
             metadata_cols=selected_metadata,
         )
+        stage_progress.update()
         target_count = load_targets(connection, target_file)
+        stage_progress.update()
         occurrence_count = materialize_occurrences(connection, context_tokens=context_tokens)
+        stage_progress.update()
         vector_count = embed_occurrences(
             connection,
             model_name=model,
@@ -268,13 +287,16 @@ def run(
             device=device,
             local_files_only=local_files_only,
             max_length=max_length,
+            show_progress=progress,
         )
+        stage_progress.update()
         sketch_count = build_sketches(
             connection,
             num_tables=num_tables,
             num_bits=num_bits,
             seed=seed,
         )
+        stage_progress.update()
         scores = detect_drift(
             connection,
             window=window,
@@ -283,7 +305,9 @@ def run(
             seed=seed,
             out_dir=out,
         )
+        stage_progress.update()
     finally:
+        stage_progress.close()
         connection.close()
 
     typer.echo(f"Ingested {document_count} documents")

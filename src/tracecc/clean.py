@@ -5,6 +5,7 @@ from pathlib import Path
 import pandas as pd
 
 from tracecc.ingest import IngestError, load_corpus_frame
+from tracecc.progress import progress_iter
 from tracecc.text import delete_ocr_noise, ocr_noise_ranges
 
 
@@ -27,6 +28,7 @@ def clean_corpus_file(
     text_col: str,
     min_run_tokens: int = 3,
     clean_tolerance: int = 1,
+    show_progress: bool = False,
 ) -> tuple[int, int, int]:
     """Delete OCR image-artifact spans from a corpus text column."""
     frame = load_corpus_frame(input_path)
@@ -37,7 +39,14 @@ def clean_corpus_file(
     deleted_spans = 0
     deleted_chars = 0
     cleaned_texts: list[str] = []
-    for value in frame[text_col].fillna("").astype(str):
+    text_values = frame[text_col].fillna("").astype(str)
+    for value in progress_iter(
+        text_values,
+        enabled=show_progress,
+        total=len(text_values),
+        desc="Cleaning corpus",
+        unit="rows",
+    ):
         ranges = ocr_noise_ranges(
             value,
             min_run_tokens=min_run_tokens,

@@ -11,6 +11,7 @@ import pandas as pd
 import torch
 from transformers import AutoModel, AutoTokenizer
 
+from tracecc.progress import progress_iter
 from tracecc.text import TextSpan, context_slice
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -327,6 +328,7 @@ def embed_occurrences(
     device: str | None = None,
     local_files_only: bool = False,
     max_length: int = DEFAULT_MAX_LENGTH,
+    show_progress: bool = False,
 ) -> int:
     """Embed all currently unembedded occurrences."""
     embedder = TransformerSpanEmbedder(
@@ -341,6 +343,7 @@ def embed_occurrences(
         model_name=model_name,
         context_tokens=context_tokens,
         batch_size=batch_size,
+        show_progress=show_progress,
     )
 
 
@@ -351,11 +354,19 @@ def embed_occurrences_with_embedder(
     model_name: str,
     context_tokens: int,
     batch_size: int,
+    show_progress: bool = False,
 ) -> int:
     """Embed occurrences using an already constructed embedder."""
     contexts = occurrence_contexts(connection, context_tokens=context_tokens)
     embedded_count = 0
-    for start in range(0, len(contexts), batch_size):
+    batch_starts = range(0, len(contexts), batch_size)
+    for start in progress_iter(
+        batch_starts,
+        enabled=show_progress,
+        total=(len(contexts) + batch_size - 1) // batch_size,
+        desc="Embedding occurrences",
+        unit="batches",
+    ):
         batch = contexts[start : start + batch_size]
         vectors, failures = embedder.encode(batch)
         vector_records: list[dict[str, object]] = []
