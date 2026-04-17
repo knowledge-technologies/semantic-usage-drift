@@ -7,7 +7,13 @@ import pytest
 from tracecc.db import ensure_schema
 from tracecc.ingest import ingest_corpus
 from tracecc.targets import TargetError, load_targets, materialize_occurrences, normalize_targets
-from tracecc.text import TextSpan, context_window, iter_term_spans
+from tracecc.text import (
+    TextSpan,
+    context_window,
+    is_ocr_noise_token,
+    iter_term_spans,
+    mask_ocr_noise,
+)
 
 
 def test_iter_term_spans_matches_casefolded_phrase() -> None:
@@ -22,6 +28,49 @@ def test_context_window_returns_token_radius() -> None:
     context = context_window(text, TextSpan(13, 19), token_radius=2)
 
     assert context == "one two target three four"
+
+
+def test_mask_ocr_noise_removes_image_artifact_span() -> None:
+    text = (
+        "Before socialno delo "
+        "fBHS|b^^^^^^^HB | J*® t lk_—_ 1 _~_^__ i^MHKMMMMMMtBm^m^^^t "
+        "after socialna pomoč"
+    )
+
+    masked = mask_ocr_noise(text)
+
+    assert len(masked) == len(text)
+    assert "socialno delo" in masked
+    assert "socialna pomoč" in masked
+    assert "^^^^^^^" not in masked
+    assert "MHKMMMMMM" not in masked
+
+
+def test_ocr_noise_mask_preserves_text_between_separate_artifacts() -> None:
+    text = "Normal text fBHS|b^^^^^^^HB socialno delo _^_^_^_^_ end"
+
+    spans = list(iter_term_spans(text, "socialno delo"))
+
+    assert spans == [TextSpan(28, 41)]
+
+
+def test_context_window_omits_ocr_noise() -> None:
+    text = (
+        "before words socialno delo "
+        "fBHS|b^^^^^^^HB | J*® t lk_—_ 1 _~_^__ i^MHKMMMMMMtBm^m^^^t "
+        "after words"
+    )
+
+    context = context_window(text, TextSpan(13, 26), token_radius=12)
+
+    assert "socialno delo" in context
+    assert "^^^^^^^" not in context
+    assert "after words" in context
+
+
+def test_is_ocr_noise_token_keeps_normal_words() -> None:
+    assert is_ocr_noise_token("socialno") is False
+    assert is_ocr_noise_token("fBHS|b^^^^^^^HB") is True
 
 
 def test_normalize_targets_rejects_missing_columns() -> None:
