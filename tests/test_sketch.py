@@ -5,7 +5,13 @@ import numpy as np
 import pandas as pd
 
 from tracecc.db import ensure_schema
-from tracecc.sketch import build_sketches, cosine_distance, detect_drift, vector_signatures
+from tracecc.sketch import (
+    build_sketches,
+    cosine_distance,
+    detect_drift,
+    normalized_l1_distance,
+    vector_signatures,
+)
 
 
 def _insert_vector(
@@ -44,6 +50,11 @@ def test_cosine_distance() -> None:
     assert np.isclose(cosine_distance({"a": 1}, {"b": 1}), 1.0)
 
 
+def test_normalized_l1_distance_ignores_scale() -> None:
+    assert normalized_l1_distance({"a": 1}, {"a": 100}) == 0.0
+    assert normalized_l1_distance({"a": 1}, {"b": 1}) == 1.0
+
+
 def test_build_sketches_and_detect_drift(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -67,6 +78,30 @@ def test_build_sketches_and_detect_drift(tmp_path: Path) -> None:
     assert Path(tmp_path / "drift_scores.csv").exists()
     assert Path(tmp_path / "drift_scores.parquet").exists()
     assert connection.execute("SELECT count(*) FROM drift_scores").fetchone() == (len(scores),)
+
+
+def test_detect_drift_against_previous_baseline(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
+    _insert_vector(connection, "b", "2020-01-02", [1.0, 0.0])
+    _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
+    _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
+    build_sketches(connection, num_tables=4, num_bits=8, seed=7)
+
+    scores = detect_drift(
+        connection,
+        window="2D",
+        num_tables=4,
+        num_bits=8,
+        seed=7,
+        out_dir=tmp_path,
+        baseline="previous",
+    )
+
+    assert not scores.empty
+    assert set(scores["method"]) == {"lsh_previous_normalized_l1"}
+    assert (scores["left_count"] > scores["right_count"]).any()
 
 
 def test_detect_drift_empty_sketches() -> None:

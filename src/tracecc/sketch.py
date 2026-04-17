@@ -113,6 +113,19 @@ def build_sketches(
     return len(frame)
 
 
+DRIFT_COLUMNS = [
+    "concept_id",
+    "window_start",
+    "window_end",
+    "comparison_start",
+    "comparison_end",
+    "score",
+    "left_count",
+    "right_count",
+    "method",
+]
+
+
 def cosine_distance(left: Mapping[str, int], right: Mapping[str, int]) -> float:
     """Compute cosine distance between sparse count vectors."""
     if not left or not right:
@@ -124,6 +137,19 @@ def cosine_distance(left: Mapping[str, int], right: Mapping[str, int]) -> float:
     if left_norm == 0.0 or right_norm == 0.0:
         return 0.0
     return float(1.0 - (dot / (left_norm * right_norm)))
+
+
+def normalized_l1_distance(left: Mapping[str, int], right: Mapping[str, int]) -> float:
+    """Compute total variation distance between sparse count distributions."""
+    left_total = sum(left.values())
+    right_total = sum(right.values())
+    if left_total == 0 or right_total == 0:
+        return 0.0
+    keys = set(left).union(right)
+    distance = sum(
+        abs((left.get(key, 0) / left_total) - (right.get(key, 0) / right_total)) for key in keys
+    )
+    return float(0.5 * distance)
 
 
 def _aggregate(rows: pd.DataFrame) -> Counter[str]:
@@ -144,8 +170,12 @@ def detect_drift(
     num_bits: int = 64,
     seed: int = 13,
     out_dir: Path | None = None,
+    baseline: str = "adjacent",
 ) -> pd.DataFrame:
-    """Score adjacent rolling sketch windows and optionally export reports."""
+    """Score rolling sketch windows and optionally export reports."""
+    if baseline not in {"adjacent", "previous"}:
+        raise ValueError("baseline must be 'adjacent' or 'previous'")
+
     sketches = connection.execute(
         """
         SELECT concept_id, temporal_unit, table_index, signature, count
@@ -156,48 +186,55 @@ def detect_drift(
         [num_tables, num_bits, seed],
     ).fetchdf()
     if sketches.empty:
-        result = pd.DataFrame(
-            columns=[
-                "concept_id",
-                "window_start",
-                "window_end",
-                "comparison_start",
-                "comparison_end",
-                "score",
-                "left_count",
-                "right_count",
-                "method",
-            ]
-        )
+        result = pd.DataFrame(columns=DRIFT_COLUMNS)
         _store_drift_scores(connection, result)
         return result
 
     sketches["temporal_unit"] = pd.to_datetime(sketches["temporal_unit"])
-    window_delta = pd.Timedelta(window)
+    window_delta = cast(pd.Timedelta, pd.Timedelta(window))
     records: list[dict[str, object]] = []
     for concept_id, concept_rows in sketches.groupby("concept_id"):
         dates = sorted(pd.to_datetime(concept_rows["temporal_unit"].unique()))
         if len(dates) < 2:
             continue
+        records.extend(
+            _detect_concept_drift(
+                str(concept_id),
+                concept_rows,
+                dates=dates,
+                window_delta=window_delta,
+                baseline=baseline,
+            )
+        )
+
+    result = pd.DataFrame.from_records(records, columns=DRIFT_COLUMNS)
+    if not result.empty:
+        result = result.sort_values("score", ascending=False).reset_index(drop=True)
+    _store_drift_scores(connection, result)
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        result.to_csv(out_dir / "drift_scores.csv", index=False)
+        result.to_parquet(out_dir / "drift_scores.parquet", index=False)
+    return result
+
+
+def _detect_concept_drift(
+    concept_id: str,
+    concept_rows: pd.DataFrame,
+    *,
+    dates: list[pd.Timestamp],
+    window_delta: pd.Timedelta,
+    baseline: str,
+) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    if baseline == "adjacent":
         for split in dates[1:]:
             left_start = split - window_delta
             left_end = split
             right_start = split
             right_end = split + window_delta
-            left_rows = cast(
-                pd.DataFrame,
-                concept_rows[
-                    (concept_rows["temporal_unit"] >= left_start)
-                    & (concept_rows["temporal_unit"] < left_end)
-                ],
-            )
-            right_rows = cast(
-                pd.DataFrame,
-                concept_rows[
-                    (concept_rows["temporal_unit"] >= right_start)
-                    & (concept_rows["temporal_unit"] < right_end)
-                ],
-            )
+            left_rows = _rows_between(concept_rows, left_start, left_end)
+            right_rows = _rows_between(concept_rows, right_start, right_end)
             left_count = sum(int(value) for value in left_rows["count"].to_list())
             right_count = sum(int(value) for value in right_rows["count"].to_list())
             if left_count == 0 or right_count == 0:
@@ -215,16 +252,47 @@ def detect_drift(
                     "method": "lsh_cosine",
                 }
             )
+        return records
 
-    result = pd.DataFrame.from_records(records)
-    if not result.empty:
-        result = result.sort_values("score", ascending=False).reset_index(drop=True)
-    _store_drift_scores(connection, result)
-    if out_dir is not None:
-        out_dir.mkdir(parents=True, exist_ok=True)
-        result.to_csv(out_dir / "drift_scores.csv", index=False)
-        result.to_parquet(out_dir / "drift_scores.parquet", index=False)
-    return result
+    for window_start in dates:
+        window_end = window_start + window_delta
+        previous_rows = cast(
+            pd.DataFrame,
+            concept_rows[concept_rows["temporal_unit"] < window_start],
+        )
+        current_rows = _rows_between(concept_rows, window_start, window_end)
+        previous_count = sum(int(value) for value in previous_rows["count"].to_list())
+        current_count = sum(int(value) for value in current_rows["count"].to_list())
+        if previous_count == 0 or current_count == 0:
+            continue
+        records.append(
+            {
+                "concept_id": concept_id,
+                "window_start": window_start,
+                "window_end": window_end,
+                "comparison_start": concept_rows["temporal_unit"].min(),
+                "comparison_end": window_start,
+                "score": normalized_l1_distance(
+                    _aggregate(previous_rows),
+                    _aggregate(current_rows),
+                ),
+                "left_count": previous_count,
+                "right_count": current_count,
+                "method": "lsh_previous_normalized_l1",
+            }
+        )
+    return records
+
+
+def _rows_between(
+    rows: pd.DataFrame,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> pd.DataFrame:
+    return cast(
+        pd.DataFrame,
+        rows[(rows["temporal_unit"] >= start) & (rows["temporal_unit"] < end)],
+    )
 
 
 def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFrame) -> None:

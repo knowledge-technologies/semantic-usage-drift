@@ -195,6 +195,10 @@ def detect(
     num_tables: Annotated[int, typer.Option("--num-tables", help="Number of LSH tables.")] = 16,
     num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    baseline: Annotated[
+        str,
+        typer.Option("--baseline", help="Drift baseline: adjacent or previous."),
+    ] = "adjacent",
 ) -> None:
     """Detect drift by comparing adjacent rolling sketch windows."""
     from tracecc.sketch import detect_drift
@@ -208,6 +212,7 @@ def detect(
             num_bits=num_bits,
             seed=seed,
             out_dir=out,
+            baseline=baseline,
         )
     finally:
         connection.close()
@@ -248,6 +253,10 @@ def run(
     num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    baseline: Annotated[
+        str,
+        typer.Option("--baseline", help="Drift baseline: adjacent or previous."),
+    ] = "adjacent",
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
     progress: Annotated[
         bool,
@@ -304,6 +313,7 @@ def run(
             num_bits=num_bits,
             seed=seed,
             out_dir=out,
+            baseline=baseline,
         )
         stage_progress.update()
     finally:
