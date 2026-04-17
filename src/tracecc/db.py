@@ -76,3 +76,43 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         )
         """
     )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sketches (
+            concept_id TEXT NOT NULL,
+            temporal_unit DATE NOT NULL,
+            table_index INTEGER NOT NULL,
+            signature TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            num_tables INTEGER NOT NULL,
+            num_bits INTEGER NOT NULL,
+            seed INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (
+                concept_id,
+                temporal_unit,
+                table_index,
+                signature,
+                num_tables,
+                num_bits,
+                seed
+            )
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS drift_scores (
+            concept_id TEXT NOT NULL,
+            window_start TIMESTAMP NOT NULL,
+            window_end TIMESTAMP NOT NULL,
+            comparison_start TIMESTAMP NOT NULL,
+            comparison_end TIMESTAMP NOT NULL,
+            score DOUBLE NOT NULL,
+            left_count INTEGER NOT NULL,
+            right_count INTEGER NOT NULL,
+            method TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )

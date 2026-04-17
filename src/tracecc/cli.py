@@ -8,6 +8,7 @@ import typer
 from tracecc.db import connect
 from tracecc.embeddings import DEFAULT_MODEL, embed_occurrences
 from tracecc.ingest import ingest_corpus
+from tracecc.sketch import build_sketches, detect_drift
 from tracecc.targets import load_targets, materialize_occurrences
 
 app = typer.Typer(help="Diachronic concept change detection pipeline.")
@@ -119,3 +120,44 @@ def embed(
     finally:
         connection.close()
     typer.echo(f"Embedded {count} occurrences")
+
+
+@app.command()
+def sketch(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    num_tables: Annotated[int, typer.Option("--num-tables", help="Number of LSH tables.")] = 16,
+    num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+) -> None:
+    """Build mergeable per-day LSH sketches from vectors."""
+    connection = connect(db)
+    try:
+        count = build_sketches(connection, num_tables=num_tables, num_bits=num_bits, seed=seed)
+    finally:
+        connection.close()
+    typer.echo(f"Stored {count} sketch rows")
+
+
+@app.command()
+def detect(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
+    num_tables: Annotated[int, typer.Option("--num-tables", help="Number of LSH tables.")] = 16,
+    num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+) -> None:
+    """Detect drift by comparing adjacent rolling sketch windows."""
+    connection = connect(db)
+    try:
+        scores = detect_drift(
+            connection,
+            window=window,
+            num_tables=num_tables,
+            num_bits=num_bits,
+            seed=seed,
+            out_dir=out,
+        )
+    finally:
+        connection.close()
+    typer.echo(f"Wrote {len(scores)} drift scores to {out}")

@@ -1,0 +1,79 @@
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import pandas as pd
+
+from tracecc.db import ensure_schema
+from tracecc.sketch import build_sketches, cosine_distance, detect_drift, vector_signatures
+
+
+def _insert_vector(
+    connection: duckdb.DuckDBPyConnection,
+    occurrence_id: str,
+    timestamp: str,
+    vector: list[float],
+) -> None:
+    connection.execute(
+        """
+        INSERT INTO vectors (
+            occurrence_id,
+            concept_id,
+            document_id,
+            timestamp,
+            model_name,
+            dimension,
+            vector
+        )
+        VALUES (?, 'concept', ?, ?, 'fake', ?, ?)
+        """,
+        [occurrence_id, f"doc-{occurrence_id}", timestamp, len(vector), vector],
+    )
+
+
+def test_vector_signatures_are_deterministic() -> None:
+    hyperplanes = np.ones((2, 3, 2))
+
+    signatures = vector_signatures([1.0, -0.5], hyperplanes)
+
+    assert signatures == ["111", "111"]
+
+
+def test_cosine_distance() -> None:
+    assert cosine_distance({"a": 1}, {"a": 1}) == 0.0
+    assert np.isclose(cosine_distance({"a": 1}, {"b": 1}), 1.0)
+
+
+def test_build_sketches_and_detect_drift(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
+    _insert_vector(connection, "b", "2020-01-02", [1.0, 0.0])
+    _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
+    _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
+
+    sketch_count = build_sketches(connection, num_tables=4, num_bits=8, seed=7)
+    scores = detect_drift(
+        connection,
+        window="2D",
+        num_tables=4,
+        num_bits=8,
+        seed=7,
+        out_dir=tmp_path,
+    )
+
+    assert sketch_count > 0
+    assert not scores.empty
+    assert Path(tmp_path / "drift_scores.csv").exists()
+    assert Path(tmp_path / "drift_scores.parquet").exists()
+    assert connection.execute("SELECT count(*) FROM drift_scores").fetchone() == (len(scores),)
+
+
+def test_detect_drift_empty_sketches() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+
+    scores = detect_drift(connection)
+
+    assert isinstance(scores, pd.DataFrame)
+    assert scores.empty
