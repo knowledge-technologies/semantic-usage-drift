@@ -89,6 +89,36 @@ def l2_normalize(vector: np.ndarray) -> np.ndarray:
     return (vector / norm).astype(float)
 
 
+def starts_at_word_boundary(text: str, offset: tuple[int, int]) -> bool:
+    """Return whether a token offset starts at a whitespace-delimited word boundary."""
+    start, end = offset
+    if start == end == 0:
+        return False
+    return start == 0 or text[start - 1].isspace()
+
+
+def word_aligned_slice_start(
+    text: str,
+    offsets: Sequence[tuple[int, int]],
+    *,
+    desired_start: int,
+    target_start: int,
+    target_end: int,
+    max_length: int,
+    token_count: int,
+) -> int:
+    """Choose a fixed-width token-slice start aligned to a source word boundary."""
+    lower_bound = max(0, target_end - max_length)
+    upper_bound = min(desired_start, target_start, token_count - max_length)
+    if upper_bound < lower_bound:
+        return max(0, min(desired_start, token_count - max_length))
+
+    for index in range(upper_bound, lower_bound - 1, -1):
+        if index == 0 or starts_at_word_boundary(text, offsets[index]):
+            return index
+    return max(0, min(desired_start, token_count - max_length))
+
+
 def centered_token_slice(
     text: str,
     span: TextSpan,
@@ -120,8 +150,17 @@ def centered_token_slice(
     target_end = max(mapping.token_ids) + 1
     if len(input_ids) > max_length:
         target_center = (target_start + target_end) // 2
-        start = target_center - (max_length // 2)
-        start = max(0, min(start, len(input_ids) - max_length))
+        desired_start = target_center - (max_length // 2)
+        desired_start = max(0, min(desired_start, len(input_ids) - max_length))
+        start = word_aligned_slice_start(
+            text,
+            offsets,
+            desired_start=desired_start,
+            target_start=target_start,
+            target_end=target_end,
+            max_length=max_length,
+            token_count=len(input_ids),
+        )
         end = start + max_length
     else:
         start = 0
