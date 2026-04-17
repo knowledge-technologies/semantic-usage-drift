@@ -5,6 +5,9 @@ from typing import Annotated
 
 import typer
 
+from tracecc.db import connect
+from tracecc.ingest import ingest_corpus
+
 app = typer.Typer(help="Diachronic concept change detection pipeline.")
 
 
@@ -23,5 +26,43 @@ def version() -> None:
 
 @app.command()
 def init_db(db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")]) -> None:
-    """Placeholder command used until ingestion is implemented."""
-    typer.echo(f"Database path: {db}")
+    """Initialize an empty DuckDB database."""
+    connection = connect(db)
+    connection.close()
+    typer.echo(f"Initialized {db}")
+
+
+@app.command()
+def ingest(
+    corpus: Annotated[Path, typer.Argument(help="CSV or Parquet corpus file.")],
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    id_col: Annotated[str, typer.Option("--id-col", help="Document id column.")] = "document_id",
+    text_col: Annotated[str, typer.Option("--text-col", help="Document text column.")] = "text",
+    timestamp_col: Annotated[
+        str,
+        typer.Option("--timestamp-col", help="Timestamp column."),
+    ] = "timestamp",
+    metadata_cols: Annotated[
+        str | None,
+        typer.Option("--metadata-cols", help="Comma-separated metadata columns to preserve."),
+    ] = None,
+) -> None:
+    """Ingest a CSV or Parquet corpus into DuckDB."""
+    selected_metadata = (
+        [column.strip() for column in metadata_cols.split(",") if column.strip()]
+        if metadata_cols
+        else None
+    )
+    connection = connect(db)
+    try:
+        count = ingest_corpus(
+            connection,
+            corpus,
+            id_col=id_col,
+            text_col=text_col,
+            timestamp_col=timestamp_col,
+            metadata_cols=selected_metadata,
+        )
+    finally:
+        connection.close()
+    typer.echo(f"Ingested {count} documents")
