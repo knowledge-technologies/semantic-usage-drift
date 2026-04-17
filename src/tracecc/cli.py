@@ -161,3 +161,88 @@ def detect(
     finally:
         connection.close()
     typer.echo(f"Wrote {len(scores)} drift scores to {out}")
+
+
+@app.command()
+def run(
+    corpus: Annotated[Path, typer.Argument(help="CSV or Parquet corpus file.")],
+    target_file: Annotated[Path, typer.Argument(help="CSV or Parquet target file.")],
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")] = Path(
+        "trace.duckdb"
+    ),
+    id_col: Annotated[str, typer.Option("--id-col", help="Document id column.")] = "document_id",
+    text_col: Annotated[str, typer.Option("--text-col", help="Document text column.")] = "text",
+    timestamp_col: Annotated[
+        str,
+        typer.Option("--timestamp-col", help="Timestamp column."),
+    ] = "timestamp",
+    metadata_cols: Annotated[
+        str | None,
+        typer.Option("--metadata-cols", help="Comma-separated metadata columns to preserve."),
+    ] = None,
+    model: Annotated[str, typer.Option("--model", help="Hugging Face model name.")] = DEFAULT_MODEL,
+    context_tokens: Annotated[
+        int,
+        typer.Option("--context-tokens", help="Token radius for matching and embeddings."),
+    ] = 64,
+    batch_size: Annotated[int, typer.Option("--batch-size", help="Embedding batch size.")] = 16,
+    device: Annotated[str | None, typer.Option("--device", help="Torch device override.")] = None,
+    local_files_only: Annotated[
+        bool,
+        typer.Option("--local-files-only", help="Only use locally cached Hugging Face files."),
+    ] = False,
+    num_tables: Annotated[int, typer.Option("--num-tables", help="Number of LSH tables.")] = 16,
+    num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
+) -> None:
+    """Run the phase-one batch pipeline from corpus files to drift reports."""
+    selected_metadata = (
+        [column.strip() for column in metadata_cols.split(",") if column.strip()]
+        if metadata_cols
+        else None
+    )
+    connection = connect(db)
+    try:
+        document_count = ingest_corpus(
+            connection,
+            corpus,
+            id_col=id_col,
+            text_col=text_col,
+            timestamp_col=timestamp_col,
+            metadata_cols=selected_metadata,
+        )
+        target_count = load_targets(connection, target_file)
+        occurrence_count = materialize_occurrences(connection, context_tokens=context_tokens)
+        vector_count = embed_occurrences(
+            connection,
+            model_name=model,
+            context_tokens=context_tokens,
+            batch_size=batch_size,
+            device=device,
+            local_files_only=local_files_only,
+        )
+        sketch_count = build_sketches(
+            connection,
+            num_tables=num_tables,
+            num_bits=num_bits,
+            seed=seed,
+        )
+        scores = detect_drift(
+            connection,
+            window=window,
+            num_tables=num_tables,
+            num_bits=num_bits,
+            seed=seed,
+            out_dir=out,
+        )
+    finally:
+        connection.close()
+
+    typer.echo(f"Ingested {document_count} documents")
+    typer.echo(f"Loaded {target_count} targets")
+    typer.echo(f"Materialized {occurrence_count} occurrences")
+    typer.echo(f"Embedded {vector_count} occurrences")
+    typer.echo(f"Stored {sketch_count} sketch rows")
+    typer.echo(f"Wrote {len(scores)} drift scores to {out}")

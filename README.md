@@ -1,5 +1,61 @@
 # Two-Phase System for Large-Scale Diachronic Concept Change Analysis
 
+## Phase 1 MVP Usage
+
+This repository now contains a first-phase implementation scaffold in `src/tracecc`.
+It supports a batch MVP pipeline:
+
+1. ingest a CSV or Parquet corpus into DuckDB
+2. load exact target terms
+3. materialize target occurrences
+4. embed target spans with `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
+   through Hugging Face `AutoTokenizer`/`AutoModel`
+5. build deterministic random-hyperplane LSH sketches
+6. compare adjacent rolling temporal windows and export drift reports
+
+Corpus files must provide logical `document_id`, `text`, and `timestamp` columns.
+Different column names can be passed with CLI flags. Target files must contain
+`concept_id` and `term` columns.
+
+Example:
+
+```bash
+tracecc run corpus.csv targets.csv \
+  --db trace.duckdb \
+  --id-col document_id \
+  --text-col text \
+  --timestamp-col timestamp \
+  --metadata-cols source,genre \
+  --window 7D \
+  --out reports
+```
+
+Individual pipeline steps are also available:
+
+```bash
+tracecc ingest corpus.csv --db trace.duckdb
+tracecc targets targets.csv --db trace.duckdb
+tracecc embed --db trace.duckdb
+tracecc sketch --db trace.duckdb
+tracecc detect --db trace.duckdb --out reports
+```
+
+Development checks:
+
+```bash
+python -m pytest
+python -m ruff check .
+python -m pyrefly check
+```
+
+Current phase-one simplifications:
+
+- target matching is exact after Unicode normalization and casefolding
+- target-span vectors are averaged final-layer subtokens from the selected MiniLM model
+- sketching is a deterministic LSH baseline, not a full formal RACE implementation
+- document graphs, semantic borrowing, interpretive Phase 2 tools, and robustness controls
+  are intentionally deferred
+
 ## 1. Overview
 
 This system is a **two-phase framework for large-scale diachronic concept change analysis in text corpora**. Its purpose is to detect and characterize changes in how concepts are realized in discourse over time.

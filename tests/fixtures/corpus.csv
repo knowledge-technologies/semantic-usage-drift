@@ -1,0 +1,4 @@
+document_id,text,timestamp,source
+d1,Climate change is discussed in policy.,2020-01-01,newspaper
+d2,Climate change appears in another context.,2020-01-02,newspaper
+d3,Economic policy dominates this article.,2020-01-03,journal
