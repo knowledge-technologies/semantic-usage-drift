@@ -9,6 +9,8 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from tracecc.progress import progress_iter
+
 
 def random_hyperplanes(
     *,
@@ -171,6 +173,7 @@ def detect_drift(
     seed: int = 13,
     out_dir: Path | None = None,
     baseline: str = "adjacent",
+    show_progress: bool = False,
 ) -> pd.DataFrame:
     """Score rolling sketch windows and optionally export reports."""
     if baseline not in {"adjacent", "previous"}:
@@ -193,7 +196,14 @@ def detect_drift(
     sketches["temporal_unit"] = pd.to_datetime(sketches["temporal_unit"])
     window_delta = cast(pd.Timedelta, pd.Timedelta(window))
     records: list[dict[str, object]] = []
-    for concept_id, concept_rows in sketches.groupby("concept_id"):
+    concept_groups = list(sketches.groupby("concept_id"))
+    for concept_id, concept_rows in progress_iter(
+        concept_groups,
+        enabled=show_progress,
+        total=len(concept_groups),
+        desc="Detecting concepts",
+        unit="concepts",
+    ):
         dates = sorted(pd.to_datetime(concept_rows["temporal_unit"].unique()))
         if len(dates) < 2:
             continue
@@ -204,6 +214,7 @@ def detect_drift(
                 dates=dates,
                 window_delta=window_delta,
                 baseline=baseline,
+                show_progress=show_progress,
             )
         )
 
@@ -225,10 +236,17 @@ def _detect_concept_drift(
     dates: list[pd.Timestamp],
     window_delta: pd.Timedelta,
     baseline: str,
+    show_progress: bool,
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     if baseline == "adjacent":
-        for split in dates[1:]:
+        for split in progress_iter(
+            dates[1:],
+            enabled=show_progress,
+            total=len(dates) - 1,
+            desc=f"{concept_id} adjacent windows",
+            unit="windows",
+        ):
             left_start = split - window_delta
             left_end = split
             right_start = split
@@ -254,7 +272,13 @@ def _detect_concept_drift(
             )
         return records
 
-    for window_start in dates:
+    for window_start in progress_iter(
+        dates,
+        enabled=show_progress,
+        total=len(dates),
+        desc=f"{concept_id} previous windows",
+        unit="windows",
+    ):
         window_end = window_start + window_delta
         previous_rows = cast(
             pd.DataFrame,

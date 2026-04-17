@@ -199,6 +199,10 @@ def detect(
         str,
         typer.Option("--baseline", help="Drift baseline: adjacent or previous."),
     ] = "adjacent",
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show detection progress bars."),
+    ] = True,
 ) -> None:
     """Detect drift by comparing adjacent rolling sketch windows."""
     from tracecc.sketch import detect_drift
@@ -213,6 +217,7 @@ def detect(
             seed=seed,
             out_dir=out,
             baseline=baseline,
+            show_progress=progress,
         )
     finally:
         connection.close()
@@ -314,6 +319,7 @@ def run(
             seed=seed,
             out_dir=out,
             baseline=baseline,
+            show_progress=progress,
         )
         stage_progress.update()
     finally:
