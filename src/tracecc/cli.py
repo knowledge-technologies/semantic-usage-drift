@@ -7,10 +7,11 @@ import typer
 
 from tracecc.clean import clean_corpus_file
 from tracecc.db import connect
-from tracecc.embeddings import DEFAULT_MAX_LENGTH, DEFAULT_MODEL, embed_occurrences
 from tracecc.ingest import ingest_corpus
-from tracecc.sketch import build_sketches, detect_drift
 from tracecc.targets import load_targets, materialize_occurrences
+
+DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+DEFAULT_MAX_LENGTH = 128
 
 app = typer.Typer(help="Diachronic concept change detection pipeline.")
 
@@ -139,6 +140,8 @@ def embed(
     ] = DEFAULT_MAX_LENGTH,
 ) -> None:
     """Embed target spans using a transformer final hidden layer."""
+    from tracecc.embeddings import embed_occurrences
+
     connection = connect(db)
     try:
         count = embed_occurrences(
@@ -163,6 +166,8 @@ def sketch(
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
 ) -> None:
     """Build mergeable per-day LSH sketches from vectors."""
+    from tracecc.sketch import build_sketches
+
     connection = connect(db)
     try:
         count = build_sketches(connection, num_tables=num_tables, num_bits=num_bits, seed=seed)
@@ -181,6 +186,8 @@ def detect(
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
 ) -> None:
     """Detect drift by comparing adjacent rolling sketch windows."""
+    from tracecc.sketch import detect_drift
+
     connection = connect(db)
     try:
         scores = detect_drift(
@@ -233,6 +240,9 @@ def run(
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
 ) -> None:
     """Run the phase-one batch pipeline from corpus files to drift reports."""
+    from tracecc.embeddings import embed_occurrences
+    from tracecc.sketch import build_sketches, detect_drift
+
     selected_metadata = (
         [column.strip() for column in metadata_cols.split(",") if column.strip()]
         if metadata_cols
@@ -282,3 +292,7 @@ def run(
     typer.echo(f"Embedded {vector_count} occurrences")
     typer.echo(f"Stored {sketch_count} sketch rows")
     typer.echo(f"Wrote {len(scores)} drift scores to {out}")
+
+
+if __name__ == "__main__":
+    app()
