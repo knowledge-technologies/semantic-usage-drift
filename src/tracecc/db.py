@@ -52,3 +52,27 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         )
         """
     )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS vectors (
+            occurrence_id TEXT PRIMARY KEY,
+            concept_id TEXT NOT NULL,
+            document_id TEXT NOT NULL,
+            timestamp TIMESTAMP NOT NULL,
+            model_name TEXT NOT NULL,
+            dimension INTEGER NOT NULL,
+            vector DOUBLE[] NOT NULL,
+            embedded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS embedding_failures (
+            occurrence_id TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            failed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )

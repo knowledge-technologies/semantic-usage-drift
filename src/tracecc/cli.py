@@ -6,6 +6,7 @@ from typing import Annotated
 import typer
 
 from tracecc.db import connect
+from tracecc.embeddings import DEFAULT_MODEL, embed_occurrences
 from tracecc.ingest import ingest_corpus
 from tracecc.targets import load_targets, materialize_occurrences
 
@@ -87,3 +88,34 @@ def targets(
         connection.close()
     typer.echo(f"Loaded {target_count} targets")
     typer.echo(f"Materialized {occurrence_count} occurrences")
+
+
+@app.command()
+def embed(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    model: Annotated[str, typer.Option("--model", help="Hugging Face model name.")] = DEFAULT_MODEL,
+    context_tokens: Annotated[
+        int,
+        typer.Option("--context-tokens", help="Token radius to embed around each occurrence."),
+    ] = 64,
+    batch_size: Annotated[int, typer.Option("--batch-size", help="Embedding batch size.")] = 16,
+    device: Annotated[str | None, typer.Option("--device", help="Torch device override.")] = None,
+    local_files_only: Annotated[
+        bool,
+        typer.Option("--local-files-only", help="Only use locally cached Hugging Face files."),
+    ] = False,
+) -> None:
+    """Embed target spans using a transformer final hidden layer."""
+    connection = connect(db)
+    try:
+        count = embed_occurrences(
+            connection,
+            model_name=model,
+            context_tokens=context_tokens,
+            batch_size=batch_size,
+            device=device,
+            local_files_only=local_files_only,
+        )
+    finally:
+        connection.close()
+    typer.echo(f"Embedded {count} occurrences")
