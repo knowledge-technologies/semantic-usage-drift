@@ -48,9 +48,7 @@ def normalize_targets(frame: pd.DataFrame) -> pd.DataFrame:
     return targets
 
 
-def occurrence_id(
-    *, document_id: str, concept_id: str, term: str, span: TextSpan
-) -> str:
+def occurrence_id(*, document_id: str, concept_id: str, term: str, span: TextSpan) -> str:
     """Build a stable occurrence id from document, target, and span."""
     raw = f"{document_id}\0{concept_id}\0{term}\0{span.start}\0{span.end}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()

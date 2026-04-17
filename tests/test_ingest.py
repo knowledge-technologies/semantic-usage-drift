@@ -72,6 +72,4 @@ def test_ingest_corpus_upserts_documents(tmp_path: Path) -> None:
     source_file = connection.execute(
         "SELECT source_file FROM documents WHERE document_id = 'a'"
     ).fetchone()
-    assert source_file == (
-        str(corpus),
-    )
+    assert source_file == (str(corpus),)

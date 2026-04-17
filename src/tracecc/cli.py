@@ -167,9 +167,7 @@ def detect(
 def run(
     corpus: Annotated[Path, typer.Argument(help="CSV or Parquet corpus file.")],
     target_file: Annotated[Path, typer.Argument(help="CSV or Parquet target file.")],
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")] = Path(
-        "trace.duckdb"
-    ),
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")] = Path("trace.duckdb"),
     id_col: Annotated[str, typer.Option("--id-col", help="Document id column.")] = "document_id",
     text_col: Annotated[str, typer.Option("--text-col", help="Document text column.")] = "text",
     timestamp_col: Annotated[
