@@ -10,9 +10,11 @@ from tracecc.targets import TargetError, load_targets, materialize_occurrences, 
 from tracecc.text import (
     TextSpan,
     context_window,
+    delete_ocr_noise,
     is_ocr_noise_token,
     iter_term_spans,
     mask_ocr_noise,
+    ocr_noise_ranges,
 )
 
 
@@ -46,22 +48,38 @@ def test_mask_ocr_noise_removes_image_artifact_span() -> None:
     assert "MHKMMMMMM" not in masked
 
 
-def test_ocr_noise_mask_preserves_text_between_separate_artifacts() -> None:
+def test_delete_ocr_noise_removes_image_artifact_span() -> None:
+    text = (
+        "Before socialno delo "
+        "fBHS|b^^^^^^^HB | J*® t lk_—_ 1 _~_^__ i^MHKMMMMMMtBm^m^^^t "
+        "after socialna pomoč"
+    )
+
+    cleaned = delete_ocr_noise(text)
+
+    assert len(cleaned) < len(text)
+    assert cleaned == "Before socialno delo after socialna pomoč"
+
+
+def test_ocr_noise_ranges_preserve_text_between_separate_artifacts() -> None:
     text = "Normal text fBHS|b^^^^^^^HB socialno delo _^_^_^_^_ end"
 
+    ranges = ocr_noise_ranges(text)
     spans = list(iter_term_spans(text, "socialno delo"))
 
+    assert ranges == [(12, 27), (42, 51)]
     assert spans == [TextSpan(28, 41)]
 
 
-def test_context_window_omits_ocr_noise() -> None:
+def test_context_window_uses_cleaned_input() -> None:
     text = (
         "before words socialno delo "
         "fBHS|b^^^^^^^HB | J*® t lk_—_ 1 _~_^__ i^MHKMMMMMMtBm^m^^^t "
         "after words"
     )
+    cleaned = delete_ocr_noise(text)
 
-    context = context_window(text, TextSpan(13, 26), token_radius=12)
+    context = context_window(cleaned, TextSpan(13, 26), token_radius=12)
 
     assert "socialno delo" in context
     assert "^^^^^^^" not in context

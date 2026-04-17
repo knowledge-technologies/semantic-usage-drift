@@ -77,19 +77,16 @@ def is_suspicious_ocr_token(token: str) -> bool:
     return len(token) >= 2 and symbol_ratio(token) >= 0.5
 
 
-def mask_span(text: str, start: int, end: int) -> str:
-    """Replace one source span with spaces while preserving string length."""
-    return text[:start] + (" " * (end - start)) + text[end:]
-
-
-def mask_ocr_noise(text: str, *, min_run_tokens: int = 3, clean_tolerance: int = 1) -> str:
-    """Mask spans that look like OCR output from images rather than text.
-
-    The returned string has the same length as the input so character offsets remain stable.
-    """
+def ocr_noise_ranges(
+    text: str,
+    *,
+    min_run_tokens: int = 3,
+    clean_tolerance: int = 1,
+) -> list[tuple[int, int]]:
+    """Return character ranges that look like OCR output from images rather than text."""
     tokens = list(WORD_PATTERN.finditer(text))
     if not tokens:
-        return text
+        return []
 
     masked_ranges: list[tuple[int, int]] = []
     for token in tokens:
@@ -123,13 +120,46 @@ def mask_ocr_noise(text: str, *, min_run_tokens: int = 3, clean_tolerance: int =
     ):
         masked_ranges.append((tokens[run_start].start(), tokens[last_suspicious].end()))
 
+    return merge_ranges(masked_ranges)
+
+
+def mask_span(text: str, start: int, end: int) -> str:
+    """Replace one source span with spaces while preserving string length."""
+    return text[:start] + (" " * (end - start)) + text[end:]
+
+
+def mask_ocr_noise(text: str, *, min_run_tokens: int = 3, clean_tolerance: int = 1) -> str:
+    """Mask spans that look like OCR output from images while preserving length."""
+    masked_ranges = ocr_noise_ranges(
+        text,
+        min_run_tokens=min_run_tokens,
+        clean_tolerance=clean_tolerance,
+    )
     if not masked_ranges:
         return text
-
     characters = list(text)
-    for start, end in merge_ranges(masked_ranges):
+    for start, end in masked_ranges:
         characters[start:end] = " " * (end - start)
     return "".join(characters)
+
+
+def delete_ocr_noise(text: str, *, min_run_tokens: int = 3, clean_tolerance: int = 1) -> str:
+    """Delete spans that look like OCR output from images."""
+    ranges = ocr_noise_ranges(
+        text,
+        min_run_tokens=min_run_tokens,
+        clean_tolerance=clean_tolerance,
+    )
+    if not ranges:
+        return text
+
+    parts: list[str] = []
+    cursor = 0
+    for start, end in ranges:
+        parts.append(text[cursor:start])
+        cursor = end
+    parts.append(text[cursor:])
+    return re.sub(r"[ \t]{2,}", " ", "".join(parts))
 
 
 def merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -158,7 +188,7 @@ def build_term_pattern(term: str) -> re.Pattern[str]:
 
 def iter_term_spans(text: str, term: str) -> Iterator[TextSpan]:
     """Yield source character spans for exact normalized target matches."""
-    normalized_text = normalize_for_match(mask_ocr_noise(text))
+    normalized_text = normalize_for_match(text)
     pattern = build_term_pattern(term)
     for match in pattern.finditer(normalized_text):
         yield TextSpan(match.start(), match.end())
@@ -171,10 +201,9 @@ def context_window(text: str, span: TextSpan, *, token_radius: int = 64) -> str:
 
 def context_slice(text: str, span: TextSpan, *, token_radius: int = 64) -> ContextSlice:
     """Return a token-radius context slice with a span relative to the slice."""
-    cleaned_text = mask_ocr_noise(text)
-    tokens = list(WORD_PATTERN.finditer(cleaned_text))
+    tokens = list(WORD_PATTERN.finditer(text))
     if not tokens:
-        return ContextSlice(text=cleaned_text, target_span=span)
+        return ContextSlice(text=text, target_span=span)
 
     overlapping = [
         index
@@ -185,7 +214,7 @@ def context_slice(text: str, span: TextSpan, *, token_radius: int = 64) -> Conte
         start = max(span.start - 256, 0)
         end = min(span.end + 256, len(text))
         return ContextSlice(
-            text=cleaned_text[start:end],
+            text=text[start:end],
             target_span=TextSpan(span.start - start, span.end - start),
         )
 
@@ -194,6 +223,6 @@ def context_slice(text: str, span: TextSpan, *, token_radius: int = 64) -> Conte
     start = tokens[start_index].start()
     end = tokens[end_index - 1].end()
     return ContextSlice(
-        text=cleaned_text[start:end],
+        text=text[start:end],
         target_span=TextSpan(span.start - start, span.end - start),
     )

@@ -5,6 +5,7 @@ from typing import Annotated
 
 import typer
 
+from tracecc.clean import clean_corpus_file
 from tracecc.db import connect
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, DEFAULT_MODEL, embed_occurrences
 from tracecc.ingest import ingest_corpus
@@ -33,6 +34,33 @@ def init_db(db: Annotated[Path, typer.Option("--db", help="DuckDB database path.
     connection = connect(db)
     connection.close()
     typer.echo(f"Initialized {db}")
+
+
+@app.command()
+def clean_corpus(
+    corpus: Annotated[Path, typer.Argument(help="Input CSV or Parquet corpus file.")],
+    output: Annotated[Path, typer.Argument(help="Cleaned CSV or Parquet output file.")],
+    text_col: Annotated[str, typer.Option("--text-col", help="Document text column.")] = "text",
+    min_run_tokens: Annotated[
+        int,
+        typer.Option("--min-run-tokens", help="Minimum suspicious token run to delete."),
+    ] = 3,
+    clean_tolerance: Annotated[
+        int,
+        typer.Option("--clean-tolerance", help="Clean tokens allowed inside a suspicious run."),
+    ] = 1,
+) -> None:
+    """Delete OCR image-artifact spans from a corpus before ingestion."""
+    changed_rows, deleted_spans, deleted_chars = clean_corpus_file(
+        corpus,
+        output,
+        text_col=text_col,
+        min_run_tokens=min_run_tokens,
+        clean_tolerance=clean_tolerance,
+    )
+    typer.echo(f"Wrote {output}")
+    typer.echo(f"Changed {changed_rows} rows")
+    typer.echo(f"Deleted {deleted_spans} spans / {deleted_chars} characters")
 
 
 @app.command()
