@@ -668,6 +668,10 @@ def _detect_concept_dense_drift(
         )
         if left_n == 0 or right_n == 0:
             continue
+        if baseline == "adjacent" and left_n < min_baseline_count:
+            continue
+        if baseline == "adjacent" and right_n < min_current_count:
+            continue
         records.append(
             {
                 "concept_id": concept_id,

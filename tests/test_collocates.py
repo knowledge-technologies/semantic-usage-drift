@@ -10,6 +10,7 @@ from tracecc.collocates import (
     extract_collocates,
     high_drift_periods,
     keyness_records,
+    normalize_collocate_periods,
     tokenize,
 )
 from tracecc.db import ensure_schema
@@ -33,6 +34,29 @@ def test_high_drift_periods_uses_per_concept_percentile() -> None:
         ("a", 10.0),
         ("b", 1000.0),
     ]
+
+
+def test_normalize_collocate_periods_swaps_adjacent_scores_to_current_after_baseline() -> None:
+    scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "patient",
+                "window_start": pd.Timestamp("2020-01-01"),
+                "window_end": pd.Timestamp("2020-02-01"),
+                "comparison_start": pd.Timestamp("2020-02-01"),
+                "comparison_end": pd.Timestamp("2020-03-01"),
+                "score": 1.0,
+                "method": "srp_race_mom_adjacent",
+            }
+        ]
+    )
+
+    normalized = normalize_collocate_periods(scores)
+
+    assert normalized.iloc[0]["comparison_start"] == pd.Timestamp("2020-01-01")
+    assert normalized.iloc[0]["comparison_end"] == pd.Timestamp("2020-02-01")
+    assert normalized.iloc[0]["window_start"] == pd.Timestamp("2020-02-01")
+    assert normalized.iloc[0]["window_end"] == pd.Timestamp("2020-03-01")
 
 
 def test_tokenize_filters_stopwords_and_punctuation() -> None:

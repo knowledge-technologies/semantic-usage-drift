@@ -192,6 +192,23 @@ def high_drift_periods(scores: pd.DataFrame, *, percentile: float = 0.95) -> pd.
     )
 
 
+def normalize_collocate_periods(scores: pd.DataFrame) -> pd.DataFrame:
+    """Normalize score periods so comparison is baseline and window is current."""
+    frame = scores.copy()
+    if "method" not in frame.columns or frame.empty:
+        return frame
+    adjacent = cast(pd.Series, frame["method"].astype(str).str.endswith("_adjacent"))
+    if not bool(adjacent.any()):
+        return frame
+    window_start = frame.loc[adjacent, "window_start"].copy()
+    window_end = frame.loc[adjacent, "window_end"].copy()
+    frame.loc[adjacent, "window_start"] = frame.loc[adjacent, "comparison_start"]
+    frame.loc[adjacent, "window_end"] = frame.loc[adjacent, "comparison_end"]
+    frame.loc[adjacent, "comparison_start"] = window_start
+    frame.loc[adjacent, "comparison_end"] = window_end
+    return frame
+
+
 def tokenize(text: str, *, stopwords: frozenset[str] = DEFAULT_STOPWORDS) -> list[str]:
     """Tokenize context text into lowercase word collocates."""
     tokens = [match.group(0).casefold() for match in WORD_RE.finditer(text)]
@@ -316,7 +333,7 @@ def extract_collocates(
     show_progress: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Extract collocate rows for high-drift periods."""
-    periods = high_drift_periods(scores, percentile=percentile)
+    periods = normalize_collocate_periods(high_drift_periods(scores, percentile=percentile))
     if periods.empty:
         return periods, pd.DataFrame(columns=COLLOCATE_COLUMNS)
 
@@ -338,11 +355,19 @@ def extract_collocates(
     ):
         concept_id = str(concept_id_value)
         progress_message(f"Loading contexts for {concept_id}...", enabled=show_progress)
+        context_start = min(
+            concept_periods["comparison_start"].min(),
+            concept_periods["window_start"].min(),
+        )
+        context_end = max(
+            concept_periods["comparison_end"].max(),
+            concept_periods["window_end"].max(),
+        )
         contexts = occurrence_contexts(
             connection,
             concept_id=concept_id,
-            start=concept_periods["comparison_start"].min(),
-            end=concept_periods["window_end"].max(),
+            start=context_start,
+            end=context_end,
         )
         if contexts.empty:
             continue
