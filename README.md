@@ -42,8 +42,7 @@ tracecc embed --db trace.duckdb
 tracecc sketch --db trace.duckdb --rows 128 --bits 4 --vector-dim 32
 tracecc detect --db trace.duckdb --rows 128 --bits 4 --mom-groups 8 --out reports
 tracecc detect --db trace.duckdb --rows 128 --bits 4 --mom-groups 8 \
-  --window 30D --min-baseline-count 10 --min-current-count 10 \
-  --window-step 10D --max-window 365D \
+  --window 30D --min-support 10 --window-step 10D --max-window 365D \
   --baseline previous --out reports_support10
 tracecc heatmap reports/drift_scores.csv --output reports/drift_heatmap.png
 tracecc timeline reports/drift_scores.csv socialno_delo --output reports/socialno_delo_timeline.png

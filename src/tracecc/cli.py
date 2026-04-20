@@ -36,6 +36,26 @@ def version() -> None:
     typer.echo(__version__)
 
 
+def resolve_support_thresholds(
+    *,
+    min_support: int | None,
+    min_current_count: int | None,
+    min_baseline_count: int | None,
+) -> tuple[int, int]:
+    """Resolve shared and side-specific support thresholds."""
+    if min_support is not None and min_support < 0:
+        raise typer.BadParameter("min-support must be non-negative")
+    if min_current_count is not None and min_current_count < 0:
+        raise typer.BadParameter("min-current-count must be non-negative")
+    if min_baseline_count is not None and min_baseline_count < 0:
+        raise typer.BadParameter("min-baseline-count must be non-negative")
+    support = min_support or 0
+    return (
+        support if min_current_count is None else min_current_count,
+        support if min_baseline_count is None else min_baseline_count,
+    )
+
+
 @app.command()
 def init_db(db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")]) -> None:
     """Initialize an empty DuckDB database."""
@@ -218,20 +238,27 @@ def sketch(
 def detect(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    min_support: Annotated[
+        int | None,
+        typer.Option(
+            "--min-support",
+            help="Use this occurrence support for both baseline and current sketches.",
+        ),
+    ] = None,
     min_current_count: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--min-current-count",
             help="Grow the current window until it reaches this occurrence count.",
         ),
-    ] = 0,
+    ] = None,
     min_baseline_count: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--min-baseline-count",
             help="Skip scores until the baseline sketch reaches this occurrence count.",
         ),
-    ] = 0,
+    ] = None,
     window_step: Annotated[
         str,
         typer.Option("--window-step", help="Increment for support-aware window growth."),
@@ -270,6 +297,11 @@ def detect(
     """Detect drift by comparing adjacent rolling sketch windows."""
     from tracecc.sketch import detect_drift
 
+    current_support, baseline_support = resolve_support_thresholds(
+        min_support=min_support,
+        min_current_count=min_current_count,
+        min_baseline_count=min_baseline_count,
+    )
     connection = connect(db)
     try:
         scores = detect_drift(
@@ -283,8 +315,8 @@ def detect(
             out_dir=out,
             baseline=baseline,
             show_progress=progress,
-            min_current_count=min_current_count,
-            min_baseline_count=min_baseline_count,
+            min_current_count=current_support,
+            min_baseline_count=baseline_support,
             window_step=window_step,
             max_window=max_window,
         )
@@ -385,20 +417,27 @@ def run(
     ] = DEFAULT_MOM_GROUPS,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    min_support: Annotated[
+        int | None,
+        typer.Option(
+            "--min-support",
+            help="Use this occurrence support for both baseline and current sketches.",
+        ),
+    ] = None,
     min_current_count: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--min-current-count",
             help="Grow the current window until it reaches this occurrence count.",
         ),
-    ] = 0,
+    ] = None,
     min_baseline_count: Annotated[
-        int,
+        int | None,
         typer.Option(
             "--min-baseline-count",
             help="Skip scores until the baseline sketch reaches this occurrence count.",
         ),
-    ] = 0,
+    ] = None,
     window_step: Annotated[
         str,
         typer.Option("--window-step", help="Increment for support-aware window growth."),
@@ -425,6 +464,11 @@ def run(
         [column.strip() for column in metadata_cols.split(",") if column.strip()]
         if metadata_cols
         else None
+    )
+    current_support, baseline_support = resolve_support_thresholds(
+        min_support=min_support,
+        min_current_count=min_current_count,
+        min_baseline_count=min_baseline_count,
     )
     connection = connect(db)
     stage_progress = StageProgress(enabled=progress, total=6, desc="Pipeline")
@@ -473,8 +517,8 @@ def run(
             out_dir=out,
             baseline=baseline,
             show_progress=progress,
-            min_current_count=min_current_count,
-            min_baseline_count=min_baseline_count,
+            min_current_count=current_support,
+            min_baseline_count=baseline_support,
             window_step=window_step,
             max_window=max_window,
         )
