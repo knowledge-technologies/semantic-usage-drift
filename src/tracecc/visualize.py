@@ -300,7 +300,7 @@ def _collocate_period_card(
     comparison_end = _as_timestamp(period["comparison_end"])
     drift_score = _float_cell(period, "drift_score")
 
-    rows = _period_collocates(
+    baseline_rows, current_rows = _period_collocate_sides(
         frame,
         concept=concept,
         window_start=window_start,
@@ -309,9 +309,14 @@ def _collocate_period_card(
         comparison_end=comparison_end,
         top=top_collocates,
     )
-    max_keyness = max(float(cast(pd.Series, rows["keyness"]).max()), 1.0)
+    max_keyness = max(
+        _max_abs_keyness(baseline_rows),
+        _max_abs_keyness(current_rows),
+        1.0,
+    )
     drift_width = 0.0 if max_drift <= 0 else min(100.0, (drift_score / max_drift) * 100.0)
-    bars = [_collocate_bar(row, max_keyness) for _, row in rows.iterrows()]
+    baseline_bars = [_side_collocate_bar(row, max_keyness) for _, row in baseline_rows.iterrows()]
+    current_bars = [_side_collocate_bar(row, max_keyness) for _, row in current_rows.iterrows()]
     return "\n".join(
         [
             '<article class="period">',
@@ -330,16 +335,22 @@ def _collocate_period_card(
             f'<div class="driftBadge">drift {drift_score:.3f}</div>',
             f'<div class="driftMeter"><span style="width: {drift_width:.1f}%"></span></div>',
             "</div>",
-            '<div class="bars">',
-            '<div class="barScale"><span>baseline</span><span>current</span></div>',
-            *bars,
+            '<div class="sideBars">',
+            '<section class="sidePanel baselinePanel">',
+            "<h4>More common in baseline</h4>",
+            *(baseline_bars or ['<p class="emptySide">No baseline-prominent collocates kept.</p>']),
+            "</section>",
+            '<section class="sidePanel currentPanel">',
+            "<h4>More common in current period</h4>",
+            *(current_bars or ['<p class="emptySide">No current-prominent collocates kept.</p>']),
+            "</section>",
             "</div>",
             "</article>",
         ]
     )
 
 
-def _period_collocates(
+def _period_collocate_sides(
     frame: pd.DataFrame,
     *,
     concept: str,
@@ -348,7 +359,7 @@ def _period_collocates(
     comparison_start: pd.Timestamp,
     comparison_end: pd.Timestamp,
     top: int,
-) -> pd.DataFrame:
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     mask = (
         (frame["concept_id"] == concept)
         & (frame["window_start"] == window_start)
@@ -358,11 +369,14 @@ def _period_collocates(
     )
     rows = cast(pd.DataFrame, frame[mask]).copy()
     rows["abs_keyness"] = rows["keyness"].abs()
-    rows = rows.sort_values("abs_keyness", ascending=False).head(top)
-    return rows
+    baseline_rows = cast(pd.DataFrame, rows[rows["keyness"] < 0.0])
+    current_rows = cast(pd.DataFrame, rows[rows["keyness"] > 0.0])
+    baseline_rows = baseline_rows.sort_values("abs_keyness", ascending=False).head(top)
+    current_rows = current_rows.sort_values("abs_keyness", ascending=False).head(top)
+    return baseline_rows, current_rows
 
 
-def _collocate_bar(row: pd.Series, max_keyness: float) -> str:
+def _side_collocate_bar(row: pd.Series, max_keyness: float) -> str:
     keyness = _float_cell(row, "keyness")
     magnitude = abs(keyness)
     width = min(100.0, (magnitude / max_keyness) * 100.0)
@@ -371,36 +385,30 @@ def _collocate_bar(row: pd.Series, max_keyness: float) -> str:
     baseline_count = _int_cell(row, "baseline_count")
     log_ratio = _float_cell(row, "log_ratio")
     direction_class = "rightFill" if keyness >= 0 else "leftFill"
-    direction_label = "current" if keyness >= 0 else "baseline"
+    side_class = "currentBar" if keyness >= 0 else "baselineBar"
     return "\n".join(
         [
-            '<div class="barRow">',
-            f'<div class="term">{label}</div>',
-            '<div class="divergingTrack">',
-            '<div class="halfTrack leftTrack">',
-            (
-                f'<span class="barFill {direction_class}" style="width: {width:.1f}%"></span>'
-                if keyness < 0
-                else ""
-            ),
+            f'<div class="sideBar {side_class}">',
+            '<div class="sideBarHeader">',
+            f"<strong>{label}</strong>",
+            f"<span>key {keyness:.1f}</span>",
             "</div>",
-            '<div class="centerLine"></div>',
-            '<div class="halfTrack rightTrack">',
-            (
-                f'<span class="barFill {direction_class}" style="width: {width:.1f}%"></span>'
-                if keyness >= 0
-                else ""
-            ),
-            "</div>",
+            '<div class="sideTrack">',
+            f'<span class="barFill {direction_class}" style="width: {width:.1f}%"></span>',
             "</div>",
             (
-                f'<div class="metrics">{direction_label} &middot; key {keyness:.1f} &middot; '
-                f"current {current_count} &middot; baseline {baseline_count} &middot; "
-                f"log2 {log_ratio:.1f}</div>"
+                f'<div class="metrics">baseline {baseline_count} &middot; '
+                f"current {current_count} &middot; log2 {log_ratio:.1f}</div>"
             ),
             "</div>",
         ]
     )
+
+
+def _max_abs_keyness(rows: pd.DataFrame) -> float:
+    if rows.empty:
+        return 0.0
+    return float(cast(pd.Series, rows["keyness"].abs()).max())
 
 
 def _as_timestamp(value: object) -> pd.Timestamp:
@@ -574,60 +582,72 @@ h2 {
   background: var(--accent);
 }
 
-.bars {
+.sideBars {
   display: grid;
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 18px;
 }
 
-.barRow {
+.sidePanel {
   display: grid;
-  grid-template-columns: minmax(120px, 180px) minmax(260px, 1fr) minmax(300px, 380px);
-  gap: 12px;
-  align-items: center;
-  min-height: 28px;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
 }
 
-.barScale {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  padding-left: calc(180px + 12px);
-  padding-right: calc(380px + 12px);
+.sidePanel h4 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
 
-.barScale span:first-child {
-  text-align: left;
+.baselinePanel h4 {
   color: var(--baseline);
 }
 
-.barScale span:last-child {
-  text-align: right;
+.currentPanel h4 {
   color: var(--accent-strong);
 }
 
-.divergingTrack {
+.sideBar {
   display: grid;
-  grid-template-columns: 1fr 2px 1fr;
-  align-items: center;
-  height: 14px;
+  gap: 4px;
 }
 
-.halfTrack {
-  position: relative;
+.sideBarHeader {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: baseline;
+}
+
+.sideBarHeader strong {
+  overflow-wrap: anywhere;
+}
+
+.sideBarHeader span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.sideTrack {
+  overflow: hidden;
   height: 12px;
+  border-radius: 999px;
   background: var(--accent-soft);
 }
 
-.leftTrack {
-  border-radius: 999px 0 0 999px;
+.baselineBar .sideTrack {
   background: var(--baseline-soft);
 }
 
-.rightTrack {
-  border-radius: 0 999px 999px 0;
+.baselineBar .barFill {
+  margin-left: auto;
 }
 
 .leftFill {
-  margin-left: auto;
   background: var(--baseline);
 }
 
@@ -635,19 +655,13 @@ h2 {
   background: var(--accent);
 }
 
-.centerLine {
-  width: 2px;
-  height: 18px;
-  background: var(--ink);
-  opacity: 0.55;
-}
-
-.term {
-  overflow-wrap: anywhere;
-  font-weight: 700;
-}
-
 .metrics {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+ .emptySide {
+  margin: 0;
   color: var(--muted);
   font-size: 13px;
 }
@@ -669,7 +683,7 @@ h2 {
   }
 
   .periodHeader,
-  .barRow {
+  .sideBars {
     grid-template-columns: 1fr;
   }
 
@@ -683,10 +697,6 @@ h2 {
 
   .periodVs {
     display: none;
-  }
-
-  .barScale {
-    padding: 0;
   }
 
   .metrics {
