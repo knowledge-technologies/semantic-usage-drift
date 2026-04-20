@@ -140,11 +140,11 @@ def keyness_records(
     for token in vocabulary:
         current_count = current.get(token, 0)
         baseline_count = baseline.get(token, 0)
-        if current_count < min_count:
+        if max(current_count, baseline_count) < min_count:
             continue
         current_rate = current_count / current_total
         baseline_rate = baseline_count / baseline_total
-        if current_rate <= baseline_rate:
+        if current_rate == baseline_rate:
             continue
         keyness = signed_log_likelihood(
             current_count,
@@ -165,7 +165,13 @@ def keyness_records(
             }
         )
 
-    rows.sort(key=lambda row: (float(row["keyness"]), int(row["current_count"])), reverse=True)
+    rows.sort(
+        key=lambda row: (
+            abs(float(row["keyness"])),
+            max(int(row["current_count"]), int(row["baseline_count"])),
+        ),
+        reverse=True,
+    )
     return rows[:top]
 
 

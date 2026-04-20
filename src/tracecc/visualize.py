@@ -267,17 +267,16 @@ def collocate_report_html(
             '<section class="legend">',
             "<h2>How to Read This</h2>",
             (
-                "<p>Each card is one high-drift period for a target word. Bars rank collocates "
-                "within that period by keyness; the longest bar in each card is the strongest "
-                "collocate for that card.</p>"
+                "<p>Each card compares two periods for one target word: the earlier baseline "
+                "period on the left and the later high-drift period on the right. A bar points "
+                "toward the period where the collocate is more common.</p>"
             ),
             (
-                "<p><strong>key</strong> is signed log-likelihood keyness: larger means the "
-                "collocate is more over-represented in the current window than in the baseline. "
-                "<strong>current</strong> and <strong>baseline</strong> are raw context-token "
-                "counts. <strong>log2</strong> is the log2 ratio of current rate to baseline "
-                "rate after smoothing; 6.5 means roughly 2^6.5, or about 91 times higher rate "
-                "in the current window.</p>"
+                "<p><strong>key</strong> is signed log-likelihood keyness: larger absolute "
+                "values mean a stronger period difference. <strong>current</strong> and "
+                "<strong>baseline</strong> are raw context-token counts. <strong>log2</strong> "
+                "is the log2 ratio of current rate to baseline rate after smoothing; positive "
+                "values point right, negative values point left.</p>"
             ),
             "</section>",
             *sections,
@@ -317,19 +316,22 @@ def _collocate_period_card(
         [
             '<article class="period">',
             '<div class="periodHeader">',
-            "<div>",
-            (
-                f"<h3>{_format_date(window_start)} to {_format_date(window_end)}"
-                f'<span class="score">drift {drift_score:.3f}</span></h3>'
-            ),
-            (
-                f"<p>baseline: {_format_date(comparison_start)} to "
-                f"{_format_date(comparison_end)}</p>"
-            ),
+            '<div class="periodCompare">',
+            '<div class="periodSide baselineSide">',
+            "<span>baseline</span>",
+            f"<strong>{_format_date(comparison_start)} to {_format_date(comparison_end)}</strong>",
             "</div>",
+            '<div class="periodVs">vs</div>',
+            '<div class="periodSide currentSide">',
+            "<span>current</span>",
+            f"<strong>{_format_date(window_start)} to {_format_date(window_end)}</strong>",
+            "</div>",
+            "</div>",
+            f'<div class="driftBadge">drift {drift_score:.3f}</div>',
             f'<div class="driftMeter"><span style="width: {drift_width:.1f}%"></span></div>',
             "</div>",
             '<div class="bars">',
+            '<div class="barScale"><span>baseline</span><span>current</span></div>',
             *bars,
             "</div>",
             "</article>",
@@ -354,26 +356,45 @@ def _period_collocates(
         & (frame["comparison_start"] == comparison_start)
         & (frame["comparison_end"] == comparison_end)
     )
-    rows = cast(pd.DataFrame, frame[mask]).sort_values("keyness", ascending=False).head(top)
+    rows = cast(pd.DataFrame, frame[mask]).copy()
+    rows["abs_keyness"] = rows["keyness"].abs()
+    rows = rows.sort_values("abs_keyness", ascending=False).head(top)
     return rows
 
 
 def _collocate_bar(row: pd.Series, max_keyness: float) -> str:
-    keyness = max(0.0, _float_cell(row, "keyness"))
-    width = min(100.0, (keyness / max_keyness) * 100.0)
+    keyness = _float_cell(row, "keyness")
+    magnitude = abs(keyness)
+    width = min(100.0, (magnitude / max_keyness) * 100.0)
     label = html.escape(str(row["collocate"]))
     current_count = _int_cell(row, "current_count")
     baseline_count = _int_cell(row, "baseline_count")
     log_ratio = _float_cell(row, "log_ratio")
+    direction_class = "rightFill" if keyness >= 0 else "leftFill"
+    direction_label = "current" if keyness >= 0 else "baseline"
     return "\n".join(
         [
             '<div class="barRow">',
             f'<div class="term">{label}</div>',
-            '<div class="barTrack">',
-            f'<span class="barFill" style="width: {width:.1f}%"></span>',
+            '<div class="divergingTrack">',
+            '<div class="halfTrack leftTrack">',
+            (
+                f'<span class="barFill {direction_class}" style="width: {width:.1f}%"></span>'
+                if keyness < 0
+                else ""
+            ),
+            "</div>",
+            '<div class="centerLine"></div>',
+            '<div class="halfTrack rightTrack">',
+            (
+                f'<span class="barFill {direction_class}" style="width: {width:.1f}%"></span>'
+                if keyness >= 0
+                else ""
+            ),
+            "</div>",
             "</div>",
             (
-                f'<div class="metrics">key {keyness:.1f} &middot; '
+                f'<div class="metrics">{direction_label} &middot; key {keyness:.1f} &middot; '
                 f"current {current_count} &middot; baseline {baseline_count} &middot; "
                 f"log2 {log_ratio:.1f}</div>"
             ),
@@ -416,6 +437,8 @@ _COLLOCATE_REPORT_CSS = """
   --accent: #0b7285;
   --accent-soft: #d8f3f7;
   --accent-strong: #084c61;
+  --baseline: #9a3412;
+  --baseline-soft: #ffedd5;
 }
 
 * {
@@ -450,9 +473,26 @@ h1 {
 }
 
 .hero p,
-.periodHeader p {
+.periodHeader p,
+.legend p {
   margin: 0;
   color: var(--muted);
+}
+
+.legend {
+  margin: 0 0 28px;
+  padding: 16px 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.legend h2 {
+  margin-bottom: 8px;
+}
+
+.legend p + p {
+  margin-top: 8px;
 }
 
 .target {
@@ -475,28 +515,51 @@ h2 {
 
 .periodHeader {
   display: grid;
-  grid-template-columns: 1fr 220px;
+  grid-template-columns: 1fr 90px 180px;
   gap: 18px;
   align-items: center;
   margin-bottom: 14px;
 }
 
-h3 {
-  margin: 0 0 4px;
+.periodCompare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: center;
+}
+
+.periodSide {
+  display: grid;
+  gap: 2px;
+}
+
+.periodSide span,
+.barScale {
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.periodSide strong {
   font-size: 18px;
+}
+
+.baselineSide {
+  text-align: right;
+}
+
+.periodVs {
+  color: var(--muted);
   font-weight: 700;
 }
 
-.score {
-  display: inline-block;
-  margin-left: 10px;
+.driftBadge {
   color: var(--accent-strong);
-  font-size: 15px;
   font-weight: 700;
 }
 
-.driftMeter,
-.barTrack {
+.driftMeter {
   overflow: hidden;
   height: 12px;
   border-radius: 999px;
@@ -507,7 +570,7 @@ h3 {
 .barFill {
   display: block;
   height: 100%;
-  border-radius: inherit;
+  border-radius: 999px;
   background: var(--accent);
 }
 
@@ -518,10 +581,65 @@ h3 {
 
 .barRow {
   display: grid;
-  grid-template-columns: minmax(120px, 180px) 1fr minmax(280px, 360px);
+  grid-template-columns: minmax(120px, 180px) minmax(260px, 1fr) minmax(300px, 380px);
   gap: 12px;
   align-items: center;
   min-height: 28px;
+}
+
+.barScale {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  padding-left: calc(180px + 12px);
+  padding-right: calc(380px + 12px);
+}
+
+.barScale span:first-child {
+  text-align: left;
+  color: var(--baseline);
+}
+
+.barScale span:last-child {
+  text-align: right;
+  color: var(--accent-strong);
+}
+
+.divergingTrack {
+  display: grid;
+  grid-template-columns: 1fr 2px 1fr;
+  align-items: center;
+  height: 14px;
+}
+
+.halfTrack {
+  position: relative;
+  height: 12px;
+  background: var(--accent-soft);
+}
+
+.leftTrack {
+  border-radius: 999px 0 0 999px;
+  background: var(--baseline-soft);
+}
+
+.rightTrack {
+  border-radius: 0 999px 999px 0;
+}
+
+.leftFill {
+  margin-left: auto;
+  background: var(--baseline);
+}
+
+.rightFill {
+  background: var(--accent);
+}
+
+.centerLine {
+  width: 2px;
+  height: 18px;
+  background: var(--ink);
+  opacity: 0.55;
 }
 
 .term {
@@ -553,6 +671,22 @@ h3 {
   .periodHeader,
   .barRow {
     grid-template-columns: 1fr;
+  }
+
+  .periodCompare {
+    grid-template-columns: 1fr;
+  }
+
+  .baselineSide {
+    text-align: left;
+  }
+
+  .periodVs {
+    display: none;
+  }
+
+  .barScale {
+    padding: 0;
   }
 
   .metrics {

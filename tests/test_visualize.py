@@ -59,7 +59,9 @@ def test_write_collocate_report_creates_html(tmp_path: Path) -> None:
     content = written.read_text(encoding="utf-8")
     assert "High-Drift Collocates" in content
     assert "fever" in content
-    assert "baseline: 2020-01-01 to 2020-02-01" in content
+    assert "2020-01-01 to 2020-02-01" in content
+    assert "baseline" in content
+    assert "current" in content
 
 
 def test_write_collocate_report_orders_selected_periods_chronologically(tmp_path: Path) -> None:
@@ -104,6 +106,33 @@ def test_write_collocate_report_orders_selected_periods_chronologically(tmp_path
     content = output.read_text(encoding="utf-8")
     assert content.index("2020-01-01 to 2020-02-01") < content.index("2020-03-01 to 2020-04-01")
     assert "2019-01-01 to 2019-02-01" not in content
+
+
+def test_write_collocate_report_renders_left_and_right_bars(tmp_path: Path) -> None:
+    path = tmp_path / "collocates.csv"
+    output = tmp_path / "report.html"
+    rows = [
+        {**base_collocate_row(), "collocate": "current_term", "keyness": 12.0, "log_ratio": 2.0},
+        {
+            **base_collocate_row(),
+            "collocate": "baseline_term",
+            "current_count": 1,
+            "baseline_count": 5,
+            "current_rate": 0.05,
+            "baseline_rate": 0.2,
+            "log_ratio": -2.0,
+            "keyness": -8.0,
+        },
+    ]
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+    write_collocate_report(path, output, top_periods=1, top_collocates=2)
+
+    content = output.read_text(encoding="utf-8")
+    assert "current_term" in content
+    assert "baseline_term" in content
+    assert "rightFill" in content
+    assert "leftFill" in content
 
 
 def collocate_frame() -> pd.DataFrame:

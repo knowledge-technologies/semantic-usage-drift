@@ -392,7 +392,7 @@ def collocates(
     top: Annotated[int, typer.Option("--top", help="Collocates to keep per high-drift row.")] = 50,
     min_count: Annotated[
         int,
-        typer.Option("--min-count", help="Minimum current-window collocate count."),
+        typer.Option("--min-count", help="Minimum collocate count in either compared period."),
     ] = 2,
     stopwords: Annotated[
         bool,

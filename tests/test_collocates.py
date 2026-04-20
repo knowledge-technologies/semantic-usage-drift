@@ -52,7 +52,7 @@ def test_collocate_counts_excludes_target_tokens() -> None:
     assert counts["fever"] == 2
 
 
-def test_keyness_prefers_current_specific_collocate() -> None:
+def test_keyness_keeps_both_current_and_baseline_specific_collocates() -> None:
     rows = keyness_records(
         current=Counter({"fever": 5, "care": 2}),
         baseline=Counter({"fever": 1, "care": 10}),
@@ -60,9 +60,10 @@ def test_keyness_prefers_current_specific_collocate() -> None:
         top=5,
     )
 
-    assert rows[0]["collocate"] == "fever"
-    assert cast(float, rows[0]["keyness"]) > 0
-    assert all(row["collocate"] != "care" for row in rows)
+    fever = next(row for row in rows if row["collocate"] == "fever")
+    assert cast(float, fever["keyness"]) > 0
+    care = next(row for row in rows if row["collocate"] == "care")
+    assert cast(float, care["keyness"]) < 0
 
 
 def test_extract_collocates_from_high_drift_period() -> None:
@@ -122,5 +123,6 @@ def test_extract_collocates_from_high_drift_period() -> None:
     )
 
     assert len(periods) == 1
-    assert collocates.iloc[0]["collocate"] == "fever"
+    assert "fever" in set(collocates["collocate"])
+    assert "care" in set(collocates["collocate"])
     assert np.isclose(collocates.iloc[0]["drift_score"], 1.0)
