@@ -997,8 +997,7 @@ def _best_event_split(
     bucket_count: int,
     mom_groups: int,
 ) -> dict[str, object] | None:
-    search_start = cast(pd.Timestamp, cluster["comparison_start"].min())
-    search_end = cast(pd.Timestamp, cluster["window_end"].max())
+    search_start, search_end = _event_search_bounds(cluster)
     if search_end <= search_start:
         return None
 
@@ -1071,6 +1070,25 @@ def _best_event_split(
                     }
         split += search_step_delta
     return best
+
+
+def _event_search_bounds(cluster: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Return the candidate split interval implied by clustered high-drift windows."""
+    methods = cluster["method"].astype(str)
+    if bool(methods.str.endswith("_adjacent").any()):
+        starts = [
+            cast(pd.Timestamp, cluster["window_start"].min()),
+            cast(pd.Timestamp, cluster["comparison_start"].min()),
+        ]
+        ends = [
+            cast(pd.Timestamp, cluster["window_end"].max()),
+            cast(pd.Timestamp, cluster["comparison_end"].max()),
+        ]
+        return min(starts), max(ends)
+    return (
+        cast(pd.Timestamp, cluster["window_start"].min()),
+        cast(pd.Timestamp, cluster["window_end"].max()),
+    )
 
 
 def _support_aware_start(

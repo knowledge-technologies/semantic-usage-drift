@@ -369,47 +369,47 @@ def test_resolve_drift_events_collapses_overlapping_windows(tmp_path: Path) -> N
     assert Path(tmp_path / "event_scores.csv").exists()
 
 
-def test_resolve_drift_events_deduplicates_identical_splits() -> None:
+def test_resolve_previous_events_searches_inside_current_window_cluster() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=4, freq="D")):
+    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=6, freq="D")):
         _insert_vector(connection, f"left-{index}", str(timestamp.date()), [1.0, 0.0])
-    for index, timestamp in enumerate(pd.date_range("2020-01-05", periods=4, freq="D")):
+    for index, timestamp in enumerate(pd.date_range("2020-01-07", periods=6, freq="D")):
         _insert_vector(connection, f"right-{index}", str(timestamp.date()), [-1.0, 0.0])
     build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
     raw_scores = pd.DataFrame(
         [
             {
                 "concept_id": "concept",
-                "window_start": "2020-01-03",
-                "window_end": "2020-01-07",
+                "window_start": "2020-01-07",
+                "window_end": "2020-01-13",
                 "comparison_start": "2020-01-01",
-                "comparison_end": "2020-01-03",
+                "comparison_end": "2020-01-07",
                 "score": 0.9,
-                "left_count": 2,
-                "right_count": 4,
+                "left_count": 6,
+                "right_count": 6,
                 "method": "srp_race_mom_previous",
             },
             {
                 "concept_id": "concept",
-                "window_start": "2020-01-07",
-                "window_end": "2020-01-08",
-                "comparison_start": "2020-01-03",
-                "comparison_end": "2020-01-07",
+                "window_start": "2020-01-08",
+                "window_end": "2020-01-13",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-01-08",
                 "score": 0.8,
-                "left_count": 2,
-                "right_count": 2,
+                "left_count": 7,
+                "right_count": 5,
                 "method": "srp_race_mom_previous",
             },
             {
                 "concept_id": "concept",
                 "window_start": "2020-02-01",
                 "window_end": "2020-02-02",
-                "comparison_start": "2020-01-30",
+                "comparison_start": "2020-01-01",
                 "comparison_end": "2020-02-01",
                 "score": 0.1,
-                "left_count": 1,
-                "right_count": 1,
+                "left_count": 12,
+                "right_count": 0,
                 "method": "srp_race_mom_previous",
             },
         ]
@@ -419,11 +419,11 @@ def test_resolve_drift_events_deduplicates_identical_splits() -> None:
         connection,
         raw_scores,
         percentile=0.4,
-        merge_days="0D",
+        merge_days="7D",
         search_step="1D",
         window="2D",
         window_step="1D",
-        max_window="4D",
+        max_window="6D",
         min_support=2,
         num_rows=4,
         num_bits=2,
@@ -433,4 +433,5 @@ def test_resolve_drift_events_deduplicates_identical_splits() -> None:
     )
 
     assert len(events) == 1
-    assert events.iloc[0]["source_window_count"] == 2
+    assert events.iloc[0]["event_date"] >= pd.Timestamp("2020-01-07")
+    assert events.iloc[0]["event_date"] < pd.Timestamp("2020-01-13")
