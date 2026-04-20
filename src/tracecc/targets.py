@@ -6,6 +6,7 @@ from pathlib import Path
 import duckdb
 import pandas as pd
 
+from tracecc.progress import progress_iter
 from tracecc.text import TextSpan, context_window, iter_term_spans, normalize_for_match
 
 
@@ -79,6 +80,7 @@ def materialize_occurrences(
     connection: duckdb.DuckDBPyConnection,
     *,
     context_tokens: int = 64,
+    show_progress: bool = False,
 ) -> int:
     """Find all exact target occurrences in currently ingested documents."""
     documents = connection.execute(
@@ -88,7 +90,14 @@ def materialize_occurrences(
         "SELECT concept_id, term FROM targets ORDER BY concept_id, term"
     ).fetchdf()
     records: list[dict[str, object]] = []
-    for document_id_value, timestamp, text_value in documents.itertuples(index=False, name=None):
+    document_rows = list(documents.itertuples(index=False, name=None))
+    for document_id_value, timestamp, text_value in progress_iter(
+        document_rows,
+        enabled=show_progress,
+        total=len(document_rows),
+        desc="Materializing occurrences",
+        unit="docs",
+    ):
         document_id = str(document_id_value)
         text = str(text_value)
         for concept_id_value, term_value in targets.itertuples(index=False, name=None):

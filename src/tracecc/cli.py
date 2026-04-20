@@ -140,12 +140,20 @@ def targets(
         int,
         typer.Option("--context-tokens", help="Token radius to store around each occurrence."),
     ] = 64,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show occurrence matching progress bars."),
+    ] = True,
 ) -> None:
     """Load targets and materialize exact occurrences."""
     connection = connect(db)
     try:
         target_count = load_targets(connection, target_file)
-        occurrence_count = materialize_occurrences(connection, context_tokens=context_tokens)
+        occurrence_count = materialize_occurrences(
+            connection,
+            context_tokens=context_tokens,
+            show_progress=progress,
+        )
     finally:
         connection.close()
     typer.echo(f"Loaded {target_count} targets")
@@ -484,7 +492,11 @@ def run(
         stage_progress.update()
         target_count = load_targets(connection, target_file)
         stage_progress.update()
-        occurrence_count = materialize_occurrences(connection, context_tokens=context_tokens)
+        occurrence_count = materialize_occurrences(
+            connection,
+            context_tokens=context_tokens,
+            show_progress=progress,
+        )
         stage_progress.update()
         vector_count = embed_occurrences(
             connection,
