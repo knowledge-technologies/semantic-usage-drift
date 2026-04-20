@@ -33,6 +33,14 @@ DRIFT_COLUMNS = [
     "method",
 ]
 
+EVENT_COLUMNS = [
+    *DRIFT_COLUMNS,
+    "event_date",
+    "source_window_count",
+    "source_score_max",
+    "source_score_median",
+]
+
 
 def race_config_id(*, num_rows: int, num_bits: int, vector_dim: int, seed: int) -> int:
     """Return a stable 16-bit identifier for one dense RACE configuration."""
@@ -372,6 +380,142 @@ def detect_drift(
     return result
 
 
+def resolve_drift_events(
+    connection: duckdb.DuckDBPyConnection,
+    scores: pd.DataFrame,
+    *,
+    percentile: float = 0.95,
+    merge_days: str = "90D",
+    min_overlap: float = 0.25,
+    search_step: str = "1D",
+    window: str = "7D",
+    window_step: str = "7D",
+    max_window: str | None = None,
+    min_support: int = 10,
+    num_tables: int | None = None,
+    num_bits: int = DEFAULT_RACE_BITS,
+    seed: int = 13,
+    num_rows: int | None = None,
+    vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
+    mom_groups: int = DEFAULT_MOM_GROUPS,
+    segment_key: str = DEFAULT_SEGMENT_KEY,
+    out_dir: Path | None = None,
+    show_progress: bool = False,
+) -> pd.DataFrame:
+    """Resolve overlapping high-drift windows into sketch-localized events."""
+    if not 0.0 < percentile < 1.0:
+        raise ValueError("percentile must be between 0 and 1")
+    if not 0.0 <= min_overlap <= 1.0:
+        raise ValueError("min_overlap must be between 0 and 1")
+    if min_support < 0:
+        raise ValueError("min_support must be non-negative")
+    rows_count = _resolve_rows(num_rows=num_rows, num_tables=num_tables)
+    _validate_race_params(num_rows=rows_count, num_bits=num_bits, vector_dim=vector_dim)
+    if mom_groups <= 0:
+        raise ValueError("mom_groups must be positive")
+    if scores.empty:
+        result = pd.DataFrame(columns=EVENT_COLUMNS)
+        _write_event_outputs(result, out_dir)
+        return result
+
+    frame = scores.copy()
+    for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
+        frame[column] = pd.to_datetime(frame[column])
+    thresholds = frame.groupby("concept_id")["score"].transform(
+        lambda series: series.quantile(percentile)
+    )
+    candidates = cast(pd.DataFrame, frame[frame["score"] > thresholds]).copy()
+    if candidates.empty:
+        result = pd.DataFrame(columns=EVENT_COLUMNS)
+        _write_event_outputs(result, out_dir)
+        return result
+
+    ensure_race_schema(connection, num_bits=num_bits)
+    config_id = race_config_id(
+        num_rows=rows_count,
+        num_bits=num_bits,
+        vector_dim=vector_dim,
+        seed=seed,
+    )
+    concept_ids = sorted(str(value) for value in candidates["concept_id"].unique())
+    prefix = connection.execute(
+        f"""
+        SELECT concept_id, atom_end, row_id, cum_n, cum_counts
+        FROM {_prefix_table(num_bits)}
+        WHERE config_id = ? AND segment_key = ? AND concept_id IN (
+            SELECT UNNEST(?)
+        )
+        ORDER BY concept_id, atom_end, row_id
+        """,
+        [config_id, segment_key, concept_ids],
+    ).fetchdf()
+    if prefix.empty:
+        result = pd.DataFrame(columns=EVENT_COLUMNS)
+        _write_event_outputs(result, out_dir)
+        return result
+    prefix["atom_end"] = pd.to_datetime(prefix["atom_end"])
+
+    merge_delta = cast(pd.Timedelta, pd.Timedelta(merge_days))
+    search_step_delta = cast(pd.Timedelta, pd.Timedelta(search_step))
+    if merge_delta < pd.Timedelta(0):
+        raise ValueError("merge_days must be non-negative")
+    if search_step_delta <= pd.Timedelta(0):
+        raise ValueError("search_step must be positive")
+    initial_delta = cast(pd.Timedelta, pd.Timedelta(window))
+    support_step_delta = cast(pd.Timedelta, pd.Timedelta(window_step))
+    max_delta = cast(pd.Timedelta | None, pd.Timedelta(max_window) if max_window else None)
+    if support_step_delta <= pd.Timedelta(0):
+        raise ValueError("window_step must be positive")
+    if max_delta is not None and max_delta < initial_delta:
+        raise ValueError("max_window must be greater than or equal to window")
+
+    records: list[dict[str, object]] = []
+    concept_groups = list(candidates.groupby("concept_id"))
+    prefix_groups = {str(concept): rows for concept, rows in prefix.groupby("concept_id")}
+    for concept_id, concept_candidates in progress_iter(
+        concept_groups,
+        enabled=show_progress,
+        total=len(concept_groups),
+        desc="Resolving events",
+        unit="concepts",
+    ):
+        concept_key = str(concept_id)
+        concept_prefix = prefix_groups.get(concept_key)
+        if concept_prefix is None:
+            continue
+        prefixes = _prefix_map(
+            concept_prefix,
+            num_rows=rows_count,
+            bucket_count=1 << num_bits,
+        )
+        prefix_dates = sorted(prefixes)
+        records.extend(
+            _resolve_concept_events(
+                concept_key,
+                concept_candidates,
+                prefixes=prefixes,
+                prefix_dates=prefix_dates,
+                merge_delta=merge_delta,
+                min_overlap=min_overlap,
+                search_step_delta=search_step_delta,
+                initial_delta=initial_delta,
+                support_step_delta=support_step_delta,
+                max_delta=max_delta,
+                min_support=min_support,
+                num_rows=rows_count,
+                bucket_count=1 << num_bits,
+                mom_groups=mom_groups,
+            )
+        )
+
+    result = pd.DataFrame.from_records(records, columns=EVENT_COLUMNS)
+    if not result.empty:
+        result = _dedupe_resolved_events(result)
+        result = result.sort_values(["concept_id", "event_date"]).reset_index(drop=True)
+    _write_event_outputs(result, out_dir)
+    return result
+
+
 def _resolve_rows(*, num_rows: int | None, num_tables: int | None) -> int:
     if num_rows is not None:
         return int(num_rows)
@@ -694,6 +838,278 @@ def _detect_concept_dense_drift(
     return records
 
 
+def _resolve_concept_events(
+    concept_id: str,
+    candidates: pd.DataFrame,
+    *,
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    prefix_dates: list[pd.Timestamp],
+    merge_delta: pd.Timedelta,
+    min_overlap: float,
+    search_step_delta: pd.Timedelta,
+    initial_delta: pd.Timedelta,
+    support_step_delta: pd.Timedelta,
+    max_delta: pd.Timedelta | None,
+    min_support: int,
+    num_rows: int,
+    bucket_count: int,
+    mom_groups: int,
+) -> list[dict[str, object]]:
+    clusters = _cluster_candidate_windows(
+        candidates,
+        merge_delta=merge_delta,
+        min_overlap=min_overlap,
+    )
+    records: list[dict[str, object]] = []
+    for cluster in clusters:
+        event = _best_event_split(
+            concept_id,
+            cluster,
+            prefixes=prefixes,
+            prefix_dates=prefix_dates,
+            search_step_delta=search_step_delta,
+            initial_delta=initial_delta,
+            support_step_delta=support_step_delta,
+            max_delta=max_delta,
+            min_support=min_support,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+            mom_groups=mom_groups,
+        )
+        if event is not None:
+            records.append(event)
+    return records
+
+
+def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
+    """Merge clusters that resolve to the same final event interval."""
+    group_columns = [
+        "concept_id",
+        "window_start",
+        "window_end",
+        "comparison_start",
+        "comparison_end",
+        "event_date",
+    ]
+    deduped = (
+        events.groupby(group_columns, as_index=False)
+        .agg(
+            score=("score", "max"),
+            left_count=("left_count", "max"),
+            right_count=("right_count", "max"),
+            method=("method", "first"),
+            source_window_count=("source_window_count", "sum"),
+            source_score_max=("source_score_max", "max"),
+            source_score_median=("source_score_median", "median"),
+        )
+        .loc[:, EVENT_COLUMNS]
+    )
+    return cast(pd.DataFrame, deduped)
+
+
+def _cluster_candidate_windows(
+    candidates: pd.DataFrame,
+    *,
+    merge_delta: pd.Timedelta,
+    min_overlap: float,
+) -> list[pd.DataFrame]:
+    ordered = candidates.sort_values(["window_start", "window_end", "score"]).reset_index(drop=True)
+    clusters: list[pd.DataFrame] = []
+    current_indices: list[int] = []
+    current_start: pd.Timestamp | None = None
+    current_end: pd.Timestamp | None = None
+    current_midpoint: pd.Timestamp | None = None
+
+    for index in range(len(ordered)):
+        row = ordered.iloc[index]
+        window_start = cast(pd.Timestamp, row["window_start"])
+        window_end = cast(pd.Timestamp, row["window_end"])
+        midpoint = window_start + ((window_end - window_start) / 2)
+        if (
+            current_start is None
+            or current_end is None
+            or current_midpoint is None
+            or _windows_related(
+                current_start,
+                current_end,
+                current_midpoint,
+                window_start,
+                window_end,
+                midpoint,
+                merge_delta=merge_delta,
+                min_overlap=min_overlap,
+            )
+        ):
+            current_indices.append(index)
+            current_start = (
+                window_start if current_start is None else min(current_start, window_start)
+            )
+            current_end = window_end if current_end is None else max(current_end, window_end)
+            current_midpoint = current_start + ((current_end - current_start) / 2)
+            continue
+
+        clusters.append(cast(pd.DataFrame, ordered.loc[current_indices].copy()))
+        current_indices = [index]
+        current_start = window_start
+        current_end = window_end
+        current_midpoint = midpoint
+
+    if current_indices:
+        clusters.append(cast(pd.DataFrame, ordered.loc[current_indices].copy()))
+    return clusters
+
+
+def _windows_related(
+    cluster_start: pd.Timestamp,
+    cluster_end: pd.Timestamp,
+    cluster_midpoint: pd.Timestamp,
+    window_start: pd.Timestamp,
+    window_end: pd.Timestamp,
+    window_midpoint: pd.Timestamp,
+    *,
+    merge_delta: pd.Timedelta,
+    min_overlap: float,
+) -> bool:
+    overlap = max(
+        pd.Timedelta(0),
+        min(cluster_end, window_end) - max(cluster_start, window_start),
+    )
+    window_duration = window_end - window_start
+    if window_duration <= pd.Timedelta(0):
+        window_duration = pd.Timedelta(1, unit="ns")
+    overlap_ratio = float(overlap.value / max(window_duration.value, 1))
+    midpoint_distance = abs(window_midpoint - cluster_midpoint)
+    return overlap_ratio >= min_overlap or midpoint_distance <= merge_delta
+
+
+def _best_event_split(
+    concept_id: str,
+    cluster: pd.DataFrame,
+    *,
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    prefix_dates: list[pd.Timestamp],
+    search_step_delta: pd.Timedelta,
+    initial_delta: pd.Timedelta,
+    support_step_delta: pd.Timedelta,
+    max_delta: pd.Timedelta | None,
+    min_support: int,
+    num_rows: int,
+    bucket_count: int,
+    mom_groups: int,
+) -> dict[str, object] | None:
+    search_start = cast(pd.Timestamp, cluster["comparison_start"].min())
+    search_end = cast(pd.Timestamp, cluster["window_end"].max())
+    if search_end <= search_start:
+        return None
+
+    best: dict[str, object] | None = None
+    split = search_start + search_step_delta
+    while split < search_end:
+        left_start, left_supported = _support_aware_start(
+            prefixes,
+            prefix_dates=prefix_dates,
+            end=split,
+            initial_delta=initial_delta,
+            min_count=min_support,
+            step_delta=support_step_delta,
+            max_delta=max_delta,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        right_end, right_supported = _support_aware_end(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=split,
+            initial_delta=initial_delta,
+            min_count=min_support,
+            step_delta=support_step_delta,
+            max_delta=max_delta,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        if left_supported and right_supported:
+            left_n, left_counts = _interval_sketch(
+                prefixes,
+                prefix_dates=prefix_dates,
+                start=left_start,
+                end=split,
+                num_rows=num_rows,
+                bucket_count=bucket_count,
+            )
+            right_n, right_counts = _interval_sketch(
+                prefixes,
+                prefix_dates=prefix_dates,
+                start=split,
+                end=right_end,
+                num_rows=num_rows,
+                bucket_count=bucket_count,
+            )
+            if left_n >= min_support and right_n >= min_support:
+                score = dense_race_score(
+                    left_counts,
+                    right_counts,
+                    left_n=left_n,
+                    right_n=right_n,
+                    mom_groups=mom_groups,
+                )
+                if best is None or score > cast(float, best["score"]):
+                    score_series = cast(pd.Series, cluster["score"])
+                    best = {
+                        "concept_id": concept_id,
+                        "window_start": split,
+                        "window_end": right_end,
+                        "comparison_start": left_start,
+                        "comparison_end": split,
+                        "score": score,
+                        "left_count": left_n,
+                        "right_count": right_n,
+                        "method": "srp_race_mom_event",
+                        "event_date": split,
+                        "source_window_count": len(cluster),
+                        "source_score_max": float(score_series.max()),
+                        "source_score_median": float(score_series.median()),
+                    }
+        split += search_step_delta
+    return best
+
+
+def _support_aware_start(
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    *,
+    prefix_dates: list[pd.Timestamp],
+    end: pd.Timestamp,
+    initial_delta: pd.Timedelta,
+    min_count: int,
+    step_delta: pd.Timedelta,
+    max_delta: pd.Timedelta | None,
+    num_rows: int,
+    bucket_count: int,
+) -> tuple[pd.Timestamp, bool]:
+    if min_count <= 0:
+        return end - initial_delta, True
+
+    delta = initial_delta
+    limit_delta = max_delta or (end - prefix_dates[0])
+    if limit_delta < initial_delta:
+        limit_delta = initial_delta
+
+    while True:
+        start = end - delta
+        count, _counts = _interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=start,
+            end=end,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        if count >= min_count:
+            return start, True
+        if delta >= limit_delta:
+            return start, False
+        delta = min(delta + step_delta, limit_delta)
+
+
 def _support_aware_end(
     prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
     *,
@@ -829,3 +1245,14 @@ def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFr
         )
     finally:
         connection.unregister("_tracecc_drift_scores")
+
+
+def _write_event_outputs(result: pd.DataFrame, out_dir: Path | None) -> None:
+    if out_dir is None:
+        return
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result.to_csv(out_dir / "events.csv", index=False)
+    result.to_parquet(out_dir / "events.parquet", index=False)
+    # Existing collocate commands consume DRIFT_COLUMNS. Keep a compatible score file.
+    result.loc[:, DRIFT_COLUMNS].to_csv(out_dir / "event_scores.csv", index=False)
+    result.loc[:, DRIFT_COLUMNS].to_parquet(out_dir / "event_scores.parquet", index=False)

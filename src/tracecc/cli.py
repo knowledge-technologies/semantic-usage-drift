@@ -334,6 +334,98 @@ def detect(
 
 
 @app.command()
+def events(
+    scores: Annotated[
+        Path,
+        typer.Argument(help="Raw drift score CSV or Parquet file."),
+    ],
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    out: Annotated[Path, typer.Option("--out", help="Event output directory.")],
+    percentile: Annotated[
+        float,
+        typer.Option("--percentile", help="Per-target raw drift percentile used as candidates."),
+    ] = 0.95,
+    merge_days: Annotated[
+        str,
+        typer.Option("--merge-days", help="Merge candidate windows with nearby midpoints."),
+    ] = "90D",
+    min_overlap: Annotated[
+        float,
+        typer.Option("--min-overlap", help="Merge candidate windows with this overlap ratio."),
+    ] = 0.25,
+    search_step: Annotated[
+        str,
+        typer.Option("--search-step", help="Candidate split step inside each event cluster."),
+    ] = "1D",
+    window: Annotated[
+        str,
+        typer.Option("--window", help="Initial left/right support window around split."),
+    ] = "7D",
+    window_step: Annotated[
+        str,
+        typer.Option("--window-step", help="Support-aware window growth step."),
+    ] = "7D",
+    max_window: Annotated[
+        str | None,
+        typer.Option("--max-window", help="Maximum support-aware side window size."),
+    ] = None,
+    min_support: Annotated[
+        int,
+        typer.Option("--min-support", help="Minimum occurrence support on both sides."),
+    ] = 10,
+    rows: Annotated[
+        int,
+        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows."),
+    ] = DEFAULT_RACE_ROWS,
+    bits: Annotated[
+        int,
+        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
+    ] = DEFAULT_RACE_BITS,
+    vector_dim: Annotated[
+        int,
+        typer.Option("--vector-dim", help="Embedding prefix dimensions used for SRP hashing."),
+    ] = DEFAULT_RACE_VECTOR_DIM,
+    mom_groups: Annotated[
+        int,
+        typer.Option("--mom-groups", help="Median-of-means row groups."),
+    ] = DEFAULT_MOM_GROUPS,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show event resolution progress."),
+    ] = True,
+) -> None:
+    """Resolve overlapping high-drift windows into sketch-localized events."""
+    from tracecc.collocates import load_scores
+    from tracecc.sketch import resolve_drift_events
+
+    connection = connect(db)
+    try:
+        event_rows = resolve_drift_events(
+            connection,
+            load_scores(scores),
+            percentile=percentile,
+            merge_days=merge_days,
+            min_overlap=min_overlap,
+            search_step=search_step,
+            window=window,
+            window_step=window_step,
+            max_window=max_window,
+            min_support=min_support,
+            num_rows=rows,
+            num_bits=bits,
+            vector_dim=vector_dim,
+            mom_groups=mom_groups,
+            seed=seed,
+            out_dir=out,
+            show_progress=progress,
+        )
+    finally:
+        connection.close()
+    typer.echo(f"Wrote {len(event_rows)} resolved events to {out}")
+
+
+@app.command()
 def heatmap(
     scores: Annotated[
         Path,

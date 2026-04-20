@@ -31,6 +31,13 @@ def test_collocate_report_help() -> None:
     assert "Render a presentation-friendly collocate HTML report" in result.stdout
 
 
+def test_events_help() -> None:
+    result = CliRunner().invoke(app, ["events", "--help"])
+
+    assert result.exit_code == 0
+    assert "Resolve overlapping high-drift windows" in result.stdout
+
+
 def test_min_support_sets_both_thresholds() -> None:
     assert resolve_support_thresholds(
         min_support=10,
