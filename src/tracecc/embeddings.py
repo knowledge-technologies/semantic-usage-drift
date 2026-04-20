@@ -11,7 +11,7 @@ import pandas as pd
 import torch
 from transformers import AutoModel, AutoTokenizer
 
-from tracecc.progress import progress_iter
+from tracecc.progress import progress_iter, progress_message
 from tracecc.text import TextSpan, context_slice
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -283,8 +283,10 @@ def occurrence_contexts(
     connection: duckdb.DuckDBPyConnection,
     *,
     context_tokens: int,
+    show_progress: bool = False,
 ) -> list[OccurrenceContext]:
     """Load unembedded occurrence contexts from DuckDB."""
+    progress_message("Loading unembedded occurrence rows...", enabled=show_progress)
     rows = connection.execute(
         """
         SELECT
@@ -302,8 +304,17 @@ def occurrence_contexts(
         ORDER BY o.occurrence_id
         """
     ).fetchall()
+    progress_message(f"Preparing {len(rows)} embedding contexts...", enabled=show_progress)
     contexts: list[OccurrenceContext] = []
-    for occurrence_id, document_id, concept_id, timestamp, text, char_start, char_end in rows:
+    context_rows = progress_iter(
+        rows,
+        enabled=show_progress,
+        total=len(rows),
+        desc="Preparing contexts",
+        unit="occurrences",
+    )
+    for row in context_rows:
+        occurrence_id, document_id, concept_id, timestamp, text, char_start, char_end = row
         span = TextSpan(int(char_start), int(char_end))
         sliced = context_slice(str(text), span, token_radius=context_tokens)
         contexts.append(
@@ -331,12 +342,14 @@ def embed_occurrences(
     show_progress: bool = False,
 ) -> int:
     """Embed all currently unembedded occurrences."""
+    progress_message(f"Loading embedding model {model_name}...", enabled=show_progress)
     embedder = TransformerSpanEmbedder(
         model_name,
         device=device,
         local_files_only=local_files_only,
         max_length=max_length,
     )
+    progress_message("Embedding model loaded.", enabled=show_progress)
     return embed_occurrences_with_embedder(
         connection,
         embedder,
@@ -357,7 +370,11 @@ def embed_occurrences_with_embedder(
     show_progress: bool = False,
 ) -> int:
     """Embed occurrences using an already constructed embedder."""
-    contexts = occurrence_contexts(connection, context_tokens=context_tokens)
+    contexts = occurrence_contexts(
+        connection,
+        context_tokens=context_tokens,
+        show_progress=show_progress,
+    )
     embedded_count = 0
     batch_starts = range(0, len(contexts), batch_size)
     for start in progress_iter(

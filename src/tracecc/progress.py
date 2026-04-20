@@ -26,6 +26,12 @@ def progress_iter[T](
     yield from wrapped
 
 
+def progress_message(message: str, *, enabled: bool) -> None:
+    """Write a progress-safe status message."""
+    if enabled:
+        tqdm.write(message)
+
+
 class StageProgress:
     """Small typed wrapper around tqdm for stage progress."""
 
