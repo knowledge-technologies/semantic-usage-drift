@@ -424,6 +424,45 @@ def collocates(
 
 
 @app.command()
+def collocate_report(
+    collocates: Annotated[
+        Path,
+        typer.Argument(help="Collocate CSV or Parquet file."),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Output HTML path."),
+    ] = None,
+    concept_id: Annotated[
+        str | None,
+        typer.Option("--concept-id", help="Only render one target concept."),
+    ] = None,
+    top_periods: Annotated[
+        int,
+        typer.Option("--top-periods", help="High-drift periods to show per target."),
+    ] = 3,
+    top_collocates: Annotated[
+        int,
+        typer.Option("--top-collocates", help="Collocates to show per period."),
+    ] = 12,
+    title: Annotated[str, typer.Option("--title", help="Report title.")] = "High-Drift Collocates",
+) -> None:
+    """Render a presentation-friendly collocate HTML report."""
+    from tracecc.visualize import write_collocate_report
+
+    output_path = output or collocates.with_name("collocate_report.html")
+    written = write_collocate_report(
+        collocates,
+        output_path,
+        concept_id=concept_id,
+        top_periods=top_periods,
+        top_collocates=top_collocates,
+        title=title,
+    )
+    typer.echo(f"Wrote {written}")
+
+
+@app.command()
 def run(
     corpus: Annotated[Path, typer.Argument(help="CSV or Parquet corpus file.")],
     target_file: Annotated[Path, typer.Argument(help="CSV or Parquet target file.")],

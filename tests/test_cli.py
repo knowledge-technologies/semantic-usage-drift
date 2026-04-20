@@ -24,6 +24,13 @@ def test_timeline_help() -> None:
     assert "Render a single-concept drift timeline" in result.stdout
 
 
+def test_collocate_report_help() -> None:
+    result = CliRunner().invoke(app, ["collocate-report", "--help"])
+
+    assert result.exit_code == 0
+    assert "Render a presentation-friendly collocate HTML report" in result.stdout
+
+
 def test_min_support_sets_both_thresholds() -> None:
     assert resolve_support_thresholds(
         min_support=10,

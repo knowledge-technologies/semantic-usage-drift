@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from tracecc.visualize import heatmap_matrix, load_scores
+from tracecc.visualize import heatmap_matrix, load_collocates, load_scores, write_collocate_report
 
 
 def test_load_scores_reads_csv_dates(tmp_path: Path) -> None:
@@ -38,3 +38,62 @@ def test_heatmap_matrix_filters_support_and_orders_by_max_score() -> None:
     assert list(matrix.index) == ["a", "c"]
     assert matrix.loc["a"].max() == 0.8
     assert "b" not in matrix.index
+
+
+def test_load_collocates_reads_dates(tmp_path: Path) -> None:
+    path = tmp_path / "collocates.csv"
+    collocate_frame().to_csv(path, index=False)
+
+    collocates = load_collocates(path)
+
+    assert pd.api.types.is_datetime64_any_dtype(collocates["window_start"])
+
+
+def test_write_collocate_report_creates_html(tmp_path: Path) -> None:
+    path = tmp_path / "collocates.csv"
+    output = tmp_path / "report.html"
+    collocate_frame().to_csv(path, index=False)
+
+    written = write_collocate_report(path, output, top_periods=1, top_collocates=1)
+
+    content = written.read_text(encoding="utf-8")
+    assert "High-Drift Collocates" in content
+    assert "fever" in content
+    assert "baseline: 2020-01-01 to 2020-02-01" in content
+
+
+def collocate_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "concept_id": "patient",
+                "window_start": "2020-02-01",
+                "window_end": "2020-03-01",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-02-01",
+                "drift_score": 0.8,
+                "collocate": "fever",
+                "current_count": 5,
+                "baseline_count": 1,
+                "current_rate": 0.2,
+                "baseline_rate": 0.05,
+                "log_ratio": 2.0,
+                "keyness": 12.0,
+            },
+            {
+                "concept_id": "patient",
+                "window_start": "2020-02-01",
+                "window_end": "2020-03-01",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-02-01",
+                "drift_score": 0.8,
+                "collocate": "care",
+                "current_count": 3,
+                "baseline_count": 2,
+                "current_rate": 0.12,
+                "baseline_rate": 0.1,
+                "log_ratio": 0.3,
+                "keyness": 1.0,
+            },
+        ]
+    )

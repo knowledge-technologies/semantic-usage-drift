@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import html
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -16,6 +17,32 @@ def load_scores(path: Path) -> pd.DataFrame:
         raise ValueError("score file must contain a window_start column")
     scores["window_start"] = pd.to_datetime(scores["window_start"])
     return scores
+
+
+def load_collocates(path: Path) -> pd.DataFrame:
+    """Load a collocate CSV or Parquet report."""
+    frame = pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
+    required = {
+        "concept_id",
+        "window_start",
+        "window_end",
+        "comparison_start",
+        "comparison_end",
+        "drift_score",
+        "collocate",
+        "current_count",
+        "baseline_count",
+        "current_rate",
+        "baseline_rate",
+        "log_ratio",
+        "keyness",
+    }
+    missing = sorted(required.difference(frame.columns))
+    if missing:
+        raise ValueError(f"collocate file is missing columns: {', '.join(missing)}")
+    for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
+        frame[column] = pd.to_datetime(frame[column])
+    return frame
 
 
 def heatmap_matrix(
@@ -136,8 +163,386 @@ def write_timeline(
     return output_path
 
 
+def write_collocate_report(
+    input_path: Path,
+    output_path: Path,
+    *,
+    concept_id: str | None = None,
+    top_periods: int = 3,
+    top_collocates: int = 12,
+    title: str = "High-Drift Collocates",
+) -> Path:
+    """Write a self-contained HTML report for presenting high-drift collocates."""
+    if top_periods <= 0:
+        raise ValueError("top_periods must be positive")
+    if top_collocates <= 0:
+        raise ValueError("top_collocates must be positive")
+
+    frame = load_collocates(input_path)
+    if concept_id is not None:
+        concept_values = cast(pd.Series, frame["concept_id"])
+        frame = cast(pd.DataFrame, frame[concept_values == concept_id])
+        if frame.empty:
+            raise ValueError(f"no collocates found for concept_id {concept_id!r}")
+    if frame.empty:
+        raise ValueError("collocate report is empty")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        collocate_report_html(
+            frame,
+            title=title,
+            top_periods=top_periods,
+            top_collocates=top_collocates,
+        ),
+        encoding="utf-8",
+    )
+    return output_path
+
+
+def collocate_report_html(
+    frame: pd.DataFrame,
+    *,
+    title: str,
+    top_periods: int,
+    top_collocates: int,
+) -> str:
+    """Render collocate rows as presentation-friendly HTML."""
+    period_columns = [
+        "concept_id",
+        "window_start",
+        "window_end",
+        "comparison_start",
+        "comparison_end",
+        "drift_score",
+    ]
+    period_frame = cast(pd.DataFrame, frame.loc[:, period_columns])
+    periods = period_frame.drop_duplicates()
+    periods = cast(
+        pd.DataFrame,
+        cast(Any, periods).sort_values(["concept_id", "drift_score"], ascending=[True, False]),
+    )
+    concepts = sorted(str(value) for value in periods["concept_id"].unique())
+    max_drift = float(cast(pd.Series, periods["drift_score"]).max())
+    sections: list[str] = []
+    for concept in concepts:
+        concept_periods = cast(
+            pd.DataFrame,
+            periods[periods["concept_id"] == concept].head(top_periods),
+        )
+        period_cards = [
+            _collocate_period_card(frame, period, max_drift, top_collocates)
+            for _, period in concept_periods.iterrows()
+        ]
+        sections.append(
+            "\n".join(
+                [
+                    '<section class="target">',
+                    f"<h2>{html.escape(concept)}</h2>",
+                    *period_cards,
+                    "</section>",
+                ]
+            )
+        )
+
+    return "\n".join(
+        [
+            "<!doctype html>",
+            '<html lang="en">',
+            "<head>",
+            '<meta charset="utf-8">',
+            '<meta name="viewport" content="width=device-width, initial-scale=1">',
+            f"<title>{html.escape(title)}</title>",
+            "<style>",
+            _COLLOCATE_REPORT_CSS,
+            "</style>",
+            "</head>",
+            "<body>",
+            '<main class="page">',
+            '<header class="hero">',
+            f"<h1>{html.escape(title)}</h1>",
+            (
+                f"<p>{len(concepts)} targets, {len(periods)} high-drift periods, "
+                f"{len(frame)} collocate rows. Bars show signed log-likelihood keyness.</p>"
+            ),
+            "</header>",
+            *sections,
+            "</main>",
+            "</body>",
+            "</html>",
+        ]
+    )
+
+
+def _collocate_period_card(
+    frame: pd.DataFrame,
+    period: pd.Series,
+    max_drift: float,
+    top_collocates: int,
+) -> str:
+    concept = str(period["concept_id"])
+    window_start = _as_timestamp(period["window_start"])
+    window_end = _as_timestamp(period["window_end"])
+    comparison_start = _as_timestamp(period["comparison_start"])
+    comparison_end = _as_timestamp(period["comparison_end"])
+    drift_score = _float_cell(period, "drift_score")
+
+    rows = _period_collocates(
+        frame,
+        concept=concept,
+        window_start=window_start,
+        window_end=window_end,
+        comparison_start=comparison_start,
+        comparison_end=comparison_end,
+        top=top_collocates,
+    )
+    max_keyness = max(float(cast(pd.Series, rows["keyness"]).max()), 1.0)
+    drift_width = 0.0 if max_drift <= 0 else min(100.0, (drift_score / max_drift) * 100.0)
+    bars = [_collocate_bar(row, max_keyness) for _, row in rows.iterrows()]
+    return "\n".join(
+        [
+            '<article class="period">',
+            '<div class="periodHeader">',
+            "<div>",
+            (
+                f"<h3>{_format_date(window_start)} to {_format_date(window_end)}"
+                f'<span class="score">drift {drift_score:.3f}</span></h3>'
+            ),
+            (
+                f"<p>baseline: {_format_date(comparison_start)} to "
+                f"{_format_date(comparison_end)}</p>"
+            ),
+            "</div>",
+            f'<div class="driftMeter"><span style="width: {drift_width:.1f}%"></span></div>',
+            "</div>",
+            '<div class="bars">',
+            *bars,
+            "</div>",
+            "</article>",
+        ]
+    )
+
+
+def _period_collocates(
+    frame: pd.DataFrame,
+    *,
+    concept: str,
+    window_start: pd.Timestamp,
+    window_end: pd.Timestamp,
+    comparison_start: pd.Timestamp,
+    comparison_end: pd.Timestamp,
+    top: int,
+) -> pd.DataFrame:
+    mask = (
+        (frame["concept_id"] == concept)
+        & (frame["window_start"] == window_start)
+        & (frame["window_end"] == window_end)
+        & (frame["comparison_start"] == comparison_start)
+        & (frame["comparison_end"] == comparison_end)
+    )
+    rows = cast(pd.DataFrame, frame[mask]).sort_values("keyness", ascending=False).head(top)
+    return rows
+
+
+def _collocate_bar(row: pd.Series, max_keyness: float) -> str:
+    keyness = max(0.0, _float_cell(row, "keyness"))
+    width = min(100.0, (keyness / max_keyness) * 100.0)
+    label = html.escape(str(row["collocate"]))
+    current_count = _int_cell(row, "current_count")
+    baseline_count = _int_cell(row, "baseline_count")
+    log_ratio = _float_cell(row, "log_ratio")
+    return "\n".join(
+        [
+            '<div class="barRow">',
+            f'<div class="term">{label}</div>',
+            '<div class="barTrack">',
+            f'<span class="barFill" style="width: {width:.1f}%"></span>',
+            "</div>",
+            (
+                f'<div class="metrics">key {keyness:.1f} &middot; '
+                f"current {current_count} &middot; baseline {baseline_count} &middot; "
+                f"log2 {log_ratio:.1f}</div>"
+            ),
+            "</div>",
+        ]
+    )
+
+
+def _as_timestamp(value: object) -> pd.Timestamp:
+    return cast(pd.Timestamp, pd.Timestamp(cast(Any, value)))
+
+
+def _float_cell(row: pd.Series, column: str) -> float:
+    return float(cast(Any, row)[column])
+
+
+def _int_cell(row: pd.Series, column: str) -> int:
+    return int(cast(Any, row)[column])
+
+
+def _format_date(value: pd.Timestamp) -> str:
+    return value.strftime("%Y-%m-%d")
+
+
 def _configure_matplotlib_cache() -> None:
     """Keep matplotlib cache writes inside /tmp when the user config dir is read-only."""
     import os
 
     os.environ.setdefault("MPLCONFIGDIR", "/tmp")
+
+
+_COLLOCATE_REPORT_CSS = """
+:root {
+  color-scheme: light;
+  --ink: #202124;
+  --muted: #5f6368;
+  --line: #d8dee4;
+  --panel: #ffffff;
+  --page: #f6f8fa;
+  --accent: #0b7285;
+  --accent-soft: #d8f3f7;
+  --accent-strong: #084c61;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
+    "Segoe UI", sans-serif;
+  line-height: 1.45;
+}
+
+.page {
+  width: min(1180px, calc(100% - 48px));
+  margin: 0 auto;
+  padding: 40px 0 64px;
+}
+
+.hero {
+  margin-bottom: 28px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 22px;
+}
+
+h1 {
+  margin: 0 0 8px;
+  font-size: 38px;
+  font-weight: 760;
+}
+
+.hero p,
+.periodHeader p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.target {
+  margin: 0 0 34px;
+}
+
+h2 {
+  margin: 0 0 14px;
+  font-size: 25px;
+}
+
+.period {
+  margin: 0 0 18px;
+  padding: 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(31, 35, 40, 0.06);
+}
+
+.periodHeader {
+  display: grid;
+  grid-template-columns: 1fr 220px;
+  gap: 18px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+h3 {
+  margin: 0 0 4px;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.score {
+  display: inline-block;
+  margin-left: 10px;
+  color: var(--accent-strong);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.driftMeter,
+.barTrack {
+  overflow: hidden;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+}
+
+.driftMeter span,
+.barFill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.bars {
+  display: grid;
+  gap: 8px;
+}
+
+.barRow {
+  display: grid;
+  grid-template-columns: minmax(120px, 180px) 1fr minmax(280px, 360px);
+  gap: 12px;
+  align-items: center;
+  min-height: 28px;
+}
+
+.term {
+  overflow-wrap: anywhere;
+  font-weight: 700;
+}
+
+.metrics {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+@media print {
+  body {
+    background: white;
+  }
+
+  .period {
+    break-inside: avoid;
+    box-shadow: none;
+  }
+}
+
+@media (max-width: 780px) {
+  .page {
+    width: min(100% - 28px, 1180px);
+  }
+
+  .periodHeader,
+  .barRow {
+    grid-template-columns: 1fr;
+  }
+
+  .metrics {
+    font-size: 12px;
+  }
+}
+"""
