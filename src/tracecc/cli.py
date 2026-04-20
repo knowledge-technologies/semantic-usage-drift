@@ -218,6 +218,21 @@ def sketch(
 def detect(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    min_current_count: Annotated[
+        int,
+        typer.Option(
+            "--min-current-count",
+            help="Grow the current window until it reaches this occurrence count.",
+        ),
+    ] = 0,
+    window_step: Annotated[
+        str,
+        typer.Option("--window-step", help="Increment for support-aware window growth."),
+    ] = "10D",
+    max_window: Annotated[
+        str | None,
+        typer.Option("--max-window", help="Maximum support-aware current window size."),
+    ] = None,
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
     rows: Annotated[
         int,
@@ -261,6 +276,9 @@ def detect(
             out_dir=out,
             baseline=baseline,
             show_progress=progress,
+            min_current_count=min_current_count,
+            window_step=window_step,
+            max_window=max_window,
         )
     finally:
         connection.close()
@@ -359,6 +377,21 @@ def run(
     ] = DEFAULT_MOM_GROUPS,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    min_current_count: Annotated[
+        int,
+        typer.Option(
+            "--min-current-count",
+            help="Grow the current window until it reaches this occurrence count.",
+        ),
+    ] = 0,
+    window_step: Annotated[
+        str,
+        typer.Option("--window-step", help="Increment for support-aware window growth."),
+    ] = "10D",
+    max_window: Annotated[
+        str | None,
+        typer.Option("--max-window", help="Maximum support-aware current window size."),
+    ] = None,
     baseline: Annotated[
         str,
         typer.Option("--baseline", help="Drift baseline: adjacent or previous."),
@@ -425,6 +458,9 @@ def run(
             out_dir=out,
             baseline=baseline,
             show_progress=progress,
+            min_current_count=min_current_count,
+            window_step=window_step,
+            max_window=max_window,
         )
         stage_progress.update()
     finally:

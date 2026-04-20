@@ -290,6 +290,9 @@ def detect_drift(
     vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
     mom_groups: int = DEFAULT_MOM_GROUPS,
     segment_key: str = DEFAULT_SEGMENT_KEY,
+    min_current_count: int = 0,
+    window_step: str = "10D",
+    max_window: str | None = None,
 ) -> pd.DataFrame:
     """Score rolling windows from dense RACE prefix sketches."""
     if baseline not in {"adjacent", "previous"}:
@@ -298,6 +301,8 @@ def detect_drift(
     _validate_race_params(num_rows=rows_count, num_bits=num_bits, vector_dim=vector_dim)
     if mom_groups <= 0:
         raise ValueError("mom_groups must be positive")
+    if min_current_count < 0:
+        raise ValueError("min_current_count must be non-negative")
     ensure_race_schema(connection, num_bits=num_bits)
     config_id = race_config_id(
         num_rows=rows_count,
@@ -321,6 +326,12 @@ def detect_drift(
 
     prefix["atom_end"] = pd.to_datetime(prefix["atom_end"])
     window_delta = cast(pd.Timedelta, pd.Timedelta(window))
+    window_step_delta = cast(pd.Timedelta, pd.Timedelta(window_step))
+    if window_step_delta <= pd.Timedelta(0):
+        raise ValueError("window_step must be positive")
+    max_window_delta = cast(pd.Timedelta | None, pd.Timedelta(max_window) if max_window else None)
+    if max_window_delta is not None and max_window_delta < window_delta:
+        raise ValueError("max_window must be greater than or equal to window")
     records: list[dict[str, object]] = []
     concept_groups = list(prefix.groupby("concept_id"))
     for concept_id, concept_rows in progress_iter(
@@ -340,6 +351,9 @@ def detect_drift(
                 bucket_count=1 << num_bits,
                 mom_groups=mom_groups,
                 show_progress=show_progress,
+                min_current_count=min_current_count,
+                window_step_delta=window_step_delta,
+                max_window_delta=max_window_delta,
             )
         )
 
@@ -562,6 +576,9 @@ def _detect_concept_dense_drift(
     bucket_count: int,
     mom_groups: int,
     show_progress: bool,
+    min_current_count: int,
+    window_step_delta: pd.Timedelta,
+    max_window_delta: pd.Timedelta | None,
 ) -> list[dict[str, object]]:
     dates = sorted(pd.to_datetime(concept_rows["atom_end"].unique()))
     if len(dates) < 2:
@@ -578,18 +595,45 @@ def _detect_concept_dense_drift(
         desc=f"{concept_id} {baseline} windows",
         unit="windows",
     ):
+        comparison_supported = True
+        current_supported = True
         if baseline == "adjacent":
             window_start = endpoint - window_delta
             window_end = endpoint
             comparison_start = endpoint
-            comparison_end = endpoint + window_delta
+            comparison_end, comparison_supported = _support_aware_end(
+                prefixes,
+                prefix_dates=prefix_dates,
+                start=comparison_start,
+                initial_delta=window_delta,
+                min_count=min_current_count,
+                step_delta=window_step_delta,
+                max_delta=max_window_delta,
+                num_rows=num_rows,
+                bucket_count=bucket_count,
+            )
             method = "srp_race_mom_adjacent"
         else:
             window_start = endpoint - pd.Timedelta(days=1)
-            window_end = window_start + window_delta
+            window_end, current_supported = _support_aware_end(
+                prefixes,
+                prefix_dates=prefix_dates,
+                start=window_start,
+                initial_delta=window_delta,
+                min_count=min_current_count,
+                step_delta=window_step_delta,
+                max_delta=max_window_delta,
+                num_rows=num_rows,
+                bucket_count=bucket_count,
+            )
             comparison_start = first_start
             comparison_end = window_start
             method = "srp_race_mom_previous"
+
+        if baseline == "adjacent" and not comparison_supported:
+            continue
+        if baseline == "previous" and not current_supported:
+            continue
 
         left_n, left_counts = _interval_sketch(
             prefixes,
@@ -629,6 +673,43 @@ def _detect_concept_dense_drift(
             }
         )
     return records
+
+
+def _support_aware_end(
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    *,
+    prefix_dates: list[pd.Timestamp],
+    start: pd.Timestamp,
+    initial_delta: pd.Timedelta,
+    min_count: int,
+    step_delta: pd.Timedelta,
+    max_delta: pd.Timedelta | None,
+    num_rows: int,
+    bucket_count: int,
+) -> tuple[pd.Timestamp, bool]:
+    if min_count <= 0:
+        return start + initial_delta, True
+
+    delta = initial_delta
+    limit_delta = max_delta or (prefix_dates[-1] - start)
+    if limit_delta < initial_delta:
+        limit_delta = initial_delta
+
+    while True:
+        end = start + delta
+        count, _counts = _interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=start,
+            end=end,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        if count >= min_count:
+            return end, True
+        if delta >= limit_delta:
+            return end, False
+        delta = min(delta + step_delta, limit_delta)
 
 
 def _prefix_map(

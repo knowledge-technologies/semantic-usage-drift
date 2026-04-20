@@ -152,6 +152,60 @@ def test_detect_drift_against_previous_baseline(tmp_path: Path) -> None:
     assert (scores["left_count"] > scores["right_count"]).any()
 
 
+def test_detect_drift_expands_current_window_for_support() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
+    _insert_vector(connection, "b", "2020-01-02", [-1.0, 0.0])
+    _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
+    _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
+
+    scores = detect_drift(
+        connection,
+        window="1D",
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
+        seed=7,
+        baseline="previous",
+        min_current_count=2,
+        window_step="1D",
+        max_window="3D",
+    )
+    expanded = scores[scores["window_start"] == pd.Timestamp("2020-01-02")]
+
+    assert not expanded.empty
+    assert expanded.iloc[0]["window_end"] == pd.Timestamp("2020-01-04")
+    assert expanded.iloc[0]["right_count"] == 2
+
+
+def test_detect_drift_skips_windows_without_support() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
+    _insert_vector(connection, "b", "2020-01-02", [-1.0, 0.0])
+    _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
+
+    scores = detect_drift(
+        connection,
+        window="1D",
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
+        seed=7,
+        baseline="previous",
+        min_current_count=10,
+        window_step="1D",
+        max_window="2D",
+    )
+
+    assert scores.empty
+
+
 def test_prefix_counts_match_atomic_counts() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
