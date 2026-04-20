@@ -226,10 +226,8 @@ def collocate_report_html(
     max_drift = float(cast(pd.Series, periods["drift_score"]).max())
     sections: list[str] = []
     for concept in concepts:
-        concept_periods = cast(
-            pd.DataFrame,
-            periods[periods["concept_id"] == concept].head(top_periods),
-        )
+        concept_periods = cast(pd.DataFrame, periods[periods["concept_id"] == concept])
+        concept_periods = concept_periods.head(top_periods).sort_values("window_start")
         period_cards = [
             _collocate_period_card(frame, period, max_drift, top_collocates)
             for _, period in concept_periods.iterrows()
@@ -263,9 +261,25 @@ def collocate_report_html(
             f"<h1>{html.escape(title)}</h1>",
             (
                 f"<p>{len(concepts)} targets, {len(periods)} high-drift periods, "
-                f"{len(frame)} collocate rows. Bars show signed log-likelihood keyness.</p>"
+                f"{len(frame)} collocate rows.</p>"
             ),
             "</header>",
+            '<section class="legend">',
+            "<h2>How to Read This</h2>",
+            (
+                "<p>Each card is one high-drift period for a target word. Bars rank collocates "
+                "within that period by keyness; the longest bar in each card is the strongest "
+                "collocate for that card.</p>"
+            ),
+            (
+                "<p><strong>key</strong> is signed log-likelihood keyness: larger means the "
+                "collocate is more over-represented in the current window than in the baseline. "
+                "<strong>current</strong> and <strong>baseline</strong> are raw context-token "
+                "counts. <strong>log2</strong> is the log2 ratio of current rate to baseline "
+                "rate after smoothing; 6.5 means roughly 2^6.5, or about 91 times higher rate "
+                "in the current window.</p>"
+            ),
+            "</section>",
             *sections,
             "</main>",
             "</body>",

@@ -62,31 +62,56 @@ def test_write_collocate_report_creates_html(tmp_path: Path) -> None:
     assert "baseline: 2020-01-01 to 2020-02-01" in content
 
 
+def test_write_collocate_report_orders_selected_periods_chronologically(tmp_path: Path) -> None:
+    path = tmp_path / "collocates.csv"
+    output = tmp_path / "report.html"
+    rows = [
+        {
+            **base_collocate_row(),
+            "window_start": "2020-03-01",
+            "window_end": "2020-04-01",
+            "comparison_start": "2020-02-01",
+            "comparison_end": "2020-03-01",
+            "drift_score": 0.9,
+            "collocate": "fever",
+            "keyness": 20.0,
+        },
+        {
+            **base_collocate_row(),
+            "window_start": "2020-01-01",
+            "window_end": "2020-02-01",
+            "comparison_start": "2019-12-01",
+            "comparison_end": "2020-01-01",
+            "drift_score": 0.8,
+            "collocate": "illness",
+            "keyness": 10.0,
+        },
+        {
+            **base_collocate_row(),
+            "window_start": "2019-01-01",
+            "window_end": "2019-02-01",
+            "comparison_start": "2018-12-01",
+            "comparison_end": "2019-01-01",
+            "drift_score": 0.1,
+            "collocate": "care",
+            "keyness": 5.0,
+        },
+    ]
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+    write_collocate_report(path, output, top_periods=2, top_collocates=1)
+
+    content = output.read_text(encoding="utf-8")
+    assert content.index("2020-01-01 to 2020-02-01") < content.index("2020-03-01 to 2020-04-01")
+    assert "2019-01-01 to 2019-02-01" not in content
+
+
 def collocate_frame() -> pd.DataFrame:
     return pd.DataFrame(
         [
+            {**base_collocate_row(), "collocate": "fever", "keyness": 12.0},
             {
-                "concept_id": "patient",
-                "window_start": "2020-02-01",
-                "window_end": "2020-03-01",
-                "comparison_start": "2020-01-01",
-                "comparison_end": "2020-02-01",
-                "drift_score": 0.8,
-                "collocate": "fever",
-                "current_count": 5,
-                "baseline_count": 1,
-                "current_rate": 0.2,
-                "baseline_rate": 0.05,
-                "log_ratio": 2.0,
-                "keyness": 12.0,
-            },
-            {
-                "concept_id": "patient",
-                "window_start": "2020-02-01",
-                "window_end": "2020-03-01",
-                "comparison_start": "2020-01-01",
-                "comparison_end": "2020-02-01",
-                "drift_score": 0.8,
+                **base_collocate_row(),
                 "collocate": "care",
                 "current_count": 3,
                 "baseline_count": 2,
@@ -97,3 +122,21 @@ def collocate_frame() -> pd.DataFrame:
             },
         ]
     )
+
+
+def base_collocate_row() -> dict[str, object]:
+    return {
+        "concept_id": "patient",
+        "window_start": "2020-02-01",
+        "window_end": "2020-03-01",
+        "comparison_start": "2020-01-01",
+        "comparison_end": "2020-02-01",
+        "drift_score": 0.8,
+        "collocate": "fever",
+        "current_count": 5,
+        "baseline_count": 1,
+        "current_rate": 0.2,
+        "baseline_rate": 0.05,
+        "log_ratio": 2.0,
+        "keyness": 12.0,
+    }
