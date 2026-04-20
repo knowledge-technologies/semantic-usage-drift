@@ -225,6 +225,13 @@ def detect(
             help="Grow the current window until it reaches this occurrence count.",
         ),
     ] = 0,
+    min_baseline_count: Annotated[
+        int,
+        typer.Option(
+            "--min-baseline-count",
+            help="Skip scores until the baseline sketch reaches this occurrence count.",
+        ),
+    ] = 0,
     window_step: Annotated[
         str,
         typer.Option("--window-step", help="Increment for support-aware window growth."),
@@ -277,6 +284,7 @@ def detect(
             baseline=baseline,
             show_progress=progress,
             min_current_count=min_current_count,
+            min_baseline_count=min_baseline_count,
             window_step=window_step,
             max_window=max_window,
         )
@@ -384,6 +392,13 @@ def run(
             help="Grow the current window until it reaches this occurrence count.",
         ),
     ] = 0,
+    min_baseline_count: Annotated[
+        int,
+        typer.Option(
+            "--min-baseline-count",
+            help="Skip scores until the baseline sketch reaches this occurrence count.",
+        ),
+    ] = 0,
     window_step: Annotated[
         str,
         typer.Option("--window-step", help="Increment for support-aware window growth."),
@@ -459,6 +474,7 @@ def run(
             baseline=baseline,
             show_progress=progress,
             min_current_count=min_current_count,
+            min_baseline_count=min_baseline_count,
             window_step=window_step,
             max_window=max_window,
         )

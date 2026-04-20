@@ -206,6 +206,35 @@ def test_detect_drift_skips_windows_without_support() -> None:
     assert scores.empty
 
 
+def test_previous_baseline_starts_after_baseline_support() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
+    _insert_vector(connection, "b", "2020-01-02", [1.0, 0.0])
+    _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
+    _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
+
+    scores = detect_drift(
+        connection,
+        window="1D",
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
+        seed=7,
+        baseline="previous",
+        min_current_count=1,
+        min_baseline_count=2,
+        window_step="1D",
+        max_window="1D",
+    )
+
+    assert not scores.empty
+    assert scores["left_count"].min() >= 2
+    assert scores["comparison_end"].min() == pd.Timestamp("2020-01-03")
+
+
 def test_prefix_counts_match_atomic_counts() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)

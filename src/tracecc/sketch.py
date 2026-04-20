@@ -291,6 +291,7 @@ def detect_drift(
     mom_groups: int = DEFAULT_MOM_GROUPS,
     segment_key: str = DEFAULT_SEGMENT_KEY,
     min_current_count: int = 0,
+    min_baseline_count: int = 0,
     window_step: str = "10D",
     max_window: str | None = None,
 ) -> pd.DataFrame:
@@ -303,6 +304,8 @@ def detect_drift(
         raise ValueError("mom_groups must be positive")
     if min_current_count < 0:
         raise ValueError("min_current_count must be non-negative")
+    if min_baseline_count < 0:
+        raise ValueError("min_baseline_count must be non-negative")
     ensure_race_schema(connection, num_bits=num_bits)
     config_id = race_config_id(
         num_rows=rows_count,
@@ -352,6 +355,7 @@ def detect_drift(
                 mom_groups=mom_groups,
                 show_progress=show_progress,
                 min_current_count=min_current_count,
+                min_baseline_count=min_baseline_count,
                 window_step_delta=window_step_delta,
                 max_window_delta=max_window_delta,
             )
@@ -577,6 +581,7 @@ def _detect_concept_dense_drift(
     mom_groups: int,
     show_progress: bool,
     min_current_count: int,
+    min_baseline_count: int,
     window_step_delta: pd.Timedelta,
     max_window_delta: pd.Timedelta | None,
 ) -> list[dict[str, object]]:
@@ -615,6 +620,16 @@ def _detect_concept_dense_drift(
             method = "srp_race_mom_adjacent"
         else:
             window_start = endpoint - pd.Timedelta(days=1)
+            baseline_n, _baseline_counts = _interval_sketch(
+                prefixes,
+                prefix_dates=prefix_dates,
+                start=first_start,
+                end=window_start,
+                num_rows=num_rows,
+                bucket_count=bucket_count,
+            )
+            if baseline_n < min_baseline_count:
+                continue
             window_end, current_supported = _support_aware_end(
                 prefixes,
                 prefix_dates=prefix_dates,
