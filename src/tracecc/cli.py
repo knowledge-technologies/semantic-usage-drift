@@ -268,6 +268,50 @@ def detect(
 
 
 @app.command()
+def heatmap(
+    scores: Annotated[
+        Path,
+        typer.Argument(help="Drift score CSV or Parquet file."),
+    ],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Output PNG path."),
+    ] = None,
+    top: Annotated[int, typer.Option("--top", help="Number of concepts to show.")] = 40,
+    min_support: Annotated[
+        int,
+        typer.Option("--min-support", help="Minimum median right_count for a concept."),
+    ] = 20,
+) -> None:
+    """Render a concept-by-time drift heatmap."""
+    from tracecc.visualize import write_heatmap
+
+    output_path = output or scores.with_name("drift_heatmap.png")
+    written = write_heatmap(scores, output_path, top=top, min_support=min_support)
+    typer.echo(f"Wrote {written}")
+
+
+@app.command()
+def timeline(
+    scores: Annotated[
+        Path,
+        typer.Argument(help="Drift score CSV or Parquet file."),
+    ],
+    concept_id: Annotated[str, typer.Argument(help="Concept id to plot.")],
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", "-o", help="Output PNG path."),
+    ] = None,
+) -> None:
+    """Render a single-concept drift timeline."""
+    from tracecc.visualize import write_timeline
+
+    output_path = output or scores.with_name(f"{concept_id}_timeline.png")
+    written = write_timeline(scores, output_path, concept_id=concept_id)
+    typer.echo(f"Wrote {written}")
+
+
+@app.command()
 def run(
     corpus: Annotated[Path, typer.Argument(help="CSV or Parquet corpus file.")],
     target_file: Annotated[Path, typer.Argument(help="CSV or Parquet target file.")],
