@@ -100,6 +100,7 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         )
         """
     )
+    ensure_race_schema(connection, num_bits=4)
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS drift_scores (
@@ -113,6 +114,67 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
             right_count INTEGER NOT NULL,
             method TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+def ensure_race_schema(connection: duckdb.DuckDBPyConnection, *, num_bits: int) -> None:
+    """Create dense RACE tables for one SRP concatenation width."""
+    if num_bits <= 0 or num_bits > 16:
+        raise ValueError("num_bits must be between 1 and 16")
+
+    bucket_count = 1 << num_bits
+    atom_table = f"race_atom_k{num_bits}"
+    prefix_table = f"race_prefix_k{num_bits}"
+    connection.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {atom_table} (
+            config_id USMALLINT NOT NULL,
+            concept_id TEXT NOT NULL,
+            segment_key TEXT NOT NULL,
+            atom_start TIMESTAMP NOT NULL,
+            atom_end TIMESTAMP NOT NULL,
+            row_id USMALLINT NOT NULL,
+            n UINTEGER NOT NULL,
+            counts UINTEGER[{bucket_count}] NOT NULL,
+            num_rows USMALLINT NOT NULL,
+            num_bits USMALLINT NOT NULL,
+            vector_dim USMALLINT NOT NULL,
+            seed INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (
+                config_id,
+                concept_id,
+                segment_key,
+                atom_end,
+                row_id
+            )
+        )
+        """
+    )
+    connection.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {prefix_table} (
+            config_id USMALLINT NOT NULL,
+            concept_id TEXT NOT NULL,
+            segment_key TEXT NOT NULL,
+            atom_end TIMESTAMP NOT NULL,
+            row_id USMALLINT NOT NULL,
+            cum_n UBIGINT NOT NULL,
+            cum_counts UBIGINT[{bucket_count}] NOT NULL,
+            num_rows USMALLINT NOT NULL,
+            num_bits USMALLINT NOT NULL,
+            vector_dim USMALLINT NOT NULL,
+            seed INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (
+                config_id,
+                concept_id,
+                segment_key,
+                atom_end,
+                row_id
+            )
         )
         """
     )

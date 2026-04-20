@@ -1,6 +1,9 @@
-"""Deterministic LSH sketching and drift scoring."""
+"""Dense SRP/RACE sketching and drift scoring."""
 
-from collections import Counter
+from __future__ import annotations
+
+import zlib
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import cast
@@ -9,111 +12,14 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from tracecc.db import ensure_race_schema
 from tracecc.progress import progress_iter
 
-
-def random_hyperplanes(
-    *,
-    dimension: int,
-    num_tables: int,
-    num_bits: int,
-    seed: int,
-) -> np.ndarray:
-    """Create deterministic random hyperplanes for LSH signatures."""
-    rng = np.random.default_rng(seed)
-    return rng.standard_normal((num_tables, num_bits, dimension))
-
-
-def vector_signatures(vector: Iterable[float], hyperplanes: np.ndarray) -> list[str]:
-    """Map one vector to one binary signature per LSH table."""
-    array = np.asarray(list(vector), dtype=float)
-    projections = hyperplanes @ array
-    return ["".join("1" if value >= 0 else "0" for value in row) for row in projections]
-
-
-def build_sketches(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    num_tables: int = 16,
-    num_bits: int = 64,
-    seed: int = 13,
-) -> int:
-    """Build mergeable per-concept, per-day LSH sketch counts from stored vectors."""
-    rows = connection.execute(
-        """
-        SELECT concept_id, CAST(timestamp AS DATE) AS temporal_unit, dimension, vector
-        FROM vectors
-        ORDER BY concept_id, temporal_unit
-        """
-    ).fetchall()
-    if not rows:
-        return 0
-
-    dimension = int(rows[0][2])
-    hyperplanes = random_hyperplanes(
-        dimension=dimension,
-        num_tables=num_tables,
-        num_bits=num_bits,
-        seed=seed,
-    )
-    counter: Counter[tuple[str, object, int, str]] = Counter()
-    for concept_id, temporal_unit, row_dimension, vector in rows:
-        if int(row_dimension) != dimension:
-            raise ValueError("All vectors must have the same dimension for one sketch run")
-        for table_index, signature in enumerate(vector_signatures(vector, hyperplanes)):
-            counter[(str(concept_id), temporal_unit, table_index, signature)] += 1
-
-    records = [
-        {
-            "concept_id": concept_id,
-            "temporal_unit": temporal_unit,
-            "table_index": table_index,
-            "signature": signature,
-            "count": count,
-            "num_tables": num_tables,
-            "num_bits": num_bits,
-            "seed": seed,
-        }
-        for (concept_id, temporal_unit, table_index, signature), count in counter.items()
-    ]
-    frame = pd.DataFrame.from_records(records)
-    for column in ["concept_id", "signature"]:
-        frame[column] = frame[column].astype(str).astype(object)
-
-    connection.execute(
-        "DELETE FROM sketches WHERE num_tables = ? AND num_bits = ? AND seed = ?",
-        [num_tables, num_bits, seed],
-    )
-    connection.register("_tracecc_sketches", frame)
-    try:
-        connection.execute(
-            """
-            INSERT INTO sketches (
-                concept_id,
-                temporal_unit,
-                table_index,
-                signature,
-                count,
-                num_tables,
-                num_bits,
-                seed
-            )
-            SELECT
-                concept_id,
-                temporal_unit,
-                table_index,
-                signature,
-                count,
-                num_tables,
-                num_bits,
-                seed
-            FROM _tracecc_sketches
-            """
-        )
-    finally:
-        connection.unregister("_tracecc_sketches")
-    return len(frame)
-
+DEFAULT_RACE_ROWS = 128
+DEFAULT_RACE_BITS = 4
+DEFAULT_RACE_VECTOR_DIM = 32
+DEFAULT_MOM_GROUPS = 8
+DEFAULT_SEGMENT_KEY = "default"
 
 DRIFT_COLUMNS = [
     "concept_id",
@@ -126,6 +32,97 @@ DRIFT_COLUMNS = [
     "right_count",
     "method",
 ]
+
+
+def race_config_id(*, num_rows: int, num_bits: int, vector_dim: int, seed: int) -> int:
+    """Return a stable 16-bit identifier for one dense RACE configuration."""
+    raw = f"srp-race:{num_rows}:{num_bits}:{vector_dim}:{seed}".encode()
+    return zlib.crc32(raw) & 0xFFFF
+
+
+def random_hyperplanes(
+    *,
+    dimension: int,
+    num_bits: int,
+    seed: int,
+    num_tables: int | None = None,
+    num_rows: int | None = None,
+) -> np.ndarray:
+    """Create deterministic random hyperplanes for SRP buckets."""
+    rows = _resolve_rows(num_rows=num_rows, num_tables=num_tables)
+    rng = np.random.default_rng(seed)
+    return rng.standard_normal((rows, num_bits, dimension))
+
+
+def l2_normalize_prefix(
+    vector: Iterable[float],
+    *,
+    vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
+) -> np.ndarray:
+    """Take the configured embedding prefix and return an L2-normalized array."""
+    array = np.asarray(list(vector), dtype=float)
+    if vector_dim <= 0:
+        raise ValueError("vector_dim must be positive")
+    if array.shape[0] < vector_dim:
+        raise ValueError(
+            f"Vector dimension {array.shape[0]} is smaller than vector_dim {vector_dim}"
+        )
+    prefix = array[:vector_dim]
+    norm = float(np.linalg.norm(prefix))
+    if norm == 0.0:
+        return prefix.astype(float)
+    return (prefix / norm).astype(float)
+
+
+def srp_buckets(vector: Iterable[float], hyperplanes: np.ndarray) -> np.ndarray:
+    """Map one normalized vector to one dense bucket id per RACE row."""
+    array = np.asarray(list(vector), dtype=float)
+    projections = hyperplanes @ array
+    powers = (1 << np.arange(hyperplanes.shape[1] - 1, -1, -1, dtype=np.uint64)).astype(np.uint64)
+    return ((projections >= 0).astype(np.uint64) @ powers).astype(np.uint16)
+
+
+def vector_signatures(vector: Iterable[float], hyperplanes: np.ndarray) -> list[str]:
+    """Map one vector to binary signatures; useful for debugging and tests."""
+    width = hyperplanes.shape[1]
+    return [format(int(bucket), f"0{width}b") for bucket in srp_buckets(vector, hyperplanes)]
+
+
+def squared_l2_distance(left: np.ndarray, right: np.ndarray, *, left_n: int, right_n: int) -> float:
+    """Return squared L2 distance between normalized dense count rows."""
+    if left_n == 0 or right_n == 0:
+        return 0.0
+    delta = (left.astype(float) / float(left_n)) - (right.astype(float) / float(right_n))
+    return float(np.dot(delta, delta))
+
+
+def median_of_means(values: Iterable[float], *, groups: int = DEFAULT_MOM_GROUPS) -> float:
+    """Aggregate row-level scores with median-of-means."""
+    array = np.asarray(list(values), dtype=float)
+    if array.size == 0:
+        return 0.0
+    if groups <= 0:
+        raise ValueError("mom_groups must be positive")
+    chunks = np.array_split(array, min(groups, int(array.size)))
+    return float(np.median([float(chunk.mean()) for chunk in chunks if chunk.size > 0]))
+
+
+def dense_race_score(
+    left_counts: np.ndarray,
+    right_counts: np.ndarray,
+    *,
+    left_n: int,
+    right_n: int,
+    mom_groups: int = DEFAULT_MOM_GROUPS,
+) -> float:
+    """Score two dense RACE sketches with MoM row aggregation."""
+    if left_n == 0 or right_n == 0:
+        return 0.0
+    row_scores = [
+        squared_l2_distance(left_row, right_row, left_n=left_n, right_n=right_n)
+        for left_row, right_row in zip(left_counts, right_counts, strict=True)
+    ]
+    return median_of_means(row_scores, groups=mom_groups)
 
 
 def cosine_distance(left: Mapping[str, int], right: Mapping[str, int]) -> float:
@@ -158,12 +155,7 @@ def normalized_l1_against_baseline(
     baseline: Mapping[str, int],
     current: Mapping[str, int],
 ) -> float:
-    """Compute total variation distance by iterating only over current keys.
-
-    This is exact when ``baseline`` is the full historical distribution and ``current`` is
-    the active comparison window. Keys present in the baseline but absent from the current
-    window contribute the remaining baseline probability mass.
-    """
+    """Compute total variation distance by iterating only over current keys."""
     baseline_total = sum(baseline.values())
     current_total = sum(current.values())
     if baseline_total == 0 or current_total == 0:
@@ -180,78 +172,157 @@ def normalized_l1_against_baseline(
     return float(0.5 * (current_terms + baseline_only_mass))
 
 
-def _aggregate(rows: pd.DataFrame) -> Counter[str]:
-    counts: Counter[str] = Counter()
-    for table_index, signature, count in rows[["table_index", "signature", "count"]].itertuples(
-        index=False,
-        name=None,
+def build_sketches(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    num_tables: int | None = None,
+    num_bits: int = DEFAULT_RACE_BITS,
+    seed: int = 13,
+    num_rows: int | None = None,
+    vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
+    segment_key: str = DEFAULT_SEGMENT_KEY,
+    show_progress: bool = False,
+) -> int:
+    """Build dense per-concept, per-day SRP/RACE sketches from stored vectors."""
+    rows_count = _resolve_rows(num_rows=num_rows, num_tables=num_tables)
+    _validate_race_params(num_rows=rows_count, num_bits=num_bits, vector_dim=vector_dim)
+    ensure_race_schema(connection, num_bits=num_bits)
+    rows = connection.execute(
+        """
+        SELECT concept_id, CAST(timestamp AS DATE) AS temporal_unit, dimension, vector
+        FROM vectors
+        ORDER BY concept_id, temporal_unit
+        """
+    ).fetchall()
+    config_id = race_config_id(
+        num_rows=rows_count,
+        num_bits=num_bits,
+        vector_dim=vector_dim,
+        seed=seed,
+    )
+    if not rows:
+        _delete_dense_rows(
+            connection,
+            config_id=config_id,
+            segment_key=segment_key,
+            num_bits=num_bits,
+        )
+        return 0
+
+    hyperplanes = random_hyperplanes(
+        dimension=vector_dim,
+        num_rows=rows_count,
+        num_bits=num_bits,
+        seed=seed,
+    )
+    bucket_count = 1 << num_bits
+    atom_counts: dict[tuple[str, pd.Timestamp], np.ndarray] = {}
+    atom_n: dict[tuple[str, pd.Timestamp], int] = {}
+
+    for concept_id, temporal_unit, row_dimension, vector in progress_iter(
+        rows,
+        enabled=show_progress,
+        total=len(rows),
+        desc="Hashing vectors",
+        unit="vectors",
     ):
-        counts[f"{table_index}:{signature}"] += int(count)
-    return counts
+        if int(row_dimension) < vector_dim:
+            raise ValueError(
+                f"Vector dimension {row_dimension} is smaller than vector_dim {vector_dim}"
+            )
+        atom_date = cast(pd.Timestamp, pd.Timestamp(temporal_unit))
+        key = (str(concept_id), atom_date)
+        counts = atom_counts.setdefault(key, np.zeros((rows_count, bucket_count), dtype=np.uint32))
+        buckets = srp_buckets(l2_normalize_prefix(vector, vector_dim=vector_dim), hyperplanes)
+        for row_id, bucket in enumerate(buckets):
+            counts[row_id, int(bucket)] += 1
+        atom_n[key] = atom_n.get(key, 0) + 1
 
-
-def _daily_counters(rows: pd.DataFrame) -> dict[pd.Timestamp, Counter[str]]:
-    daily: dict[pd.Timestamp, Counter[str]] = {}
-    for temporal_unit, table_index, signature, count in rows[
-        ["temporal_unit", "table_index", "signature", "count"]
-    ].itertuples(index=False, name=None):
-        date = cast(pd.Timestamp, pd.Timestamp(temporal_unit))
-        counter = daily.setdefault(date, Counter())
-        counter[f"{table_index}:{signature}"] += int(count)
-    return daily
-
-
-def _counter_total(counter: Mapping[str, int]) -> int:
-    return sum(counter.values())
-
-
-def _add_counter(target: Counter[str], source: Mapping[str, int]) -> None:
-    for key, value in source.items():
-        target[key] += value
-
-
-def _subtract_counter(target: Counter[str], source: Mapping[str, int]) -> None:
-    for key, value in source.items():
-        next_value = target[key] - value
-        if next_value > 0:
-            target[key] = next_value
-        else:
-            target.pop(key, None)
+    atom_records = _atom_records(
+        atom_counts,
+        atom_n,
+        config_id=config_id,
+        segment_key=segment_key,
+        num_rows=rows_count,
+        num_bits=num_bits,
+        vector_dim=vector_dim,
+        seed=seed,
+    )
+    _replace_atom_rows(
+        connection,
+        atom_records,
+        config_id=config_id,
+        segment_key=segment_key,
+        num_bits=num_bits,
+    )
+    prefix_records = _prefix_records(
+        atom_counts,
+        atom_n,
+        config_id=config_id,
+        segment_key=segment_key,
+        num_rows=rows_count,
+        num_bits=num_bits,
+        vector_dim=vector_dim,
+        seed=seed,
+        show_progress=show_progress,
+    )
+    _replace_prefix_rows(
+        connection,
+        prefix_records,
+        config_id=config_id,
+        segment_key=segment_key,
+        num_bits=num_bits,
+    )
+    return len(atom_records)
 
 
 def detect_drift(
     connection: duckdb.DuckDBPyConnection,
     *,
     window: str = "7D",
-    num_tables: int = 16,
-    num_bits: int = 64,
+    num_tables: int | None = None,
+    num_bits: int = DEFAULT_RACE_BITS,
     seed: int = 13,
     out_dir: Path | None = None,
     baseline: str = "adjacent",
     show_progress: bool = False,
+    num_rows: int | None = None,
+    vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
+    mom_groups: int = DEFAULT_MOM_GROUPS,
+    segment_key: str = DEFAULT_SEGMENT_KEY,
 ) -> pd.DataFrame:
-    """Score rolling sketch windows and optionally export reports."""
+    """Score rolling windows from dense RACE prefix sketches."""
     if baseline not in {"adjacent", "previous"}:
         raise ValueError("baseline must be 'adjacent' or 'previous'")
-
-    sketches = connection.execute(
-        """
-        SELECT concept_id, temporal_unit, table_index, signature, count
-        FROM sketches
-        WHERE num_tables = ? AND num_bits = ? AND seed = ?
-        ORDER BY concept_id, temporal_unit
+    rows_count = _resolve_rows(num_rows=num_rows, num_tables=num_tables)
+    _validate_race_params(num_rows=rows_count, num_bits=num_bits, vector_dim=vector_dim)
+    if mom_groups <= 0:
+        raise ValueError("mom_groups must be positive")
+    ensure_race_schema(connection, num_bits=num_bits)
+    config_id = race_config_id(
+        num_rows=rows_count,
+        num_bits=num_bits,
+        vector_dim=vector_dim,
+        seed=seed,
+    )
+    prefix = connection.execute(
+        f"""
+        SELECT concept_id, atom_end, row_id, cum_n, cum_counts
+        FROM {_prefix_table(num_bits)}
+        WHERE config_id = ? AND segment_key = ?
+        ORDER BY concept_id, atom_end, row_id
         """,
-        [num_tables, num_bits, seed],
+        [config_id, segment_key],
     ).fetchdf()
-    if sketches.empty:
+    if prefix.empty:
         result = pd.DataFrame(columns=DRIFT_COLUMNS)
         _store_drift_scores(connection, result)
         return result
 
-    sketches["temporal_unit"] = pd.to_datetime(sketches["temporal_unit"])
+    prefix["atom_end"] = pd.to_datetime(prefix["atom_end"])
     window_delta = cast(pd.Timedelta, pd.Timedelta(window))
     records: list[dict[str, object]] = []
-    concept_groups = list(sketches.groupby("concept_id"))
+    concept_groups = list(prefix.groupby("concept_id"))
     for concept_id, concept_rows in progress_iter(
         concept_groups,
         enabled=show_progress,
@@ -259,16 +330,15 @@ def detect_drift(
         desc="Detecting concepts",
         unit="concepts",
     ):
-        dates = sorted(pd.to_datetime(concept_rows["temporal_unit"].unique()))
-        if len(dates) < 2:
-            continue
         records.extend(
-            _detect_concept_drift(
+            _detect_concept_dense_drift(
                 str(concept_id),
                 concept_rows,
-                dates=dates,
                 window_delta=window_delta,
                 baseline=baseline,
+                num_rows=rows_count,
+                bucket_count=1 << num_bits,
+                mom_groups=mom_groups,
                 show_progress=show_progress,
             )
         )
@@ -284,107 +354,342 @@ def detect_drift(
     return result
 
 
-def _detect_concept_drift(
-    concept_id: str,
-    concept_rows: pd.DataFrame,
+def _resolve_rows(*, num_rows: int | None, num_tables: int | None) -> int:
+    if num_rows is not None:
+        return int(num_rows)
+    if num_tables is not None:
+        return int(num_tables)
+    return DEFAULT_RACE_ROWS
+
+
+def _validate_race_params(*, num_rows: int, num_bits: int, vector_dim: int) -> None:
+    if num_rows <= 0:
+        raise ValueError("num_rows must be positive")
+    if num_bits <= 0 or num_bits > 16:
+        raise ValueError("num_bits must be between 1 and 16")
+    if vector_dim <= 0:
+        raise ValueError("vector_dim must be positive")
+
+
+def _atom_table(num_bits: int) -> str:
+    return f"race_atom_k{num_bits}"
+
+
+def _prefix_table(num_bits: int) -> str:
+    return f"race_prefix_k{num_bits}"
+
+
+def _delete_dense_rows(
+    connection: duckdb.DuckDBPyConnection,
     *,
-    dates: list[pd.Timestamp],
-    window_delta: pd.Timedelta,
-    baseline: str,
+    config_id: int,
+    segment_key: str,
+    num_bits: int,
+) -> None:
+    for table in (_atom_table(num_bits), _prefix_table(num_bits)):
+        connection.execute(
+            f"DELETE FROM {table} WHERE config_id = ? AND segment_key = ?",
+            [config_id, segment_key],
+        )
+
+
+def _atom_records(
+    atom_counts: dict[tuple[str, pd.Timestamp], np.ndarray],
+    atom_n: dict[tuple[str, pd.Timestamp], int],
+    *,
+    config_id: int,
+    segment_key: str,
+    num_rows: int,
+    num_bits: int,
+    vector_dim: int,
+    seed: int,
+) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for (concept_id, atom_start), counts in sorted(atom_counts.items(), key=lambda item: item[0]):
+        atom_end = atom_start + pd.Timedelta(days=1)
+        n = atom_n[(concept_id, atom_start)]
+        for row_id in range(num_rows):
+            records.append(
+                {
+                    "config_id": config_id,
+                    "concept_id": concept_id,
+                    "segment_key": segment_key,
+                    "atom_start": atom_start,
+                    "atom_end": atom_end,
+                    "row_id": row_id,
+                    "n": n,
+                    "counts": counts[row_id].astype(int).tolist(),
+                    "num_rows": num_rows,
+                    "num_bits": num_bits,
+                    "vector_dim": vector_dim,
+                    "seed": seed,
+                }
+            )
+    return records
+
+
+def _prefix_records(
+    atom_counts: dict[tuple[str, pd.Timestamp], np.ndarray],
+    atom_n: dict[tuple[str, pd.Timestamp], int],
+    *,
+    config_id: int,
+    segment_key: str,
+    num_rows: int,
+    num_bits: int,
+    vector_dim: int,
+    seed: int,
     show_progress: bool,
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
-    if baseline == "adjacent":
-        for split in progress_iter(
-            dates[1:],
-            enabled=show_progress,
-            total=len(dates) - 1,
-            desc=f"{concept_id} adjacent windows",
-            unit="windows",
-        ):
-            left_start = split - window_delta
-            left_end = split
-            right_start = split
-            right_end = split + window_delta
-            left_rows = _rows_between(concept_rows, left_start, left_end)
-            right_rows = _rows_between(concept_rows, right_start, right_end)
-            left_count = sum(int(value) for value in left_rows["count"].to_list())
-            right_count = sum(int(value) for value in right_rows["count"].to_list())
-            if left_count == 0 or right_count == 0:
-                continue
-            records.append(
-                {
-                    "concept_id": str(concept_id),
-                    "window_start": left_start,
-                    "window_end": left_end,
-                    "comparison_start": right_start,
-                    "comparison_end": right_end,
-                    "score": cosine_distance(_aggregate(left_rows), _aggregate(right_rows)),
-                    "left_count": left_count,
-                    "right_count": right_count,
-                    "method": "lsh_cosine",
-                }
-            )
-        return records
-
-    daily = _daily_counters(concept_rows)
-    first_date = min(dates)
-    previous_counts: Counter[str] = Counter()
-    current_counts: Counter[str] = Counter()
-    previous_index = 0
-    current_start_index = 0
-    current_end_index = 0
-
-    for window_start in progress_iter(
-        dates,
+    concept_ids = sorted({concept_id for concept_id, _date in atom_counts})
+    bucket_count = 1 << num_bits
+    for concept_id in progress_iter(
+        concept_ids,
         enabled=show_progress,
-        total=len(dates),
-        desc=f"{concept_id} previous windows",
+        total=len(concept_ids),
+        desc="Building prefixes",
+        unit="concepts",
+    ):
+        cumulative = np.zeros((num_rows, bucket_count), dtype=np.uint64)
+        cumulative_n = 0
+        dates = sorted(date for row_concept, date in atom_counts if row_concept == concept_id)
+        for atom_start in dates:
+            atom_end = atom_start + pd.Timedelta(days=1)
+            cumulative += atom_counts[(concept_id, atom_start)].astype(np.uint64)
+            cumulative_n += atom_n[(concept_id, atom_start)]
+            for row_id in range(num_rows):
+                records.append(
+                    {
+                        "config_id": config_id,
+                        "concept_id": concept_id,
+                        "segment_key": segment_key,
+                        "atom_end": atom_end,
+                        "row_id": row_id,
+                        "cum_n": cumulative_n,
+                        "cum_counts": cumulative[row_id].astype(int).tolist(),
+                        "num_rows": num_rows,
+                        "num_bits": num_bits,
+                        "vector_dim": vector_dim,
+                        "seed": seed,
+                    }
+                )
+    return records
+
+
+def _replace_atom_rows(
+    connection: duckdb.DuckDBPyConnection,
+    records: list[dict[str, object]],
+    *,
+    config_id: int,
+    segment_key: str,
+    num_bits: int,
+) -> None:
+    table = _atom_table(num_bits)
+    bucket_count = 1 << num_bits
+    connection.execute(
+        f"DELETE FROM {table} WHERE config_id = ? AND segment_key = ?",
+        [config_id, segment_key],
+    )
+    if not records:
+        return
+    frame = pd.DataFrame.from_records(records)
+    for column in ["concept_id", "segment_key"]:
+        frame[column] = frame[column].astype(str).astype(object)
+    connection.register("_tracecc_race_atom", frame)
+    try:
+        connection.execute(
+            f"""
+            INSERT INTO {table} (
+                config_id, concept_id, segment_key, atom_start, atom_end, row_id, n, counts,
+                num_rows, num_bits, vector_dim, seed
+            )
+            SELECT
+                config_id, concept_id, segment_key, atom_start, atom_end, row_id, n,
+                counts::UINTEGER[{bucket_count}], num_rows, num_bits, vector_dim, seed
+            FROM _tracecc_race_atom
+            ORDER BY config_id, segment_key, concept_id, atom_end, row_id
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_race_atom")
+
+
+def _replace_prefix_rows(
+    connection: duckdb.DuckDBPyConnection,
+    records: list[dict[str, object]],
+    *,
+    config_id: int,
+    segment_key: str,
+    num_bits: int,
+) -> None:
+    table = _prefix_table(num_bits)
+    bucket_count = 1 << num_bits
+    connection.execute(
+        f"DELETE FROM {table} WHERE config_id = ? AND segment_key = ?",
+        [config_id, segment_key],
+    )
+    if not records:
+        return
+    frame = pd.DataFrame.from_records(records)
+    for column in ["concept_id", "segment_key"]:
+        frame[column] = frame[column].astype(str).astype(object)
+    connection.register("_tracecc_race_prefix", frame)
+    try:
+        connection.execute(
+            f"""
+            INSERT INTO {table} (
+                config_id, concept_id, segment_key, atom_end, row_id, cum_n, cum_counts,
+                num_rows, num_bits, vector_dim, seed
+            )
+            SELECT
+                config_id, concept_id, segment_key, atom_end, row_id, cum_n,
+                cum_counts::UBIGINT[{bucket_count}], num_rows, num_bits, vector_dim, seed
+            FROM _tracecc_race_prefix
+            ORDER BY config_id, segment_key, concept_id, atom_end, row_id
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_race_prefix")
+
+
+def _detect_concept_dense_drift(
+    concept_id: str,
+    concept_rows: pd.DataFrame,
+    *,
+    window_delta: pd.Timedelta,
+    baseline: str,
+    num_rows: int,
+    bucket_count: int,
+    mom_groups: int,
+    show_progress: bool,
+) -> list[dict[str, object]]:
+    dates = sorted(pd.to_datetime(concept_rows["atom_end"].unique()))
+    if len(dates) < 2:
+        return []
+    prefixes = _prefix_map(concept_rows, num_rows=num_rows, bucket_count=bucket_count)
+    prefix_dates = sorted(prefixes)
+    first_start = dates[0] - pd.Timedelta(days=1)
+    iterator = dates[1:] if baseline == "adjacent" else dates
+    records: list[dict[str, object]] = []
+    for endpoint in progress_iter(
+        iterator,
+        enabled=show_progress,
+        total=len(iterator),
+        desc=f"{concept_id} {baseline} windows",
         unit="windows",
     ):
-        window_end = window_start + window_delta
+        if baseline == "adjacent":
+            window_start = endpoint - window_delta
+            window_end = endpoint
+            comparison_start = endpoint
+            comparison_end = endpoint + window_delta
+            method = "srp_race_mom_adjacent"
+        else:
+            window_start = endpoint - pd.Timedelta(days=1)
+            window_end = window_start + window_delta
+            comparison_start = first_start
+            comparison_end = window_start
+            method = "srp_race_mom_previous"
 
-        while previous_index < len(dates) and dates[previous_index] < window_start:
-            _add_counter(previous_counts, daily[dates[previous_index]])
-            previous_index += 1
-
-        while current_start_index < len(dates) and dates[current_start_index] < window_start:
-            _subtract_counter(current_counts, daily[dates[current_start_index]])
-            current_start_index += 1
-
-        while current_end_index < len(dates) and dates[current_end_index] < window_end:
-            _add_counter(current_counts, daily[dates[current_end_index]])
-            current_end_index += 1
-
-        previous_count = _counter_total(previous_counts)
-        current_count = _counter_total(current_counts)
-        if previous_count == 0 or current_count == 0:
+        left_n, left_counts = _interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=window_start if baseline == "adjacent" else comparison_start,
+            end=window_end if baseline == "adjacent" else comparison_end,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        right_n, right_counts = _interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=comparison_start if baseline == "adjacent" else window_start,
+            end=comparison_end if baseline == "adjacent" else window_end,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        if left_n == 0 or right_n == 0:
             continue
         records.append(
             {
                 "concept_id": concept_id,
                 "window_start": window_start,
                 "window_end": window_end,
-                "comparison_start": first_date,
-                "comparison_end": window_start,
-                "score": normalized_l1_against_baseline(previous_counts, current_counts),
-                "left_count": previous_count,
-                "right_count": current_count,
-                "method": "lsh_previous_normalized_l1",
+                "comparison_start": comparison_start,
+                "comparison_end": comparison_end,
+                "score": dense_race_score(
+                    left_counts,
+                    right_counts,
+                    left_n=left_n,
+                    right_n=right_n,
+                    mom_groups=mom_groups,
+                ),
+                "left_count": left_n,
+                "right_count": right_n,
+                "method": method,
             }
         )
     return records
 
 
-def _rows_between(
+def _prefix_map(
     rows: pd.DataFrame,
+    *,
+    num_rows: int,
+    bucket_count: int,
+) -> dict[pd.Timestamp, tuple[int, np.ndarray]]:
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]] = {}
+    for atom_end, date_rows in rows.groupby("atom_end"):
+        counts = np.zeros((num_rows, bucket_count), dtype=np.uint64)
+        cum_n = 0
+        for row_id, row_n, row_counts in date_rows[["row_id", "cum_n", "cum_counts"]].itertuples(
+            index=False,
+            name=None,
+        ):
+            counts[int(row_id)] = np.asarray(row_counts, dtype=np.uint64)
+            cum_n = int(row_n)
+        atom_timestamp = cast(pd.Timestamp, pd.Timestamp(str(atom_end)))
+        prefixes[atom_timestamp] = (cum_n, counts)
+    return prefixes
+
+
+def _interval_sketch(
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    *,
+    prefix_dates: list[pd.Timestamp],
     start: pd.Timestamp,
     end: pd.Timestamp,
-) -> pd.DataFrame:
-    return cast(
-        pd.DataFrame,
-        rows[(rows["temporal_unit"] >= start) & (rows["temporal_unit"] < end)],
+    num_rows: int,
+    bucket_count: int,
+) -> tuple[int, np.ndarray]:
+    end_n, end_counts = _prefix_at_or_before(
+        prefixes,
+        prefix_dates=prefix_dates,
+        timestamp=end,
+        num_rows=num_rows,
+        bucket_count=bucket_count,
     )
+    start_n, start_counts = _prefix_at_or_before(
+        prefixes,
+        prefix_dates=prefix_dates,
+        timestamp=start,
+        num_rows=num_rows,
+        bucket_count=bucket_count,
+    )
+    return end_n - start_n, end_counts - start_counts
+
+
+def _prefix_at_or_before(
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    *,
+    prefix_dates: list[pd.Timestamp],
+    timestamp: pd.Timestamp,
+    num_rows: int,
+    bucket_count: int,
+) -> tuple[int, np.ndarray]:
+    index = bisect_right(prefix_dates, timestamp) - 1
+    if index < 0:
+        return 0, np.zeros((num_rows, bucket_count), dtype=np.uint64)
+    return prefixes[prefix_dates[index]]
 
 
 def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFrame) -> None:

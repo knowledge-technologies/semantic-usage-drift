@@ -9,6 +9,12 @@ from tracecc.clean import clean_corpus_file
 from tracecc.db import connect
 from tracecc.ingest import ingest_corpus
 from tracecc.progress import StageProgress
+from tracecc.sketch import (
+    DEFAULT_MOM_GROUPS,
+    DEFAULT_RACE_BITS,
+    DEFAULT_RACE_ROWS,
+    DEFAULT_RACE_VECTOR_DIM,
+)
 from tracecc.targets import load_targets, materialize_occurrences
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -172,16 +178,37 @@ def embed(
 @app.command()
 def sketch(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    num_tables: Annotated[int, typer.Option("--num-tables", help="Number of LSH tables.")] = 16,
-    num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
+    rows: Annotated[
+        int,
+        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows."),
+    ] = DEFAULT_RACE_ROWS,
+    bits: Annotated[
+        int,
+        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
+    ] = DEFAULT_RACE_BITS,
+    vector_dim: Annotated[
+        int,
+        typer.Option("--vector-dim", help="Embedding prefix dimensions used for SRP hashing."),
+    ] = DEFAULT_RACE_VECTOR_DIM,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show sketch progress bars."),
+    ] = True,
 ) -> None:
-    """Build mergeable per-day LSH sketches from vectors."""
+    """Build dense per-day SRP/RACE sketches from vectors."""
     from tracecc.sketch import build_sketches
 
     connection = connect(db)
     try:
-        count = build_sketches(connection, num_tables=num_tables, num_bits=num_bits, seed=seed)
+        count = build_sketches(
+            connection,
+            num_rows=rows,
+            num_bits=bits,
+            vector_dim=vector_dim,
+            seed=seed,
+            show_progress=progress,
+        )
     finally:
         connection.close()
     typer.echo(f"Stored {count} sketch rows")
@@ -192,8 +219,22 @@ def detect(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
-    num_tables: Annotated[int, typer.Option("--num-tables", help="Number of LSH tables.")] = 16,
-    num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
+    rows: Annotated[
+        int,
+        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows."),
+    ] = DEFAULT_RACE_ROWS,
+    bits: Annotated[
+        int,
+        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
+    ] = DEFAULT_RACE_BITS,
+    vector_dim: Annotated[
+        int,
+        typer.Option("--vector-dim", help="Embedding prefix dimensions used for SRP hashing."),
+    ] = DEFAULT_RACE_VECTOR_DIM,
+    mom_groups: Annotated[
+        int,
+        typer.Option("--mom-groups", help="Median-of-means row groups."),
+    ] = DEFAULT_MOM_GROUPS,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
     baseline: Annotated[
         str,
@@ -212,8 +253,10 @@ def detect(
         scores = detect_drift(
             connection,
             window=window,
-            num_tables=num_tables,
-            num_bits=num_bits,
+            num_rows=rows,
+            num_bits=bits,
+            vector_dim=vector_dim,
+            mom_groups=mom_groups,
             seed=seed,
             out_dir=out,
             baseline=baseline,
@@ -254,8 +297,22 @@ def run(
         int,
         typer.Option("--max-length", help="Maximum tokenizer sequence length."),
     ] = DEFAULT_MAX_LENGTH,
-    num_tables: Annotated[int, typer.Option("--num-tables", help="Number of LSH tables.")] = 16,
-    num_bits: Annotated[int, typer.Option("--num-bits", help="Bits per LSH table.")] = 64,
+    rows: Annotated[
+        int,
+        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows."),
+    ] = DEFAULT_RACE_ROWS,
+    bits: Annotated[
+        int,
+        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
+    ] = DEFAULT_RACE_BITS,
+    vector_dim: Annotated[
+        int,
+        typer.Option("--vector-dim", help="Embedding prefix dimensions used for SRP hashing."),
+    ] = DEFAULT_RACE_VECTOR_DIM,
+    mom_groups: Annotated[
+        int,
+        typer.Option("--mom-groups", help="Median-of-means row groups."),
+    ] = DEFAULT_MOM_GROUPS,
     seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
     baseline: Annotated[
@@ -306,16 +363,20 @@ def run(
         stage_progress.update()
         sketch_count = build_sketches(
             connection,
-            num_tables=num_tables,
-            num_bits=num_bits,
+            num_rows=rows,
+            num_bits=bits,
+            vector_dim=vector_dim,
             seed=seed,
+            show_progress=progress,
         )
         stage_progress.update()
         scores = detect_drift(
             connection,
             window=window,
-            num_tables=num_tables,
-            num_bits=num_bits,
+            num_rows=rows,
+            num_bits=bits,
+            vector_dim=vector_dim,
+            mom_groups=mom_groups,
             seed=seed,
             out_dir=out,
             baseline=baseline,

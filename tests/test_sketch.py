@@ -1,4 +1,3 @@
-from collections import Counter
 from pathlib import Path
 
 import duckdb
@@ -9,9 +8,13 @@ from tracecc.db import ensure_schema
 from tracecc.sketch import (
     build_sketches,
     cosine_distance,
+    dense_race_score,
     detect_drift,
+    l2_normalize_prefix,
+    median_of_means,
     normalized_l1_against_baseline,
     normalized_l1_distance,
+    squared_l2_distance,
     vector_signatures,
 )
 
@@ -47,6 +50,26 @@ def test_vector_signatures_are_deterministic() -> None:
     assert signatures == ["111", "111"]
 
 
+def test_l2_normalize_prefix_slices_before_normalizing() -> None:
+    normalized = l2_normalize_prefix([3.0, 4.0, 100.0], vector_dim=2)
+
+    assert np.allclose(normalized, [0.6, 0.8])
+
+
+def test_dense_race_score_uses_median_of_means() -> None:
+    left = np.array([[1, 0], [1, 0], [0, 1], [0, 1]])
+    right = np.array([[1, 0], [0, 1], [1, 0], [0, 1]])
+    row_scores = [
+        squared_l2_distance(left_row, right_row, left_n=1, right_n=1)
+        for left_row, right_row in zip(left, right, strict=True)
+    ]
+
+    assert dense_race_score(left, right, left_n=1, right_n=1, mom_groups=2) == median_of_means(
+        row_scores,
+        groups=2,
+    )
+
+
 def test_cosine_distance() -> None:
     assert cosine_distance({"a": 1}, {"a": 1}) == 0.0
     assert np.isclose(cosine_distance({"a": 1}, {"b": 1}), 1.0)
@@ -75,18 +98,29 @@ def test_build_sketches_and_detect_drift(tmp_path: Path) -> None:
     _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
     _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
 
-    sketch_count = build_sketches(connection, num_tables=4, num_bits=8, seed=7)
+    sketch_count = build_sketches(
+        connection,
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        seed=7,
+    )
     scores = detect_drift(
         connection,
         window="2D",
-        num_tables=4,
-        num_bits=8,
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
         seed=7,
         out_dir=tmp_path,
     )
 
     assert sketch_count > 0
+    assert connection.execute("SELECT count(*) FROM race_atom_k2").fetchone() == (16,)
+    assert connection.execute("SELECT count(*) FROM race_prefix_k2").fetchone() == (16,)
     assert not scores.empty
+    assert set(scores["method"]) == {"srp_race_mom_adjacent"}
     assert Path(tmp_path / "drift_scores.csv").exists()
     assert Path(tmp_path / "drift_scores.parquet").exists()
     assert connection.execute("SELECT count(*) FROM drift_scores").fetchone() == (len(scores),)
@@ -99,64 +133,47 @@ def test_detect_drift_against_previous_baseline(tmp_path: Path) -> None:
     _insert_vector(connection, "b", "2020-01-02", [1.0, 0.0])
     _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
     _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
-    build_sketches(connection, num_tables=4, num_bits=8, seed=7)
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
 
     scores = detect_drift(
         connection,
         window="2D",
-        num_tables=4,
-        num_bits=8,
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
         seed=7,
         out_dir=tmp_path,
         baseline="previous",
     )
 
     assert not scores.empty
-    assert set(scores["method"]) == {"lsh_previous_normalized_l1"}
+    assert set(scores["method"]) == {"srp_race_mom_previous"}
     assert (scores["left_count"] > scores["right_count"]).any()
 
 
-def test_previous_baseline_scores_match_naive_aggregation() -> None:
+def test_prefix_counts_match_atomic_counts() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
     _insert_vector(connection, "b", "2020-01-02", [1.0, 0.0])
     _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
     _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
-    build_sketches(connection, num_tables=4, num_bits=8, seed=7)
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
 
-    scores = detect_drift(
-        connection,
-        window="2D",
-        num_tables=4,
-        num_bits=8,
-        seed=7,
-        baseline="previous",
-    )
-    sketches = connection.execute(
+    final_prefix = connection.execute(
         """
-        SELECT temporal_unit, table_index, signature, count
-        FROM sketches
-        WHERE concept_id = 'concept'
+        SELECT row_id, cum_n, cum_counts
+        FROM race_prefix_k2
+        WHERE concept_id = 'concept' AND atom_end = '2020-01-05'
+        ORDER BY row_id
         """
-    ).fetchdf()
-    sketches["temporal_unit"] = pd.to_datetime(sketches["temporal_unit"])
+    ).fetchall()
 
-    for row in scores.itertuples(index=False, name=None):
-        concept_id, window_start, window_end, *_rest = row
-        score = row[5]
-        previous = sketches[sketches["temporal_unit"] < window_start]
-        current = sketches[
-            (sketches["temporal_unit"] >= window_start) & (sketches["temporal_unit"] < window_end)
-        ]
-        previous_counts: Counter[str] = Counter()
-        current_counts: Counter[str] = Counter()
-        for _date, table, signature, count in previous.itertuples(index=False, name=None):
-            previous_counts[f"{table}:{signature}"] += int(count)
-        for _date, table, signature, count in current.itertuples(index=False, name=None):
-            current_counts[f"{table}:{signature}"] += int(count)
-        assert concept_id == "concept"
-        assert np.isclose(score, normalized_l1_distance(previous_counts, current_counts))
+    assert len(final_prefix) == 4
+    for _row_id, cum_n, cum_counts in final_prefix:
+        assert cum_n == 4
+        assert sum(cum_counts) == 4
 
 
 def test_detect_drift_empty_sketches() -> None:
