@@ -222,12 +222,21 @@ def collocate_report_html(
         pd.DataFrame,
         cast(Any, periods).sort_values(["concept_id", "drift_score"], ascending=[True, False]),
     )
-    concepts = sorted(str(value) for value in periods["concept_id"].unique())
     max_drift = float(cast(pd.Series, periods["drift_score"]).max())
     sections: list[str] = []
-    for concept in concepts:
-        concept_periods = cast(pd.DataFrame, periods[periods["concept_id"] == concept])
-        concept_periods = concept_periods.head(top_periods).sort_values("window_start")
+    selected_periods_by_concept = selected_collocate_periods_by_concept(
+        periods,
+        top_periods=top_periods,
+    )
+    concept_order = sorted(
+        selected_periods_by_concept,
+        key=lambda concept: (
+            _as_timestamp(selected_periods_by_concept[concept]["window_start"].min()),
+            concept,
+        ),
+    )
+    for concept in concept_order:
+        concept_periods = selected_periods_by_concept[concept]
         period_cards = [
             _collocate_period_card(frame, period, max_drift, top_collocates)
             for _, period in concept_periods.iterrows()
@@ -260,7 +269,7 @@ def collocate_report_html(
             '<header class="hero">',
             f"<h1>{html.escape(title)}</h1>",
             (
-                f"<p>{len(concepts)} targets, {len(periods)} high-drift periods, "
+                f"<p>{len(concept_order)} targets, {len(periods)} high-drift periods, "
                 f"{len(frame)} collocate rows.</p>"
             ),
             "</header>",
@@ -285,6 +294,20 @@ def collocate_report_html(
             "</html>",
         ]
     )
+
+
+def selected_collocate_periods_by_concept(
+    periods: pd.DataFrame,
+    *,
+    top_periods: int,
+) -> dict[str, pd.DataFrame]:
+    """Select strongest periods per concept and order each concept timeline by time."""
+    selected: dict[str, pd.DataFrame] = {}
+    concepts = sorted(str(value) for value in periods["concept_id"].unique())
+    for concept in concepts:
+        concept_periods = cast(pd.DataFrame, periods[periods["concept_id"] == concept])
+        selected[concept] = concept_periods.head(top_periods).sort_values("window_start")
+    return selected
 
 
 def _collocate_period_card(

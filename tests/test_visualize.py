@@ -108,6 +108,33 @@ def test_write_collocate_report_orders_selected_periods_chronologically(tmp_path
     assert "2019-01-01 to 2019-02-01" not in content
 
 
+def test_write_collocate_report_orders_target_sections_by_first_selected_period(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "collocates.csv"
+    output = tmp_path / "report.html"
+    rows = [
+        {
+            **base_collocate_row(),
+            "concept_id": "late",
+            "window_start": "2020-01-01",
+            "window_end": "2020-02-01",
+        },
+        {
+            **base_collocate_row(),
+            "concept_id": "early",
+            "window_start": "2010-01-01",
+            "window_end": "2010-02-01",
+        },
+    ]
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+    write_collocate_report(path, output, top_periods=1, top_collocates=1)
+
+    content = output.read_text(encoding="utf-8")
+    assert content.index("<h2>early</h2>") < content.index("<h2>late</h2>")
+
+
 def test_write_collocate_report_renders_left_and_right_bars(tmp_path: Path) -> None:
     path = tmp_path / "collocates.csv"
     output = tmp_path / "report.html"
