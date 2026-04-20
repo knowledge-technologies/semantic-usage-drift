@@ -10,8 +10,8 @@ It supports a batch MVP pipeline:
 3. materialize target occurrences
 4. embed target spans with `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
    through Hugging Face `AutoTokenizer`/`AutoModel`
-5. build deterministic random-hyperplane LSH sketches
-6. compare adjacent rolling temporal windows and export drift reports
+5. build dense SRP/RACE sketches from the first 32 embedding dimensions
+6. compare temporal windows with median-of-means sketch distance and export drift reports
 
 Corpus files must provide logical `document_id`, `text`, and `timestamp` columns.
 Different column names can be passed with CLI flags. Target files must contain
@@ -26,6 +26,9 @@ tracecc run corpus.csv targets.csv \
   --text-col text \
   --timestamp-col timestamp \
   --metadata-cols source,genre \
+  --rows 128 \
+  --bits 4 \
+  --mom-groups 8 \
   --window 7D \
   --out reports
 ```
@@ -36,9 +39,13 @@ Individual pipeline steps are also available:
 tracecc ingest corpus.csv --db trace.duckdb
 tracecc targets targets.csv --db trace.duckdb
 tracecc embed --db trace.duckdb
-tracecc sketch --db trace.duckdb
-tracecc detect --db trace.duckdb --out reports
+tracecc sketch --db trace.duckdb --rows 128 --bits 4 --vector-dim 32
+tracecc detect --db trace.duckdb --rows 128 --bits 4 --mom-groups 8 --out reports
 ```
+
+Dense SRP/RACE sketches are the canonical sketch format. Existing DuckDB files
+created with the older sparse `sketches` table should be rebuilt by rerunning
+`sketch` and `detect`, or by rerunning the full pipeline.
 
 Development checks:
 
@@ -52,7 +59,8 @@ Current phase-one simplifications:
 
 - target matching is exact after Unicode normalization and casefolding
 - target-span vectors are averaged final-layer subtokens from the selected MiniLM model
-- sketching is a deterministic LSH baseline, not a full formal RACE implementation
+- sketching uses L2-normalized 32-D embedding prefixes, signed random projections,
+  dense integer RACE count arrays, prefix sums, and median-of-means scoring
 - document graphs, semantic borrowing, interpretive Phase 2 tools, and robustness controls
   are intentionally deferred
 
