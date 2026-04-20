@@ -1,0 +1,353 @@
+"""Collocate extraction for high-drift target periods."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections import Counter
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, cast
+
+import duckdb
+import pandas as pd
+
+from tracecc.progress import progress_iter, progress_message
+
+WORD_RE = re.compile(r"[^\W\d_]+(?:['-][^\W\d_]+)?", re.UNICODE)
+
+DEFAULT_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "he",
+        "her",
+        "his",
+        "in",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "she",
+        "that",
+        "the",
+        "their",
+        "they",
+        "this",
+        "to",
+        "was",
+        "were",
+        "with",
+    }
+)
+
+COLLOCATE_COLUMNS = [
+    "concept_id",
+    "window_start",
+    "window_end",
+    "comparison_start",
+    "comparison_end",
+    "drift_score",
+    "collocate",
+    "current_count",
+    "baseline_count",
+    "current_rate",
+    "baseline_rate",
+    "log_ratio",
+    "keyness",
+]
+
+
+def load_scores(path: Path) -> pd.DataFrame:
+    """Load drift scores from CSV or Parquet."""
+    scores = pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
+    for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
+        scores[column] = pd.to_datetime(scores[column])
+    return scores
+
+
+def high_drift_periods(scores: pd.DataFrame, *, percentile: float = 0.95) -> pd.DataFrame:
+    """Return rows with score above the per-concept percentile threshold."""
+    if not 0.0 < percentile < 1.0:
+        raise ValueError("percentile must be between 0 and 1")
+    if scores.empty:
+        return scores.copy()
+    thresholds = scores.groupby("concept_id")["score"].transform(
+        lambda series: series.quantile(percentile)
+    )
+    return cast(
+        pd.DataFrame,
+        scores[scores["score"] > thresholds].copy(),
+    )
+
+
+def tokenize(text: str, *, stopwords: frozenset[str] = DEFAULT_STOPWORDS) -> list[str]:
+    """Tokenize context text into lowercase word collocates."""
+    tokens = [match.group(0).casefold() for match in WORD_RE.finditer(text)]
+    return [token for token in tokens if token not in stopwords]
+
+
+def target_tokens(term: str) -> set[str]:
+    """Return tokens that should be excluded for a target surface form."""
+    return set(tokenize(term, stopwords=frozenset()))
+
+
+def collocate_counts(
+    contexts: pd.DataFrame,
+    *,
+    target_terms: set[str],
+    stopwords: frozenset[str],
+) -> Counter[str]:
+    """Count collocates from occurrence context rows."""
+    excluded = set()
+    for term in target_terms:
+        excluded.update(target_tokens(term))
+    counts: Counter[str] = Counter()
+    for (context_text,) in contexts[["context_text"]].itertuples(index=False, name=None):
+        for token in tokenize(str(context_text), stopwords=stopwords):
+            if token not in excluded:
+                counts[token] += 1
+    return counts
+
+
+def keyness_records(
+    *,
+    current: Counter[str],
+    baseline: Counter[str],
+    min_count: int,
+    top: int,
+) -> list[dict[str, object]]:
+    """Rank collocates by signed log-likelihood keyness."""
+    current_total = sum(current.values())
+    baseline_total = sum(baseline.values())
+    if current_total == 0 or baseline_total == 0:
+        return []
+
+    rows: list[dict[str, object]] = []
+    vocabulary = set(current).union(baseline)
+    for token in vocabulary:
+        current_count = current.get(token, 0)
+        baseline_count = baseline.get(token, 0)
+        if current_count < min_count:
+            continue
+        current_rate = current_count / current_total
+        baseline_rate = baseline_count / baseline_total
+        if current_rate <= baseline_rate:
+            continue
+        keyness = signed_log_likelihood(
+            current_count,
+            current_total - current_count,
+            baseline_count,
+            baseline_total - baseline_count,
+        )
+        log_ratio = math.log2((current_rate + 1e-12) / (baseline_rate + 1e-12))
+        rows.append(
+            {
+                "collocate": token,
+                "current_count": current_count,
+                "baseline_count": baseline_count,
+                "current_rate": current_rate,
+                "baseline_rate": baseline_rate,
+                "log_ratio": log_ratio,
+                "keyness": keyness,
+            }
+        )
+
+    rows.sort(key=lambda row: (float(row["keyness"]), int(row["current_count"])), reverse=True)
+    return rows[:top]
+
+
+def signed_log_likelihood(k11: int, k12: int, k21: int, k22: int) -> float:
+    """Return signed G-test log-likelihood for a 2x2 count table."""
+    total = k11 + k12 + k21 + k22
+    row1 = k11 + k12
+    row2 = k21 + k22
+    col1 = k11 + k21
+    col2 = k12 + k22
+
+    expected = [
+        (row1 * col1) / total,
+        (row1 * col2) / total,
+        (row2 * col1) / total,
+        (row2 * col2) / total,
+    ]
+    observed = [k11, k12, k21, k22]
+    g2 = 0.0
+    for obs, exp in zip(observed, expected, strict=True):
+        if obs > 0 and exp > 0:
+            g2 += 2.0 * obs * math.log(obs / exp)
+    sign = 1.0 if (k11 / row1) >= (k21 / row2) else -1.0
+    return sign * g2
+
+
+def extract_collocates(
+    connection: duckdb.DuckDBPyConnection,
+    scores: pd.DataFrame,
+    *,
+    percentile: float = 0.95,
+    top: int = 50,
+    min_count: int = 2,
+    use_stopwords: bool = True,
+    show_progress: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Extract collocate rows for high-drift periods."""
+    periods = high_drift_periods(scores, percentile=percentile)
+    if periods.empty:
+        return periods, pd.DataFrame(columns=COLLOCATE_COLUMNS)
+
+    targets = connection.execute("SELECT concept_id, term FROM targets").fetchdf()
+    terms_by_concept = {
+        str(concept_id): set(group["term"].astype(str).tolist())
+        for concept_id, group in targets.groupby("concept_id")
+    }
+    stopwords = DEFAULT_STOPWORDS if use_stopwords else frozenset()
+    records: list[dict[str, object]] = []
+
+    concept_groups = list(periods.groupby("concept_id"))
+    for concept_id_value, concept_periods in progress_iter(
+        concept_groups,
+        enabled=show_progress,
+        total=len(concept_groups),
+        desc="Collocates",
+        unit="target",
+    ):
+        concept_id = str(concept_id_value)
+        progress_message(f"Loading contexts for {concept_id}...", enabled=show_progress)
+        contexts = occurrence_contexts(
+            connection,
+            concept_id=concept_id,
+            start=concept_periods["comparison_start"].min(),
+            end=concept_periods["window_end"].max(),
+        )
+        if contexts.empty:
+            continue
+        contexts["timestamp"] = pd.to_datetime(contexts["timestamp"])
+
+        target_terms = terms_by_concept.get(concept_id, {concept_id})
+        counts_cache: dict[tuple[pd.Timestamp, pd.Timestamp], Counter[str]] = {}
+
+        for period in dataframe_records(concept_periods):
+            window_start = as_timestamp(period["window_start"])
+            window_end = as_timestamp(period["window_end"])
+            comparison_start = as_timestamp(period["comparison_start"])
+            comparison_end = as_timestamp(period["comparison_end"])
+            current_counts = interval_collocate_counts(
+                contexts,
+                start=window_start,
+                end=window_end,
+                target_terms=target_terms,
+                stopwords=stopwords,
+                cache=counts_cache,
+            )
+            baseline_counts = interval_collocate_counts(
+                contexts,
+                start=comparison_start,
+                end=comparison_end,
+                target_terms=target_terms,
+                stopwords=stopwords,
+                cache=counts_cache,
+            )
+            if not current_counts or not baseline_counts:
+                continue
+
+            for row in keyness_records(
+                current=current_counts,
+                baseline=baseline_counts,
+                min_count=min_count,
+                top=top,
+            ):
+                records.append(
+                    {
+                        "concept_id": concept_id,
+                        "window_start": window_start,
+                        "window_end": window_end,
+                        "comparison_start": comparison_start,
+                        "comparison_end": comparison_end,
+                        "drift_score": period["score"],
+                        **row,
+                    }
+                )
+
+    return periods, pd.DataFrame.from_records(records, columns=COLLOCATE_COLUMNS)
+
+
+def dataframe_records(frame: pd.DataFrame) -> Iterator[dict[str, object]]:
+    """Yield rows as dictionaries without relying on pandas' dynamic row objects."""
+    columns = [str(column) for column in frame.columns]
+    for values in frame.itertuples(index=False, name=None):
+        yield dict(zip(columns, values, strict=True))
+
+
+def as_timestamp(value: object) -> pd.Timestamp:
+    """Normalize a dataframe cell into a concrete pandas timestamp."""
+    return cast(pd.Timestamp, pd.Timestamp(cast(Any, value)))
+
+
+def occurrence_contexts(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    concept_id: str,
+    start: object,
+    end: object,
+) -> pd.DataFrame:
+    """Load occurrence contexts for one concept and half-open time period."""
+    return connection.execute(
+        """
+        SELECT context_text, term, timestamp
+        FROM occurrences
+        WHERE concept_id = ?
+          AND timestamp >= ?
+          AND timestamp < ?
+        """,
+        [concept_id, start, end],
+    ).fetchdf()
+
+
+def interval_collocate_counts(
+    contexts: pd.DataFrame,
+    *,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    target_terms: set[str],
+    stopwords: frozenset[str],
+    cache: dict[tuple[pd.Timestamp, pd.Timestamp], Counter[str]],
+) -> Counter[str]:
+    """Count collocates for a single interval, caching repeated interval requests."""
+    key = (start, end)
+    if key not in cache:
+        mask = (contexts["timestamp"] >= start) & (contexts["timestamp"] < end)
+        cache[key] = collocate_counts(
+            cast(pd.DataFrame, contexts.loc[mask]),
+            target_terms=target_terms,
+            stopwords=stopwords,
+        )
+    return cache[key]
+
+
+def write_collocate_outputs(
+    *,
+    periods: pd.DataFrame,
+    collocates: pd.DataFrame,
+    out_dir: Path,
+) -> None:
+    """Write collocate reports to disk."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    periods.to_csv(out_dir / "high_drift_periods.csv", index=False)
+    collocates.to_csv(out_dir / "collocates.csv", index=False)
+    collocates.to_parquet(out_dir / "collocates.parquet", index=False)
+    by_target = out_dir / "by_target"
+    by_target.mkdir(exist_ok=True)
+    for concept_id, rows in collocates.groupby("concept_id"):
+        rows.to_csv(by_target / f"{concept_id}.csv", index=False)

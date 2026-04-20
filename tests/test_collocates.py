@@ -1,0 +1,126 @@
+from collections import Counter
+from typing import cast
+
+import duckdb
+import numpy as np
+import pandas as pd
+
+from tracecc.collocates import (
+    collocate_counts,
+    extract_collocates,
+    high_drift_periods,
+    keyness_records,
+    tokenize,
+)
+from tracecc.db import ensure_schema
+
+
+def test_high_drift_periods_uses_per_concept_percentile() -> None:
+    scores = pd.DataFrame(
+        [
+            {"concept_id": "a", "score": 1.0},
+            {"concept_id": "a", "score": 2.0},
+            {"concept_id": "a", "score": 10.0},
+            {"concept_id": "b", "score": 100.0},
+            {"concept_id": "b", "score": 200.0},
+            {"concept_id": "b", "score": 1000.0},
+        ]
+    )
+
+    periods = high_drift_periods(scores, percentile=0.5)
+
+    assert list(zip(periods["concept_id"], periods["score"], strict=True)) == [
+        ("a", 10.0),
+        ("b", 1000.0),
+    ]
+
+
+def test_tokenize_filters_stopwords_and_punctuation() -> None:
+    assert tokenize("The patient, and illness!") == ["patient", "illness"]
+
+
+def test_collocate_counts_excludes_target_tokens() -> None:
+    contexts = pd.DataFrame({"context_text": ["patient suffered fever", "patient reported fever"]})
+
+    counts = collocate_counts(
+        contexts,
+        target_terms={"patient"},
+        stopwords=frozenset(),
+    )
+
+    assert counts["patient"] == 0
+    assert counts["fever"] == 2
+
+
+def test_keyness_prefers_current_specific_collocate() -> None:
+    rows = keyness_records(
+        current=Counter({"fever": 5, "care": 2}),
+        baseline=Counter({"fever": 1, "care": 10}),
+        min_count=1,
+        top=5,
+    )
+
+    assert rows[0]["collocate"] == "fever"
+    assert cast(float, rows[0]["keyness"]) > 0
+    assert all(row["collocate"] != "care" for row in rows)
+
+
+def test_extract_collocates_from_high_drift_period() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute(
+        """
+        INSERT INTO targets (concept_id, term, normalized_term)
+        VALUES ('patient', 'patient', 'patient')
+        """
+    )
+    rows = [
+        ("b1", "patient", "patient received care", "2020-01-01"),
+        ("b2", "patient", "patient received care", "2020-01-02"),
+        ("c1", "patient", "patient had fever", "2020-02-01"),
+        ("c2", "patient", "patient fever worsened", "2020-02-02"),
+    ]
+    for occurrence_id, concept_id, context_text, timestamp in rows:
+        connection.execute(
+            """
+            INSERT INTO occurrences (
+                occurrence_id, document_id, concept_id, term, char_start, char_end,
+                context_text, timestamp
+            )
+            VALUES (?, ?, ?, 'patient', 0, 7, ?, ?)
+            """,
+            [occurrence_id, f"doc-{occurrence_id}", concept_id, context_text, timestamp],
+        )
+    scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "patient",
+                "window_start": pd.Timestamp("2020-02-01"),
+                "window_end": pd.Timestamp("2020-03-01"),
+                "comparison_start": pd.Timestamp("2020-01-01"),
+                "comparison_end": pd.Timestamp("2020-02-01"),
+                "score": 1.0,
+            },
+            {
+                "concept_id": "patient",
+                "window_start": pd.Timestamp("2020-01-01"),
+                "window_end": pd.Timestamp("2020-02-01"),
+                "comparison_start": pd.Timestamp("2019-01-01"),
+                "comparison_end": pd.Timestamp("2020-01-01"),
+                "score": 0.1,
+            },
+        ]
+    )
+
+    periods, collocates = extract_collocates(
+        connection,
+        scores,
+        percentile=0.5,
+        top=5,
+        min_count=1,
+        use_stopwords=True,
+    )
+
+    assert len(periods) == 1
+    assert collocates.iloc[0]["collocate"] == "fever"
+    assert np.isclose(collocates.iloc[0]["drift_score"], 1.0)
