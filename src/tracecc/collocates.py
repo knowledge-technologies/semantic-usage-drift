@@ -15,6 +15,7 @@ import pandas as pd
 from tracecc.progress import progress_iter, progress_message
 
 WORD_RE = re.compile(r"[^\W\d_]+(?:['-][^\W\d_]+)?", re.UNICODE)
+MIN_COLLOCATE_TOKEN_LENGTH = 3
 
 DEFAULT_STOPWORDS = frozenset(
     {
@@ -49,6 +50,7 @@ DEFAULT_STOPWORDS = frozenset(
         "did",
         "do",
         "does",
+        "don",
         "doing",
         "down",
         "each",
@@ -212,7 +214,11 @@ def normalize_collocate_periods(scores: pd.DataFrame) -> pd.DataFrame:
 def tokenize(text: str, *, stopwords: frozenset[str] = DEFAULT_STOPWORDS) -> list[str]:
     """Tokenize context text into lowercase word collocates."""
     tokens = [match.group(0).casefold() for match in WORD_RE.finditer(text)]
-    return [token for token in tokens if token not in stopwords]
+    return [
+        token
+        for token in tokens
+        if len(token) >= MIN_COLLOCATE_TOKEN_LENGTH and token not in stopwords
+    ]
 
 
 def target_tokens(term: str) -> set[str]:

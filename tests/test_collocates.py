@@ -63,6 +63,10 @@ def test_tokenize_filters_stopwords_and_punctuation() -> None:
     assert tokenize("The patient, and illness!") == ["patient", "illness"]
 
 
+def test_tokenize_filters_short_collocate_fragments() -> None:
+    assert tokenize("don\u2019t it\u2019s I\u2019d D. M.D. medicine") == ["medicine"]
+
+
 def test_collocate_counts_excludes_target_tokens() -> None:
     contexts = pd.DataFrame({"context_text": ["patient suffered fever", "patient reported fever"]})
 
