@@ -1,8 +1,15 @@
 from pathlib import Path
+from typing import cast
 
 import pandas as pd
 
-from tracecc.visualize import heatmap_matrix, load_collocates, load_scores, write_collocate_report
+from tracecc.visualize import (
+    _timeline_tick_label,
+    heatmap_matrix,
+    load_collocates,
+    load_scores,
+    write_collocate_report,
+)
 
 
 def test_load_scores_reads_csv_dates(tmp_path: Path) -> None:
@@ -160,6 +167,26 @@ def test_write_collocate_report_renders_left_and_right_bars(tmp_path: Path) -> N
     assert "baseline_term" in content
     assert "rightFill" in content
     assert "leftFill" in content
+
+
+def test_timeline_tick_label_formats_first_decades_and_years() -> None:
+    first = cast(pd.Timestamp, pd.Timestamp("2014-08-28"))
+
+    assert _timeline_tick_label(first, first=first) == "2014-08"
+    assert (
+        _timeline_tick_label(
+            cast(pd.Timestamp, pd.Timestamp("2020-01-01")),
+            first=first,
+        )
+        == "2020"
+    )
+    assert (
+        _timeline_tick_label(
+            cast(pd.Timestamp, pd.Timestamp("2021-01-01")),
+            first=first,
+        )
+        == "'21"
+    )
 
 
 def collocate_frame() -> pd.DataFrame:

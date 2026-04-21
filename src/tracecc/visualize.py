@@ -373,6 +373,7 @@ def _timeline_data_uri(
 
     fig, axis = plt.subplots(figsize=(14, 4.8))
     _draw_timeline(axis, frame, periods=periods)
+    _format_timeline_xaxis(axis, frame)
     axis.set_ylabel("Drift score")
     axis.set_xlabel("Window start")
     axis.set_title(f"Drift timeline: {concept}")
@@ -407,6 +408,31 @@ def _draw_timeline(
                 linewidth=0,
             )
     axis.plot(frame["window_start"], frame["score"], marker="o", linewidth=1.5, color="#111827")
+
+
+def _format_timeline_xaxis(axis: Any, frame: pd.DataFrame) -> None:
+    if frame.empty:
+        return
+    dates = pd.to_datetime(frame["window_start"])
+    first = cast(pd.Timestamp, dates.min())
+    last = cast(pd.Timestamp, dates.max())
+    years = range(first.year, last.year + 1)
+    ticks = [
+        first,
+        *[cast(pd.Timestamp, pd.Timestamp(year=year, month=1, day=1)) for year in years],
+    ]
+    unique_ticks = sorted(set(tick for tick in ticks if first <= tick <= last))
+    labels = [_timeline_tick_label(tick, first=first) for tick in unique_ticks]
+    axis.set_xticks(unique_ticks)
+    axis.set_xticklabels(labels, rotation=45, ha="right")
+
+
+def _timeline_tick_label(tick: pd.Timestamp, *, first: pd.Timestamp) -> str:
+    if tick == first:
+        return tick.strftime("%Y-%m")
+    if tick.year % 10 == 0:
+        return tick.strftime("%Y")
+    return tick.strftime("'%y")
 
 
 def _collocate_period_card(
