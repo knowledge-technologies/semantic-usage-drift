@@ -9,6 +9,7 @@ dependencies = [
     "numpy>=2.0",
     "pandas>=2.2",
     "pyarrow>=17.0",
+    "ruptures>=1.1",
     "torch>=2.4",
     "tqdm>=4.66",
     "transformers>=4.45",

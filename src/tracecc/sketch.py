@@ -42,6 +42,12 @@ EVENT_COLUMNS = [
     "start_boundary_score",
     "end_boundary_score",
     "boundary_floor",
+    "boundary_min_support",
+    "event_min_support",
+    "start_left_count",
+    "start_right_count",
+    "end_left_count",
+    "end_right_count",
     "source_window_count",
     "source_score_max",
     "source_score_median",
@@ -398,6 +404,8 @@ def resolve_drift_events(
     window_step: str = "7D",
     max_window: str | None = None,
     min_support: int = 10,
+    boundary_min_support: int | None = None,
+    event_min_support: int | None = None,
     boundary_mad_multiplier: float = 3.0,
     boundary_lookback: str | None = None,
     boundary_lookahead: str | None = None,
@@ -419,6 +427,14 @@ def resolve_drift_events(
         raise ValueError("min_overlap must be between 0 and 1")
     if min_support < 0:
         raise ValueError("min_support must be non-negative")
+    effective_boundary_min_support = (
+        min_support if boundary_min_support is None else boundary_min_support
+    )
+    effective_event_min_support = min_support if event_min_support is None else event_min_support
+    if effective_boundary_min_support < 0:
+        raise ValueError("boundary_min_support must be non-negative")
+    if effective_event_min_support < 0:
+        raise ValueError("event_min_support must be non-negative")
     if boundary_mad_multiplier < 0:
         raise ValueError("boundary_mad_multiplier must be non-negative")
     rows_count = _resolve_rows(num_rows=num_rows, num_tables=num_tables)
@@ -525,7 +541,8 @@ def resolve_drift_events(
                 initial_delta=initial_delta,
                 support_step_delta=support_step_delta,
                 max_delta=max_delta,
-                min_support=min_support,
+                boundary_min_support=effective_boundary_min_support,
+                event_min_support=effective_event_min_support,
                 boundary_mad_multiplier=boundary_mad_multiplier,
                 lookback_delta=lookback_delta,
                 lookahead_delta=lookahead_delta,
@@ -878,7 +895,8 @@ def _resolve_concept_events(
     initial_delta: pd.Timedelta,
     support_step_delta: pd.Timedelta,
     max_delta: pd.Timedelta | None,
-    min_support: int,
+    boundary_min_support: int,
+    event_min_support: int,
     boundary_mad_multiplier: float,
     lookback_delta: pd.Timedelta | None,
     lookahead_delta: pd.Timedelta | None,
@@ -904,7 +922,8 @@ def _resolve_concept_events(
             initial_delta=initial_delta,
             support_step_delta=support_step_delta,
             max_delta=max_delta,
-            min_support=min_support,
+            boundary_min_support=boundary_min_support,
+            event_min_support=event_min_support,
             boundary_mad_multiplier=boundary_mad_multiplier,
             lookback_delta=lookback_delta,
             lookahead_delta=lookahead_delta,
@@ -943,6 +962,12 @@ def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
             start_boundary_score=("start_boundary_score", "max"),
             end_boundary_score=("end_boundary_score", "max"),
             boundary_floor=("boundary_floor", "max"),
+            boundary_min_support=("boundary_min_support", "first"),
+            event_min_support=("event_min_support", "first"),
+            start_left_count=("start_left_count", "max"),
+            start_right_count=("start_right_count", "max"),
+            end_left_count=("end_left_count", "max"),
+            end_right_count=("end_right_count", "max"),
             source_window_count=("source_window_count", "sum"),
             source_score_max=("source_score_max", "max"),
             source_score_median=("source_score_median", "median"),
@@ -1037,7 +1062,8 @@ def _resolve_event_boundaries(
     initial_delta: pd.Timedelta,
     support_step_delta: pd.Timedelta,
     max_delta: pd.Timedelta | None,
-    min_support: int,
+    boundary_min_support: int,
+    event_min_support: int,
     boundary_mad_multiplier: float,
     lookback_delta: pd.Timedelta | None,
     lookahead_delta: pd.Timedelta | None,
@@ -1067,7 +1093,7 @@ def _resolve_event_boundaries(
         initial_delta=initial_delta,
         support_step_delta=support_step_delta,
         max_delta=max_delta,
-        min_support=min_support,
+        min_support=boundary_min_support,
         boundary_mad_multiplier=boundary_mad_multiplier,
         num_rows=num_rows,
         bucket_count=bucket_count,
@@ -1085,13 +1111,14 @@ def _resolve_event_boundaries(
         prefixes,
         prefix_dates=prefix_dates,
         event_start=event_start,
+        peak_start=peak_start,
         peak_end=peak_end,
         lookahead_delta=lookahead_delta,
         search_step_delta=search_step_delta,
         initial_delta=initial_delta,
         support_step_delta=support_step_delta,
         max_delta=max_delta,
-        min_support=min_support,
+        min_support=boundary_min_support,
         boundary_mad_multiplier=boundary_mad_multiplier,
         num_rows=num_rows,
         bucket_count=bucket_count,
@@ -1119,7 +1146,7 @@ def _resolve_event_boundaries(
         num_rows=num_rows,
         bucket_count=bucket_count,
     )
-    if baseline_n < min_support or event_n < min_support:
+    if baseline_n < event_min_support or event_n < event_min_support:
         return None
 
     final_score = dense_race_score(
@@ -1154,6 +1181,12 @@ def _resolve_event_boundaries(
         "start_boundary_score": cast(float, start_boundary["score"]),
         "end_boundary_score": end_score,
         "boundary_floor": boundary_floor,
+        "boundary_min_support": boundary_min_support,
+        "event_min_support": event_min_support,
+        "start_left_count": baseline_n,
+        "start_right_count": cast(int, start_boundary["event_n"]),
+        "end_left_count": event_n if end_boundary is None else cast(int, end_boundary["event_n"]),
+        "end_right_count": 0 if end_boundary is None else cast(int, end_boundary["post_n"]),
         "source_window_count": len(cluster),
         "source_score_max": float(score_series.max()),
         "source_score_median": float(score_series.median()),
@@ -1231,6 +1264,7 @@ def _best_start_boundary(
                 "split": split,
                 "baseline_start": baseline_start,
                 "baseline_n": baseline_n,
+                "event_n": event_n,
                 "baseline_counts": baseline_counts,
                 "score": score,
             }
@@ -1255,6 +1289,7 @@ def _best_end_boundary(
     *,
     prefix_dates: list[pd.Timestamp],
     event_start: pd.Timestamp,
+    peak_start: pd.Timestamp,
     peak_end: pd.Timestamp,
     lookahead_delta: pd.Timedelta | None,
     search_step_delta: pd.Timedelta,
@@ -1267,7 +1302,7 @@ def _best_end_boundary(
     bucket_count: int,
     mom_groups: int,
 ) -> tuple[dict[str, object] | None, float]:
-    search_start = peak_end
+    search_start = max(peak_start, event_start + search_step_delta)
     search_end = prefix_dates[-1]
     if lookahead_delta is not None:
         search_end = min(search_end, peak_end + lookahead_delta)
@@ -1313,7 +1348,7 @@ def _best_end_boundary(
             right_n=post_n,
             mom_groups=mom_groups,
         )
-        candidates.append({"split": split, "score": score})
+        candidates.append({"split": split, "event_n": event_n, "post_n": post_n, "score": score})
     floor = _boundary_floor(
         [cast(float, candidate["score"]) for candidate in candidates],
         boundary_mad_multiplier,

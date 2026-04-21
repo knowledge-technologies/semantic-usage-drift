@@ -371,8 +371,25 @@ def events(
     ] = None,
     min_support: Annotated[
         int,
-        typer.Option("--min-support", help="Minimum occurrence support on both sides."),
+        typer.Option(
+            "--min-support",
+            help="Reference occurrence support used by the source drift timeline.",
+        ),
     ] = 10,
+    boundary_min_support: Annotated[
+        int,
+        typer.Option(
+            "--boundary-min-support",
+            help="Minimum local occurrence support for RACE boundary localization.",
+        ),
+    ] = 1,
+    event_min_support: Annotated[
+        int,
+        typer.Option(
+            "--event-min-support",
+            help="Minimum occurrence support required in the final resolved event.",
+        ),
+    ] = 1,
     boundary_mad_multiplier: Annotated[
         float,
         typer.Option(
@@ -434,6 +451,8 @@ def events(
             window_step=window_step,
             max_window=max_window,
             min_support=min_support,
+            boundary_min_support=boundary_min_support,
+            event_min_support=event_min_support,
             boundary_mad_multiplier=boundary_mad_multiplier,
             boundary_lookback=boundary_lookback,
             boundary_lookahead=boundary_lookahead,
@@ -449,6 +468,75 @@ def events(
     finally:
         connection.close()
     typer.echo(f"Wrote {len(event_rows)} resolved events to {out}")
+
+
+@app.command()
+def segment_events(
+    scores: Annotated[
+        Path,
+        typer.Argument(help="Raw drift score CSV or Parquet file."),
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Segment output directory.")],
+    concept_id: Annotated[
+        str | None,
+        typer.Option("--concept-id", help="Only segment one target concept."),
+    ] = None,
+    percentile: Annotated[
+        float,
+        typer.Option("--percentile", help="Per-target drift percentile used as alarm labels."),
+    ] = 0.9,
+    model: Annotated[
+        str,
+        typer.Option("--model", help="Ruptures cost model, e.g. l2 or rbf."),
+    ] = "l2",
+    algorithm: Annotated[
+        str,
+        typer.Option("--algorithm", help="Segmentation algorithm: pelt or binseg."),
+    ] = "pelt",
+    penalty: Annotated[
+        float | None,
+        typer.Option("--penalty", help="PELT penalty. Defaults to a variance-based heuristic."),
+    ] = None,
+    n_bkps: Annotated[
+        int | None,
+        typer.Option("--n-bkps", help="Fixed number of changepoints; uses Binseg when set."),
+    ] = None,
+    min_size: Annotated[
+        int,
+        typer.Option("--min-size", help="Minimum timeline points per segment."),
+    ] = 2,
+    jump: Annotated[
+        int,
+        typer.Option("--jump", help="Ruptures candidate subsampling step."),
+    ] = 1,
+    smooth: Annotated[
+        int,
+        typer.Option("--smooth", help="Rolling median width for the score signal."),
+    ] = 1,
+    event_stat: Annotated[
+        str,
+        typer.Option("--event-stat", help="Segment score used in event_scores: max, mean, median."),
+    ] = "max",
+) -> None:
+    """Segment drift timelines into contiguous regimes with ruptures."""
+    from tracecc.collocates import load_scores
+    from tracecc.segments import segment_drift_timeline, write_segment_outputs
+
+    segments, event_rows = segment_drift_timeline(
+        load_scores(scores),
+        percentile=percentile,
+        concept_id=concept_id,
+        model=model,
+        algorithm=algorithm,
+        penalty=penalty,
+        n_bkps=n_bkps,
+        min_size=min_size,
+        jump=jump,
+        smooth=smooth,
+        event_stat=event_stat,
+    )
+    write_segment_outputs(segments=segments, events=event_rows, out_dir=out)
+    typer.echo(f"Wrote {len(segments)} segments and {len(event_rows)} event rows to {out}")
 
 
 @app.command()
