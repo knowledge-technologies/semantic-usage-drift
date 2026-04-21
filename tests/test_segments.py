@@ -39,6 +39,64 @@ def test_segment_drift_timeline_marks_high_drift_segments() -> None:
     assert events.iloc[0]["method"] == "ruptures_score_segment"
 
 
+def test_segment_drift_timeline_can_expand_event_onset_into_ramp() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 6,
+            "window_start": pd.date_range("2020-01-01", periods=6, freq="D"),
+            "window_end": pd.date_range("2020-01-02", periods=6, freq="D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=6, freq="D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=6, freq="D"),
+            "score": [0.02, 0.05, 0.14, 0.22, 0.24, 0.03],
+            "left_count": [10] * 6,
+            "right_count": [10] * 6,
+            "method": ["srp_race_mom_previous"] * 6,
+        }
+    )
+
+    _segments, events = segment_drift_timeline(
+        scores,
+        percentile=0.8,
+        algorithm="binseg",
+        n_bkps=2,
+        min_size=2,
+        event_onset_ratio=0.5,
+    )
+
+    assert events.iloc[0]["anchor_start"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
+
+
+def test_segment_drift_timeline_can_use_alarm_anchor_evidence() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 6,
+            "window_start": pd.date_range("2020-01-01", periods=6, freq="D"),
+            "window_end": pd.date_range("2020-01-11", periods=6, freq="D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=6, freq="D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=6, freq="D"),
+            "score": [0.02, 0.03, 0.9, 0.85, 0.04, 0.03],
+            "left_count": [10] * 6,
+            "right_count": [10] * 6,
+            "method": ["srp_race_mom_previous"] * 6,
+        }
+    )
+
+    _segments, events = segment_drift_timeline(
+        scores,
+        percentile=0.8,
+        algorithm="binseg",
+        n_bkps=2,
+        min_size=2,
+        evidence_mode="alarm-anchors",
+    )
+
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-04")
+    assert events.iloc[0]["support_end"] == pd.Timestamp("2020-01-14")
+    assert events.iloc[0]["evidence_mode"] == "alarm-anchors"
+
+
 def test_segment_outputs_are_written(tmp_path: Path) -> None:
     segments = pd.DataFrame(
         [

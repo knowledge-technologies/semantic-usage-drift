@@ -171,6 +171,18 @@ COLLOCATE_COLUMNS = [
     "keyness",
 ]
 
+OPTIONAL_PERIOD_COLUMNS = [
+    "anchor_start",
+    "anchor_end",
+    "evidence_start",
+    "evidence_end",
+    "support_start",
+    "support_end",
+    "comparison_anchor_start",
+    "comparison_anchor_end",
+    "evidence_mode",
+]
+
 
 def load_scores(path: Path) -> pd.DataFrame:
     """Load drift scores from CSV or Parquet."""
@@ -464,19 +476,24 @@ def extract_collocates(
                 min_count=min_count,
                 top=top,
             ):
-                records.append(
-                    {
-                        "concept_id": concept_id,
-                        "window_start": window_start,
-                        "window_end": window_end,
-                        "comparison_start": comparison_start,
-                        "comparison_end": comparison_end,
-                        "drift_score": period["score"],
-                        **row,
-                    }
-                )
+                record = {
+                    "concept_id": concept_id,
+                    "window_start": window_start,
+                    "window_end": window_end,
+                    "comparison_start": comparison_start,
+                    "comparison_end": comparison_end,
+                    "drift_score": period["score"],
+                    **row,
+                }
+                for column in OPTIONAL_PERIOD_COLUMNS:
+                    if column in period:
+                        record[column] = period[column]
+                records.append(record)
 
-    return periods, pd.DataFrame.from_records(records, columns=COLLOCATE_COLUMNS)
+    extra_columns = [
+        column for column in OPTIONAL_PERIOD_COLUMNS if any(column in record for record in records)
+    ]
+    return periods, pd.DataFrame.from_records(records, columns=[*COLLOCATE_COLUMNS, *extra_columns])
 
 
 def dataframe_records(frame: pd.DataFrame) -> Iterator[dict[str, object]]:

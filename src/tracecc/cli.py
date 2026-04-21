@@ -517,6 +517,20 @@ def segment_events(
         str,
         typer.Option("--event-stat", help="Segment score used in event_scores: max, mean, median."),
     ] = "max",
+    event_onset_ratio: Annotated[
+        float | None,
+        typer.Option(
+            "--event-onset-ratio",
+            help="Expand event starts into contiguous preceding points above this threshold ratio.",
+        ),
+    ] = None,
+    evidence_mode: Annotated[
+        str,
+        typer.Option(
+            "--evidence-mode",
+            help="Current evidence interval: anchor, alarm-anchors, peak-day, or peak-row.",
+        ),
+    ] = "anchor",
 ) -> None:
     """Segment drift timelines into contiguous regimes with ruptures."""
     from tracecc.collocates import load_scores
@@ -534,9 +548,70 @@ def segment_events(
         jump=jump,
         smooth=smooth,
         event_stat=event_stat,
+        event_onset_ratio=event_onset_ratio,
+        evidence_mode=evidence_mode,
     )
     write_segment_outputs(segments=segments, events=event_rows, out_dir=out)
     typer.echo(f"Wrote {len(segments)} segments and {len(event_rows)} event rows to {out}")
+
+
+@app.command()
+def snippets(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    periods: Annotated[
+        Path,
+        typer.Option("--periods", help="Event score CSV or Parquet file."),
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Snippet output directory.")],
+    top: Annotated[int, typer.Option("--top", help="Snippets to keep per period.")] = 5,
+    context_words: Annotated[
+        int,
+        typer.Option("--context-words", help="Words to show on each side of the target."),
+    ] = 3,
+    rows: Annotated[
+        int,
+        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows."),
+    ] = DEFAULT_RACE_ROWS,
+    bits: Annotated[
+        int,
+        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
+    ] = DEFAULT_RACE_BITS,
+    vector_dim: Annotated[
+        int,
+        typer.Option("--vector-dim", help="Embedding prefix dimensions used for SRP hashing."),
+    ] = DEFAULT_RACE_VECTOR_DIM,
+    mom_groups: Annotated[
+        int,
+        typer.Option("--mom-groups", help="Median-of-means row groups."),
+    ] = DEFAULT_MOM_GROUPS,
+    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show snippet extraction progress."),
+    ] = True,
+) -> None:
+    """Extract representative target-centered snippets for event periods."""
+    from tracecc.collocates import load_scores
+    from tracecc.snippets import extract_evidence_snippets, write_snippet_outputs
+
+    connection = connect(db)
+    try:
+        snippet_rows = extract_evidence_snippets(
+            connection,
+            load_scores(periods),
+            top=top,
+            context_words=context_words,
+            num_rows=rows,
+            num_bits=bits,
+            vector_dim=vector_dim,
+            mom_groups=mom_groups,
+            seed=seed,
+            show_progress=progress,
+        )
+    finally:
+        connection.close()
+    write_snippet_outputs(snippet_rows, out)
+    typer.echo(f"Wrote {len(snippet_rows)} snippets to {out}")
 
 
 @app.command()
@@ -659,6 +734,10 @@ def collocate_report(
             help="Raw drift score CSV or Parquet to embed shaded timelines.",
         ),
     ] = None,
+    snippets: Annotated[
+        Path | None,
+        typer.Option("--snippets", help="Snippet CSV or Parquet file to include in cards."),
+    ] = None,
 ) -> None:
     """Render a presentation-friendly collocate HTML report."""
     from tracecc.visualize import write_collocate_report
@@ -672,6 +751,7 @@ def collocate_report(
         top_collocates=top_collocates,
         title=title,
         timeline_scores=timeline_scores,
+        snippets=snippets,
     )
     typer.echo(f"Wrote {written}")
 

@@ -30,6 +30,18 @@ SEGMENT_COLUMNS = [
     "left_count_max",
 ]
 
+SEGMENT_EVENT_EXTRA_COLUMNS = [
+    "anchor_start",
+    "anchor_end",
+    "evidence_start",
+    "evidence_end",
+    "support_start",
+    "support_end",
+    "comparison_anchor_start",
+    "comparison_anchor_end",
+    "evidence_mode",
+]
+
 
 def segment_drift_timeline(
     scores: pd.DataFrame,
@@ -44,6 +56,8 @@ def segment_drift_timeline(
     jump: int = 1,
     smooth: int = 1,
     event_stat: str = "max",
+    event_onset_ratio: float | None = None,
+    evidence_mode: str = "anchor",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Segment per-concept drift score timelines and return segments plus event rows."""
     if not 0.0 < percentile < 1.0:
@@ -60,6 +74,12 @@ def segment_drift_timeline(
         raise ValueError("algorithm must be 'pelt' or 'binseg'")
     if event_stat not in {"max", "mean", "median"}:
         raise ValueError("event_stat must be 'max', 'mean', or 'median'")
+    if event_onset_ratio is not None and event_onset_ratio < 0.0:
+        raise ValueError("event_onset_ratio must be non-negative")
+    if evidence_mode not in {"anchor", "alarm-anchors", "peak-day", "peak-row"}:
+        raise ValueError(
+            "evidence_mode must be 'anchor', 'alarm-anchors', 'peak-day', or 'peak-row'"
+        )
 
     frame = _normalize_scores(scores)
     if concept_id is not None:
@@ -67,7 +87,7 @@ def segment_drift_timeline(
     if frame.empty:
         return (
             pd.DataFrame(columns=SEGMENT_COLUMNS),
-            pd.DataFrame(columns=DRIFT_COLUMNS),
+            pd.DataFrame(columns=[*DRIFT_COLUMNS, *SEGMENT_EVENT_EXTRA_COLUMNS]),
         )
 
     segment_frames: list[pd.DataFrame] = []
@@ -94,6 +114,8 @@ def segment_drift_timeline(
                 ordered,
                 segments,
                 event_stat=event_stat,
+                event_onset_ratio=event_onset_ratio,
+                evidence_mode=evidence_mode,
             )
         )
 
@@ -102,7 +124,10 @@ def segment_drift_timeline(
         if segment_frames
         else pd.DataFrame(columns=SEGMENT_COLUMNS)
     )
-    event_result = pd.DataFrame.from_records(event_rows, columns=DRIFT_COLUMNS)
+    event_result = pd.DataFrame.from_records(
+        event_rows,
+        columns=[*DRIFT_COLUMNS, *SEGMENT_EVENT_EXTRA_COLUMNS],
+    )
     return segment_result, event_result
 
 
@@ -259,6 +284,8 @@ def _event_rows_from_segments(
     segments: pd.DataFrame,
     *,
     event_stat: str,
+    event_onset_ratio: float | None,
+    evidence_mode: str,
 ) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     ordered_segments = segments.sort_values("segment_id").reset_index(drop=True)
@@ -267,20 +294,146 @@ def _event_rows_from_segments(
         if not bool(current["contains_alarm"]):
             continue
         baseline = ordered_segments.iloc[index - 1]
+        event_start_index = _expanded_event_start_index(
+            scores,
+            current,
+            previous=baseline,
+            event_onset_ratio=event_onset_ratio,
+        )
+        baseline_rows = scores.iloc[int(baseline["row_start"]) : event_start_index]
+        event_rows = scores.iloc[event_start_index : int(current["row_end"])]
+        anchor_start = _timestamp_cell(cast(object, scores.iloc[event_start_index]["window_start"]))
+        anchor_end = _timestamp_cell(cast(object, current["segment_end"]))
+        comparison_anchor_start = _timestamp_cell(cast(object, baseline["segment_start"]))
+        comparison_anchor_end = anchor_start
+        evidence_start, evidence_end = _event_evidence_interval(
+            event_rows,
+            current,
+            anchor_start=anchor_start,
+            anchor_end=anchor_end,
+            mode=evidence_mode,
+        )
+        support_start = _min_timestamp(event_rows, "window_start")
+        support_end = _max_timestamp(event_rows, "window_end")
         rows.append(
             {
                 "concept_id": concept_id,
-                "window_start": current["segment_start"],
-                "window_end": current["segment_end"],
-                "comparison_start": baseline["segment_start"],
-                "comparison_end": baseline["segment_end"],
-                "score": _segment_event_score(current, event_stat=event_stat),
-                "left_count": int(baseline["right_count_max"]),
-                "right_count": int(current["right_count_max"]),
+                "window_start": evidence_start,
+                "window_end": evidence_end,
+                "comparison_start": comparison_anchor_start,
+                "comparison_end": comparison_anchor_end,
+                "score": _period_event_score(event_rows, current, event_stat=event_stat),
+                "left_count": _max_count(baseline_rows, fallback=int(baseline["right_count_max"])),
+                "right_count": _max_count(event_rows, fallback=int(current["right_count_max"])),
                 "method": "ruptures_score_segment",
+                "anchor_start": anchor_start,
+                "anchor_end": anchor_end,
+                "evidence_start": evidence_start,
+                "evidence_end": evidence_end,
+                "support_start": support_start,
+                "support_end": support_end,
+                "comparison_anchor_start": comparison_anchor_start,
+                "comparison_anchor_end": comparison_anchor_end,
+                "evidence_mode": evidence_mode,
             }
         )
     return rows
+
+
+def _event_evidence_interval(
+    rows: pd.DataFrame,
+    segment: pd.Series,
+    *,
+    anchor_start: pd.Timestamp,
+    anchor_end: pd.Timestamp,
+    mode: str,
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    if rows.empty:
+        return anchor_start, anchor_end
+    if mode == "anchor":
+        return anchor_start, anchor_end
+    if mode == "peak-row":
+        peak = rows.sort_values("score", ascending=False).iloc[0]
+        return _timestamp_cell(cast(object, peak["window_start"])), _timestamp_cell(
+            cast(object, peak["window_end"])
+        )
+    if mode == "peak-day":
+        peak = rows.sort_values("score", ascending=False).iloc[0]
+        peak_start = _timestamp_cell(cast(object, peak["window_start"]))
+        return peak_start, _next_anchor_end(rows, peak_start)
+    if mode == "alarm-anchors":
+        threshold = _float_cell(cast(object, segment["threshold"]))
+        alarm_rows = cast(pd.DataFrame, rows[cast(pd.Series, rows["score"]) > threshold])
+        if alarm_rows.empty:
+            return anchor_start, anchor_end
+        start = _min_timestamp(alarm_rows, "window_start")
+        return start, _next_anchor_end(rows, _max_timestamp(alarm_rows, "window_start"))
+    raise ValueError(f"unsupported evidence mode: {mode}")
+
+
+def _next_anchor_end(rows: pd.DataFrame, anchor_start: pd.Timestamp) -> pd.Timestamp:
+    starts = sorted(pd.to_datetime(cast(pd.Series, rows["window_start"])).unique())
+    for value in starts:
+        timestamp = cast(pd.Timestamp, pd.Timestamp(str(value)))
+        if timestamp > anchor_start:
+            return timestamp
+    return cast(pd.Timestamp, anchor_start + pd.Timedelta(days=1))
+
+
+def _expanded_event_start_index(
+    scores: pd.DataFrame,
+    current: pd.Series,
+    *,
+    previous: pd.Series,
+    event_onset_ratio: float | None,
+) -> int:
+    start_index = _int_cell(cast(object, current["row_start"]))
+    if event_onset_ratio is None:
+        return start_index
+    previous_start = _int_cell(cast(object, previous["row_start"]))
+    floor = _float_cell(cast(object, current["threshold"])) * event_onset_ratio
+    candidate = start_index
+    score_column = cast(pd.Series, scores["score"])
+    while candidate > previous_start:
+        previous_score = float(score_column.iloc[candidate - 1])
+        if previous_score < floor:
+            break
+        candidate -= 1
+    return candidate
+
+
+def _period_event_score(
+    rows: pd.DataFrame,
+    segment: pd.Series,
+    *,
+    event_stat: str,
+) -> float:
+    if rows.empty:
+        return _segment_event_score(segment, event_stat=event_stat)
+    score_column = cast(pd.Series, rows["score"])
+    if event_stat == "mean":
+        return float(score_column.mean())
+    if event_stat == "median":
+        return float(score_column.median())
+    return float(score_column.max())
+
+
+def _max_count(rows: pd.DataFrame, *, fallback: int) -> int:
+    if rows.empty:
+        return fallback
+    return int(cast(pd.Series, rows["right_count"]).max())
+
+
+def _min_timestamp(rows: pd.DataFrame, column: str) -> pd.Timestamp:
+    if rows.empty:
+        raise ValueError("cannot derive timestamp from empty rows")
+    return cast(pd.Timestamp, cast(pd.Series, rows[column]).min())
+
+
+def _max_timestamp(rows: pd.DataFrame, column: str) -> pd.Timestamp:
+    if rows.empty:
+        raise ValueError("cannot derive timestamp from empty rows")
+    return cast(pd.Timestamp, cast(pd.Series, rows[column]).max())
 
 
 def _segment_event_score(row: pd.Series, *, event_stat: str) -> float:
@@ -295,3 +448,13 @@ def _float_cell(value: object) -> float:
     if isinstance(value, Real):
         return float(value)
     return float(str(value))
+
+
+def _int_cell(value: object) -> int:
+    if isinstance(value, Real):
+        return int(float(value))
+    return int(str(value))
+
+
+def _timestamp_cell(value: object) -> pd.Timestamp:
+    return cast(pd.Timestamp, pd.Timestamp(str(value)))

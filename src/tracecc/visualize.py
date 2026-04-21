@@ -47,6 +47,29 @@ def load_collocates(path: Path) -> pd.DataFrame:
     return frame
 
 
+def load_snippets(path: Path) -> pd.DataFrame:
+    """Load representative snippet rows."""
+    frame = pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
+    required = {
+        "concept_id",
+        "window_start",
+        "window_end",
+        "comparison_start",
+        "comparison_end",
+        "timestamp",
+        "term",
+        "snippet",
+        "contribution_score",
+        "rank",
+    }
+    missing = sorted(required.difference(frame.columns))
+    if missing:
+        raise ValueError(f"snippet file is missing columns: {', '.join(missing)}")
+    for column in ["window_start", "window_end", "comparison_start", "comparison_end", "timestamp"]:
+        frame[column] = pd.to_datetime(frame[column])
+    return frame
+
+
 def heatmap_matrix(
     scores: pd.DataFrame,
     *,
@@ -175,6 +198,7 @@ def write_collocate_report(
     top_collocates: int = 12,
     title: str = "High-Drift Collocates",
     timeline_scores: Path | None = None,
+    snippets: Path | None = None,
 ) -> Path:
     """Write a self-contained HTML report for presenting high-drift collocates."""
     if top_periods <= 0:
@@ -199,6 +223,7 @@ def write_collocate_report(
             top_periods=top_periods,
             top_collocates=top_collocates,
             timeline_scores=timeline_scores,
+            snippets=snippets,
         ),
         encoding="utf-8",
     )
@@ -212,6 +237,7 @@ def collocate_report_html(
     top_periods: int,
     top_collocates: int,
     timeline_scores: Path | None = None,
+    snippets: Path | None = None,
 ) -> str:
     """Render collocate rows as presentation-friendly HTML."""
     period_columns = [
@@ -242,6 +268,7 @@ def collocate_report_html(
         ),
     )
     timeline_frames = _timeline_frames(timeline_scores, concept_order)
+    snippet_frame = load_snippets(snippets) if snippets is not None else None
     for concept in concept_order:
         concept_periods = selected_periods_by_concept[concept]
         period_cards = [
@@ -251,6 +278,7 @@ def collocate_report_html(
                 max_drift,
                 top_collocates,
                 timeline_frame=timeline_frames.get(concept),
+                snippet_frame=snippet_frame,
             )
             for _, period in concept_periods.iterrows()
         ]
@@ -299,6 +327,11 @@ def collocate_report_html(
                 "<strong>baseline</strong> are raw context-token counts. <strong>log2</strong> "
                 "is the log2 ratio of current rate to baseline rate after smoothing; positive "
                 "values point right, negative values point left.</p>"
+            ),
+            (
+                "<p>For sparse evidence periods, representative snippets are often more "
+                "reliable than collocate bars. Snippet scores rank individual target "
+                "occurrences by their RACE distance from the baseline period.</p>"
             ),
             "</section>",
             *sections,
@@ -442,6 +475,7 @@ def _collocate_period_card(
     top_collocates: int,
     *,
     timeline_frame: pd.DataFrame | None = None,
+    snippet_frame: pd.DataFrame | None = None,
 ) -> str:
     concept = str(period["concept_id"])
     window_start = _as_timestamp(period["window_start"])
@@ -468,6 +502,37 @@ def _collocate_period_card(
     baseline_bars = [_side_collocate_bar(row, max_keyness) for _, row in baseline_rows.iterrows()]
     current_bars = [_side_collocate_bar(row, max_keyness) for _, row in current_rows.iterrows()]
     timeline_html = _period_timeline_html(timeline_frame, concept=concept, period=period)
+    snippet_html = _period_snippet_html(
+        snippet_frame,
+        concept=concept,
+        window_start=window_start,
+        window_end=window_end,
+        comparison_start=comparison_start,
+        comparison_end=comparison_end,
+    )
+    collocate_html = ""
+    if not snippet_html:
+        collocate_html = "\n".join(
+            [
+                '<div class="sideBars">',
+                '<section class="sidePanel baselinePanel">',
+                "<h4>More common in baseline</h4>",
+                *(
+                    baseline_bars
+                    or ['<p class="emptySide">No baseline-prominent collocates kept.</p>']
+                ),
+                "</section>",
+                '<section class="sidePanel currentPanel">',
+                "<h4>More common in current period</h4>",
+                *(
+                    current_bars
+                    or ['<p class="emptySide">No current-prominent collocates kept.</p>']
+                ),
+                "</section>",
+                "</div>",
+            ]
+        )
+    period_note = _period_anchor_note(period)
     return "\n".join(
         [
             '<article class="period">',
@@ -486,20 +551,98 @@ def _collocate_period_card(
             f'<div class="driftBadge">drift {drift_score:.3f}</div>',
             f'<div class="driftMeter"><span style="width: {drift_width:.1f}%"></span></div>',
             "</div>",
+            period_note,
             timeline_html,
-            '<div class="sideBars">',
-            '<section class="sidePanel baselinePanel">',
-            "<h4>More common in baseline</h4>",
-            *(baseline_bars or ['<p class="emptySide">No baseline-prominent collocates kept.</p>']),
-            "</section>",
-            '<section class="sidePanel currentPanel">',
-            "<h4>More common in current period</h4>",
-            *(current_bars or ['<p class="emptySide">No current-prominent collocates kept.</p>']),
-            "</section>",
-            "</div>",
+            snippet_html,
+            collocate_html,
             "</article>",
         ]
     )
+
+
+def _period_snippet_html(
+    snippet_frame: pd.DataFrame | None,
+    *,
+    concept: str,
+    window_start: pd.Timestamp,
+    window_end: pd.Timestamp,
+    comparison_start: pd.Timestamp,
+    comparison_end: pd.Timestamp,
+) -> str:
+    if snippet_frame is None or snippet_frame.empty:
+        return ""
+    mask = (
+        (snippet_frame["concept_id"] == concept)
+        & (snippet_frame["window_start"] == window_start)
+        & (snippet_frame["window_end"] == window_end)
+        & (snippet_frame["comparison_start"] == comparison_start)
+        & (snippet_frame["comparison_end"] == comparison_end)
+    )
+    rows = cast(pd.DataFrame, snippet_frame[mask]).sort_values("rank")
+    if rows.empty:
+        return ""
+    baseline_rows = cast(pd.DataFrame, rows[rows["side"].astype(str).eq("baseline")])
+    current_rows = cast(pd.DataFrame, rows[rows["side"].astype(str).eq("current")])
+    baseline_snippets = [_snippet_item(row) for _, row in baseline_rows.iterrows()]
+    current_snippets = [_snippet_item(row) for _, row in current_rows.iterrows()]
+    return "\n".join(
+        [
+            '<section class="snippetPanel">',
+            "<h4>Representative evidence snippets</h4>",
+            '<div class="snippetSides">',
+            '<div class="snippetSide baselineSnippetSide">',
+            "<h5>Baseline examples</h5>",
+            *(baseline_snippets or ['<p class="emptySide">No baseline snippets.</p>']),
+            "</div>",
+            '<div class="snippetSide currentSnippetSide">',
+            "<h5>Current examples</h5>",
+            *(current_snippets or ['<p class="emptySide">No current snippets.</p>']),
+            "</div>",
+            "</div>",
+            "</section>",
+        ]
+    )
+
+
+def _snippet_item(row: pd.Series) -> str:
+    timestamp = _as_timestamp(row["timestamp"])
+    term = html.escape(str(row["term"]))
+    snippet = html.escape(str(row["snippet"]))
+    score = _float_cell(row, "contribution_score")
+    return "\n".join(
+        [
+            '<div class="snippetItem">',
+            (
+                '<div class="snippetMeta">'
+                f"{_format_date(timestamp)} · {term} · score {score:.3f}"
+                "</div>"
+            ),
+            f"<blockquote>{snippet}</blockquote>",
+            "</div>",
+        ]
+    )
+
+
+def _period_anchor_note(period: pd.Series) -> str:
+    if "anchor_start" not in period.index or "evidence_start" not in period.index:
+        return ""
+    anchor_start = _as_timestamp(period["anchor_start"])
+    anchor_end = _as_timestamp(period["anchor_end"])
+    evidence_start = _as_timestamp(period["evidence_start"])
+    evidence_end = _as_timestamp(period["evidence_end"])
+    parts = [
+        f"timeline anchors {_format_date(anchor_start)} to {_format_date(anchor_end)}",
+        f"evidence {_format_date(evidence_start)} to {_format_date(evidence_end)}",
+    ]
+    if "support_start" in period.index and not pd.isna(period["support_start"]):
+        support_start = _as_timestamp(period["support_start"])
+        support_end = _as_timestamp(period["support_end"])
+        parts.append(
+            f"support coverage {_format_date(support_start)} to {_format_date(support_end)}"
+        )
+    if "evidence_mode" in period.index and not pd.isna(period["evidence_mode"]):
+        parts.append(f"mode {html.escape(str(period['evidence_mode']))}")
+    return f'<p class="periodNote">{"; ".join(parts)}</p>'
 
 
 def _period_collocate_sides(
@@ -841,6 +984,68 @@ h2 {
 .metrics {
   color: var(--muted);
   font-size: 13px;
+}
+
+.periodNote {
+  margin: -8px 0 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.snippetPanel {
+  margin: 14px 0 18px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.snippetPanel h4 {
+  margin: 0 0 10px;
+  color: var(--accent-strong);
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.snippetSides {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 18px;
+}
+
+.snippetSide h5 {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.baselineSnippetSide h5 {
+  color: var(--baseline);
+}
+
+.currentSnippetSide h5 {
+  color: var(--accent-strong);
+}
+
+.snippetItem + .snippetItem {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.snippetMeta {
+  color: var(--muted);
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.snippetItem blockquote {
+  margin: 0;
+  color: var(--ink);
+  font-size: 15px;
 }
 
  .emptySide {
