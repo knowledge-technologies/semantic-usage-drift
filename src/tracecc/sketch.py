@@ -36,6 +36,12 @@ DRIFT_COLUMNS = [
 EVENT_COLUMNS = [
     *DRIFT_COLUMNS,
     "event_date",
+    "event_start",
+    "event_end",
+    "boundary_status",
+    "start_boundary_score",
+    "end_boundary_score",
+    "boundary_floor",
     "source_window_count",
     "source_score_max",
     "source_score_median",
@@ -392,6 +398,10 @@ def resolve_drift_events(
     window_step: str = "7D",
     max_window: str | None = None,
     min_support: int = 10,
+    boundary_mad_multiplier: float = 3.0,
+    boundary_lookback: str | None = None,
+    boundary_lookahead: str | None = None,
+    open_ended: bool = True,
     num_tables: int | None = None,
     num_bits: int = DEFAULT_RACE_BITS,
     seed: int = 13,
@@ -409,6 +419,8 @@ def resolve_drift_events(
         raise ValueError("min_overlap must be between 0 and 1")
     if min_support < 0:
         raise ValueError("min_support must be non-negative")
+    if boundary_mad_multiplier < 0:
+        raise ValueError("boundary_mad_multiplier must be non-negative")
     rows_count = _resolve_rows(num_rows=num_rows, num_tables=num_tables)
     _validate_race_params(num_rows=rows_count, num_bits=num_bits, vector_dim=vector_dim)
     if mom_groups <= 0:
@@ -464,10 +476,22 @@ def resolve_drift_events(
     initial_delta = cast(pd.Timedelta, pd.Timedelta(window))
     support_step_delta = cast(pd.Timedelta, pd.Timedelta(window_step))
     max_delta = cast(pd.Timedelta | None, pd.Timedelta(max_window) if max_window else None)
+    lookback_delta = cast(
+        pd.Timedelta | None,
+        pd.Timedelta(boundary_lookback) if boundary_lookback else None,
+    )
+    lookahead_delta = cast(
+        pd.Timedelta | None,
+        pd.Timedelta(boundary_lookahead) if boundary_lookahead else None,
+    )
     if support_step_delta <= pd.Timedelta(0):
         raise ValueError("window_step must be positive")
     if max_delta is not None and max_delta < initial_delta:
         raise ValueError("max_window must be greater than or equal to window")
+    if lookback_delta is not None and lookback_delta < pd.Timedelta(0):
+        raise ValueError("boundary_lookback must be non-negative")
+    if lookahead_delta is not None and lookahead_delta < pd.Timedelta(0):
+        raise ValueError("boundary_lookahead must be non-negative")
 
     records: list[dict[str, object]] = []
     concept_groups = list(candidates.groupby("concept_id"))
@@ -502,6 +526,10 @@ def resolve_drift_events(
                 support_step_delta=support_step_delta,
                 max_delta=max_delta,
                 min_support=min_support,
+                boundary_mad_multiplier=boundary_mad_multiplier,
+                lookback_delta=lookback_delta,
+                lookahead_delta=lookahead_delta,
+                open_ended=open_ended,
                 num_rows=rows_count,
                 bucket_count=1 << num_bits,
                 mom_groups=mom_groups,
@@ -851,6 +879,10 @@ def _resolve_concept_events(
     support_step_delta: pd.Timedelta,
     max_delta: pd.Timedelta | None,
     min_support: int,
+    boundary_mad_multiplier: float,
+    lookback_delta: pd.Timedelta | None,
+    lookahead_delta: pd.Timedelta | None,
+    open_ended: bool,
     num_rows: int,
     bucket_count: int,
     mom_groups: int,
@@ -862,7 +894,7 @@ def _resolve_concept_events(
     )
     records: list[dict[str, object]] = []
     for cluster in clusters:
-        event = _best_event_split(
+        event = _resolve_event_boundaries(
             concept_id,
             cluster,
             prefixes=prefixes,
@@ -872,6 +904,10 @@ def _resolve_concept_events(
             support_step_delta=support_step_delta,
             max_delta=max_delta,
             min_support=min_support,
+            boundary_mad_multiplier=boundary_mad_multiplier,
+            lookback_delta=lookback_delta,
+            lookahead_delta=lookahead_delta,
+            open_ended=open_ended,
             num_rows=num_rows,
             bucket_count=bucket_count,
             mom_groups=mom_groups,
@@ -898,6 +934,12 @@ def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
             left_count=("left_count", "max"),
             right_count=("right_count", "max"),
             method=("method", "first"),
+            event_start=("event_start", "first"),
+            event_end=("event_end", "first"),
+            boundary_status=("boundary_status", "first"),
+            start_boundary_score=("start_boundary_score", "max"),
+            end_boundary_score=("end_boundary_score", "max"),
+            boundary_floor=("boundary_floor", "max"),
             source_window_count=("source_window_count", "sum"),
             source_score_max=("source_score_max", "max"),
             source_score_median=("source_score_median", "median"),
@@ -982,7 +1024,7 @@ def _windows_related(
     return overlap_ratio >= min_overlap or midpoint_distance <= merge_delta
 
 
-def _best_event_split(
+def _resolve_event_boundaries(
     concept_id: str,
     cluster: pd.DataFrame,
     *,
@@ -993,18 +1035,152 @@ def _best_event_split(
     support_step_delta: pd.Timedelta,
     max_delta: pd.Timedelta | None,
     min_support: int,
+    boundary_mad_multiplier: float,
+    lookback_delta: pd.Timedelta | None,
+    lookahead_delta: pd.Timedelta | None,
+    open_ended: bool,
     num_rows: int,
     bucket_count: int,
     mom_groups: int,
 ) -> dict[str, object] | None:
-    search_start, search_end = _event_search_bounds(cluster)
-    if search_end <= search_start:
+    if not prefix_dates:
         return None
 
-    best: dict[str, object] | None = None
-    split = search_start + search_step_delta
-    while split < search_end:
-        left_start, left_supported = _support_aware_start(
+    peak = cast(pd.Series, cluster.sort_values("score", ascending=False).iloc[0])
+    peak_start = cast(pd.Timestamp, peak["window_start"])
+    peak_end = cast(pd.Timestamp, peak["window_end"])
+    if peak_end <= peak_start:
+        return None
+
+    start_boundary, start_floor = _best_start_boundary(
+        prefixes,
+        prefix_dates=prefix_dates,
+        peak_start=peak_start,
+        peak_end=peak_end,
+        lookback_delta=lookback_delta,
+        search_step_delta=search_step_delta,
+        initial_delta=initial_delta,
+        support_step_delta=support_step_delta,
+        max_delta=max_delta,
+        min_support=min_support,
+        boundary_mad_multiplier=boundary_mad_multiplier,
+        num_rows=num_rows,
+        bucket_count=bucket_count,
+        mom_groups=mom_groups,
+    )
+    if start_boundary is None:
+        return None
+
+    event_start = cast(pd.Timestamp, start_boundary["split"])
+    baseline_start = cast(pd.Timestamp, start_boundary["baseline_start"])
+    baseline_n = cast(int, start_boundary["baseline_n"])
+    baseline_counts = cast(np.ndarray, start_boundary["baseline_counts"])
+
+    end_boundary, end_floor = _best_end_boundary(
+        prefixes,
+        prefix_dates=prefix_dates,
+        event_start=event_start,
+        peak_end=peak_end,
+        lookahead_delta=lookahead_delta,
+        search_step_delta=search_step_delta,
+        initial_delta=initial_delta,
+        support_step_delta=support_step_delta,
+        max_delta=max_delta,
+        min_support=min_support,
+        boundary_mad_multiplier=boundary_mad_multiplier,
+        num_rows=num_rows,
+        bucket_count=bucket_count,
+        mom_groups=mom_groups,
+    )
+
+    if end_boundary is None:
+        if not open_ended:
+            return None
+        event_end = prefix_dates[-1]
+        end_score = 0.0
+        end_credible = False
+    else:
+        event_end = cast(pd.Timestamp, end_boundary["split"])
+        end_score = cast(float, end_boundary["score"])
+        end_credible = cast(bool, end_boundary["credible"])
+
+    if event_end <= event_start:
+        return None
+    event_n, event_counts = _interval_sketch(
+        prefixes,
+        prefix_dates=prefix_dates,
+        start=event_start,
+        end=event_end,
+        num_rows=num_rows,
+        bucket_count=bucket_count,
+    )
+    if baseline_n < min_support or event_n < min_support:
+        return None
+
+    final_score = dense_race_score(
+        baseline_counts,
+        event_counts,
+        left_n=baseline_n,
+        right_n=event_n,
+        mom_groups=mom_groups,
+    )
+    start_credible = cast(bool, start_boundary["credible"])
+    boundary_status = _event_boundary_status(
+        start_credible=start_credible,
+        end_credible=end_credible,
+        open_end=end_boundary is None,
+    )
+    score_series = cast(pd.Series, cluster["score"])
+    boundary_floor = max(start_floor, end_floor)
+    return {
+        "concept_id": concept_id,
+        "window_start": event_start,
+        "window_end": event_end,
+        "comparison_start": baseline_start,
+        "comparison_end": event_start,
+        "score": final_score,
+        "left_count": baseline_n,
+        "right_count": event_n,
+        "method": "srp_race_mom_event",
+        "event_date": peak_start,
+        "event_start": event_start,
+        "event_end": event_end,
+        "boundary_status": boundary_status,
+        "start_boundary_score": cast(float, start_boundary["score"]),
+        "end_boundary_score": end_score,
+        "boundary_floor": boundary_floor,
+        "source_window_count": len(cluster),
+        "source_score_max": float(score_series.max()),
+        "source_score_median": float(score_series.median()),
+    }
+
+
+def _best_start_boundary(
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    *,
+    prefix_dates: list[pd.Timestamp],
+    peak_start: pd.Timestamp,
+    peak_end: pd.Timestamp,
+    lookback_delta: pd.Timedelta | None,
+    search_step_delta: pd.Timedelta,
+    initial_delta: pd.Timedelta,
+    support_step_delta: pd.Timedelta,
+    max_delta: pd.Timedelta | None,
+    min_support: int,
+    boundary_mad_multiplier: float,
+    num_rows: int,
+    bucket_count: int,
+    mom_groups: int,
+) -> tuple[dict[str, object] | None, float]:
+    search_start = prefix_dates[0]
+    if lookback_delta is not None:
+        search_start = max(search_start, peak_start - lookback_delta)
+    search_end = peak_start
+    candidates: list[dict[str, object]] = []
+    for split in _candidate_splits(search_start, search_end, search_step_delta):
+        if split >= peak_end:
+            continue
+        baseline_start, baseline_supported = _support_aware_start(
             prefixes,
             prefix_dates=prefix_dates,
             end=split,
@@ -1015,7 +1191,83 @@ def _best_event_split(
             num_rows=num_rows,
             bucket_count=bucket_count,
         )
-        right_end, right_supported = _support_aware_end(
+        if not baseline_supported:
+            continue
+        baseline_n, baseline_counts = _interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=baseline_start,
+            end=split,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        event_n, event_counts = _interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=split,
+            end=peak_end,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        if baseline_n < min_support or event_n < min_support:
+            continue
+        score = dense_race_score(
+            baseline_counts,
+            event_counts,
+            left_n=baseline_n,
+            right_n=event_n,
+            mom_groups=mom_groups,
+        )
+        candidates.append(
+            {
+                "split": split,
+                "baseline_start": baseline_start,
+                "baseline_n": baseline_n,
+                "baseline_counts": baseline_counts,
+                "score": score,
+            }
+        )
+    floor = _boundary_floor(
+        [cast(float, candidate["score"]) for candidate in candidates],
+        boundary_mad_multiplier,
+    )
+    if not candidates:
+        return None, floor
+    for candidate in candidates:
+        score = cast(float, candidate["score"])
+        candidate["credible"] = score > floor and score > 0.0
+    credible = [candidate for candidate in candidates if cast(bool, candidate["credible"])]
+    if credible:
+        return max(credible, key=lambda candidate: cast(float, candidate["score"])), floor
+    return max(candidates, key=lambda candidate: cast(float, candidate["score"])), floor
+
+
+def _best_end_boundary(
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    *,
+    prefix_dates: list[pd.Timestamp],
+    event_start: pd.Timestamp,
+    peak_end: pd.Timestamp,
+    lookahead_delta: pd.Timedelta | None,
+    search_step_delta: pd.Timedelta,
+    initial_delta: pd.Timedelta,
+    support_step_delta: pd.Timedelta,
+    max_delta: pd.Timedelta | None,
+    min_support: int,
+    boundary_mad_multiplier: float,
+    num_rows: int,
+    bucket_count: int,
+    mom_groups: int,
+) -> tuple[dict[str, object] | None, float]:
+    search_start = peak_end
+    search_end = prefix_dates[-1]
+    if lookahead_delta is not None:
+        search_end = min(search_end, peak_end + lookahead_delta)
+    candidates: list[dict[str, object]] = []
+    for split in _candidate_splits(search_start, search_end, search_step_delta):
+        if split <= event_start or split >= prefix_dates[-1]:
+            continue
+        post_end, post_supported = _support_aware_end(
             prefixes,
             prefix_dates=prefix_dates,
             start=split,
@@ -1026,50 +1278,84 @@ def _best_event_split(
             num_rows=num_rows,
             bucket_count=bucket_count,
         )
-        if left_supported and right_supported:
-            left_n, left_counts = _interval_sketch(
-                prefixes,
-                prefix_dates=prefix_dates,
-                start=left_start,
-                end=split,
-                num_rows=num_rows,
-                bucket_count=bucket_count,
-            )
-            right_n, right_counts = _interval_sketch(
-                prefixes,
-                prefix_dates=prefix_dates,
-                start=split,
-                end=right_end,
-                num_rows=num_rows,
-                bucket_count=bucket_count,
-            )
-            if left_n >= min_support and right_n >= min_support:
-                score = dense_race_score(
-                    left_counts,
-                    right_counts,
-                    left_n=left_n,
-                    right_n=right_n,
-                    mom_groups=mom_groups,
-                )
-                if best is None or score > cast(float, best["score"]):
-                    score_series = cast(pd.Series, cluster["score"])
-                    best = {
-                        "concept_id": concept_id,
-                        "window_start": split,
-                        "window_end": right_end,
-                        "comparison_start": left_start,
-                        "comparison_end": split,
-                        "score": score,
-                        "left_count": left_n,
-                        "right_count": right_n,
-                        "method": "srp_race_mom_event",
-                        "event_date": split,
-                        "source_window_count": len(cluster),
-                        "source_score_max": float(score_series.max()),
-                        "source_score_median": float(score_series.median()),
-                    }
-        split += search_step_delta
-    return best
+        if not post_supported:
+            continue
+        event_n, event_counts = _interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=event_start,
+            end=split,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        post_n, post_counts = _interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=split,
+            end=post_end,
+            num_rows=num_rows,
+            bucket_count=bucket_count,
+        )
+        if event_n < min_support or post_n < min_support:
+            continue
+        score = dense_race_score(
+            event_counts,
+            post_counts,
+            left_n=event_n,
+            right_n=post_n,
+            mom_groups=mom_groups,
+        )
+        candidates.append({"split": split, "score": score})
+    floor = _boundary_floor(
+        [cast(float, candidate["score"]) for candidate in candidates],
+        boundary_mad_multiplier,
+    )
+    if not candidates:
+        return None, floor
+    for candidate in candidates:
+        score = cast(float, candidate["score"])
+        candidate["credible"] = score > floor and score > 0.0
+    credible = [candidate for candidate in candidates if cast(bool, candidate["credible"])]
+    if credible:
+        return min(credible, key=lambda candidate: cast(pd.Timestamp, candidate["split"])), floor
+    return None, floor
+
+
+def _candidate_splits(
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    step_delta: pd.Timedelta,
+) -> Iterable[pd.Timestamp]:
+    split = start
+    while split <= end:
+        yield split
+        split += step_delta
+
+
+def _boundary_floor(scores: list[float], multiplier: float) -> float:
+    if not scores:
+        return 0.0
+    values = np.asarray(scores, dtype=float)
+    median = float(np.median(values))
+    mad = float(np.median(np.abs(values - median)))
+    if mad > 0.0:
+        return median + (multiplier * mad)
+    return float(np.quantile(values, 0.75))
+
+
+def _event_boundary_status(
+    *,
+    start_credible: bool,
+    end_credible: bool,
+    open_end: bool,
+) -> str:
+    if open_end:
+        return "open_end"
+    if not start_credible:
+        return "weak_start"
+    if end_credible:
+        return "closed"
+    return "weak_end"
 
 
 def _event_search_bounds(cluster: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timestamp]:

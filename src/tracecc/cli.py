@@ -373,6 +373,28 @@ def events(
         int,
         typer.Option("--min-support", help="Minimum occurrence support on both sides."),
     ] = 10,
+    boundary_mad_multiplier: Annotated[
+        float,
+        typer.Option(
+            "--boundary-mad-multiplier",
+            help="MAD multiplier for credible RACE event boundaries.",
+        ),
+    ] = 3.0,
+    boundary_lookback: Annotated[
+        str | None,
+        typer.Option("--boundary-lookback", help="Maximum lookback for event starts."),
+    ] = None,
+    boundary_lookahead: Annotated[
+        str | None,
+        typer.Option("--boundary-lookahead", help="Maximum lookahead for event ends."),
+    ] = None,
+    open_ended: Annotated[
+        bool,
+        typer.Option(
+            "--open-ended/--no-open-ended",
+            help="Emit events without a credible end as open-ended.",
+        ),
+    ] = True,
     rows: Annotated[
         int,
         typer.Option("--rows", "--num-tables", help="Number of dense RACE rows."),
@@ -412,6 +434,10 @@ def events(
             window_step=window_step,
             max_window=max_window,
             min_support=min_support,
+            boundary_mad_multiplier=boundary_mad_multiplier,
+            boundary_lookback=boundary_lookback,
+            boundary_lookahead=boundary_lookahead,
+            open_ended=open_ended,
             num_rows=rows,
             num_bits=bits,
             vector_dim=vector_dim,

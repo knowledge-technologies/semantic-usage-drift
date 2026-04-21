@@ -435,3 +435,120 @@ def test_resolve_previous_events_searches_inside_current_window_cluster() -> Non
     assert len(events) == 1
     assert events.iloc[0]["event_date"] >= pd.Timestamp("2020-01-07")
     assert events.iloc[0]["event_date"] < pd.Timestamp("2020-01-13")
+
+
+def test_resolve_events_can_start_before_alarm_window() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=5, freq="D")):
+        _insert_vector(connection, f"before-{index}", str(timestamp.date()), [1.0, 0.0])
+    for index, timestamp in enumerate(pd.date_range("2020-01-06", periods=5, freq="D")):
+        _insert_vector(connection, f"during-{index}", str(timestamp.date()), [-1.0, 0.0])
+    for index, timestamp in enumerate(pd.date_range("2020-01-11", periods=5, freq="D")):
+        _insert_vector(connection, f"after-{index}", str(timestamp.date()), [1.0, 0.0])
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
+    raw_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": "2020-01-08",
+                "window_end": "2020-01-11",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-01-08",
+                "score": 0.9,
+                "left_count": 7,
+                "right_count": 3,
+                "method": "srp_race_mom_previous",
+            },
+            {
+                "concept_id": "concept",
+                "window_start": "2020-02-01",
+                "window_end": "2020-02-02",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-02-01",
+                "score": 0.1,
+                "left_count": 15,
+                "right_count": 0,
+                "method": "srp_race_mom_previous",
+            },
+        ]
+    )
+
+    events = resolve_drift_events(
+        connection,
+        raw_scores,
+        percentile=0.4,
+        merge_days="7D",
+        search_step="1D",
+        window="2D",
+        window_step="1D",
+        max_window="5D",
+        min_support=2,
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
+        seed=7,
+    )
+
+    assert len(events) == 1
+    assert events.iloc[0]["event_start"] < pd.Timestamp("2020-01-08")
+    assert events.iloc[0]["window_start"] == events.iloc[0]["event_start"]
+    assert events.iloc[0]["comparison_end"] == events.iloc[0]["event_start"]
+
+
+def test_resolve_events_emits_open_end_for_permanent_change() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=5, freq="D")):
+        _insert_vector(connection, f"before-{index}", str(timestamp.date()), [1.0, 0.0])
+    for index, timestamp in enumerate(pd.date_range("2020-01-06", periods=10, freq="D")):
+        _insert_vector(connection, f"after-{index}", str(timestamp.date()), [-1.0, 0.0])
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
+    raw_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": "2020-01-08",
+                "window_end": "2020-01-11",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-01-08",
+                "score": 0.9,
+                "left_count": 7,
+                "right_count": 3,
+                "method": "srp_race_mom_previous",
+            },
+            {
+                "concept_id": "concept",
+                "window_start": "2020-02-01",
+                "window_end": "2020-02-02",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-02-01",
+                "score": 0.1,
+                "left_count": 15,
+                "right_count": 0,
+                "method": "srp_race_mom_previous",
+            },
+        ]
+    )
+
+    events = resolve_drift_events(
+        connection,
+        raw_scores,
+        percentile=0.4,
+        merge_days="7D",
+        search_step="1D",
+        window="2D",
+        window_step="1D",
+        max_window="5D",
+        min_support=2,
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
+        seed=7,
+    )
+
+    assert len(events) == 1
+    assert events.iloc[0]["boundary_status"] == "open_end"
+    assert events.iloc[0]["event_end"] == pd.Timestamp("2020-01-16")
