@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import html
+from io import BytesIO
 from pathlib import Path
 from typing import Any, cast
 
@@ -133,6 +135,7 @@ def write_timeline(
     *,
     concept_id: str,
     title: str | None = None,
+    periods: pd.DataFrame | None = None,
 ) -> Path:
     """Write a one-concept score timeline PNG and return its path."""
     _configure_matplotlib_cache()
@@ -147,7 +150,7 @@ def write_timeline(
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig, axis = plt.subplots(figsize=(14, 5))
-    axis.plot(frame["window_start"], frame["score"], marker="o", linewidth=1.5)
+    _draw_timeline(axis, frame, periods=periods)
     axis.set_ylabel("Drift score")
     axis.set_xlabel("Window start")
     axis.set_title(title or f"Drift timeline: {concept_id}")
@@ -171,6 +174,7 @@ def write_collocate_report(
     top_periods: int = 3,
     top_collocates: int = 12,
     title: str = "High-Drift Collocates",
+    timeline_scores: Path | None = None,
 ) -> Path:
     """Write a self-contained HTML report for presenting high-drift collocates."""
     if top_periods <= 0:
@@ -194,6 +198,7 @@ def write_collocate_report(
             title=title,
             top_periods=top_periods,
             top_collocates=top_collocates,
+            timeline_scores=timeline_scores,
         ),
         encoding="utf-8",
     )
@@ -206,6 +211,7 @@ def collocate_report_html(
     title: str,
     top_periods: int,
     top_collocates: int,
+    timeline_scores: Path | None = None,
 ) -> str:
     """Render collocate rows as presentation-friendly HTML."""
     period_columns = [
@@ -235,8 +241,16 @@ def collocate_report_html(
             concept,
         ),
     )
+    timeline_sections: list[str] = []
     for concept in concept_order:
         concept_periods = selected_periods_by_concept[concept]
+        timeline_html = _timeline_section(
+            timeline_scores,
+            concept=concept,
+            periods=concept_periods,
+        )
+        if timeline_html:
+            timeline_sections.append(timeline_html)
         period_cards = [
             _collocate_period_card(frame, period, max_drift, top_collocates)
             for _, period in concept_periods.iterrows()
@@ -288,6 +302,7 @@ def collocate_report_html(
                 "values point right, negative values point left.</p>"
             ),
             "</section>",
+            *timeline_sections,
             *sections,
             "</main>",
             "</body>",
@@ -308,6 +323,81 @@ def selected_collocate_periods_by_concept(
         concept_periods = cast(pd.DataFrame, periods[periods["concept_id"] == concept])
         selected[concept] = concept_periods.head(top_periods).sort_values("window_start")
     return selected
+
+
+def _timeline_section(
+    timeline_scores: Path | None,
+    *,
+    concept: str,
+    periods: pd.DataFrame,
+) -> str | None:
+    if timeline_scores is None:
+        return None
+    image = _timeline_data_uri(timeline_scores, concept=concept, periods=periods)
+    return "\n".join(
+        [
+            '<section class="timelineSection">',
+            f"<h2>{html.escape(concept)} Timeline</h2>",
+            (
+                "<p>Red shading marks each displayed baseline period; blue shading marks "
+                "the corresponding current/event period.</p>"
+            ),
+            f'<img src="{image}" alt="Drift timeline for {html.escape(concept)}">',
+            "</section>",
+        ]
+    )
+
+
+def _timeline_data_uri(
+    input_path: Path,
+    *,
+    concept: str,
+    periods: pd.DataFrame,
+) -> str:
+    _configure_matplotlib_cache()
+    import matplotlib.pyplot as plt
+
+    scores = load_scores(input_path)
+    frame = cast(pd.DataFrame, scores[scores["concept_id"] == concept]).sort_values("window_start")
+    if frame.empty:
+        raise ValueError(f"no scores found for concept_id {concept!r}")
+
+    fig, axis = plt.subplots(figsize=(14, 4.8))
+    _draw_timeline(axis, frame, periods=periods)
+    axis.set_ylabel("Drift score")
+    axis.set_xlabel("Window start")
+    axis.set_title(f"Drift timeline: {concept}")
+    fig.tight_layout()
+    buffer = BytesIO()
+    fig.savefig(buffer, format="png", dpi=180)
+    plt.close(fig)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _draw_timeline(
+    axis: Any,
+    frame: pd.DataFrame,
+    *,
+    periods: pd.DataFrame | None = None,
+) -> None:
+    if periods is not None:
+        for _, period in periods.iterrows():
+            axis.axvspan(
+                _as_timestamp(period["comparison_start"]),
+                _as_timestamp(period["comparison_end"]),
+                color="#dc2626",
+                alpha=0.16,
+                linewidth=0,
+            )
+            axis.axvspan(
+                _as_timestamp(period["window_start"]),
+                _as_timestamp(period["window_end"]),
+                color="#2563eb",
+                alpha=0.14,
+                linewidth=0,
+            )
+    axis.plot(frame["window_start"], frame["score"], marker="o", linewidth=1.5, color="#111827")
 
 
 def _collocate_period_card(
@@ -505,7 +595,8 @@ h1 {
 
 .hero p,
 .periodHeader p,
-.legend p {
+.legend p,
+.timelineSection p {
   margin: 0;
   color: var(--muted);
 }
@@ -524,6 +615,27 @@ h1 {
 
 .legend p + p {
   margin-top: 8px;
+}
+
+.timelineSection {
+  margin: 0 0 34px;
+  padding: 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.timelineSection h2 {
+  margin-bottom: 8px;
+}
+
+.timelineSection img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-top: 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
 }
 
 .target {

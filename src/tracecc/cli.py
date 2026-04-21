@@ -564,6 +564,13 @@ def collocate_report(
         typer.Option("--top-collocates", help="Collocates to show per period."),
     ] = 12,
     title: Annotated[str, typer.Option("--title", help="Report title.")] = "High-Drift Collocates",
+    timeline_scores: Annotated[
+        Path | None,
+        typer.Option(
+            "--timeline-scores",
+            help="Raw drift score CSV or Parquet to embed shaded timelines.",
+        ),
+    ] = None,
 ) -> None:
     """Render a presentation-friendly collocate HTML report."""
     from tracecc.visualize import write_collocate_report
@@ -576,6 +583,7 @@ def collocate_report(
         top_periods=top_periods,
         top_collocates=top_collocates,
         title=title,
+        timeline_scores=timeline_scores,
     )
     typer.echo(f"Wrote {written}")
 

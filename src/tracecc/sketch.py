@@ -893,6 +893,7 @@ def _resolve_concept_events(
         min_overlap=min_overlap,
     )
     records: list[dict[str, object]] = []
+    previous_event_end: pd.Timestamp | None = None
     for cluster in clusters:
         event = _resolve_event_boundaries(
             concept_id,
@@ -907,6 +908,7 @@ def _resolve_concept_events(
             boundary_mad_multiplier=boundary_mad_multiplier,
             lookback_delta=lookback_delta,
             lookahead_delta=lookahead_delta,
+            search_after=previous_event_end,
             open_ended=open_ended,
             num_rows=num_rows,
             bucket_count=bucket_count,
@@ -914,6 +916,7 @@ def _resolve_concept_events(
         )
         if event is not None:
             records.append(event)
+            previous_event_end = cast(pd.Timestamp, event["event_end"])
     return records
 
 
@@ -1038,6 +1041,7 @@ def _resolve_event_boundaries(
     boundary_mad_multiplier: float,
     lookback_delta: pd.Timedelta | None,
     lookahead_delta: pd.Timedelta | None,
+    search_after: pd.Timestamp | None,
     open_ended: bool,
     num_rows: int,
     bucket_count: int,
@@ -1058,6 +1062,7 @@ def _resolve_event_boundaries(
         peak_start=peak_start,
         peak_end=peak_end,
         lookback_delta=lookback_delta,
+        search_after=search_after,
         search_step_delta=search_step_delta,
         initial_delta=initial_delta,
         support_step_delta=support_step_delta,
@@ -1162,6 +1167,7 @@ def _best_start_boundary(
     peak_start: pd.Timestamp,
     peak_end: pd.Timestamp,
     lookback_delta: pd.Timedelta | None,
+    search_after: pd.Timestamp | None,
     search_step_delta: pd.Timedelta,
     initial_delta: pd.Timedelta,
     support_step_delta: pd.Timedelta,
@@ -1175,6 +1181,8 @@ def _best_start_boundary(
     search_start = prefix_dates[0]
     if lookback_delta is not None:
         search_start = max(search_start, peak_start - lookback_delta)
+    if search_after is not None:
+        search_start = max(search_start, search_after)
     search_end = peak_start
     candidates: list[dict[str, object]] = []
     for split in _candidate_splits(search_start, search_end, search_step_delta):
