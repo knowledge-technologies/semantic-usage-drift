@@ -486,6 +486,7 @@ def _collocate_period_card(
             f'<div class="driftBadge">drift {drift_score:.3f}</div>',
             f'<div class="driftMeter"><span style="width: {drift_width:.1f}%"></span></div>',
             "</div>",
+            timeline_html,
             '<div class="sideBars">',
             '<section class="sidePanel baselinePanel">',
             "<h4>More common in baseline</h4>",
@@ -496,7 +497,6 @@ def _collocate_period_card(
             *(current_bars or ['<p class="emptySide">No current-prominent collocates kept.</p>']),
             "</section>",
             "</div>",
-            timeline_html,
             "</article>",
         ]
     )
