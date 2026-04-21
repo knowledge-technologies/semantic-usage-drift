@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -244,6 +245,55 @@ def collocate_counts(
     return counts
 
 
+class CollocatePrefixIndex:
+    """Prefix-summed collocate counters for fast repeated interval counts."""
+
+    def __init__(
+        self,
+        contexts: pd.DataFrame,
+        *,
+        target_terms: set[str],
+        stopwords: frozenset[str],
+    ) -> None:
+        excluded = set()
+        for term in target_terms:
+            excluded.update(target_tokens(term))
+
+        by_timestamp: dict[pd.Timestamp, Counter[str]] = {}
+        for timestamp, context_text in contexts[["timestamp", "context_text"]].itertuples(
+            index=False,
+            name=None,
+        ):
+            key = cast(pd.Timestamp, pd.Timestamp(timestamp))
+            counts = by_timestamp.setdefault(key, Counter())
+            for token in tokenize(str(context_text), stopwords=stopwords):
+                if token not in excluded:
+                    counts[token] += 1
+
+        self.timestamps = sorted(by_timestamp)
+        self.prefixes: list[Counter[str]] = []
+        cumulative: Counter[str] = Counter()
+        for timestamp in self.timestamps:
+            cumulative.update(by_timestamp[timestamp])
+            self.prefixes.append(cumulative.copy())
+
+    def interval_counts(self, *, start: pd.Timestamp, end: pd.Timestamp) -> Counter[str]:
+        """Return collocate counts for [start, end)."""
+        end_prefix = self._prefix_before(end)
+        if not end_prefix:
+            return Counter()
+        start_prefix = self._prefix_before(start)
+        if not start_prefix:
+            return end_prefix.copy()
+        return end_prefix - start_prefix
+
+    def _prefix_before(self, timestamp: pd.Timestamp) -> Counter[str]:
+        index = bisect_left(self.timestamps, timestamp) - 1
+        if index < 0:
+            return Counter()
+        return self.prefixes[index]
+
+
 def keyness_records(
     *,
     current: Counter[str],
@@ -380,6 +430,12 @@ def extract_collocates(
         contexts["timestamp"] = pd.to_datetime(contexts["timestamp"])
 
         target_terms = terms_by_concept.get(concept_id, {concept_id})
+        progress_message(f"Indexing collocates for {concept_id}...", enabled=show_progress)
+        counts_index = CollocatePrefixIndex(
+            contexts,
+            target_terms=target_terms,
+            stopwords=stopwords,
+        )
         counts_cache: dict[tuple[pd.Timestamp, pd.Timestamp], Counter[str]] = {}
 
         for period in dataframe_records(concept_periods):
@@ -388,19 +444,15 @@ def extract_collocates(
             comparison_start = as_timestamp(period["comparison_start"])
             comparison_end = as_timestamp(period["comparison_end"])
             current_counts = interval_collocate_counts(
-                contexts,
+                counts_index,
                 start=window_start,
                 end=window_end,
-                target_terms=target_terms,
-                stopwords=stopwords,
                 cache=counts_cache,
             )
             baseline_counts = interval_collocate_counts(
-                contexts,
+                counts_index,
                 start=comparison_start,
                 end=comparison_end,
-                target_terms=target_terms,
-                stopwords=stopwords,
                 cache=counts_cache,
             )
             if not current_counts or not baseline_counts:
@@ -460,23 +512,16 @@ def occurrence_contexts(
 
 
 def interval_collocate_counts(
-    contexts: pd.DataFrame,
+    counts_index: CollocatePrefixIndex,
     *,
     start: pd.Timestamp,
     end: pd.Timestamp,
-    target_terms: set[str],
-    stopwords: frozenset[str],
     cache: dict[tuple[pd.Timestamp, pd.Timestamp], Counter[str]],
 ) -> Counter[str]:
     """Count collocates for a single interval, caching repeated interval requests."""
     key = (start, end)
     if key not in cache:
-        mask = (contexts["timestamp"] >= start) & (contexts["timestamp"] < end)
-        cache[key] = collocate_counts(
-            cast(pd.DataFrame, contexts.loc[mask]),
-            target_terms=target_terms,
-            stopwords=stopwords,
-        )
+        cache[key] = counts_index.interval_counts(start=start, end=end)
     return cache[key]
 
 

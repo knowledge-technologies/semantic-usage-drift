@@ -6,9 +6,11 @@ import numpy as np
 import pandas as pd
 
 from tracecc.collocates import (
+    CollocatePrefixIndex,
     collocate_counts,
     extract_collocates,
     high_drift_periods,
+    interval_collocate_counts,
     keyness_records,
     normalize_collocate_periods,
     tokenize,
@@ -78,6 +80,48 @@ def test_collocate_counts_excludes_target_tokens() -> None:
 
     assert counts["patient"] == 0
     assert counts["fever"] == 2
+
+
+def test_prefix_interval_counts_match_direct_half_open_counts() -> None:
+    contexts = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(["2020-01-01", "2020-01-02", "2020-01-03", "2020-01-03"]),
+            "context_text": [
+                "patient received care",
+                "patient had fever",
+                "patient fever worsened",
+                "patient received medicine",
+            ],
+        }
+    )
+    index = CollocatePrefixIndex(
+        contexts,
+        target_terms={"patient"},
+        stopwords=frozenset(),
+    )
+    start = cast(pd.Timestamp, pd.Timestamp("2020-01-02"))
+    end = cast(pd.Timestamp, pd.Timestamp("2020-01-03"))
+
+    counts = interval_collocate_counts(
+        index,
+        start=start,
+        end=end,
+        cache={},
+    )
+    direct = collocate_counts(
+        cast(
+            pd.DataFrame,
+            contexts[
+                (contexts["timestamp"] >= pd.Timestamp("2020-01-02"))
+                & (contexts["timestamp"] < pd.Timestamp("2020-01-03"))
+            ],
+        ),
+        target_terms={"patient"},
+        stopwords=frozenset(),
+    )
+
+    assert counts == direct
+    assert counts == Counter({"had": 1, "fever": 1})
 
 
 def test_keyness_keeps_both_current_and_baseline_specific_collocates() -> None:
