@@ -241,18 +241,17 @@ def collocate_report_html(
             concept,
         ),
     )
-    timeline_sections: list[str] = []
+    timeline_frames = _timeline_frames(timeline_scores, concept_order)
     for concept in concept_order:
         concept_periods = selected_periods_by_concept[concept]
-        timeline_html = _timeline_section(
-            timeline_scores,
-            concept=concept,
-            periods=concept_periods,
-        )
-        if timeline_html:
-            timeline_sections.append(timeline_html)
         period_cards = [
-            _collocate_period_card(frame, period, max_drift, top_collocates)
+            _collocate_period_card(
+                frame,
+                period,
+                max_drift,
+                top_collocates,
+                timeline_frame=timeline_frames.get(concept),
+            )
             for _, period in concept_periods.iterrows()
         ]
         sections.append(
@@ -302,7 +301,6 @@ def collocate_report_html(
                 "values point right, negative values point left.</p>"
             ),
             "</section>",
-            *timeline_sections,
             *sections,
             "</main>",
             "</body>",
@@ -325,42 +323,53 @@ def selected_collocate_periods_by_concept(
     return selected
 
 
-def _timeline_section(
+def _timeline_frames(
     timeline_scores: Path | None,
+    concept_order: list[str],
+) -> dict[str, pd.DataFrame]:
+    if timeline_scores is None:
+        return {}
+    scores = load_scores(timeline_scores)
+    return {
+        concept: cast(
+            pd.DataFrame,
+            scores[scores["concept_id"] == concept],
+        ).sort_values("window_start")
+        for concept in concept_order
+    }
+
+
+def _period_timeline_html(
+    timeline_frame: pd.DataFrame | None,
     *,
     concept: str,
-    periods: pd.DataFrame,
-) -> str | None:
-    if timeline_scores is None:
-        return None
-    image = _timeline_data_uri(timeline_scores, concept=concept, periods=periods)
+    period: pd.Series,
+) -> str:
+    if timeline_frame is None or timeline_frame.empty:
+        return ""
+    period_frame = pd.DataFrame([period.to_dict()])
+    image = _timeline_data_uri(timeline_frame, concept=concept, periods=period_frame)
     return "\n".join(
         [
-            '<section class="timelineSection">',
-            f"<h2>{html.escape(concept)} Timeline</h2>",
-            (
-                "<p>Red shading marks each displayed baseline period; blue shading marks "
-                "the corresponding current/event period.</p>"
-            ),
-            f'<img src="{image}" alt="Drift timeline for {html.escape(concept)}">',
-            "</section>",
+            '<div class="periodTimeline">',
+            '<div class="periodTimelineHeader">',
+            "<span>timeline</span>",
+            "<strong>red baseline, blue current</strong>",
+            "</div>",
+            f'<img src="{image}" alt="Drift timeline for {html.escape(concept)} event">',
+            "</div>",
         ]
     )
 
 
 def _timeline_data_uri(
-    input_path: Path,
+    frame: pd.DataFrame,
     *,
     concept: str,
     periods: pd.DataFrame,
 ) -> str:
     _configure_matplotlib_cache()
     import matplotlib.pyplot as plt
-
-    scores = load_scores(input_path)
-    frame = cast(pd.DataFrame, scores[scores["concept_id"] == concept]).sort_values("window_start")
-    if frame.empty:
-        raise ValueError(f"no scores found for concept_id {concept!r}")
 
     fig, axis = plt.subplots(figsize=(14, 4.8))
     _draw_timeline(axis, frame, periods=periods)
@@ -405,6 +414,8 @@ def _collocate_period_card(
     period: pd.Series,
     max_drift: float,
     top_collocates: int,
+    *,
+    timeline_frame: pd.DataFrame | None = None,
 ) -> str:
     concept = str(period["concept_id"])
     window_start = _as_timestamp(period["window_start"])
@@ -430,6 +441,7 @@ def _collocate_period_card(
     drift_width = 0.0 if max_drift <= 0 else min(100.0, (drift_score / max_drift) * 100.0)
     baseline_bars = [_side_collocate_bar(row, max_keyness) for _, row in baseline_rows.iterrows()]
     current_bars = [_side_collocate_bar(row, max_keyness) for _, row in current_rows.iterrows()]
+    timeline_html = _period_timeline_html(timeline_frame, concept=concept, period=period)
     return "\n".join(
         [
             '<article class="period">',
@@ -458,6 +470,7 @@ def _collocate_period_card(
             *(current_bars or ['<p class="emptySide">No current-prominent collocates kept.</p>']),
             "</section>",
             "</div>",
+            timeline_html,
             "</article>",
         ]
     )
@@ -595,8 +608,7 @@ h1 {
 
 .hero p,
 .periodHeader p,
-.legend p,
-.timelineSection p {
+.legend p {
   margin: 0;
   color: var(--muted);
 }
@@ -617,23 +629,33 @@ h1 {
   margin-top: 8px;
 }
 
-.timelineSection {
-  margin: 0 0 34px;
-  padding: 18px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: 8px;
+.periodTimeline {
+  margin-top: 16px;
 }
 
-.timelineSection h2 {
+.periodTimelineHeader {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
   margin-bottom: 8px;
 }
 
-.timelineSection img {
+.periodTimelineHeader span {
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.periodTimelineHeader strong {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.periodTimeline img {
   display: block;
   width: 100%;
   height: auto;
-  margin-top: 14px;
   border: 1px solid var(--line);
   border-radius: 6px;
 }
