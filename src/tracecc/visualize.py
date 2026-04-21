@@ -11,40 +11,7 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
-
-def load_scores(path: Path) -> pd.DataFrame:
-    """Load a drift score CSV or Parquet report."""
-    scores = pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
-    if "window_start" not in scores.columns:
-        raise ValueError("score file must contain a window_start column")
-    scores["window_start"] = pd.to_datetime(scores["window_start"])
-    return scores
-
-
-def load_collocates(path: Path) -> pd.DataFrame:
-    """Load a collocate CSV or Parquet report."""
-    frame = pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
-    required = {
-        "concept_id",
-        "window_start",
-        "window_end",
-        "comparison_start",
-        "comparison_end",
-        "drift_score",
-        "collocate",
-        "current_count",
-        "baseline_count",
-        "current_rate",
-        "baseline_rate",
-        "log_ratio",
-        "keyness",
-    }
-    missing = sorted(required.difference(frame.columns))
-    if missing:
-        raise ValueError(f"collocate file is missing columns: {', '.join(missing)}")
-    for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
-        frame[column] = pd.to_datetime(frame[column])
-    return frame
+from tracecc.reports import load_scores
 
 
 def load_snippets(path: Path) -> pd.DataFrame:
@@ -56,6 +23,7 @@ def load_snippets(path: Path) -> pd.DataFrame:
         "window_end",
         "comparison_start",
         "comparison_end",
+        "side",
         "timestamp",
         "term",
         "snippet",
@@ -189,76 +157,92 @@ def write_timeline(
     return output_path
 
 
-def write_collocate_report(
+def write_snippet_report(
     input_path: Path,
     output_path: Path,
     *,
     concept_id: str | None = None,
     top_periods: int = 3,
-    top_collocates: int = 12,
-    title: str = "High-Drift Collocates",
+    top_snippets: int = 5,
+    title: str = "High-Drift Representative Snippets",
     timeline_scores: Path | None = None,
-    snippets: Path | None = None,
 ) -> Path:
-    """Write a self-contained HTML report for presenting high-drift collocates."""
+    """Write a self-contained HTML report for presenting representative snippets."""
     if top_periods <= 0:
         raise ValueError("top_periods must be positive")
-    if top_collocates <= 0:
-        raise ValueError("top_collocates must be positive")
+    if top_snippets <= 0:
+        raise ValueError("top_snippets must be positive")
 
-    frame = load_collocates(input_path)
+    frame = load_snippets(input_path)
     if concept_id is not None:
         concept_values = cast(pd.Series, frame["concept_id"])
         frame = cast(pd.DataFrame, frame[concept_values == concept_id])
         if frame.empty:
-            raise ValueError(f"no collocates found for concept_id {concept_id!r}")
+            raise ValueError(f"no snippets found for concept_id {concept_id!r}")
     if frame.empty:
-        raise ValueError("collocate report is empty")
+        raise ValueError("snippet report is empty")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        collocate_report_html(
+        snippet_report_html(
             frame,
             title=title,
             top_periods=top_periods,
-            top_collocates=top_collocates,
             timeline_scores=timeline_scores,
-            snippets=snippets,
+            top_snippets=top_snippets,
         ),
         encoding="utf-8",
     )
     return output_path
 
 
-def collocate_report_html(
+def snippet_report_html(
     frame: pd.DataFrame,
     *,
     title: str,
     top_periods: int,
-    top_collocates: int,
     timeline_scores: Path | None = None,
-    snippets: Path | None = None,
+    top_snippets: int = 5,
 ) -> str:
-    """Render collocate rows as presentation-friendly HTML."""
+    """Render snippet rows as presentation-friendly HTML."""
     period_columns = [
         "concept_id",
         "window_start",
         "window_end",
         "comparison_start",
         "comparison_end",
-        "drift_score",
     ]
+    optional_period_columns = [
+        "drift_score",
+        "score",
+        "anchor_start",
+        "anchor_end",
+        "evidence_start",
+        "evidence_end",
+        "support_start",
+        "support_end",
+        "comparison_anchor_start",
+        "comparison_anchor_end",
+        "evidence_mode",
+    ]
+    period_columns.extend(column for column in optional_period_columns if column in frame.columns)
     period_frame = cast(pd.DataFrame, frame.loc[:, period_columns])
     periods = period_frame.drop_duplicates()
+    score_column = _period_score_column(periods)
     periods = cast(
         pd.DataFrame,
-        cast(Any, periods).sort_values(["concept_id", "drift_score"], ascending=[True, False]),
+        cast(Any, periods).sort_values(["concept_id", score_column], ascending=[True, False])
+        if score_column is not None
+        else cast(Any, periods).sort_values(["concept_id", "window_start"]),
     )
-    max_drift = float(cast(pd.Series, periods["drift_score"]).max())
+    max_drift = (
+        float(cast(pd.Series, periods[score_column]).max()) if score_column is not None else 1.0
+    )
     sections: list[str] = []
-    selected_periods_by_concept = selected_collocate_periods_by_concept(
+    selected_periods_by_concept = selected_snippet_periods_by_concept(
         periods,
         top_periods=top_periods,
+        score_column=score_column,
     )
     concept_order = sorted(
         selected_periods_by_concept,
@@ -268,17 +252,16 @@ def collocate_report_html(
         ),
     )
     timeline_frames = _timeline_frames(timeline_scores, concept_order)
-    snippet_frame = load_snippets(snippets) if snippets is not None else None
     for concept in concept_order:
         concept_periods = selected_periods_by_concept[concept]
         period_cards = [
-            _collocate_period_card(
+            _snippet_period_card(
                 frame,
                 period,
                 max_drift,
-                top_collocates,
+                top_snippets,
                 timeline_frame=timeline_frames.get(concept),
-                snippet_frame=snippet_frame,
+                score_column=score_column,
             )
             for _, period in concept_periods.iterrows()
         ]
@@ -302,7 +285,7 @@ def collocate_report_html(
             '<meta name="viewport" content="width=device-width, initial-scale=1">',
             f"<title>{html.escape(title)}</title>",
             "<style>",
-            _COLLOCATE_REPORT_CSS,
+            _SNIPPET_REPORT_CSS,
             "</style>",
             "</head>",
             "<body>",
@@ -310,28 +293,20 @@ def collocate_report_html(
             '<header class="hero">',
             f"<h1>{html.escape(title)}</h1>",
             (
-                f"<p>{len(concept_order)} targets, {len(periods)} high-drift periods, "
-                f"{len(frame)} collocate rows.</p>"
+                f"<p>{len(concept_order)} targets, {len(periods)} periods, "
+                f"{len(frame)} representative snippets.</p>"
             ),
             "</header>",
             '<section class="legend">',
             "<h2>How to Read This</h2>",
             (
                 "<p>Each card compares two periods for one target word: the earlier baseline "
-                "period on the left and the later high-drift period on the right. A bar points "
-                "toward the period where the collocate is more common.</p>"
+                "period on the left and the later evidence period on the right.</p>"
             ),
             (
-                "<p><strong>key</strong> is signed log-likelihood keyness: larger absolute "
-                "values mean a stronger period difference. <strong>current</strong> and "
-                "<strong>baseline</strong> are raw context-token counts. <strong>log2</strong> "
-                "is the log2 ratio of current rate to baseline rate after smoothing; positive "
-                "values point right, negative values point left.</p>"
-            ),
-            (
-                "<p>For sparse evidence periods, representative snippets are often more "
-                "reliable than collocate bars. Snippet scores rank individual target "
-                "occurrences by their RACE distance from the baseline period.</p>"
+                "<p>Snippet scores rank individual target occurrences by their RACE distance "
+                "from the opposite period. Current snippets are far from the baseline sketch; "
+                "baseline snippets are far from the current sketch.</p>"
             ),
             "</section>",
             *sections,
@@ -342,16 +317,22 @@ def collocate_report_html(
     )
 
 
-def selected_collocate_periods_by_concept(
+def selected_snippet_periods_by_concept(
     periods: pd.DataFrame,
     *,
     top_periods: int,
+    score_column: str | None = None,
 ) -> dict[str, pd.DataFrame]:
-    """Select strongest periods per concept and order each concept timeline by time."""
+    """Select strongest snippet periods per concept and order each concept timeline by time."""
     selected: dict[str, pd.DataFrame] = {}
     concepts = sorted(str(value) for value in periods["concept_id"].unique())
     for concept in concepts:
         concept_periods = cast(pd.DataFrame, periods[periods["concept_id"] == concept])
+        if score_column is not None:
+            concept_periods = cast(
+                pd.DataFrame,
+                cast(Any, concept_periods).sort_values(score_column, ascending=False),
+            )
         selected[concept] = concept_periods.head(top_periods).sort_values("window_start")
     return selected
 
@@ -468,71 +449,38 @@ def _timeline_tick_label(tick: pd.Timestamp, *, first: pd.Timestamp) -> str:
     return tick.strftime("'%y")
 
 
-def _collocate_period_card(
+def _snippet_period_card(
     frame: pd.DataFrame,
     period: pd.Series,
     max_drift: float,
-    top_collocates: int,
+    top_snippets: int,
     *,
     timeline_frame: pd.DataFrame | None = None,
-    snippet_frame: pd.DataFrame | None = None,
+    score_column: str | None = None,
 ) -> str:
     concept = str(period["concept_id"])
     window_start = _as_timestamp(period["window_start"])
     window_end = _as_timestamp(period["window_end"])
     comparison_start = _as_timestamp(period["comparison_start"])
     comparison_end = _as_timestamp(period["comparison_end"])
-    drift_score = _float_cell(period, "drift_score")
-
-    baseline_rows, current_rows = _period_collocate_sides(
+    drift_score = _float_cell(period, score_column) if score_column is not None else 0.0
+    drift_width = 0.0 if max_drift <= 0 else min(100.0, (drift_score / max_drift) * 100.0)
+    timeline_html = _period_timeline_html(timeline_frame, concept=concept, period=period)
+    snippet_html = _period_snippet_html(
         frame,
         concept=concept,
         window_start=window_start,
         window_end=window_end,
         comparison_start=comparison_start,
         comparison_end=comparison_end,
-        top=top_collocates,
+        top=top_snippets,
     )
-    max_keyness = max(
-        _max_abs_keyness(baseline_rows),
-        _max_abs_keyness(current_rows),
-        1.0,
-    )
-    drift_width = 0.0 if max_drift <= 0 else min(100.0, (drift_score / max_drift) * 100.0)
-    baseline_bars = [_side_collocate_bar(row, max_keyness) for _, row in baseline_rows.iterrows()]
-    current_bars = [_side_collocate_bar(row, max_keyness) for _, row in current_rows.iterrows()]
-    timeline_html = _period_timeline_html(timeline_frame, concept=concept, period=period)
-    snippet_html = _period_snippet_html(
-        snippet_frame,
-        concept=concept,
-        window_start=window_start,
-        window_end=window_end,
-        comparison_start=comparison_start,
-        comparison_end=comparison_end,
-    )
-    collocate_html = ""
-    if not snippet_html:
-        collocate_html = "\n".join(
-            [
-                '<div class="sideBars">',
-                '<section class="sidePanel baselinePanel">',
-                "<h4>More common in baseline</h4>",
-                *(
-                    baseline_bars
-                    or ['<p class="emptySide">No baseline-prominent collocates kept.</p>']
-                ),
-                "</section>",
-                '<section class="sidePanel currentPanel">',
-                "<h4>More common in current period</h4>",
-                *(
-                    current_bars
-                    or ['<p class="emptySide">No current-prominent collocates kept.</p>']
-                ),
-                "</section>",
-                "</div>",
-            ]
-        )
     period_note = _period_anchor_note(period)
+    score_html = (
+        f'<div class="driftBadge">drift {drift_score:.3f}</div>'
+        if score_column is not None
+        else '<div class="driftBadge">evidence</div>'
+    )
     return "\n".join(
         [
             '<article class="period">',
@@ -548,13 +496,12 @@ def _collocate_period_card(
             f"<strong>{_format_date(window_start)} to {_format_date(window_end)}</strong>",
             "</div>",
             "</div>",
-            f'<div class="driftBadge">drift {drift_score:.3f}</div>',
+            score_html,
             f'<div class="driftMeter"><span style="width: {drift_width:.1f}%"></span></div>',
             "</div>",
             period_note,
             timeline_html,
             snippet_html,
-            collocate_html,
             "</article>",
         ]
     )
@@ -568,6 +515,7 @@ def _period_snippet_html(
     window_end: pd.Timestamp,
     comparison_start: pd.Timestamp,
     comparison_end: pd.Timestamp,
+    top: int,
 ) -> str:
     if snippet_frame is None or snippet_frame.empty:
         return ""
@@ -581,8 +529,8 @@ def _period_snippet_html(
     rows = cast(pd.DataFrame, snippet_frame[mask]).sort_values("rank")
     if rows.empty:
         return ""
-    baseline_rows = cast(pd.DataFrame, rows[rows["side"].astype(str).eq("baseline")])
-    current_rows = cast(pd.DataFrame, rows[rows["side"].astype(str).eq("current")])
+    baseline_rows = cast(pd.DataFrame, rows[rows["side"].astype(str).eq("baseline")]).head(top)
+    current_rows = cast(pd.DataFrame, rows[rows["side"].astype(str).eq("current")]).head(top)
     baseline_snippets = [_snippet_item(row) for _, row in baseline_rows.iterrows()]
     current_snippets = [_snippet_item(row) for _, row in current_rows.iterrows()]
     return "\n".join(
@@ -645,65 +593,11 @@ def _period_anchor_note(period: pd.Series) -> str:
     return f'<p class="periodNote">{"; ".join(parts)}</p>'
 
 
-def _period_collocate_sides(
-    frame: pd.DataFrame,
-    *,
-    concept: str,
-    window_start: pd.Timestamp,
-    window_end: pd.Timestamp,
-    comparison_start: pd.Timestamp,
-    comparison_end: pd.Timestamp,
-    top: int,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    mask = (
-        (frame["concept_id"] == concept)
-        & (frame["window_start"] == window_start)
-        & (frame["window_end"] == window_end)
-        & (frame["comparison_start"] == comparison_start)
-        & (frame["comparison_end"] == comparison_end)
-    )
-    rows = cast(pd.DataFrame, frame[mask]).copy()
-    rows["abs_keyness"] = rows["keyness"].abs()
-    baseline_rows = cast(pd.DataFrame, rows[rows["keyness"] < 0.0])
-    current_rows = cast(pd.DataFrame, rows[rows["keyness"] > 0.0])
-    baseline_rows = baseline_rows.sort_values("abs_keyness", ascending=False).head(top)
-    current_rows = current_rows.sort_values("abs_keyness", ascending=False).head(top)
-    return baseline_rows, current_rows
-
-
-def _side_collocate_bar(row: pd.Series, max_keyness: float) -> str:
-    keyness = _float_cell(row, "keyness")
-    magnitude = abs(keyness)
-    width = min(100.0, (magnitude / max_keyness) * 100.0)
-    label = html.escape(str(row["collocate"]))
-    current_count = _int_cell(row, "current_count")
-    baseline_count = _int_cell(row, "baseline_count")
-    log_ratio = _float_cell(row, "log_ratio")
-    direction_class = "rightFill" if keyness >= 0 else "leftFill"
-    side_class = "currentBar" if keyness >= 0 else "baselineBar"
-    return "\n".join(
-        [
-            f'<div class="sideBar {side_class}">',
-            '<div class="sideBarHeader">',
-            f"<strong>{label}</strong>",
-            f"<span>key {keyness:.1f}</span>",
-            "</div>",
-            '<div class="sideTrack">',
-            f'<span class="barFill {direction_class}" style="width: {width:.1f}%"></span>',
-            "</div>",
-            (
-                f'<div class="metrics">baseline {baseline_count} &middot; '
-                f"current {current_count} &middot; log2 {log_ratio:.1f}</div>"
-            ),
-            "</div>",
-        ]
-    )
-
-
-def _max_abs_keyness(rows: pd.DataFrame) -> float:
-    if rows.empty:
-        return 0.0
-    return float(cast(pd.Series, rows["keyness"].abs()).max())
+def _period_score_column(periods: pd.DataFrame) -> str | None:
+    for column in ["drift_score", "score"]:
+        if column in periods.columns and cast(pd.Series, periods[column]).notna().any():
+            return column
+    return None
 
 
 def _as_timestamp(value: object) -> pd.Timestamp:
@@ -729,7 +623,7 @@ def _configure_matplotlib_cache() -> None:
     os.environ.setdefault("MPLCONFIGDIR", "/tmp")
 
 
-_COLLOCATE_REPORT_CSS = """
+_SNIPPET_REPORT_CSS = """
 :root {
   color-scheme: light;
   --ink: #202124;
@@ -900,90 +794,11 @@ h2 {
   background: var(--accent-soft);
 }
 
-.driftMeter span,
-.barFill {
+.driftMeter span {
   display: block;
   height: 100%;
   border-radius: 999px;
   background: var(--accent);
-}
-
-.sideBars {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 18px;
-}
-
-.sidePanel {
-  display: grid;
-  align-content: start;
-  gap: 10px;
-  min-width: 0;
-}
-
-.sidePanel h4 {
-  margin: 0;
-  color: var(--muted);
-  font-size: 13px;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.baselinePanel h4 {
-  color: var(--baseline);
-}
-
-.currentPanel h4 {
-  color: var(--accent-strong);
-}
-
-.sideBar {
-  display: grid;
-  gap: 4px;
-}
-
-.sideBarHeader {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 10px;
-  align-items: baseline;
-}
-
-.sideBarHeader strong {
-  overflow-wrap: anywhere;
-}
-
-.sideBarHeader span {
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.sideTrack {
-  overflow: hidden;
-  height: 12px;
-  border-radius: 999px;
-  background: var(--accent-soft);
-}
-
-.baselineBar .sideTrack {
-  background: var(--baseline-soft);
-}
-
-.baselineBar .barFill {
-  margin-left: auto;
-}
-
-.leftFill {
-  background: var(--baseline);
-}
-
-.rightFill {
-  background: var(--accent);
-}
-
-.metrics {
-  color: var(--muted);
-  font-size: 13px;
 }
 
 .periodNote {
@@ -1071,7 +886,7 @@ h2 {
   }
 
   .periodHeader,
-  .sideBars {
+  .snippetSides {
     grid-template-columns: 1fr;
   }
 
@@ -1087,8 +902,5 @@ h2 {
     display: none;
   }
 
-  .metrics {
-    font-size: 12px;
-  }
 }
 """

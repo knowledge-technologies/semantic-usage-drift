@@ -34,6 +34,17 @@ SNIPPET_COLUMNS = [
     "window_end",
     "comparison_start",
     "comparison_end",
+    "drift_score",
+    "score",
+    "anchor_start",
+    "anchor_end",
+    "evidence_start",
+    "evidence_end",
+    "support_start",
+    "support_end",
+    "comparison_anchor_start",
+    "comparison_anchor_end",
+    "evidence_mode",
     "side",
     "occurrence_id",
     "document_id",
@@ -42,6 +53,20 @@ SNIPPET_COLUMNS = [
     "snippet",
     "contribution_score",
     "rank",
+]
+
+PERIOD_METADATA_COLUMNS = [
+    "drift_score",
+    "score",
+    "anchor_start",
+    "anchor_end",
+    "evidence_start",
+    "evidence_end",
+    "support_start",
+    "support_end",
+    "comparison_anchor_start",
+    "comparison_anchor_end",
+    "evidence_mode",
 ]
 
 
@@ -95,6 +120,11 @@ def extract_evidence_snippets(
         baseline_end = _timestamp(period["comparison_end"])
         window_start = _timestamp(period["window_start"])
         window_end = _timestamp(period["window_end"])
+        period_metadata = {
+            column: period[column]
+            for column in PERIOD_METADATA_COLUMNS
+            if column in period and not pd.isna(period[column])
+        }
         baseline_n, baseline_counts = _interval_race_sketch(
             connection,
             concept_id=concept_id,
@@ -164,6 +194,7 @@ def extract_evidence_snippets(
                         "window_end": window_end,
                         "comparison_start": baseline_start,
                         "comparison_end": baseline_end,
+                        **period_metadata,
                         "side": side,
                         "rank": rank,
                         **row,

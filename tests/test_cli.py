@@ -24,11 +24,11 @@ def test_timeline_help() -> None:
     assert "Render a single-concept drift timeline" in result.stdout
 
 
-def test_collocate_report_help() -> None:
-    result = CliRunner().invoke(app, ["collocate-report", "--help"])
+def test_snippet_report_help() -> None:
+    result = CliRunner().invoke(app, ["snippet-report", "--help"])
 
     assert result.exit_code == 0
-    assert "Render a presentation-friendly collocate HTML report" in result.stdout
+    assert "Render a presentation-friendly representative snippet HTML report" in result.stdout
 
 
 def test_events_help() -> None:

@@ -435,7 +435,7 @@ def events(
     ] = True,
 ) -> None:
     """Resolve overlapping high-drift windows into sketch-localized events."""
-    from tracecc.collocates import load_scores
+    from tracecc.reports import load_scores
     from tracecc.sketch import resolve_drift_events
 
     connection = connect(db)
@@ -533,7 +533,7 @@ def segment_events(
     ] = "anchor",
 ) -> None:
     """Segment drift timelines into contiguous regimes with ruptures."""
-    from tracecc.collocates import load_scores
+    from tracecc.reports import load_scores
     from tracecc.segments import segment_drift_timeline, write_segment_outputs
 
     segments, event_rows = segment_drift_timeline(
@@ -591,7 +591,7 @@ def snippets(
     ] = True,
 ) -> None:
     """Extract representative target-centered snippets for event periods."""
-    from tracecc.collocates import load_scores
+    from tracecc.reports import load_scores
     from tracecc.snippets import extract_evidence_snippets, write_snippet_outputs
 
     connection = connect(db)
@@ -659,56 +659,11 @@ def timeline(
 
 
 @app.command()
-def collocates(
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    scores: Annotated[
-        Path,
-        typer.Option("--scores", help="Drift score CSV or Parquet file."),
-    ],
-    out: Annotated[Path, typer.Option("--out", help="Collocate output directory.")],
-    percentile: Annotated[
-        float,
-        typer.Option("--percentile", help="Per-target drift percentile threshold."),
-    ] = 0.95,
-    top: Annotated[int, typer.Option("--top", help="Collocates to keep per high-drift row.")] = 50,
-    min_count: Annotated[
-        int,
-        typer.Option("--min-count", help="Minimum collocate count in either compared period."),
-    ] = 2,
-    stopwords: Annotated[
-        bool,
-        typer.Option("--stopwords/--no-stopwords", help="Filter a small built-in stopword list."),
-    ] = True,
-    progress: Annotated[
-        bool,
-        typer.Option("--progress/--no-progress", help="Show collocate extraction progress bars."),
-    ] = True,
-) -> None:
-    """Extract collocates for high-drift target periods."""
-    from tracecc.collocates import extract_collocates, load_scores, write_collocate_outputs
-
-    connection = connect(db)
-    try:
-        periods, collocate_rows = extract_collocates(
-            connection,
-            load_scores(scores),
-            percentile=percentile,
-            top=top,
-            min_count=min_count,
-            use_stopwords=stopwords,
-            show_progress=progress,
-        )
-    finally:
-        connection.close()
-    write_collocate_outputs(periods=periods, collocates=collocate_rows, out_dir=out)
-    typer.echo(f"Wrote {len(collocate_rows)} collocate rows for {len(periods)} periods to {out}")
-
-
 @app.command()
-def collocate_report(
-    collocates: Annotated[
+def snippet_report(
+    snippets: Annotated[
         Path,
-        typer.Argument(help="Collocate CSV or Parquet file."),
+        typer.Argument(help="Representative snippet CSV or Parquet file."),
     ],
     output: Annotated[
         Path | None,
@@ -720,13 +675,16 @@ def collocate_report(
     ] = None,
     top_periods: Annotated[
         int,
-        typer.Option("--top-periods", help="High-drift periods to show per target."),
+        typer.Option("--top-periods", help="Periods to show per target."),
     ] = 3,
-    top_collocates: Annotated[
+    top_snippets: Annotated[
         int,
-        typer.Option("--top-collocates", help="Collocates to show per period."),
-    ] = 12,
-    title: Annotated[str, typer.Option("--title", help="Report title.")] = "High-Drift Collocates",
+        typer.Option("--top-snippets", help="Snippets to show per side and period."),
+    ] = 5,
+    title: Annotated[
+        str,
+        typer.Option("--title", help="Report title."),
+    ] = "High-Drift Representative Snippets",
     timeline_scores: Annotated[
         Path | None,
         typer.Option(
@@ -734,24 +692,19 @@ def collocate_report(
             help="Raw drift score CSV or Parquet to embed shaded timelines.",
         ),
     ] = None,
-    snippets: Annotated[
-        Path | None,
-        typer.Option("--snippets", help="Snippet CSV or Parquet file to include in cards."),
-    ] = None,
 ) -> None:
-    """Render a presentation-friendly collocate HTML report."""
-    from tracecc.visualize import write_collocate_report
+    """Render a presentation-friendly representative snippet HTML report."""
+    from tracecc.visualize import write_snippet_report
 
-    output_path = output or collocates.with_name("collocate_report.html")
-    written = write_collocate_report(
-        collocates,
+    output_path = output or snippets.with_name("snippet_report.html")
+    written = write_snippet_report(
+        snippets,
         output_path,
         concept_id=concept_id,
         top_periods=top_periods,
-        top_collocates=top_collocates,
+        top_snippets=top_snippets,
         title=title,
         timeline_scores=timeline_scores,
-        snippets=snippets,
     )
     typer.echo(f"Wrote {written}")
 

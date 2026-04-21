@@ -1600,6 +1600,6 @@ def _write_event_outputs(result: pd.DataFrame, out_dir: Path | None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     result.to_csv(out_dir / "events.csv", index=False)
     result.to_parquet(out_dir / "events.parquet", index=False)
-    # Existing collocate commands consume DRIFT_COLUMNS. Keep a compatible score file.
+    # Keep a score-only export alongside the full event metadata for downstream reports.
     result.loc[:, DRIFT_COLUMNS].to_csv(out_dir / "event_scores.csv", index=False)
     result.loc[:, DRIFT_COLUMNS].to_parquet(out_dir / "event_scores.parquet", index=False)
