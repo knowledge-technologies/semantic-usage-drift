@@ -19,7 +19,7 @@ From: python:3.12
 
 %environment
     export PATH="/opt/venv/bin:/root/.local/bin:/usr/local/bin:$PATH"
-    export PYTHONPATH="/opt/venv/lib/python3.12/site-packages:$PYTHONPATH"
+    export PYTHONPATH="/opt/tracecc/src:/opt/venv/lib/python3.12/site-packages:$PYTHONPATH"
     export https_proxy=http://proxy.invalid:8080
     export http_proxy=http://proxy.invalid:8080
     export no_proxy=127.0.0.0/8,0.0.0.0,localhost

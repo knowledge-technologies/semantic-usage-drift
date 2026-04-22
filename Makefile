@@ -350,11 +350,11 @@ sync-back: sync-back-db sync-back-reports
 .PHONY: sync-back
 
 remote-embed: $(CONTAINER_SIF)
-> CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) $(CONTAINER_SIF) make embed TRACECC='tracecc'
+> CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) $(CONTAINER_SIF) make embed TRACECC='PYTHONPATH=/opt/tracecc/src python -m tracecc.cli'
 .PHONY: remote-embed
 
 remote-reports: $(CONTAINER_SIF)
-> CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) $(CONTAINER_SIF) make reports TRACECC='tracecc'
+> CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) $(CONTAINER_SIF) make reports TRACECC='PYTHONPATH=/opt/tracecc/src python -m tracecc.cli'
 .PHONY: remote-reports
 
 embed-remote: sync-to-remote
