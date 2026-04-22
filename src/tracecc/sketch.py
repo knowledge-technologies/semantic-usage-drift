@@ -2121,6 +2121,8 @@ def _resolve_event_boundaries(
     peak = cast(pd.Series, cluster.sort_values("score", ascending=False).iloc[0])
     peak_start = cast(pd.Timestamp, peak["window_start"])
     peak_end = cast(pd.Timestamp, peak["window_end"])
+    peak_comparison_start = cast(pd.Timestamp, peak["comparison_start"])
+    peak_comparison_end = cast(pd.Timestamp, peak["comparison_end"])
     if peak_end <= peak_start:
         return None
 
@@ -2143,9 +2145,7 @@ def _resolve_event_boundaries(
         return None
 
     event_start = cast(pd.Timestamp, start_boundary["split"])
-    baseline_start = cast(pd.Timestamp, start_boundary["baseline_start"])
-    baseline_n = cast(int, start_boundary["baseline_n"])
-    baseline_counts = cast(np.ndarray, start_boundary["baseline_counts"])
+    boundary_baseline_n = cast(int, start_boundary["baseline_n"])
 
     end_boundary, end_floor = _best_end_boundary(
         prefixes,
@@ -2176,19 +2176,29 @@ def _resolve_event_boundaries(
 
     if event_end <= event_start:
         return None
-    event_n, event_counts = ops.interval(
+    event_n, _event_counts = ops.interval(
         prefixes,
         prefix_dates,
         event_start,
         event_end,
     )
-    if baseline_n < event_min_support or event_n < event_min_support:
+    evidence_baseline_start = (
+        peak_comparison_start if peak_comparison_start < event_start else peak_comparison_end
+    )
+    evidence_baseline_end = event_start
+    evidence_baseline_n, evidence_baseline_counts = ops.interval(
+        prefixes,
+        prefix_dates,
+        evidence_baseline_start,
+        evidence_baseline_end,
+    )
+    if evidence_baseline_n < event_min_support or event_n < event_min_support:
         return None
 
     final_score = ops.score(
-        baseline_counts,
-        event_counts,
-        baseline_n,
+        evidence_baseline_counts,
+        _event_counts,
+        evidence_baseline_n,
         event_n,
     )
     start_credible = cast(bool, start_boundary["credible"])
@@ -2203,10 +2213,10 @@ def _resolve_event_boundaries(
         "concept_id": concept_id,
         "window_start": event_start,
         "window_end": event_end,
-        "comparison_start": baseline_start,
-        "comparison_end": event_start,
+        "comparison_start": evidence_baseline_start,
+        "comparison_end": evidence_baseline_end,
         "score": final_score,
-        "left_count": baseline_n,
+        "left_count": evidence_baseline_n,
         "right_count": event_n,
         "method": ops.method_label,
         "event_date": peak_start,
@@ -2218,7 +2228,7 @@ def _resolve_event_boundaries(
         "boundary_floor": boundary_floor,
         "boundary_min_support": boundary_min_support,
         "event_min_support": event_min_support,
-        "start_left_count": baseline_n,
+        "start_left_count": boundary_baseline_n,
         "start_right_count": cast(int, start_boundary["event_n"]),
         "end_left_count": event_n if end_boundary is None else cast(int, end_boundary["event_n"]),
         "end_right_count": 0 if end_boundary is None else cast(int, end_boundary["post_n"]),
@@ -2739,6 +2749,5 @@ def _write_event_outputs(result: pd.DataFrame, out_dir: Path | None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     result.to_csv(out_dir / "events.csv", index=False)
     result.to_parquet(out_dir / "events.parquet", index=False)
-    # Keep a score-only export alongside the full event metadata for downstream reports.
-    result.loc[:, DRIFT_COLUMNS].to_csv(out_dir / "event_scores.csv", index=False)
-    result.loc[:, DRIFT_COLUMNS].to_parquet(out_dir / "event_scores.parquet", index=False)
+    result.to_csv(out_dir / "event_scores.csv", index=False)
+    result.to_parquet(out_dir / "event_scores.parquet", index=False)

@@ -411,6 +411,8 @@ def test_resolve_drift_events_collapses_overlapping_windows(tmp_path: Path) -> N
     assert events.iloc[0]["right_count"] >= 2
     assert Path(tmp_path / "events.csv").exists()
     assert Path(tmp_path / "event_scores.csv").exists()
+    written = pd.read_csv(tmp_path / "event_scores.csv")
+    assert "source_score_max" in written.columns
 
 
 def test_resolve_drift_events_supports_prototype_method() -> None:
@@ -706,6 +708,7 @@ def test_resolve_events_can_start_before_alarm_window() -> None:
     assert len(events) == 1
     assert events.iloc[0]["event_start"] < pd.Timestamp("2020-01-08")
     assert events.iloc[0]["window_start"] == events.iloc[0]["event_start"]
+    assert events.iloc[0]["comparison_start"] == pd.Timestamp("2020-01-01")
     assert events.iloc[0]["comparison_end"] == events.iloc[0]["event_start"]
 
 
@@ -768,6 +771,7 @@ def test_resolve_events_can_localize_single_occurrence_evidence() -> None:
     assert len(events) == 1
     assert events.iloc[0]["event_end"] < pd.Timestamp("2020-01-11")
     assert events.iloc[0]["right_count"] == 1
+    assert events.iloc[0]["end_left_count"] == 1
     assert events.iloc[0]["boundary_min_support"] == 1
     assert events.iloc[0]["event_min_support"] == 1
 
