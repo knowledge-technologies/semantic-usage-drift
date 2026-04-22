@@ -707,7 +707,7 @@ def heatmap(
     min_support: Annotated[
         int,
         typer.Option("--min-support", help="Minimum median right_count for a concept."),
-    ] = 20,
+    ] = 0,
 ) -> None:
     """Render a concept-by-time drift heatmap."""
     from tracecc.visualize import write_heatmap

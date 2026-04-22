@@ -71,7 +71,7 @@ TOP_PERIODS ?= 5
 TOP_SNIPPETS ?= 5
 REPORT_TITLE ?= High-Drift Representative Snippets
 HEATMAP_TOP ?= 40
-HEATMAP_MIN_SUPPORT ?= 20
+HEATMAP_MIN_SUPPORT ?= 0
 TIMELINE_CONCEPT ?= $(REPORT_CONCEPT)
 
 REPORT_ROOT ?= reports/social_services_$(SKETCH_METHOD)$(VECTOR_DIM)_support$(MIN_SUPPORT)
@@ -124,6 +124,9 @@ BOUNDARY_LOOKAHEAD_ARG := $(if $(BOUNDARY_LOOKAHEAD),--boundary-lookahead $(BOUN
 LOCAL_FILES_ONLY_ARG := $(if $(filter 1 true yes,$(LOCAL_FILES_ONLY)),--local-files-only,)
 REPORT_CONCEPT_ARG := $(if $(REPORT_CONCEPT),--concept-id $(REPORT_CONCEPT),)
 OPEN_ENDED_ARG := $(if $(filter 1 true yes,$(OPEN_ENDED)),--open-ended,--no-open-ended)
+PROTOTYPE_ARGS := $(if $(filter prototype,$(SKETCH_METHOD)),--precision $(PRECISION),)
+RACE_SKETCH_ARGS := $(if $(filter race,$(SKETCH_METHOD)),--rows $(RACE_ROWS) --bits $(RACE_BITS) --seed $(SEED),)
+RACE_SCORE_ARGS := $(if $(filter race,$(SKETCH_METHOD)),--rows $(RACE_ROWS) --bits $(RACE_BITS) --mom-groups $(MOM_GROUPS) --seed $(SEED),)
 
 ifeq ($(strip $(TIMELINE_CONCEPT)),)
 TIMELINE_TARGET :=
@@ -187,22 +190,16 @@ $(STATE_DIR)/sketch.params: Makefile | $(STATE_DIR)
 > $(call write_param_file,DB_PATH=$(DB_PATH)
 > SKETCH_METHOD=$(SKETCH_METHOD)
 > VECTOR_DIM=$(VECTOR_DIM)
-> PRECISION=$(PRECISION)
-> RACE_ROWS=$(RACE_ROWS)
-> RACE_BITS=$(RACE_BITS)
-> MOM_GROUPS=$(MOM_GROUPS)
-> SEED=$(SEED))
+> PROTOTYPE_ARGS=$(PROTOTYPE_ARGS)
+> RACE_SKETCH_ARGS=$(RACE_SKETCH_ARGS))
 
 $(STATE_DIR)/detect.params: Makefile | $(STATE_DIR)
 > $(call write_param_file,DB_PATH=$(DB_PATH)
 > DRIFT_DIR=$(DRIFT_DIR)
 > SKETCH_METHOD=$(SKETCH_METHOD)
 > VECTOR_DIM=$(VECTOR_DIM)
-> PRECISION=$(PRECISION)
-> RACE_ROWS=$(RACE_ROWS)
-> RACE_BITS=$(RACE_BITS)
-> MOM_GROUPS=$(MOM_GROUPS)
-> SEED=$(SEED)
+> PROTOTYPE_ARGS=$(PROTOTYPE_ARGS)
+> RACE_SCORE_ARGS=$(RACE_SCORE_ARGS)
 > WINDOW=$(WINDOW)
 > WINDOW_STEP=$(WINDOW_STEP)
 > MAX_WINDOW=$(MAX_WINDOW)
@@ -215,11 +212,8 @@ $(STATE_DIR)/events.params: Makefile | $(STATE_DIR)
 > EVENT_DIR=$(EVENT_DIR)
 > SKETCH_METHOD=$(SKETCH_METHOD)
 > VECTOR_DIM=$(VECTOR_DIM)
-> PRECISION=$(PRECISION)
-> RACE_ROWS=$(RACE_ROWS)
-> RACE_BITS=$(RACE_BITS)
-> MOM_GROUPS=$(MOM_GROUPS)
-> SEED=$(SEED)
+> PROTOTYPE_ARGS=$(PROTOTYPE_ARGS)
+> RACE_SCORE_ARGS=$(RACE_SCORE_ARGS)
 > PERCENTILE=$(PERCENTILE)
 > EVENT_RESOLVER=$(EVENT_RESOLVER)
 > MERGE_DAYS=$(MERGE_DAYS)
@@ -241,11 +235,8 @@ $(STATE_DIR)/snippets.params: Makefile | $(STATE_DIR)
 > SNIPPET_DIR=$(SNIPPET_DIR)
 > SKETCH_METHOD=$(SKETCH_METHOD)
 > VECTOR_DIM=$(VECTOR_DIM)
-> PRECISION=$(PRECISION)
-> RACE_ROWS=$(RACE_ROWS)
-> RACE_BITS=$(RACE_BITS)
-> MOM_GROUPS=$(MOM_GROUPS)
-> SEED=$(SEED)
+> PROTOTYPE_ARGS=$(PROTOTYPE_ARGS)
+> RACE_SCORE_ARGS=$(RACE_SCORE_ARGS)
 > SNIPPET_TOP=$(SNIPPET_TOP)
 > CONTEXT_WORDS=$(CONTEXT_WORDS))
 
@@ -291,19 +282,19 @@ $(EMBED_STAMP): $(TARGETS_STAMP) $(STATE_DIR)/embed.params | $(STATE_DIR)
 > touch $@
 
 $(SKETCH_STAMP): $(EMBED_STAMP) $(STATE_DIR)/sketch.params | $(STATE_DIR)
-> $(TRACECC) sketch --db $(DB_PATH) --method $(SKETCH_METHOD) --vector-dim $(VECTOR_DIM) --precision $(PRECISION) --rows $(RACE_ROWS) --bits $(RACE_BITS) --seed $(SEED) --progress
+> $(TRACECC) sketch --db $(DB_PATH) --method $(SKETCH_METHOD) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) $(RACE_SKETCH_ARGS) --progress
 > touch $@
 
 $(DRIFT_DIR)/drift_scores.csv $(DRIFT_DIR)/drift_scores.parquet $(DETECT_STAMP): $(SKETCH_STAMP) $(STATE_DIR)/detect.params | $(STATE_DIR)
-> $(TRACECC) detect --db $(DB_PATH) --method $(SKETCH_METHOD) --vector-dim $(VECTOR_DIM) --precision $(PRECISION) --rows $(RACE_ROWS) --bits $(RACE_BITS) --mom-groups $(MOM_GROUPS) --seed $(SEED) --window $(WINDOW) --window-step $(WINDOW_STEP) $(MAX_WINDOW_ARG) --min-support $(MIN_SUPPORT) --baseline $(BASELINE) --out $(DRIFT_DIR) --progress
+> $(TRACECC) detect --db $(DB_PATH) --method $(SKETCH_METHOD) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) $(RACE_SCORE_ARGS) --window $(WINDOW) --window-step $(WINDOW_STEP) $(MAX_WINDOW_ARG) --min-support $(MIN_SUPPORT) --baseline $(BASELINE) --out $(DRIFT_DIR) --progress
 > touch $(DETECT_STAMP)
 
 $(EVENT_DIR)/event_scores.csv $(EVENT_DIR)/event_scores.parquet $(EVENTS_STAMP): $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/events.params | $(STATE_DIR)
-> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --method $(SKETCH_METHOD) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) --precision $(PRECISION) --rows $(RACE_ROWS) --bits $(RACE_BITS) --mom-groups $(MOM_GROUPS) --seed $(SEED) --percentile $(PERCENTILE) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
+> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --method $(SKETCH_METHOD) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) $(RACE_SCORE_ARGS) --percentile $(PERCENTILE) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
 > touch $(EVENTS_STAMP)
 
 $(SNIPPET_DIR)/snippets.csv $(SNIPPET_DIR)/snippets.parquet $(SNIPPETS_STAMP): $(EVENT_DIR)/event_scores.csv $(STATE_DIR)/snippets.params | $(STATE_DIR)
-> $(TRACECC) snippets --db $(DB_PATH) --periods $(EVENT_DIR)/event_scores.csv --method $(SKETCH_METHOD) --vector-dim $(VECTOR_DIM) --precision $(PRECISION) --rows $(RACE_ROWS) --bits $(RACE_BITS) --mom-groups $(MOM_GROUPS) --seed $(SEED) --top $(SNIPPET_TOP) --context-words $(CONTEXT_WORDS) --out $(SNIPPET_DIR) --progress
+> $(TRACECC) snippets --db $(DB_PATH) --periods $(EVENT_DIR)/event_scores.csv --method $(SKETCH_METHOD) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) $(RACE_SCORE_ARGS) --top $(SNIPPET_TOP) --context-words $(CONTEXT_WORDS) --out $(SNIPPET_DIR) --progress
 > touch $(SNIPPETS_STAMP)
 
 $(REPORT_HTML) $(REPORT_STAMP): $(SNIPPET_DIR)/snippets.csv $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/snippet-report.params | $(STATE_DIR)

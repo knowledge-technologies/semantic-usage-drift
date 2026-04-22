@@ -42,7 +42,7 @@ def heatmap_matrix(
     scores: pd.DataFrame,
     *,
     top: int = 40,
-    min_support: int = 20,
+    min_support: int = 0,
 ) -> pd.DataFrame:
     """Create a concept-by-window score matrix for heatmap plotting."""
     if top <= 0:
@@ -84,7 +84,7 @@ def write_heatmap(
     output_path: Path,
     *,
     top: int = 40,
-    min_support: int = 20,
+    min_support: int = 0,
     title: str = "Concept Drift Scores",
 ) -> Path:
     """Write a drift heatmap PNG and return its path."""
