@@ -10,8 +10,8 @@ It supports a batch MVP pipeline:
 3. materialize target occurrences
 4. embed target spans with `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
    through Hugging Face `AutoTokenizer`/`AutoModel`
-5. build dense SRP/RACE sketches from the first 32 embedding dimensions
-6. compare temporal windows with median-of-means sketch distance and export drift reports
+5. build prototype sketches from the first 32 embedding dimensions
+6. compare temporal windows with prototype distance and export drift reports
 
 Corpus files must provide logical `document_id`, `text`, and `timestamp` columns.
 Different column names can be passed with CLI flags. Target files must contain
@@ -26,9 +26,9 @@ tracecc run corpus.csv targets.csv \
   --text-col text \
   --timestamp-col timestamp \
   --metadata-cols source,genre \
-  --rows 128 \
-  --bits 4 \
-  --mom-groups 8 \
+  --method prototype \
+  --vector-dim 32 \
+  --precision float16 \
   --window 7D \
   --out reports
 ```
@@ -39,18 +39,28 @@ Individual pipeline steps are also available:
 tracecc ingest corpus.csv --db trace.duckdb
 tracecc targets targets.csv --db trace.duckdb
 tracecc embed --db trace.duckdb
-tracecc sketch --db trace.duckdb --rows 128 --bits 4 --vector-dim 32
-tracecc detect --db trace.duckdb --rows 128 --bits 4 --mom-groups 8 --out reports
-tracecc detect --db trace.duckdb --rows 128 --bits 4 --mom-groups 8 \
+tracecc sketch --db trace.duckdb --method prototype --vector-dim 32 --precision float16
+tracecc detect --db trace.duckdb --method prototype --vector-dim 32 --precision float16 --out reports
+tracecc detect --db trace.duckdb --method prototype --vector-dim 32 --precision float16 \
   --window 30D --min-support 10 --window-step 10D --max-window 365D \
   --baseline previous --out reports_support10
+tracecc events reports_support10/drift_scores.csv --db trace.duckdb --method prototype \
+  --vector-dim 32 --precision float16 --out reports_support10/events
+tracecc snippets --db trace.duckdb --periods reports_support10/events/event_scores.csv \
+  --method prototype --vector-dim 32 --precision float16 --out reports_support10/snippets
 tracecc heatmap reports/drift_scores.csv --output reports/drift_heatmap.png
 tracecc timeline reports/drift_scores.csv socialno_delo --output reports/socialno_delo_timeline.png
 ```
 
-Dense SRP/RACE sketches are the canonical sketch format. Existing DuckDB files
-created with the older sparse `sketches` table should be rebuilt by rerunning
-`sketch` and `detect`, or by rerunning the full pipeline.
+Prototype32 sketches are the default sketch format. They store additive sums of
+L2-normalized 32-D embedding prefixes, quantized before summing according to
+`--precision`. DuckDB stores these sums as `FLOAT[32]`; `float16` and `bfloat16`
+control the quantization applied before aggregation, not the DuckDB column type.
+
+Dense SRP/RACE sketches remain available for comparison with `--method race`
+and the RACE-specific `--rows`, `--bits`, `--mom-groups`, and `--seed` options.
+Existing DuckDB files created with the older sparse `sketches` table should be
+rebuilt by rerunning `sketch` and `detect`, or by rerunning the full pipeline.
 
 Development checks:
 
@@ -64,8 +74,8 @@ Current phase-one simplifications:
 
 - target matching is exact after Unicode normalization and casefolding
 - target-span vectors are averaged final-layer subtokens from the selected MiniLM model
-- sketching uses L2-normalized 32-D embedding prefixes, signed random projections,
-  dense integer RACE count arrays, prefix sums, and median-of-means scoring
+- default sketching uses L2-normalized 32-D embedding prefixes, additive prototype
+  prefix sums, and cosine-distance-style comparison between period means
 - document graphs, semantic borrowing, interpretive Phase 2 tools, and robustness controls
   are intentionally deferred
 

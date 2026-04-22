@@ -85,7 +85,7 @@ def write_heatmap(
     *,
     top: int = 40,
     min_support: int = 20,
-    title: str = "Dense SRP/RACE Drift Scores",
+    title: str = "Concept Drift Scores",
 ) -> Path:
     """Write a drift heatmap PNG and return its path."""
     _configure_matplotlib_cache()
@@ -304,9 +304,9 @@ def snippet_report_html(
                 "period on the left and the later evidence period on the right.</p>"
             ),
             (
-                "<p>Snippet scores rank individual target occurrences by their RACE distance "
-                "from the opposite period. Current snippets are far from the baseline sketch; "
-                "baseline snippets are far from the current sketch.</p>"
+                "<p>Snippet scores rank individual target occurrences by their distance "
+                "from the opposite period representation. Current snippets are far from "
+                "the baseline; baseline snippets are far from the current period.</p>"
             ),
             "</section>",
             *sections,

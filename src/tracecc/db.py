@@ -101,6 +101,7 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         """
     )
     ensure_race_schema(connection, num_bits=4)
+    ensure_prototype_schema(connection, vector_dim=32)
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS drift_scores (
@@ -174,6 +175,58 @@ def ensure_race_schema(connection: duckdb.DuckDBPyConnection, *, num_bits: int) 
                 segment_key,
                 atom_end,
                 row_id
+            )
+        )
+        """
+    )
+
+
+def ensure_prototype_schema(connection: duckdb.DuckDBPyConnection, *, vector_dim: int) -> None:
+    """Create additive prototype sketch tables for one embedding prefix width."""
+    if vector_dim <= 0:
+        raise ValueError("vector_dim must be positive")
+
+    atom_table = f"prototype_atom_d{vector_dim}"
+    prefix_table = f"prototype_prefix_d{vector_dim}"
+    connection.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {atom_table} (
+            config_id USMALLINT NOT NULL,
+            concept_id TEXT NOT NULL,
+            segment_key TEXT NOT NULL,
+            atom_start TIMESTAMP NOT NULL,
+            atom_end TIMESTAMP NOT NULL,
+            n UINTEGER NOT NULL,
+            vector_sum FLOAT[{vector_dim}] NOT NULL,
+            vector_dim USMALLINT NOT NULL,
+            precision TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (
+                config_id,
+                concept_id,
+                segment_key,
+                atom_end
+            )
+        )
+        """
+    )
+    connection.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {prefix_table} (
+            config_id USMALLINT NOT NULL,
+            concept_id TEXT NOT NULL,
+            segment_key TEXT NOT NULL,
+            atom_end TIMESTAMP NOT NULL,
+            cum_n UBIGINT NOT NULL,
+            cum_vector_sum FLOAT[{vector_dim}] NOT NULL,
+            vector_dim USMALLINT NOT NULL,
+            precision TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (
+                config_id,
+                concept_id,
+                segment_key,
+                atom_end
             )
         )
         """

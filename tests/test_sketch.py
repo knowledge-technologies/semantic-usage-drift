@@ -6,14 +6,17 @@ import pandas as pd
 
 from tracecc.db import ensure_schema
 from tracecc.sketch import (
+    build_prototype_sketches,
     build_sketches,
     cosine_distance,
     dense_race_score,
     detect_drift,
+    detect_prototype_drift,
     l2_normalize_prefix,
     median_of_means,
     normalized_l1_against_baseline,
     normalized_l1_distance,
+    prototype_score,
     resolve_drift_events,
     squared_l2_distance,
     vector_signatures,
@@ -69,6 +72,13 @@ def test_dense_race_score_uses_median_of_means() -> None:
         row_scores,
         groups=2,
     )
+
+
+def test_prototype_score_uses_mean_vectors() -> None:
+    left = np.array([2.0, 0.0])
+    right = np.array([0.0, 2.0])
+
+    assert prototype_score(left, right, left_n=2, right_n=2) == 1.0
 
 
 def test_cosine_distance() -> None:
@@ -151,6 +161,32 @@ def test_detect_drift_against_previous_baseline(tmp_path: Path) -> None:
     assert not scores.empty
     assert set(scores["method"]) == {"srp_race_mom_previous"}
     assert (scores["left_count"] > scores["right_count"]).any()
+
+
+def test_build_prototype_sketches_and_detect_drift(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
+    _insert_vector(connection, "b", "2020-01-02", [1.0, 0.0])
+    _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
+    _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
+
+    sketch_count = build_prototype_sketches(connection, vector_dim=2, precision="float16")
+    scores = detect_prototype_drift(
+        connection,
+        window="2D",
+        vector_dim=2,
+        precision="float16",
+        out_dir=tmp_path,
+    )
+
+    assert sketch_count == 4
+    assert connection.execute("SELECT count(*) FROM prototype_atom_d2").fetchone() == (4,)
+    assert connection.execute("SELECT count(*) FROM prototype_prefix_d2").fetchone() == (4,)
+    assert not scores.empty
+    assert set(scores["method"]) == {"prototype2_adjacent"}
+    assert Path(tmp_path / "drift_scores.csv").exists()
+    assert Path(tmp_path / "drift_scores.parquet").exists()
 
 
 def test_detect_drift_expands_current_window_for_support() -> None:
@@ -345,6 +381,7 @@ def test_resolve_drift_events_collapses_overlapping_windows(tmp_path: Path) -> N
     events = resolve_drift_events(
         connection,
         raw_scores,
+        method="race",
         percentile=0.4,
         merge_days="7D",
         search_step="1D",
@@ -367,6 +404,63 @@ def test_resolve_drift_events_collapses_overlapping_windows(tmp_path: Path) -> N
     assert events.iloc[0]["right_count"] >= 2
     assert Path(tmp_path / "events.csv").exists()
     assert Path(tmp_path / "event_scores.csv").exists()
+
+
+def test_resolve_drift_events_supports_prototype_method() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=4, freq="D")):
+        _insert_vector(connection, f"left-{index}", str(timestamp.date()), [1.0, 0.0])
+    for index, timestamp in enumerate(pd.date_range("2020-01-05", periods=4, freq="D")):
+        _insert_vector(connection, f"right-{index}", str(timestamp.date()), [-1.0, 0.0])
+    build_prototype_sketches(connection, vector_dim=2, precision="float16")
+    raw_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": "2020-01-03",
+                "window_end": "2020-01-07",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-01-03",
+                "score": 0.9,
+                "left_count": 2,
+                "right_count": 4,
+                "method": "prototype2_previous",
+            },
+            {
+                "concept_id": "concept",
+                "window_start": "2020-02-01",
+                "window_end": "2020-02-02",
+                "comparison_start": "2020-01-30",
+                "comparison_end": "2020-02-01",
+                "score": 0.1,
+                "left_count": 1,
+                "right_count": 1,
+                "method": "prototype2_previous",
+            },
+        ]
+    )
+
+    events = resolve_drift_events(
+        connection,
+        raw_scores,
+        method="prototype",
+        percentile=0.4,
+        merge_days="7D",
+        search_step="1D",
+        window="2D",
+        window_step="1D",
+        max_window="4D",
+        min_support=2,
+        vector_dim=2,
+        precision="float16",
+    )
+
+    assert len(events) == 1
+    assert events.iloc[0]["method"] == "prototype2_event"
+    assert events.iloc[0]["left_count"] >= 2
+    assert events.iloc[0]["right_count"] >= 2
+    assert events.iloc[0]["score"] > 0.0
 
 
 def test_resolve_previous_events_searches_inside_current_window_cluster() -> None:
@@ -418,6 +512,7 @@ def test_resolve_previous_events_searches_inside_current_window_cluster() -> Non
     events = resolve_drift_events(
         connection,
         raw_scores,
+        method="race",
         percentile=0.4,
         merge_days="7D",
         search_step="1D",
@@ -477,6 +572,7 @@ def test_resolve_events_can_start_before_alarm_window() -> None:
     events = resolve_drift_events(
         connection,
         raw_scores,
+        method="race",
         percentile=0.4,
         merge_days="7D",
         search_step="1D",
@@ -536,6 +632,7 @@ def test_resolve_events_can_localize_single_occurrence_evidence() -> None:
     events = resolve_drift_events(
         connection,
         raw_scores,
+        method="race",
         percentile=0.4,
         merge_days="7D",
         search_step="1D",
@@ -597,6 +694,7 @@ def test_resolve_events_emits_open_end_for_permanent_change() -> None:
     events = resolve_drift_events(
         connection,
         raw_scores,
+        method="race",
         percentile=0.4,
         merge_days="7D",
         search_step="1D",
@@ -671,6 +769,7 @@ def test_resolve_events_do_not_reuse_prior_event_start() -> None:
     events = resolve_drift_events(
         connection,
         raw_scores,
+        method="race",
         percentile=0.4,
         merge_days="10D",
         search_step="1D",
