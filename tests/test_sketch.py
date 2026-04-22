@@ -138,13 +138,13 @@ def test_build_sketches_and_detect_drift(tmp_path: Path) -> None:
     assert connection.execute("SELECT count(*) FROM race_atom_k2").fetchone() == (16,)
     assert connection.execute("SELECT count(*) FROM race_prefix_k2").fetchone() == (16,)
     assert not scores.empty
-    assert set(scores["method"]) == {"srp_race_mom_adjacent"}
+    assert set(scores["method"]) == {"srp_race_mom_expanding_previous"}
     assert Path(tmp_path / "drift_scores.csv").exists()
     assert Path(tmp_path / "drift_scores.parquet").exists()
     assert connection.execute("SELECT count(*) FROM drift_scores").fetchone() == (len(scores),)
 
 
-def test_detect_drift_against_previous_baseline(tmp_path: Path) -> None:
+def test_detect_drift_against_expanding_previous_baseline(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
@@ -166,7 +166,7 @@ def test_detect_drift_against_previous_baseline(tmp_path: Path) -> None:
     )
 
     assert not scores.empty
-    assert set(scores["method"]) == {"srp_race_mom_previous"}
+    assert set(scores["method"]) == {"srp_race_mom_expanding_previous"}
     assert (scores["left_count"] > scores["right_count"]).any()
 
 
@@ -191,7 +191,7 @@ def test_build_prototype_sketches_and_detect_drift(tmp_path: Path) -> None:
     assert connection.execute("SELECT count(*) FROM prototype_atom_d2").fetchone() == (4,)
     assert connection.execute("SELECT count(*) FROM prototype_prefix_d2").fetchone() == (4,)
     assert not scores.empty
-    assert set(scores["method"]) == {"prototype2_adjacent"}
+    assert set(scores["method"]) == {"prototype2_expanding_previous"}
     assert Path(tmp_path / "drift_scores.csv").exists()
     assert Path(tmp_path / "drift_scores.parquet").exists()
 
@@ -250,7 +250,7 @@ def test_detect_drift_skips_windows_without_support() -> None:
     assert scores.empty
 
 
-def test_previous_baseline_starts_after_baseline_support() -> None:
+def test_expanding_previous_baseline_starts_after_baseline_support() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
@@ -358,7 +358,7 @@ def test_resolve_drift_events_collapses_overlapping_windows(tmp_path: Path) -> N
                 "score": 0.9,
                 "left_count": 2,
                 "right_count": 4,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -369,7 +369,7 @@ def test_resolve_drift_events_collapses_overlapping_windows(tmp_path: Path) -> N
                 "score": 0.8,
                 "left_count": 3,
                 "right_count": 4,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -380,7 +380,7 @@ def test_resolve_drift_events_collapses_overlapping_windows(tmp_path: Path) -> N
                 "score": 0.1,
                 "left_count": 1,
                 "right_count": 1,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
         ]
     )
@@ -432,7 +432,7 @@ def test_resolve_drift_events_supports_prototype_method() -> None:
                 "score": 0.9,
                 "left_count": 2,
                 "right_count": 4,
-                "method": "prototype2_previous",
+                "method": "prototype2_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -443,7 +443,7 @@ def test_resolve_drift_events_supports_prototype_method() -> None:
                 "score": 0.1,
                 "left_count": 1,
                 "right_count": 1,
-                "method": "prototype2_previous",
+                "method": "prototype2_expanding_previous",
             },
         ]
     )
@@ -490,7 +490,7 @@ def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
                 "score": 0.1,
                 "left_count": 2,
                 "right_count": 2,
-                "method": "prototype2_previous",
+                "method": "prototype2_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -501,7 +501,7 @@ def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
                 "score": 0.9,
                 "left_count": 4,
                 "right_count": 2,
-                "method": "prototype2_previous",
+                "method": "prototype2_expanding_previous",
             },
         ]
     )
@@ -545,7 +545,7 @@ def test_prototype_segments_report_high_transition_without_drift_alarm() -> None
                 "score": 0.1,
                 "left_count": 4,
                 "right_count": 2,
-                "method": "prototype2_previous",
+                "method": "prototype2_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -556,7 +556,7 @@ def test_prototype_segments_report_high_transition_without_drift_alarm() -> None
                 "score": 0.2,
                 "left_count": 8,
                 "right_count": 1,
-                "method": "prototype2_previous",
+                "method": "prototype2_expanding_previous",
             },
         ]
     )
@@ -579,7 +579,7 @@ def test_prototype_segments_report_high_transition_without_drift_alarm() -> None
     assert events.iloc[0]["score"] > 1.0
 
 
-def test_resolve_previous_events_searches_inside_current_window_cluster() -> None:
+def test_resolve_expanding_previous_events_searches_inside_current_window_cluster() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=6, freq="D")):
@@ -598,7 +598,7 @@ def test_resolve_previous_events_searches_inside_current_window_cluster() -> Non
                 "score": 0.9,
                 "left_count": 6,
                 "right_count": 6,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -609,7 +609,7 @@ def test_resolve_previous_events_searches_inside_current_window_cluster() -> Non
                 "score": 0.8,
                 "left_count": 7,
                 "right_count": 5,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -620,7 +620,7 @@ def test_resolve_previous_events_searches_inside_current_window_cluster() -> Non
                 "score": 0.1,
                 "left_count": 12,
                 "right_count": 0,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
         ]
     )
@@ -669,7 +669,7 @@ def test_resolve_events_can_start_before_alarm_window() -> None:
                 "score": 0.9,
                 "left_count": 7,
                 "right_count": 3,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -680,7 +680,7 @@ def test_resolve_events_can_start_before_alarm_window() -> None:
                 "score": 0.1,
                 "left_count": 15,
                 "right_count": 0,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
         ]
     )
@@ -729,7 +729,7 @@ def test_resolve_events_can_localize_single_occurrence_evidence() -> None:
                 "score": 0.9,
                 "left_count": 5,
                 "right_count": 5,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -740,7 +740,7 @@ def test_resolve_events_can_localize_single_occurrence_evidence() -> None:
                 "score": 0.1,
                 "left_count": 11,
                 "right_count": 0,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
         ]
     )
@@ -791,7 +791,7 @@ def test_resolve_events_emits_open_end_for_permanent_change() -> None:
                 "score": 0.9,
                 "left_count": 7,
                 "right_count": 3,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -802,7 +802,7 @@ def test_resolve_events_emits_open_end_for_permanent_change() -> None:
                 "score": 0.1,
                 "left_count": 15,
                 "right_count": 0,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
         ]
     )
@@ -855,7 +855,7 @@ def test_resolve_events_do_not_reuse_prior_event_start() -> None:
                 "score": 0.9,
                 "left_count": 7,
                 "right_count": 3,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -866,7 +866,7 @@ def test_resolve_events_do_not_reuse_prior_event_start() -> None:
                 "score": 0.8,
                 "left_count": 18,
                 "right_count": 3,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
             {
                 "concept_id": "concept",
@@ -877,7 +877,7 @@ def test_resolve_events_do_not_reuse_prior_event_start() -> None:
                 "score": 0.1,
                 "left_count": 20,
                 "right_count": 0,
-                "method": "srp_race_mom_previous",
+                "method": "srp_race_mom_expanding_previous",
             },
         ]
     )

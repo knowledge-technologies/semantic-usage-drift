@@ -324,14 +324,17 @@ def detect(
     ] = DEFAULT_PROTOTYPE_PRECISION,
     baseline: Annotated[
         str,
-        typer.Option("--baseline", help="Drift baseline: adjacent or previous."),
-    ] = "adjacent",
+        typer.Option(
+            "--baseline",
+            help="Drift baseline: expanding-previous or adjacent. 'previous' is an alias.",
+        ),
+    ] = "expanding-previous",
     progress: Annotated[
         bool,
         typer.Option("--progress/--no-progress", help="Show detection progress bars."),
     ] = True,
 ) -> None:
-    """Detect drift by comparing adjacent rolling sketch windows."""
+    """Detect drift by comparing rolling windows to a temporal baseline."""
     from tracecc.sketch import detect_drift, detect_prototype_drift
 
     normalized_method = method.lower()
@@ -875,8 +878,11 @@ def run(
     ] = None,
     baseline: Annotated[
         str,
-        typer.Option("--baseline", help="Drift baseline: adjacent or previous."),
-    ] = "adjacent",
+        typer.Option(
+            "--baseline",
+            help="Drift baseline: expanding-previous or adjacent. 'previous' is an alias.",
+        ),
+    ] = "expanding-previous",
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
     progress: Annotated[
         bool,

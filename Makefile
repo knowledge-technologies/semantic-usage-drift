@@ -48,7 +48,7 @@ WINDOW ?= 7D
 WINDOW_STEP ?= 1D
 MAX_WINDOW ?=
 MIN_SUPPORT ?= 10
-BASELINE ?= previous
+BASELINE ?= expanding-previous
 
 PERCENTILE ?= 0.90
 EVENT_RESOLVER ?= prototype-segments
@@ -148,7 +148,7 @@ help:
 >   '' \
 >   'Common parameters:' \
 >   '  PERCENTILE=0.90 REPORT_CONCEPT=val TOP_PERIODS=5 TOP_SNIPPETS=5' \
->   '  WINDOW=7D WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=previous' \
+>   '  WINDOW=7D WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=expanding-previous' \
 >   '  SKETCH_METHOD=prototype VECTOR_DIM=32 PRECISION=float16' \
 >   '' \
 >   'Put persistent local overrides in .config.mk.'

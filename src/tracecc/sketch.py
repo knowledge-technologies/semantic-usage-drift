@@ -448,6 +448,15 @@ def quantized_normalized_prefix(
     raise ValueError("precision must be float16, bfloat16, or float32")
 
 
+def _normalize_drift_baseline(baseline: str) -> str:
+    normalized = baseline.lower()
+    if normalized == "previous":
+        return "expanding-previous"
+    if normalized not in {"adjacent", "expanding-previous"}:
+        raise ValueError("baseline must be 'adjacent' or 'expanding-previous'")
+    return normalized
+
+
 def detect_drift(
     connection: duckdb.DuckDBPyConnection,
     *,
@@ -456,7 +465,7 @@ def detect_drift(
     num_bits: int = DEFAULT_RACE_BITS,
     seed: int = 13,
     out_dir: Path | None = None,
-    baseline: str = "adjacent",
+    baseline: str = "expanding-previous",
     show_progress: bool = False,
     num_rows: int | None = None,
     vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
@@ -468,8 +477,7 @@ def detect_drift(
     max_window: str | None = None,
 ) -> pd.DataFrame:
     """Score rolling windows from dense RACE prefix sketches."""
-    if baseline not in {"adjacent", "previous"}:
-        raise ValueError("baseline must be 'adjacent' or 'previous'")
+    baseline = _normalize_drift_baseline(baseline)
     rows_count = _resolve_rows(num_rows=num_rows, num_tables=num_tables)
     _validate_race_params(num_rows=rows_count, num_bits=num_bits, vector_dim=vector_dim)
     if mom_groups <= 0:
@@ -551,7 +559,7 @@ def detect_prototype_drift(
     vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
     precision: str = DEFAULT_PROTOTYPE_PRECISION,
     out_dir: Path | None = None,
-    baseline: str = "adjacent",
+    baseline: str = "expanding-previous",
     show_progress: bool = False,
     segment_key: str = DEFAULT_SEGMENT_KEY,
     min_current_count: int = 0,
@@ -560,8 +568,7 @@ def detect_prototype_drift(
     max_window: str | None = None,
 ) -> pd.DataFrame:
     """Score rolling windows from additive prototype prefix sketches."""
-    if baseline not in {"adjacent", "previous"}:
-        raise ValueError("baseline must be 'adjacent' or 'previous'")
+    baseline = _normalize_drift_baseline(baseline)
     _validate_prototype_params(vector_dim=vector_dim, precision=precision)
     if min_current_count < 0:
         raise ValueError("min_current_count must be non-negative")
@@ -1729,11 +1736,11 @@ def _detect_concept_dense_drift(
             )
             comparison_start = first_start
             comparison_end = window_start
-            method = "srp_race_mom_previous"
+            method = "srp_race_mom_expanding_previous"
 
         if baseline == "adjacent" and not comparison_supported:
             continue
-        if baseline == "previous" and not current_supported:
+        if baseline == "expanding-previous" and not current_supported:
             continue
 
         left_n, left_counts = _interval_sketch(
@@ -1853,14 +1860,14 @@ def _detect_concept_prototype_drift(
             comparison_start = first_start
             comparison_end = window_start
             method = (
-                "prototype32_previous"
+                "prototype32_expanding_previous"
                 if vector_dim == 32
-                else f"prototype{vector_dim}_previous"
+                else f"prototype{vector_dim}_expanding_previous"
             )
 
         if baseline == "adjacent" and not comparison_supported:
             continue
-        if baseline == "previous" and not current_supported:
+        if baseline == "expanding-previous" and not current_supported:
             continue
 
         left_n, left_sum = _prototype_interval_sketch(
