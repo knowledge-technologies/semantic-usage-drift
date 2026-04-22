@@ -445,6 +445,7 @@ def test_resolve_drift_events_supports_prototype_method() -> None:
         connection,
         raw_scores,
         method="prototype",
+        resolver="alarm-boundary",
         percentile=0.4,
         merge_days="7D",
         search_step="1D",
@@ -461,6 +462,61 @@ def test_resolve_drift_events_supports_prototype_method() -> None:
     assert events.iloc[0]["left_count"] >= 2
     assert events.iloc[0]["right_count"] >= 2
     assert events.iloc[0]["score"] > 0.0
+
+
+def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=4, freq="D")):
+        _insert_vector(connection, f"left-{index}", str(timestamp.date()), [1.0, 0.0])
+    for index, timestamp in enumerate(pd.date_range("2020-01-05", periods=4, freq="D")):
+        _insert_vector(connection, f"right-{index}", str(timestamp.date()), [-1.0, 0.0])
+    build_prototype_sketches(connection, vector_dim=2, precision="float16")
+    raw_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": "2020-01-01",
+                "window_end": "2020-01-03",
+                "comparison_start": "2019-12-01",
+                "comparison_end": "2020-01-01",
+                "score": 0.1,
+                "left_count": 2,
+                "right_count": 2,
+                "method": "prototype2_previous",
+            },
+            {
+                "concept_id": "concept",
+                "window_start": "2020-01-05",
+                "window_end": "2020-01-07",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-01-05",
+                "score": 0.9,
+                "left_count": 4,
+                "right_count": 2,
+                "method": "prototype2_previous",
+            },
+        ]
+    )
+
+    events = resolve_drift_events(
+        connection,
+        raw_scores,
+        method="prototype",
+        percentile=0.5,
+        min_support=1,
+        event_min_support=1,
+        vector_dim=2,
+        precision="float16",
+    )
+
+    assert len(events) == 1
+    assert events.iloc[0]["method"] == "prototype_vector_segment"
+    assert events.iloc[0]["comparison_start"] == pd.Timestamp("2020-01-01")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-05")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-05")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-09")
+    assert events.iloc[0]["score"] > 1.0
 
 
 def test_resolve_previous_events_searches_inside_current_window_cluster() -> None:

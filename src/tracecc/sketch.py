@@ -6,6 +6,7 @@ import zlib
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import cast
 
@@ -631,6 +632,7 @@ def resolve_drift_events(
     scores: pd.DataFrame,
     *,
     method: str = DEFAULT_SKETCH_METHOD,
+    resolver: str = "prototype-segments",
     percentile: float = 0.95,
     merge_days: str = "90D",
     min_overlap: float = 0.25,
@@ -674,6 +676,11 @@ def resolve_drift_events(
     if boundary_mad_multiplier < 0:
         raise ValueError("boundary_mad_multiplier must be non-negative")
     normalized_method = method.lower()
+    normalized_resolver = resolver.lower()
+    if normalized_resolver not in {"prototype-segments", "alarm-boundary"}:
+        raise ValueError("resolver must be 'prototype-segments' or 'alarm-boundary'")
+    if normalized_method == "race" and normalized_resolver == "prototype-segments":
+        normalized_resolver = "alarm-boundary"
     if normalized_method == "race":
         rows_count = _resolve_rows(num_rows=num_rows, num_tables=num_tables)
         _validate_race_params(num_rows=rows_count, num_bits=num_bits, vector_dim=vector_dim)
@@ -698,6 +705,20 @@ def resolve_drift_events(
     frame = scores.copy()
     for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
         frame[column] = pd.to_datetime(frame[column])
+    if normalized_method == "prototype" and normalized_resolver == "prototype-segments":
+        result = _resolve_prototype_segment_events(
+            connection,
+            frame,
+            percentile=percentile,
+            min_support=event_min_support if event_min_support is not None else min_support,
+            vector_dim=vector_dim,
+            precision=precision,
+            segment_key=segment_key,
+            show_progress=show_progress,
+        )
+        _write_event_outputs(result, out_dir)
+        return result
+
     thresholds = frame.groupby("concept_id")["score"].transform(
         lambda series: series.quantile(percentile)
     )
@@ -852,6 +873,263 @@ def _load_event_prefix_rows(
         """,
         [config_id, segment_key, concept_ids],
     ).fetchdf()
+
+
+def _resolve_prototype_segment_events(
+    connection: duckdb.DuckDBPyConnection,
+    scores: pd.DataFrame,
+    *,
+    percentile: float,
+    min_support: int,
+    vector_dim: int,
+    precision: str,
+    segment_key: str,
+    show_progress: bool,
+) -> pd.DataFrame:
+    """Segment prototype atom mean vectors and emit adjacent-regime events."""
+    if min_support < 0:
+        raise ValueError("event_min_support must be non-negative")
+    frame = scores.loc[:, DRIFT_COLUMNS].copy()
+    frame["concept_id"] = frame["concept_id"].astype(str)
+    frame["score"] = frame["score"].astype(float)
+    for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
+        frame[column] = pd.to_datetime(frame[column])
+    thresholds = frame.groupby("concept_id")["score"].quantile(percentile).to_dict()
+
+    concept_ids = sorted(frame["concept_id"].unique())
+    atoms = _load_prototype_atom_rows(
+        connection,
+        concept_ids=concept_ids,
+        segment_key=segment_key,
+        vector_dim=vector_dim,
+        precision=precision,
+    )
+    if atoms.empty:
+        return pd.DataFrame(columns=EVENT_COLUMNS)
+    atoms["atom_start"] = pd.to_datetime(atoms["atom_start"])
+    atoms["atom_end"] = pd.to_datetime(atoms["atom_end"])
+
+    records: list[dict[str, object]] = []
+    atom_groups = list(atoms.groupby("concept_id"))
+    score_groups = {
+        str(concept): rows.sort_values(["window_start", "window_end"]).reset_index(drop=True)
+        for concept, rows in frame.groupby("concept_id")
+    }
+    for concept_id, concept_atoms in progress_iter(
+        atom_groups,
+        enabled=show_progress,
+        total=len(atom_groups),
+        desc="Segmenting prototype events",
+        unit="concepts",
+    ):
+        concept_key = str(concept_id)
+        concept_scores = score_groups.get(concept_key)
+        if concept_scores is None or concept_scores.empty:
+            continue
+        records.extend(
+            _resolve_concept_prototype_segment_events(
+                concept_key,
+                concept_atoms,
+                concept_scores,
+                threshold=float(thresholds[concept_key]),
+                min_support=min_support,
+                vector_dim=vector_dim,
+            )
+        )
+
+    result = pd.DataFrame.from_records(records, columns=EVENT_COLUMNS)
+    if not result.empty:
+        result = result.sort_values(["concept_id", "event_date"]).reset_index(drop=True)
+    return result
+
+
+def _load_prototype_atom_rows(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    concept_ids: list[str],
+    segment_key: str,
+    vector_dim: int,
+    precision: str,
+) -> pd.DataFrame:
+    ensure_prototype_schema(connection, vector_dim=vector_dim)
+    config_id = prototype_config_id(vector_dim=vector_dim, precision=precision)
+    return connection.execute(
+        f"""
+        SELECT concept_id, atom_start, atom_end, n, vector_sum
+        FROM {_prototype_atom_table(vector_dim)}
+        WHERE config_id = ? AND segment_key = ? AND concept_id IN (
+            SELECT UNNEST(?)
+        )
+        ORDER BY concept_id, atom_start
+        """,
+        [config_id, segment_key, concept_ids],
+    ).fetchdf()
+
+
+def _resolve_concept_prototype_segment_events(
+    concept_id: str,
+    atoms: pd.DataFrame,
+    scores: pd.DataFrame,
+    *,
+    threshold: float,
+    min_support: int,
+    vector_dim: int,
+) -> list[dict[str, object]]:
+    ordered = atoms.sort_values(["atom_start", "atom_end"]).reset_index(drop=True)
+    if len(ordered) < 2:
+        return []
+    signal = _prototype_atom_signal(ordered, vector_dim=vector_dim)
+    breakpoints = _prototype_segment_breakpoints(signal)
+    bounds = _breakpoint_bounds(len(ordered), breakpoints)
+    if len(bounds) < 2:
+        return []
+
+    transition_rows: list[dict[str, object]] = []
+    for previous, current in pairwise(bounds):
+        previous_atoms = ordered.iloc[previous[0] : previous[1]]
+        current_atoms = ordered.iloc[current[0] : current[1]]
+        baseline_n, baseline_sum = _prototype_period_sum(previous_atoms, vector_dim=vector_dim)
+        current_n, current_sum = _prototype_period_sum(current_atoms, vector_dim=vector_dim)
+        if baseline_n < min_support or current_n < min_support:
+            continue
+        score = prototype_score(
+            baseline_sum,
+            current_sum,
+            left_n=baseline_n,
+            right_n=current_n,
+        )
+        transition_rows.append(
+            {
+                "previous": previous,
+                "current": current,
+                "baseline_n": baseline_n,
+                "baseline_sum": baseline_sum,
+                "current_n": current_n,
+                "current_sum": current_sum,
+                "score": score,
+            }
+        )
+    if not transition_rows:
+        return []
+
+    records: list[dict[str, object]] = []
+    for transition in transition_rows:
+        previous = cast(tuple[int, int], transition["previous"])
+        current = cast(tuple[int, int], transition["current"])
+        previous_atoms = ordered.iloc[previous[0] : previous[1]]
+        current_atoms = ordered.iloc[current[0] : current[1]]
+        current_start = _timestamp(cast(object, current_atoms.iloc[0]["atom_start"]))
+        current_end = _timestamp(cast(object, current_atoms.iloc[-1]["atom_end"]))
+        baseline_start = _timestamp(cast(object, previous_atoms.iloc[0]["atom_start"]))
+        baseline_end = current_start
+        score_rows = _scores_overlapping_period(scores, current_start, current_end)
+        alarm_rows = cast(
+            pd.DataFrame,
+            score_rows[cast(pd.Series, score_rows["score"]) > threshold],
+        )
+        if alarm_rows.empty:
+            continue
+        score_series = cast(pd.Series, score_rows["score"])
+        event_date = _timestamp(cast(object, alarm_rows.iloc[0]["window_start"]))
+        transition_score = float(cast(float, transition["score"]))
+        records.append(
+            {
+                "concept_id": concept_id,
+                "window_start": current_start,
+                "window_end": current_end,
+                "comparison_start": baseline_start,
+                "comparison_end": baseline_end,
+                "score": transition_score,
+                "left_count": int(cast(int, transition["baseline_n"])),
+                "right_count": int(cast(int, transition["current_n"])),
+                "method": "prototype_vector_segment",
+                "event_date": event_date,
+                "event_start": current_start,
+                "event_end": current_end,
+                "boundary_status": "segmented",
+                "start_boundary_score": transition_score,
+                "end_boundary_score": 0.0,
+                "boundary_floor": threshold,
+                "boundary_min_support": min_support,
+                "event_min_support": min_support,
+                "start_left_count": int(cast(int, transition["baseline_n"])),
+                "start_right_count": int(cast(int, transition["current_n"])),
+                "end_left_count": int(cast(int, transition["current_n"])),
+                "end_right_count": 0,
+                "source_window_count": len(score_rows),
+                "source_score_max": float(score_series.max()) if not score_rows.empty else 0.0,
+                "source_score_median": (
+                    float(score_series.median()) if not score_rows.empty else 0.0
+                ),
+            }
+        )
+    return records
+
+
+def _prototype_atom_signal(atoms: pd.DataFrame, *, vector_dim: int) -> np.ndarray:
+    values: list[np.ndarray] = []
+    for n, vector_sum in atoms[["n", "vector_sum"]].itertuples(index=False, name=None):
+        count = int(n)
+        vector = np.asarray(vector_sum, dtype=np.float32)
+        if count <= 0:
+            values.append(np.zeros(vector_dim, dtype=np.float32))
+        else:
+            values.append((vector / float(count)).astype(np.float32))
+    return np.vstack(values)
+
+
+def _prototype_segment_breakpoints(signal: np.ndarray) -> list[int]:
+    n_points = int(signal.shape[0])
+    if n_points < 4:
+        return [n_points]
+
+    import ruptures as rpt
+
+    min_size = 2
+    penalty = _prototype_default_penalty(signal)
+    estimator = rpt.Pelt(model="l2", min_size=min_size, jump=1).fit(signal)
+    return cast(list[int], estimator.predict(pen=penalty))
+
+
+def _prototype_default_penalty(signal: np.ndarray) -> float:
+    n_points = max(int(signal.shape[0]), 2)
+    variance = float(np.mean(np.var(signal, axis=0)))
+    return max(1e-8, np.log(n_points) * max(variance, 1e-8))
+
+
+def _breakpoint_bounds(n_points: int, breakpoints: list[int]) -> list[tuple[int, int]]:
+    bounds: list[tuple[int, int]] = []
+    start = 0
+    for raw_end in breakpoints:
+        end = min(max(int(raw_end), start), n_points)
+        if end > start:
+            bounds.append((start, end))
+        start = end
+    if start < n_points:
+        bounds.append((start, n_points))
+    return bounds
+
+
+def _prototype_period_sum(rows: pd.DataFrame, *, vector_dim: int) -> tuple[int, np.ndarray]:
+    total_n = int(cast(pd.Series, rows["n"]).sum())
+    total = np.zeros(vector_dim, dtype=np.float32)
+    for vector_sum in rows["vector_sum"]:
+        total += np.asarray(vector_sum, dtype=np.float32)
+    return total_n, total
+
+
+def _scores_overlapping_period(
+    scores: pd.DataFrame,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> pd.DataFrame:
+    starts = cast(pd.Series, scores["window_start"])
+    ends = cast(pd.Series, scores["window_end"])
+    return cast(pd.DataFrame, scores[(starts < end) & (ends > start)])
+
+
+def _timestamp(value: object) -> pd.Timestamp:
+    return cast(pd.Timestamp, pd.Timestamp(str(value)))
 
 
 def _race_event_ops(

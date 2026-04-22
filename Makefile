@@ -51,6 +51,7 @@ MIN_SUPPORT ?= 10
 BASELINE ?= previous
 
 PERCENTILE ?= 0.90
+EVENT_RESOLVER ?= prototype-segments
 MERGE_DAYS ?= 90D
 EVENT_SEARCH_STEP ?= 1D
 EVENT_WINDOW ?= 7D
@@ -220,6 +221,7 @@ $(STATE_DIR)/events.params: Makefile | $(STATE_DIR)
 > MOM_GROUPS=$(MOM_GROUPS)
 > SEED=$(SEED)
 > PERCENTILE=$(PERCENTILE)
+> EVENT_RESOLVER=$(EVENT_RESOLVER)
 > MERGE_DAYS=$(MERGE_DAYS)
 > EVENT_SEARCH_STEP=$(EVENT_SEARCH_STEP)
 > EVENT_WINDOW=$(EVENT_WINDOW)
@@ -297,7 +299,7 @@ $(DRIFT_DIR)/drift_scores.csv $(DRIFT_DIR)/drift_scores.parquet $(DETECT_STAMP):
 > touch $(DETECT_STAMP)
 
 $(EVENT_DIR)/event_scores.csv $(EVENT_DIR)/event_scores.parquet $(EVENTS_STAMP): $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/events.params | $(STATE_DIR)
-> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --method $(SKETCH_METHOD) --vector-dim $(VECTOR_DIM) --precision $(PRECISION) --rows $(RACE_ROWS) --bits $(RACE_BITS) --mom-groups $(MOM_GROUPS) --seed $(SEED) --percentile $(PERCENTILE) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
+> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --method $(SKETCH_METHOD) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) --precision $(PRECISION) --rows $(RACE_ROWS) --bits $(RACE_BITS) --mom-groups $(MOM_GROUPS) --seed $(SEED) --percentile $(PERCENTILE) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
 > touch $(EVENTS_STAMP)
 
 $(SNIPPET_DIR)/snippets.csv $(SNIPPET_DIR)/snippets.parquet $(SNIPPETS_STAMP): $(EVENT_DIR)/event_scores.csv $(STATE_DIR)/snippets.params | $(STATE_DIR)

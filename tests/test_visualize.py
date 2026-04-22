@@ -144,6 +144,31 @@ def test_write_snippet_report_orders_target_sections_by_first_selected_period(
     assert content.index("<h2>early</h2>") < content.index("<h2>late</h2>")
 
 
+def test_write_snippet_report_ignores_empty_anchor_fields(tmp_path: Path) -> None:
+    path = tmp_path / "snippets.csv"
+    output = tmp_path / "report.html"
+    rows = []
+    for row in snippet_frame().to_dict("records"):
+        rows.append(
+            {
+                **row,
+                "anchor_start": pd.NaT,
+                "anchor_end": pd.NaT,
+                "evidence_start": pd.NaT,
+                "evidence_end": pd.NaT,
+                "support_start": pd.NaT,
+                "support_end": pd.NaT,
+            }
+        )
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+    written = write_snippet_report(path, output, top_periods=1, top_snippets=1)
+
+    content = written.read_text(encoding="utf-8")
+    assert "timeline anchors" not in content
+    assert "High-Drift Representative Snippets" in content
+
+
 def test_timeline_tick_label_formats_first_decades_and_years() -> None:
     first = cast(pd.Timestamp, pd.Timestamp("2014-08-28"))
 

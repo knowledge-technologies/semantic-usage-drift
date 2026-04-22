@@ -574,6 +574,9 @@ def _snippet_item(row: pd.Series) -> str:
 def _period_anchor_note(period: pd.Series) -> str:
     if "anchor_start" not in period.index or "evidence_start" not in period.index:
         return ""
+    required = ["anchor_start", "anchor_end", "evidence_start", "evidence_end"]
+    if any(not _has_timestamp_value(period, column) for column in required):
+        return ""
     anchor_start = _as_timestamp(period["anchor_start"])
     anchor_end = _as_timestamp(period["anchor_end"])
     evidence_start = _as_timestamp(period["evidence_start"])
@@ -582,7 +585,10 @@ def _period_anchor_note(period: pd.Series) -> str:
         f"timeline anchors {_format_date(anchor_start)} to {_format_date(anchor_end)}",
         f"evidence {_format_date(evidence_start)} to {_format_date(evidence_end)}",
     ]
-    if "support_start" in period.index and not pd.isna(period["support_start"]):
+    if _has_timestamp_value(period, "support_start") and _has_timestamp_value(
+        period,
+        "support_end",
+    ):
         support_start = _as_timestamp(period["support_start"])
         support_end = _as_timestamp(period["support_end"])
         parts.append(
@@ -602,6 +608,15 @@ def _period_score_column(periods: pd.DataFrame) -> str | None:
 
 def _as_timestamp(value: object) -> pd.Timestamp:
     return cast(pd.Timestamp, pd.Timestamp(cast(Any, value)))
+
+
+def _has_timestamp_value(row: pd.Series, column: str) -> bool:
+    if column not in row.index:
+        return False
+    value = row[column]
+    if pd.isna(value):
+        return False
+    return not pd.isna(_as_timestamp(value))
 
 
 def _float_cell(row: pd.Series, column: str) -> float:

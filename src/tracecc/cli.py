@@ -395,6 +395,13 @@ def events(
             help="Sketch method used for event localization: prototype or race.",
         ),
     ] = DEFAULT_SKETCH_METHOD,
+    resolver: Annotated[
+        str,
+        typer.Option(
+            "--resolver",
+            help="Event resolver: prototype-segments or alarm-boundary.",
+        ),
+    ] = "prototype-segments",
     percentile: Annotated[
         float,
         typer.Option("--percentile", help="Per-target raw drift percentile used as candidates."),
@@ -502,6 +509,7 @@ def events(
             connection,
             load_scores(scores),
             method=method,
+            resolver=resolver,
             percentile=percentile,
             merge_days=merge_days,
             min_overlap=min_overlap,
