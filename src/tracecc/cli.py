@@ -404,7 +404,7 @@ def events(
             "--resolver",
             help="Event resolver: prototype-segments or alarm-boundary.",
         ),
-    ] = "prototype-segments",
+    ] = "alarm-boundary",
     percentile: Annotated[
         float,
         typer.Option("--percentile", help="Per-target raw drift percentile used as candidates."),

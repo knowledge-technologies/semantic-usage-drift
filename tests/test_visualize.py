@@ -117,6 +117,41 @@ def test_write_snippet_report_orders_selected_periods_chronologically(tmp_path: 
     assert "unselected event" not in content
 
 
+def test_write_snippet_report_prefers_source_drift_for_period_selection(tmp_path: Path) -> None:
+    path = tmp_path / "snippets.csv"
+    output = tmp_path / "report.html"
+    rows = [
+        {
+            **base_snippet_row(),
+            "window_start": "2020-01-01",
+            "window_end": "2020-02-01",
+            "comparison_start": "2019-12-01",
+            "comparison_end": "2020-01-01",
+            "score": 0.9,
+            "source_score_max": 0.1,
+            "snippet": "local boundary spike",
+        },
+        {
+            **base_snippet_row(),
+            "window_start": "2021-01-01",
+            "window_end": "2021-02-01",
+            "comparison_start": "2020-12-01",
+            "comparison_end": "2021-01-01",
+            "score": 0.2,
+            "source_score_max": 0.8,
+            "snippet": "timeline drift event",
+        },
+    ]
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+    write_snippet_report(path, output, top_periods=1, top_snippets=1)
+
+    content = output.read_text(encoding="utf-8")
+    assert "timeline drift event" in content
+    assert "local boundary spike" not in content
+    assert "drift 0.800" in content
+
+
 def test_write_snippet_report_orders_target_sections_by_first_selected_period(
     tmp_path: Path,
 ) -> None:

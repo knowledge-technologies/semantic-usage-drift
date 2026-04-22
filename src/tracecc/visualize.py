@@ -224,6 +224,9 @@ def snippet_report_html(
         "comparison_anchor_start",
         "comparison_anchor_end",
         "evidence_mode",
+        "source_window_count",
+        "source_score_max",
+        "source_score_median",
     ]
     period_columns.extend(column for column in optional_period_columns if column in frame.columns)
     period_frame = cast(pd.DataFrame, frame.loc[:, period_columns])
@@ -600,7 +603,7 @@ def _period_anchor_note(period: pd.Series) -> str:
 
 
 def _period_score_column(periods: pd.DataFrame) -> str | None:
-    for column in ["drift_score", "score"]:
+    for column in ["source_score_max", "drift_score", "score"]:
         if column in periods.columns and cast(pd.Series, periods[column]).notna().any():
             return column
     return None

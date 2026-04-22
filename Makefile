@@ -51,7 +51,7 @@ MIN_SUPPORT ?= 10
 BASELINE ?= expanding-previous
 
 PERCENTILE ?= 0.90
-EVENT_RESOLVER ?= prototype-segments
+EVENT_RESOLVER ?= alarm-boundary
 MERGE_DAYS ?= 90D
 EVENT_SEARCH_STEP ?= 1D
 EVENT_WINDOW ?= 7D

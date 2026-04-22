@@ -53,6 +53,9 @@ SNIPPET_COLUMNS = [
     "comparison_anchor_start",
     "comparison_anchor_end",
     "evidence_mode",
+    "source_window_count",
+    "source_score_max",
+    "source_score_median",
     "side",
     "occurrence_id",
     "document_id",
@@ -75,6 +78,9 @@ PERIOD_METADATA_COLUMNS = [
     "comparison_anchor_start",
     "comparison_anchor_end",
     "evidence_mode",
+    "source_window_count",
+    "source_score_max",
+    "source_score_median",
 ]
 
 PrefixCacheValue = tuple[dict[pd.Timestamp, tuple[int, np.ndarray]], list[pd.Timestamp]]
