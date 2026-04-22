@@ -139,6 +139,7 @@ help:
 >   '  make pipeline       ingest, targets, embed, sketch, detect' \
 >   '  make reports        full pipeline plus events, snippets, HTML report, heatmap' \
 >   '  make timeline TIMELINE_CONCEPT=val' \
+>   '  make embed-remote   run ingest, targets, embed remotely, then sync DB back' \
 >   '  make run-remote     sync, run reports remotely, sync DB/reports back' \
 >   '' \
 >   'Common parameters:' \
@@ -335,15 +336,31 @@ sync-to-remote:
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(RSYNC_EXCLUDES) ./ $(REMOTE_HOST):$(REMOTE_DIR)/
 .PHONY: sync-to-remote
 
-sync-back:
+sync-back-db:
 > mkdir -p $(dir $(DB_PATH)) reports
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(REMOTE_HOST):$(REMOTE_DIR)/$(DB_PATH) ./$(DB_PATH)
+.PHONY: sync-back-db
+
+sync-back-reports:
+> mkdir -p reports
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(REMOTE_HOST):$(REMOTE_DIR)/reports/ ./reports/
+.PHONY: sync-back-reports
+
+sync-back: sync-back-db sync-back-reports
 .PHONY: sync-back
+
+remote-embed: $(CONTAINER_SIF)
+> CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) $(CONTAINER_SIF) make embed TRACECC='tracecc'
+.PHONY: remote-embed
 
 remote-reports: $(CONTAINER_SIF)
 > CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) $(CONTAINER_SIF) make reports TRACECC='tracecc'
 .PHONY: remote-reports
+
+embed-remote: sync-to-remote
+> $(SSH) $(REMOTE_HOST) "cd $(REMOTE_DIR) && make remote-embed REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES)"
+> $(MAKE) sync-back-db
+.PHONY: embed-remote
 
 run-remote: sync-to-remote
 > $(SSH) $(REMOTE_HOST) "cd $(REMOTE_DIR) && make remote-reports REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES)"
