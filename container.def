@@ -1,0 +1,28 @@
+Bootstrap: docker
+From: python:3.12
+
+%files
+    pyproject.toml /opt/tracecc/pyproject.toml
+    README.md /opt/tracecc/README.md
+    src/ /opt/tracecc/src/
+
+%post
+    export https_proxy=http://proxy.invalid:8080
+    export http_proxy=http://proxy.invalid:8080
+    export no_proxy=127.0.0.0/8,0.0.0.0,localhost
+
+    curl -LsSf https://astral.sh/uv/install.sh | sh
+    export PATH="$HOME/.local/bin:$PATH"
+
+    uv venv --seed /opt/venv
+    uv pip install --python /opt/venv --no-cache --torch-backend cu128 /opt/tracecc
+
+%environment
+    export PATH="/opt/venv/bin:/root/.local/bin:/usr/local/bin:$PATH"
+    export PYTHONPATH="/opt/venv/lib/python3.12/site-packages:$PYTHONPATH"
+    export https_proxy=http://proxy.invalid:8080
+    export http_proxy=http://proxy.invalid:8080
+    export no_proxy=127.0.0.0/8,0.0.0.0,localhost
+
+%runscript
+    exec python "$@"
