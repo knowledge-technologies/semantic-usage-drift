@@ -710,6 +710,7 @@ def resolve_drift_events(
             connection,
             frame,
             percentile=percentile,
+            min_overlap=min_overlap,
             min_support=event_min_support if event_min_support is not None else min_support,
             vector_dim=vector_dim,
             precision=precision,
@@ -880,6 +881,7 @@ def _resolve_prototype_segment_events(
     scores: pd.DataFrame,
     *,
     percentile: float,
+    min_overlap: float,
     min_support: int,
     vector_dim: int,
     precision: str,
@@ -932,6 +934,8 @@ def _resolve_prototype_segment_events(
                 concept_atoms,
                 concept_scores,
                 threshold=float(thresholds[concept_key]),
+                transition_percentile=percentile,
+                min_overlap=min_overlap,
                 min_support=min_support,
                 vector_dim=vector_dim,
             )
@@ -972,6 +976,8 @@ def _resolve_concept_prototype_segment_events(
     scores: pd.DataFrame,
     *,
     threshold: float,
+    transition_percentile: float,
+    min_overlap: float,
     min_support: int,
     vector_dim: int,
 ) -> list[dict[str, object]]:
@@ -1011,6 +1017,11 @@ def _resolve_concept_prototype_segment_events(
         )
     if not transition_rows:
         return []
+    transition_threshold = float(
+        pd.Series([float(cast(float, row["score"])) for row in transition_rows]).quantile(
+            transition_percentile
+        )
+    )
 
     records: list[dict[str, object]] = []
     for transition in transition_rows:
@@ -1022,16 +1033,27 @@ def _resolve_concept_prototype_segment_events(
         current_end = _timestamp(cast(object, current_atoms.iloc[-1]["atom_end"]))
         baseline_start = _timestamp(cast(object, previous_atoms.iloc[0]["atom_start"]))
         baseline_end = current_start
-        score_rows = _scores_overlapping_period(scores, current_start, current_end)
+        score_rows = _scores_related_to_period(
+            scores,
+            current_start,
+            current_end,
+            min_overlap=min_overlap,
+        )
         alarm_rows = cast(
             pd.DataFrame,
             score_rows[cast(pd.Series, score_rows["score"]) > threshold],
         )
-        if alarm_rows.empty:
+        transition_score = float(cast(float, transition["score"]))
+        transition_is_alarm = transition_score >= transition_threshold
+        drift_is_alarm = not alarm_rows.empty
+        if not transition_is_alarm and not drift_is_alarm:
             continue
         score_series = cast(pd.Series, score_rows["score"])
-        event_date = _timestamp(cast(object, alarm_rows.iloc[0]["window_start"]))
-        transition_score = float(cast(float, transition["score"]))
+        event_date = (
+            _timestamp(cast(object, alarm_rows.iloc[0]["window_start"]))
+            if drift_is_alarm
+            else current_start
+        )
         records.append(
             {
                 "concept_id": concept_id,
@@ -1046,7 +1068,9 @@ def _resolve_concept_prototype_segment_events(
                 "event_date": event_date,
                 "event_start": current_start,
                 "event_end": current_end,
-                "boundary_status": "segmented",
+                "boundary_status": (
+                    "segmented_drift_alarm" if drift_is_alarm else "segmented_transition_alarm"
+                ),
                 "start_boundary_score": transition_score,
                 "end_boundary_score": 0.0,
                 "boundary_floor": threshold,
@@ -1126,6 +1150,26 @@ def _scores_overlapping_period(
     starts = cast(pd.Series, scores["window_start"])
     ends = cast(pd.Series, scores["window_end"])
     return cast(pd.DataFrame, scores[(starts < end) & (ends > start)])
+
+
+def _scores_related_to_period(
+    scores: pd.DataFrame,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    *,
+    min_overlap: float,
+) -> pd.DataFrame:
+    """Return score windows whose midpoint or overlap materially touches a period."""
+    starts = cast(pd.Series, scores["window_start"])
+    ends = cast(pd.Series, scores["window_end"])
+    midpoints = starts + ((ends - starts) / 2)
+    midpoint_inside = (midpoints >= start) & (midpoints < end)
+
+    overlaps = (ends.clip(upper=end) - starts.clip(lower=start)).clip(lower=pd.Timedelta(0))
+    durations = (ends - starts).clip(lower=pd.Timedelta(1, unit="ns"))
+    overlap_ratios = overlaps / durations
+    enough_overlap = overlap_ratios >= min_overlap
+    return cast(pd.DataFrame, scores[midpoint_inside | enough_overlap])
 
 
 def _timestamp(value: object) -> pd.Timestamp:

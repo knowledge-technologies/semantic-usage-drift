@@ -519,6 +519,59 @@ def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
     assert events.iloc[0]["score"] > 1.0
 
 
+def test_prototype_segments_report_high_transition_without_drift_alarm() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=4, freq="D")):
+        _insert_vector(connection, f"before-{index}", str(timestamp.date()), [1.0, 0.0])
+    for index, timestamp in enumerate(pd.date_range("2020-01-05", periods=4, freq="D")):
+        _insert_vector(connection, f"after-{index}", str(timestamp.date()), [-1.0, 0.0])
+    build_prototype_sketches(connection, vector_dim=2, precision="float16")
+    raw_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": "2020-01-05",
+                "window_end": "2020-01-07",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-01-05",
+                "score": 0.1,
+                "left_count": 4,
+                "right_count": 2,
+                "method": "prototype2_previous",
+            },
+            {
+                "concept_id": "concept",
+                "window_start": "2020-02-01",
+                "window_end": "2020-02-02",
+                "comparison_start": "2020-01-01",
+                "comparison_end": "2020-02-01",
+                "score": 0.2,
+                "left_count": 8,
+                "right_count": 1,
+                "method": "prototype2_previous",
+            },
+        ]
+    )
+
+    events = resolve_drift_events(
+        connection,
+        raw_scores,
+        method="prototype",
+        percentile=0.5,
+        min_support=1,
+        event_min_support=1,
+        vector_dim=2,
+        precision="float16",
+    )
+
+    assert len(events) == 1
+    assert events.iloc[0]["boundary_status"] == "segmented_transition_alarm"
+    assert events.iloc[0]["event_date"] == pd.Timestamp("2020-01-05")
+    assert events.iloc[0]["source_score_max"] == 0.1
+    assert events.iloc[0]["score"] > 1.0
+
+
 def test_resolve_previous_events_searches_inside_current_window_cluster() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
