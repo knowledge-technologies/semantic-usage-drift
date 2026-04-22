@@ -1911,7 +1911,12 @@ def prototype_score(
     left_n: int,
     right_n: int,
 ) -> float:
-    """Return APD-style distance between prototype mean vectors."""
+    """Return one minus the dot product between prototype mean vectors.
+
+    Occurrence vectors are L2-normalized before they enter prototype sums. The
+    interval means are not L2-normalized again here, so semantically mixed
+    periods keep their lower resultant-vector magnitude.
+    """
     if left_n == 0 or right_n == 0:
         return 0.0
     left_mean = left_sum.astype(float) / float(left_n)

@@ -81,6 +81,13 @@ def test_prototype_score_uses_mean_vectors() -> None:
     assert prototype_score(left, right, left_n=2, right_n=2) == 1.0
 
 
+def test_prototype_score_does_not_renormalize_interval_means() -> None:
+    left = np.array([2.0, 0.0])
+    right = np.array([1.0, 1.0])
+
+    assert prototype_score(left, right, left_n=2, right_n=2) == 0.5
+
+
 def test_cosine_distance() -> None:
     assert cosine_distance({"a": 1}, {"a": 1}) == 0.0
     assert np.isclose(cosine_distance({"a": 1}, {"b": 1}), 1.0)
