@@ -16,6 +16,9 @@ from tracecc.sketch import (
     median_of_means,
     normalized_l1_against_baseline,
     normalized_l1_distance,
+    prototype_apd_left_right,
+    prototype_apd_right_right,
+    prototype_metrics,
     prototype_score,
     resolve_drift_events,
     squared_l2_distance,
@@ -85,7 +88,28 @@ def test_prototype_score_does_not_renormalize_interval_means() -> None:
     left = np.array([2.0, 0.0])
     right = np.array([1.0, 1.0])
 
-    assert prototype_score(left, right, left_n=2, right_n=2) == 0.5
+    assert prototype_score(left, right, left_n=2, right_n=2) == 0.25
+
+
+def test_prototype_apd_uses_interval_means() -> None:
+    left = np.array([2.0, 0.0])
+    right = np.array([1.0, 1.0])
+
+    assert prototype_apd_left_right(left, right, left_n=2, right_n=2) == 0.5
+    assert prototype_apd_right_right(right, right_n=2) == 0.5
+
+
+def test_prototype_metrics_return_score_and_apd_diagnostics() -> None:
+    left = np.array([2.0, 0.0])
+    right = np.array([1.0, 1.0])
+
+    metrics = prototype_metrics(left, right, left_n=2, right_n=2)
+
+    assert metrics == {
+        "score": 0.25,
+        "apd_left_right": 0.5,
+        "apd_right_right": 0.5,
+    }
 
 
 def test_cosine_distance() -> None:
@@ -132,13 +156,15 @@ def test_build_sketches_and_detect_drift(tmp_path: Path) -> None:
         mom_groups=2,
         seed=7,
         out_dir=tmp_path,
+        min_supports=[1],
     )
 
     assert sketch_count > 0
     assert connection.execute("SELECT count(*) FROM race_atom_k2").fetchone() == (16,)
     assert connection.execute("SELECT count(*) FROM race_prefix_k2").fetchone() == (16,)
     assert not scores.empty
-    assert set(scores["method"]) == {"srp_race_mom_expanding_previous"}
+    assert set(scores["method"]) == {"srp_race_mom_adjacent"}
+    assert set(scores["min_support"]) == {1}
     assert Path(tmp_path / "drift_scores.csv").exists()
     assert Path(tmp_path / "drift_scores.parquet").exists()
     assert connection.execute("SELECT count(*) FROM drift_scores").fetchone() == (len(scores),)
@@ -163,6 +189,7 @@ def test_detect_drift_against_expanding_previous_baseline(tmp_path: Path) -> Non
         seed=7,
         out_dir=tmp_path,
         baseline="previous",
+        min_supports=[0],
     )
 
     assert not scores.empty
@@ -185,13 +212,15 @@ def test_build_prototype_sketches_and_detect_drift(tmp_path: Path) -> None:
         vector_dim=2,
         precision="float16",
         out_dir=tmp_path,
+        min_supports=[1],
     )
 
     assert sketch_count == 4
     assert connection.execute("SELECT count(*) FROM prototype_atom_d2").fetchone() == (4,)
     assert connection.execute("SELECT count(*) FROM prototype_prefix_d2").fetchone() == (4,)
     assert not scores.empty
-    assert set(scores["method"]) == {"prototype2_expanding_previous"}
+    assert set(scores["method"]) == {"prototype2_adjacent"}
+    assert set(scores["min_support"]) == {1}
     assert Path(tmp_path / "drift_scores.csv").exists()
     assert Path(tmp_path / "drift_scores.parquet").exists()
 
@@ -471,6 +500,8 @@ def test_resolve_drift_events_supports_prototype_method() -> None:
     assert events.iloc[0]["left_count"] >= 2
     assert events.iloc[0]["right_count"] >= 2
     assert events.iloc[0]["score"] > 0.0
+    assert events.iloc[0]["apd_left_right"] > 0.0
+    assert events.iloc[0]["apd_right_right"] >= 0.0
 
 
 def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
@@ -526,6 +557,8 @@ def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-05")
     assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-09")
     assert events.iloc[0]["score"] > 1.0
+    assert events.iloc[0]["apd_left_right"] > 1.0
+    assert events.iloc[0]["apd_right_right"] == 0.0
 
 
 def test_prototype_segments_report_high_transition_without_drift_alarm() -> None:

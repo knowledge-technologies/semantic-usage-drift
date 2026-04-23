@@ -56,6 +56,8 @@ SNIPPET_COLUMNS = [
     "source_window_count",
     "source_score_max",
     "source_score_median",
+    "apd_left_right",
+    "apd_right_right",
     "side",
     "occurrence_id",
     "document_id",
@@ -81,6 +83,8 @@ PERIOD_METADATA_COLUMNS = [
     "source_window_count",
     "source_score_max",
     "source_score_median",
+    "apd_left_right",
+    "apd_right_right",
 ]
 
 PrefixCacheValue = tuple[dict[pd.Timestamp, tuple[int, np.ndarray]], list[pd.Timestamp]]
@@ -482,7 +486,8 @@ def _score_prototype_occurrences(
             vector_dim=vector_dim,
             precision=precision,
         )
-        score = float(1.0 - np.dot(reference_mean, vector))
+        delta = reference_mean - vector
+        score = float(0.5 * np.dot(delta, delta))
         text = str(record["text"])
         span = TextSpan(_int_cell(record["char_start"]), _int_cell(record["char_end"]))
         rows.append(

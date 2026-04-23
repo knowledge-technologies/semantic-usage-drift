@@ -56,6 +56,7 @@ _SupportEndFn = Callable[
     tuple[pd.Timestamp, bool],
 ]
 _ScoreFn = Callable[[np.ndarray, np.ndarray, int, int], float]
+_MetricFn = Callable[[np.ndarray, np.ndarray, int, int], Mapping[str, float]]
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,7 @@ class _EventSketchOps:
     support_start: _SupportStartFn
     support_end: _SupportEndFn
     score: _ScoreFn
+    metrics: _MetricFn | None = None
 
 DRIFT_COLUMNS = [
     "concept_id",
@@ -97,6 +99,8 @@ EVENT_COLUMNS = [
     "source_window_count",
     "source_score_max",
     "source_score_median",
+    "apd_left_right",
+    "apd_right_right",
 ]
 
 
@@ -927,6 +931,9 @@ def _resolve_prototype_segment_events(
     """Segment prototype atom mean vectors and emit adjacent-regime events."""
     if min_support < 0:
         raise ValueError("event_min_support must be non-negative")
+    if "min_support" not in scores.columns:
+        scores = scores.copy()
+        scores["min_support"] = 0
     frame = scores.loc[:, DRIFT_COLUMNS].copy()
     frame["concept_id"] = frame["concept_id"].astype(str)
     frame["score"] = frame["score"].astype(float)
@@ -1034,7 +1041,7 @@ def _resolve_concept_prototype_segment_events(
         current_n, current_sum = _prototype_period_sum(current_atoms, vector_dim=vector_dim)
         if baseline_n < min_support or current_n < min_support:
             continue
-        score = prototype_score(
+        metrics = prototype_metrics(
             baseline_sum,
             current_sum,
             left_n=baseline_n,
@@ -1048,7 +1055,9 @@ def _resolve_concept_prototype_segment_events(
                 "baseline_sum": baseline_sum,
                 "current_n": current_n,
                 "current_sum": current_sum,
-                "score": score,
+                "score": metrics["score"],
+                "apd_left_right": metrics["apd_left_right"],
+                "apd_right_right": metrics["apd_right_right"],
             }
         )
     if not transition_rows:
@@ -1090,6 +1099,11 @@ def _resolve_concept_prototype_segment_events(
             if drift_is_alarm
             else current_start
         )
+        source_min_support = (
+            int(cast(pd.Series, score_rows["min_support"]).iloc[0])
+            if "min_support" in score_rows.columns and not score_rows.empty
+            else 0
+        )
         records.append(
             {
                 "concept_id": concept_id,
@@ -1100,6 +1114,7 @@ def _resolve_concept_prototype_segment_events(
                 "score": transition_score,
                 "left_count": int(cast(int, transition["baseline_n"])),
                 "right_count": int(cast(int, transition["current_n"])),
+                "min_support": source_min_support,
                 "method": "prototype_vector_segment",
                 "event_date": event_date,
                 "event_start": current_start,
@@ -1121,6 +1136,8 @@ def _resolve_concept_prototype_segment_events(
                 "source_score_median": (
                     float(score_series.median()) if not score_rows.empty else 0.0
                 ),
+                "apd_left_right": float(cast(float, transition["apd_left_right"])),
+                "apd_right_right": float(cast(float, transition["apd_right_right"])),
             }
         )
     return records
@@ -1303,6 +1320,12 @@ def _prototype_event_ops(*, vector_dim: int) -> _EventSketchOps:
             )
         ),
         score=lambda left, right, left_n, right_n: prototype_score(
+            left,
+            right,
+            left_n=left_n,
+            right_n=right_n,
+        ),
+        metrics=lambda left, right, left_n, right_n: prototype_metrics(
             left,
             right,
             left_n=left_n,
@@ -1942,6 +1965,79 @@ def _detect_concept_prototype_drift(
     return records
 
 
+def _prototype_means(
+    left_sum: np.ndarray,
+    right_sum: np.ndarray,
+    *,
+    left_n: int,
+    right_n: int,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if left_n == 0 or right_n == 0:
+        return None, None
+    left_mean = left_sum.astype(float) / float(left_n)
+    right_mean = right_sum.astype(float) / float(right_n)
+    return left_mean, right_mean
+
+
+def prototype_apd_left_right(
+    left_sum: np.ndarray,
+    right_sum: np.ndarray,
+    *,
+    left_n: int,
+    right_n: int,
+) -> float:
+    left_mean, right_mean = _prototype_means(
+        left_sum,
+        right_sum,
+        left_n=left_n,
+        right_n=right_n,
+    )
+    if left_mean is None or right_mean is None:
+        return 0.0
+    return float(1.0 - np.dot(left_mean, right_mean))
+
+
+def prototype_apd_right_right(
+    right_sum: np.ndarray,
+    *,
+    right_n: int,
+) -> float:
+    if right_n == 0:
+        return 0.0
+    right_mean = right_sum.astype(float) / float(right_n)
+    return float(1.0 - np.dot(right_mean, right_mean))
+
+
+def prototype_metrics(
+    left_sum: np.ndarray,
+    right_sum: np.ndarray,
+    *,
+    left_n: int,
+    right_n: int,
+) -> dict[str, float]:
+    """Return prototype drift and APD diagnostics from interval means."""
+    left_mean, right_mean = _prototype_means(
+        left_sum,
+        right_sum,
+        left_n=left_n,
+        right_n=right_n,
+    )
+    if left_mean is None or right_mean is None:
+        return {
+            "score": 0.0,
+            "apd_left_right": 0.0,
+            "apd_right_right": 0.0,
+        }
+    delta = left_mean - right_mean
+    apd_left_right = float(1.0 - np.dot(left_mean, right_mean))
+    apd_right_right = float(1.0 - np.dot(right_mean, right_mean))
+    return {
+        "score": float(0.5 * np.dot(delta, delta)),
+        "apd_left_right": apd_left_right,
+        "apd_right_right": apd_right_right,
+    }
+
+
 def prototype_score(
     left_sum: np.ndarray,
     right_sum: np.ndarray,
@@ -1949,17 +2045,12 @@ def prototype_score(
     left_n: int,
     right_n: int,
 ) -> float:
-    """Return one minus the dot product between prototype mean vectors.
-
-    Occurrence vectors are L2-normalized before they enter prototype sums. The
-    interval means are not L2-normalized again here, so semantically mixed
-    periods keep their lower resultant-vector magnitude.
-    """
-    if left_n == 0 or right_n == 0:
-        return 0.0
-    left_mean = left_sum.astype(float) / float(left_n)
-    right_mean = right_sum.astype(float) / float(right_n)
-    return float(1.0 - np.dot(left_mean, right_mean))
+    return prototype_metrics(
+        left_sum,
+        right_sum,
+        left_n=left_n,
+        right_n=right_n,
+    )["score"]
 
 
 def _resolve_concept_events(
@@ -2016,6 +2107,10 @@ def _resolve_concept_events(
 
 def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
     """Merge clusters that resolve to the same final event interval."""
+    frame = events.copy()
+    for column in ["apd_left_right", "apd_right_right"]:
+        if column not in frame.columns:
+            frame[column] = np.nan
     group_columns = [
         "concept_id",
         "window_start",
@@ -2025,11 +2120,12 @@ def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
         "event_date",
     ]
     deduped = (
-        events.groupby(group_columns, as_index=False)
+        frame.groupby(group_columns, as_index=False)
         .agg(
             score=("score", "max"),
             left_count=("left_count", "max"),
             right_count=("right_count", "max"),
+            min_support=("min_support", "first"),
             method=("method", "first"),
             event_start=("event_start", "first"),
             event_end=("event_end", "first"),
@@ -2046,6 +2142,8 @@ def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
             source_window_count=("source_window_count", "sum"),
             source_score_max=("source_score_max", "max"),
             source_score_median=("source_score_median", "median"),
+            apd_left_right=("apd_left_right", "max"),
+            apd_right_right=("apd_right_right", "max"),
         )
         .loc[:, EVENT_COLUMNS]
     )
@@ -2154,6 +2252,7 @@ def _resolve_event_boundaries(
     peak_end = cast(pd.Timestamp, peak["window_end"])
     peak_comparison_start = cast(pd.Timestamp, peak["comparison_start"])
     peak_comparison_end = cast(pd.Timestamp, peak["comparison_end"])
+    peak_min_support = int(peak["min_support"]) if "min_support" in peak.index else 0
     if peak_end <= peak_start:
         return None
 
@@ -2232,6 +2331,16 @@ def _resolve_event_boundaries(
         evidence_baseline_n,
         event_n,
     )
+    metrics = (
+        ops.metrics(
+            evidence_baseline_counts,
+            _event_counts,
+            evidence_baseline_n,
+            event_n,
+        )
+        if ops.metrics is not None
+        else {}
+    )
     start_credible = cast(bool, start_boundary["credible"])
     boundary_status = _event_boundary_status(
         start_credible=start_credible,
@@ -2249,6 +2358,7 @@ def _resolve_event_boundaries(
         "score": final_score,
         "left_count": evidence_baseline_n,
         "right_count": event_n,
+        "min_support": peak_min_support,
         "method": ops.method_label,
         "event_date": peak_start,
         "event_start": event_start,
@@ -2266,6 +2376,8 @@ def _resolve_event_boundaries(
         "source_window_count": len(cluster),
         "source_score_max": float(score_series.max()),
         "source_score_median": float(score_series.median()),
+        "apd_left_right": metrics.get("apd_left_right"),
+        "apd_right_right": metrics.get("apd_right_right"),
     }
 
 
