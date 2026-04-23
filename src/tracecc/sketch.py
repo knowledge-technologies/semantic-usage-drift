@@ -673,7 +673,6 @@ def resolve_drift_events(
     *,
     method: str = DEFAULT_SKETCH_METHOD,
     resolver: str = "prototype-segments",
-    percentile: float = 0.95,
     merge_days: str = "90D",
     min_overlap: float = 0.25,
     search_step: str = "1D",
@@ -699,8 +698,6 @@ def resolve_drift_events(
     show_progress: bool = False,
 ) -> pd.DataFrame:
     """Resolve overlapping high-drift windows into method-localized events."""
-    if not 0.0 < percentile < 1.0:
-        raise ValueError("percentile must be between 0 and 1")
     if not 0.0 <= min_overlap <= 1.0:
         raise ValueError("min_overlap must be between 0 and 1")
     if min_support < 0:
@@ -717,8 +714,14 @@ def resolve_drift_events(
         raise ValueError("boundary_mad_multiplier must be non-negative")
     normalized_method = method.lower()
     normalized_resolver = resolver.lower()
-    if normalized_resolver not in {"prototype-segments", "alarm-boundary"}:
-        raise ValueError("resolver must be 'prototype-segments' or 'alarm-boundary'")
+    if normalized_resolver not in {
+        "prototype-segments",
+        "alarm-boundary",
+        "multiscale-ruptures",
+    }:
+        raise ValueError(
+            "resolver must be 'prototype-segments', 'alarm-boundary', or 'multiscale-ruptures'"
+        )
     if normalized_method == "race" and normalized_resolver == "prototype-segments":
         normalized_resolver = "alarm-boundary"
     if normalized_method == "race":
@@ -743,13 +746,43 @@ def resolve_drift_events(
         return result
 
     frame = scores.copy()
+    if "min_support" not in frame.columns:
+        frame["min_support"] = 0
+    frame["min_support"] = frame["min_support"].fillna(0).astype(int)
     for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
         frame[column] = pd.to_datetime(frame[column])
+    if normalized_resolver == "multiscale-ruptures":
+        from tracecc.segments import segment_drift_timeline, write_segment_outputs
+
+        segments, result = segment_drift_timeline(
+            frame,
+            model="l2",
+            algorithm="pelt",
+            penalty=None,
+            n_bkps=None,
+            min_size=2,
+            jump=1,
+            smooth=3,
+            event_stat="max",
+            evidence_mode="anchor",
+            multiscale=True,
+            prominence_fraction=0.10,
+        )
+        if normalized_method == "prototype" and not result.empty:
+            result = _annotate_prototype_event_metrics(
+                connection,
+                result,
+                vector_dim=vector_dim,
+                precision=precision,
+                segment_key=segment_key,
+            )
+        if out_dir is not None:
+            write_segment_outputs(segments=segments, events=result, out_dir=out_dir)
+        return result
     if normalized_method == "prototype" and normalized_resolver == "prototype-segments":
         result = _resolve_prototype_segment_events(
             connection,
             frame,
-            percentile=percentile,
             min_overlap=min_overlap,
             min_support=event_min_support if event_min_support is not None else min_support,
             vector_dim=vector_dim,
@@ -760,10 +793,13 @@ def resolve_drift_events(
         _write_event_outputs(result, out_dir)
         return result
 
-    thresholds = frame.groupby("concept_id")["score"].transform(
-        lambda series: series.quantile(percentile)
-    )
-    candidates = cast(pd.DataFrame, frame[frame["score"] > thresholds]).copy()
+    candidates = cast(
+        pd.DataFrame,
+        frame[
+            cast(pd.Series, frame["left_count"]).ge(min_support)
+            & cast(pd.Series, frame["right_count"]).ge(min_support)
+        ],
+    ).copy()
     if candidates.empty:
         result = pd.DataFrame(columns=EVENT_COLUMNS)
         _write_event_outputs(result, out_dir)
@@ -920,7 +956,6 @@ def _resolve_prototype_segment_events(
     connection: duckdb.DuckDBPyConnection,
     scores: pd.DataFrame,
     *,
-    percentile: float,
     min_overlap: float,
     min_support: int,
     vector_dim: int,
@@ -939,8 +974,6 @@ def _resolve_prototype_segment_events(
     frame["score"] = frame["score"].astype(float)
     for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
         frame[column] = pd.to_datetime(frame[column])
-    thresholds = frame.groupby("concept_id")["score"].quantile(percentile).to_dict()
-
     concept_ids = sorted(frame["concept_id"].unique())
     atoms = _load_prototype_atom_rows(
         connection,
@@ -976,8 +1009,6 @@ def _resolve_prototype_segment_events(
                 concept_key,
                 concept_atoms,
                 concept_scores,
-                threshold=float(thresholds[concept_key]),
-                transition_percentile=percentile,
                 min_overlap=min_overlap,
                 min_support=min_support,
                 vector_dim=vector_dim,
@@ -1018,8 +1049,6 @@ def _resolve_concept_prototype_segment_events(
     atoms: pd.DataFrame,
     scores: pd.DataFrame,
     *,
-    threshold: float,
-    transition_percentile: float,
     min_overlap: float,
     min_support: int,
     vector_dim: int,
@@ -1062,12 +1091,6 @@ def _resolve_concept_prototype_segment_events(
         )
     if not transition_rows:
         return []
-    transition_threshold = float(
-        pd.Series([float(cast(float, row["score"])) for row in transition_rows]).quantile(
-            transition_percentile
-        )
-    )
-
     records: list[dict[str, object]] = []
     for transition in transition_rows:
         previous = cast(tuple[int, int], transition["previous"])
@@ -1084,21 +1107,8 @@ def _resolve_concept_prototype_segment_events(
             current_end,
             min_overlap=min_overlap,
         )
-        alarm_rows = cast(
-            pd.DataFrame,
-            score_rows[cast(pd.Series, score_rows["score"]) > threshold],
-        )
         transition_score = float(cast(float, transition["score"]))
-        transition_is_alarm = transition_score >= transition_threshold
-        drift_is_alarm = not alarm_rows.empty
-        if not transition_is_alarm and not drift_is_alarm:
-            continue
         score_series = cast(pd.Series, score_rows["score"])
-        event_date = (
-            _timestamp(cast(object, alarm_rows.iloc[0]["window_start"]))
-            if drift_is_alarm
-            else current_start
-        )
         source_min_support = (
             int(cast(pd.Series, score_rows["min_support"]).iloc[0])
             if "min_support" in score_rows.columns and not score_rows.empty
@@ -1116,15 +1126,13 @@ def _resolve_concept_prototype_segment_events(
                 "right_count": int(cast(int, transition["current_n"])),
                 "min_support": source_min_support,
                 "method": "prototype_vector_segment",
-                "event_date": event_date,
+                "event_date": current_start,
                 "event_start": current_start,
                 "event_end": current_end,
-                "boundary_status": (
-                    "segmented_drift_alarm" if drift_is_alarm else "segmented_transition_alarm"
-                ),
+                "boundary_status": "segmented_transition_alarm",
                 "start_boundary_score": transition_score,
                 "end_boundary_score": 0.0,
-                "boundary_floor": threshold,
+                "boundary_floor": 0.0,
                 "boundary_min_support": min_support,
                 "event_min_support": min_support,
                 "start_left_count": int(cast(int, transition["baseline_n"])),
@@ -1195,6 +1203,75 @@ def _prototype_period_sum(rows: pd.DataFrame, *, vector_dim: int) -> tuple[int, 
     return total_n, total
 
 
+def _annotate_prototype_event_metrics(
+    connection: duckdb.DuckDBPyConnection,
+    events: pd.DataFrame,
+    *,
+    vector_dim: int,
+    precision: str,
+    segment_key: str,
+) -> pd.DataFrame:
+    concept_ids = sorted(str(value) for value in events["concept_id"].astype(str).unique())
+    prefix_rows = _load_event_prefix_rows(
+        connection,
+        method="prototype",
+        concept_ids=concept_ids,
+        segment_key=segment_key,
+        num_rows=None,
+        num_tables=None,
+        num_bits=DEFAULT_RACE_BITS,
+        vector_dim=vector_dim,
+        seed=13,
+        precision=precision,
+    )
+    if prefix_rows.empty:
+        frame = events.copy()
+        frame["apd_left_right"] = np.nan
+        frame["apd_right_right"] = np.nan
+        return frame
+
+    prefix_groups = {
+        str(concept_id): _prototype_prefix_map(group, vector_dim=vector_dim)
+        for concept_id, group in prefix_rows.groupby("concept_id")
+    }
+    annotated = events.copy()
+    apd_left_right: list[float] = []
+    apd_right_right: list[float] = []
+    for _, row in annotated.iterrows():
+        concept_id = str(row["concept_id"])
+        prefixes = prefix_groups.get(concept_id)
+        if not prefixes:
+            apd_left_right.append(np.nan)
+            apd_right_right.append(np.nan)
+            continue
+        prefix_dates = sorted(prefixes)
+        left_n, left_sum = _prototype_interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=cast(pd.Timestamp, row["comparison_start"]),
+            end=cast(pd.Timestamp, row["comparison_end"]),
+            vector_dim=vector_dim,
+        )
+        right_n, right_sum = _prototype_interval_sketch(
+            prefixes,
+            prefix_dates=prefix_dates,
+            start=cast(pd.Timestamp, row["window_start"]),
+            end=cast(pd.Timestamp, row["window_end"]),
+            vector_dim=vector_dim,
+        )
+        metrics = prototype_metrics(
+            left_sum,
+            right_sum,
+            left_n=left_n,
+            right_n=right_n,
+        )
+        apd_left_right.append(metrics["apd_left_right"])
+        apd_right_right.append(metrics["apd_right_right"])
+    annotated["apd_left_right"] = apd_left_right
+    annotated["apd_right_right"] = apd_right_right
+    return annotated
+
+
 def _scores_overlapping_period(
     scores: pd.DataFrame,
     start: pd.Timestamp,
@@ -1257,8 +1334,6 @@ def _race_event_ops(
                 min_count=min_count,
                 step_delta=step,
                 max_delta=max_delta,
-                num_rows=num_rows,
-                bucket_count=bucket_count,
             )
         ),
         support_end=lambda prefixes, dates, start, initial, min_count, step, max_delta: (
@@ -1270,8 +1345,6 @@ def _race_event_ops(
                 min_count=min_count,
                 step_delta=step,
                 max_delta=max_delta,
-                num_rows=num_rows,
-                bucket_count=bucket_count,
             )
         ),
         score=lambda left, right, left_n, right_n: dense_race_score(
@@ -1304,7 +1377,6 @@ def _prototype_event_ops(*, vector_dim: int) -> _EventSketchOps:
                 min_count=min_count,
                 step_delta=step,
                 max_delta=max_delta,
-                vector_dim=vector_dim,
             )
         ),
         support_end=lambda prefixes, dates, start, initial, min_count, step, max_delta: (
@@ -1316,7 +1388,6 @@ def _prototype_event_ops(*, vector_dim: int) -> _EventSketchOps:
                 min_count=min_count,
                 step_delta=step,
                 max_delta=max_delta,
-                vector_dim=vector_dim,
             )
         ),
         score=lambda left, right, left_n, right_n: prototype_score(
@@ -1748,10 +1819,18 @@ def _detect_concept_dense_drift(
             comparison_supported = True
             current_supported = True
             if baseline == "adjacent":
-                window_start = endpoint - window_delta
                 window_end = endpoint
+                window_start, comparison_supported = _support_aware_start(
+                    prefixes,
+                    prefix_dates=prefix_dates,
+                    end=window_end,
+                    initial_delta=window_delta,
+                    min_count=min_baseline_count,
+                    step_delta=window_step_delta,
+                    max_delta=max_window_delta,
+                )
                 comparison_start = endpoint
-                comparison_end, comparison_supported = _support_aware_end(
+                comparison_end, current_supported = _support_aware_end(
                     prefixes,
                     prefix_dates=prefix_dates,
                     start=comparison_start,
@@ -1759,19 +1838,15 @@ def _detect_concept_dense_drift(
                     min_count=min_current_count,
                     step_delta=window_step_delta,
                     max_delta=max_window_delta,
-                    num_rows=num_rows,
-                    bucket_count=bucket_count,
                 )
                 method = "srp_race_mom_adjacent"
             else:
                 window_start = endpoint - pd.Timedelta(days=1)
-                baseline_n, _baseline_counts = _interval_sketch(
+                baseline_n = _interval_count(
                     prefixes,
                     prefix_dates=prefix_dates,
                     start=first_start,
                     end=window_start,
-                    num_rows=num_rows,
-                    bucket_count=bucket_count,
                 )
                 if baseline_n < min_baseline_count:
                     continue
@@ -1783,16 +1858,12 @@ def _detect_concept_dense_drift(
                     min_count=min_current_count,
                     step_delta=window_step_delta,
                     max_delta=max_window_delta,
-                    num_rows=num_rows,
-                    bucket_count=bucket_count,
                 )
                 comparison_start = first_start
                 comparison_end = window_start
                 method = "srp_race_mom_expanding_previous"
 
-            if baseline == "adjacent" and not comparison_supported:
-                continue
-            if baseline == "expanding-previous" and not current_supported:
+            if not comparison_supported or not current_supported:
                 continue
 
             left_n, left_counts = _interval_sketch(
@@ -1871,10 +1942,18 @@ def _detect_concept_prototype_drift(
             comparison_supported = True
             current_supported = True
             if baseline == "adjacent":
-                window_start = endpoint - window_delta
                 window_end = endpoint
+                window_start, comparison_supported = _prototype_support_aware_start(
+                    prefixes,
+                    prefix_dates=prefix_dates,
+                    end=window_end,
+                    initial_delta=window_delta,
+                    min_count=min_baseline_count,
+                    step_delta=window_step_delta,
+                    max_delta=max_window_delta,
+                )
                 comparison_start = endpoint
-                comparison_end, comparison_supported = _prototype_support_aware_end(
+                comparison_end, current_supported = _prototype_support_aware_end(
                     prefixes,
                     prefix_dates=prefix_dates,
                     start=comparison_start,
@@ -1882,7 +1961,6 @@ def _detect_concept_prototype_drift(
                     min_count=min_current_count,
                     step_delta=window_step_delta,
                     max_delta=max_window_delta,
-                    vector_dim=vector_dim,
                 )
                 method = (
                     "prototype32_adjacent"
@@ -1891,12 +1969,11 @@ def _detect_concept_prototype_drift(
                 )
             else:
                 window_start = endpoint - pd.Timedelta(days=1)
-                baseline_n, _baseline_sum = _prototype_interval_sketch(
+                baseline_n = _interval_count(
                     prefixes,
                     prefix_dates=prefix_dates,
                     start=first_start,
                     end=window_start,
-                    vector_dim=vector_dim,
                 )
                 if baseline_n < min_baseline_count:
                     continue
@@ -1908,7 +1985,6 @@ def _detect_concept_prototype_drift(
                     min_count=min_current_count,
                     step_delta=window_step_delta,
                     max_delta=max_window_delta,
-                    vector_dim=vector_dim,
                 )
                 comparison_start = first_start
                 comparison_end = window_start
@@ -1918,9 +1994,7 @@ def _detect_concept_prototype_drift(
                     else f"prototype{vector_dim}_expanding_previous"
                 )
 
-            if baseline == "adjacent" and not comparison_supported:
-                continue
-            if baseline == "expanding-previous" and not current_supported:
+            if not comparison_supported or not current_supported:
                 continue
 
             left_n, left_sum = _prototype_interval_sketch(
@@ -2553,7 +2627,7 @@ def _boundary_floor(scores: list[float], multiplier: float) -> float:
     mad = float(np.median(np.abs(values - median)))
     if mad > 0.0:
         return median + (multiplier * mad)
-    return float(np.quantile(values, 0.75))
+    return median
 
 
 def _event_boundary_status(
@@ -2599,32 +2673,26 @@ def _support_aware_start(
     min_count: int,
     step_delta: pd.Timedelta,
     max_delta: pd.Timedelta | None,
-    num_rows: int,
-    bucket_count: int,
 ) -> tuple[pd.Timestamp, bool]:
     if min_count <= 0:
         return end - initial_delta, True
 
-    delta = initial_delta
     limit_delta = max_delta or (end - prefix_dates[0])
     if limit_delta < initial_delta:
         limit_delta = initial_delta
-
-    while True:
-        start = end - delta
-        count, _counts = _interval_sketch(
+    delta, supported = _min_support_delta(
+        initial_delta=initial_delta,
+        step_delta=step_delta,
+        limit_delta=limit_delta,
+        count_at_delta=lambda delta: _interval_count(
             prefixes,
             prefix_dates=prefix_dates,
-            start=start,
+            start=end - delta,
             end=end,
-            num_rows=num_rows,
-            bucket_count=bucket_count,
-        )
-        if count >= min_count:
-            return start, True
-        if delta >= limit_delta:
-            return start, False
-        delta = min(delta + step_delta, limit_delta)
+        ),
+        min_count=min_count,
+    )
+    return end - delta, supported
 
 
 def _support_aware_end(
@@ -2636,32 +2704,92 @@ def _support_aware_end(
     min_count: int,
     step_delta: pd.Timedelta,
     max_delta: pd.Timedelta | None,
-    num_rows: int,
-    bucket_count: int,
 ) -> tuple[pd.Timestamp, bool]:
     if min_count <= 0:
         return start + initial_delta, True
 
-    delta = initial_delta
     limit_delta = max_delta or (prefix_dates[-1] - start)
     if limit_delta < initial_delta:
         limit_delta = initial_delta
-
-    while True:
-        end = start + delta
-        count, _counts = _interval_sketch(
+    delta, supported = _min_support_delta(
+        initial_delta=initial_delta,
+        step_delta=step_delta,
+        limit_delta=limit_delta,
+        count_at_delta=lambda delta: _interval_count(
             prefixes,
             prefix_dates=prefix_dates,
             start=start,
-            end=end,
-            num_rows=num_rows,
-            bucket_count=bucket_count,
+            end=start + delta,
+        ),
+        min_count=min_count,
+    )
+    return start + delta, supported
+
+
+def _min_support_delta(
+    *,
+    initial_delta: pd.Timedelta,
+    step_delta: pd.Timedelta,
+    limit_delta: pd.Timedelta,
+    count_at_delta: Callable[[pd.Timedelta], int],
+    min_count: int,
+) -> tuple[pd.Timedelta, bool]:
+    if count_at_delta(limit_delta) < min_count:
+        return limit_delta, False
+
+    candidate_count = _support_candidate_count(
+        initial_delta=initial_delta,
+        step_delta=step_delta,
+        limit_delta=limit_delta,
+    )
+    low = 0
+    high = candidate_count - 1
+    while low < high:
+        mid = (low + high) // 2
+        delta = _support_delta_at(
+            index=mid,
+            initial_delta=initial_delta,
+            step_delta=step_delta,
+            limit_delta=limit_delta,
         )
-        if count >= min_count:
-            return end, True
-        if delta >= limit_delta:
-            return end, False
-        delta = min(delta + step_delta, limit_delta)
+        if count_at_delta(delta) >= min_count:
+            high = mid
+        else:
+            low = mid + 1
+    return (
+        _support_delta_at(
+            index=low,
+            initial_delta=initial_delta,
+            step_delta=step_delta,
+            limit_delta=limit_delta,
+        ),
+        True,
+    )
+
+
+def _support_candidate_count(
+    *,
+    initial_delta: pd.Timedelta,
+    step_delta: pd.Timedelta,
+    limit_delta: pd.Timedelta,
+) -> int:
+    span = limit_delta - initial_delta
+    if span <= pd.Timedelta(0):
+        return 1
+    whole_steps = int(span // step_delta)
+    last_aligned = initial_delta + (whole_steps * step_delta)
+    return whole_steps + 1 + int(last_aligned < limit_delta)
+
+
+def _support_delta_at(
+    *,
+    index: int,
+    initial_delta: pd.Timedelta,
+    step_delta: pd.Timedelta,
+    limit_delta: pd.Timedelta,
+) -> pd.Timedelta:
+    delta = initial_delta + (index * step_delta)
+    return min(delta, limit_delta)
 
 
 def _prefix_map(
@@ -2727,6 +2855,18 @@ def _interval_sketch(
     return end_n - start_n, end_counts - start_counts
 
 
+def _interval_count(
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    *,
+    prefix_dates: list[pd.Timestamp],
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> int:
+    end_n = _prefix_count_at_or_before(prefixes, prefix_dates=prefix_dates, timestamp=end)
+    start_n = _prefix_count_at_or_before(prefixes, prefix_dates=prefix_dates, timestamp=start)
+    return end_n - start_n
+
+
 def _prototype_interval_sketch(
     prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
     *,
@@ -2748,6 +2888,18 @@ def _prototype_interval_sketch(
         vector_dim=vector_dim,
     )
     return end_n - start_n, end_sum - start_sum
+
+
+def _prefix_count_at_or_before(
+    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    *,
+    prefix_dates: list[pd.Timestamp],
+    timestamp: pd.Timestamp,
+) -> int:
+    index = bisect_right(prefix_dates, timestamp) - 1
+    if index < 0:
+        return 0
+    return prefixes[prefix_dates[index]][0]
 
 
 def _prefix_at_or_before(
@@ -2786,7 +2938,6 @@ def _prototype_support_aware_start(
     min_count: int,
     step_delta: pd.Timedelta,
     max_delta: pd.Timedelta | None,
-    vector_dim: int,
 ) -> tuple[pd.Timestamp, bool]:
     if min_count <= 0:
         return end - initial_delta, True
@@ -2798,12 +2949,11 @@ def _prototype_support_aware_start(
 
     while True:
         start = end - delta
-        count, _vector_sum = _prototype_interval_sketch(
+        count = _interval_count(
             prefixes,
             prefix_dates=prefix_dates,
             start=start,
             end=end,
-            vector_dim=vector_dim,
         )
         if count >= min_count:
             return start, True
@@ -2821,7 +2971,6 @@ def _prototype_support_aware_end(
     min_count: int,
     step_delta: pd.Timedelta,
     max_delta: pd.Timedelta | None,
-    vector_dim: int,
 ) -> tuple[pd.Timestamp, bool]:
     if min_count <= 0:
         return start + initial_delta, True
@@ -2833,12 +2982,11 @@ def _prototype_support_aware_end(
 
     while True:
         end = start + delta
-        count, _vector_sum = _prototype_interval_sketch(
+        count = _interval_count(
             prefixes,
             prefix_dates=prefix_dates,
             start=start,
             end=end,
-            vector_dim=vector_dim,
         )
         if count >= min_count:
             return end, True

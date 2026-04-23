@@ -24,6 +24,8 @@ SEGMENT_COLUMNS = [
     "score_max",
     "score_min",
     "threshold",
+    "score_prominence",
+    "prominence_area",
     "contains_alarm",
     "alarm_count",
     "right_count_max",
@@ -40,13 +42,18 @@ SEGMENT_EVENT_EXTRA_COLUMNS = [
     "comparison_anchor_start",
     "comparison_anchor_end",
     "evidence_mode",
+    "source_window_count",
+    "source_score_max",
+    "source_score_median",
+    "source_score_mean",
+    "source_score_prominence",
+    "source_prominence_area",
 ]
 
 
 def segment_drift_timeline(
     scores: pd.DataFrame,
     *,
-    percentile: float = 0.9,
     concept_id: str | None = None,
     model: str = "l2",
     algorithm: str = "pelt",
@@ -58,10 +65,10 @@ def segment_drift_timeline(
     event_stat: str = "max",
     event_onset_ratio: float | None = None,
     evidence_mode: str = "anchor",
+    multiscale: bool = False,
+    prominence_fraction: float = 0.10,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Segment per-concept drift score timelines and return segments plus event rows."""
-    if not 0.0 < percentile < 1.0:
-        raise ValueError("percentile must be between 0 and 1")
     if min_size <= 0:
         raise ValueError("min_size must be positive")
     if jump <= 0:
@@ -80,6 +87,8 @@ def segment_drift_timeline(
         raise ValueError(
             "evidence_mode must be 'anchor', 'alarm-anchors', 'peak-day', or 'peak-row'"
         )
+    if prominence_fraction < 0.0:
+        raise ValueError("prominence_fraction must be non-negative")
 
     frame = _normalize_scores(scores)
     if concept_id is not None:
@@ -93,10 +102,17 @@ def segment_drift_timeline(
     segment_frames: list[pd.DataFrame] = []
     event_rows: list[dict[str, object]] = []
     for concept_value, concept_scores in frame.groupby("concept_id", sort=True):
-        ordered = concept_scores.sort_values(["window_start", "window_end"]).reset_index(drop=True)
+        if multiscale:
+            ordered, signal = _multiscale_concept_timeline(concept_scores)
+        else:
+            ordered = concept_scores.sort_values(["window_start", "window_end"]).reset_index(
+                drop=True
+            )
+            signal = None
+        if ordered.empty:
+            continue
         segments = _segment_concept_scores(
             ordered,
-            percentile=percentile,
             model=model,
             algorithm=algorithm,
             penalty=penalty,
@@ -104,6 +120,8 @@ def segment_drift_timeline(
             min_size=min_size,
             jump=jump,
             smooth=smooth,
+            signal=signal,
+            prominence_fraction=prominence_fraction,
         )
         if segments.empty:
             continue
@@ -146,6 +164,9 @@ def write_segment_outputs(
 
 
 def _normalize_scores(scores: pd.DataFrame) -> pd.DataFrame:
+    if "min_support" not in scores.columns:
+        scores = scores.copy()
+        scores["min_support"] = 0
     required = set(DRIFT_COLUMNS)
     missing = required.difference(scores.columns)
     if missing:
@@ -159,13 +180,13 @@ def _normalize_scores(scores: pd.DataFrame) -> pd.DataFrame:
     frame["score"] = frame["score"].astype(float)
     frame["left_count"] = frame["left_count"].astype(int)
     frame["right_count"] = frame["right_count"].astype(int)
+    frame["min_support"] = frame["min_support"].fillna(0).astype(int)
     return frame
 
 
 def _segment_concept_scores(
     scores: pd.DataFrame,
     *,
-    percentile: float,
     model: str,
     algorithm: str,
     penalty: float | None,
@@ -173,11 +194,12 @@ def _segment_concept_scores(
     min_size: int,
     jump: int,
     smooth: int,
+    signal: np.ndarray | None = None,
+    prominence_fraction: float,
 ) -> pd.DataFrame:
     score_column = cast(pd.Series, scores["score"])
-    threshold = float(score_column.quantile(percentile))
     breakpoints = _ruptures_breakpoints(
-        _signal(score_column, smooth=smooth),
+        _signal(score_column, smooth=smooth) if signal is None else _smooth_signal(signal, smooth),
         model=model,
         algorithm=algorithm,
         penalty=penalty,
@@ -197,7 +219,6 @@ def _segment_concept_scores(
             else cast(pd.Timestamp, segment_scores["window_end"].max())
         )
         score_series = cast(pd.Series, segment_scores["score"])
-        alarm_mask = score_series > threshold
         rows.append(
             {
                 "concept_id": str(segment_scores.iloc[0]["concept_id"]),
@@ -211,14 +232,17 @@ def _segment_concept_scores(
                 "score_median": float(score_series.median()),
                 "score_max": float(score_series.max()),
                 "score_min": float(score_series.min()),
-                "threshold": threshold,
-                "contains_alarm": bool(alarm_mask.any()),
-                "alarm_count": int(alarm_mask.sum()),
+                "threshold": np.nan,
+                "score_prominence": np.nan,
+                "prominence_area": np.nan,
+                "contains_alarm": False,
+                "alarm_count": 0,
                 "right_count_max": int(cast(pd.Series, segment_scores["right_count"]).max()),
                 "left_count_max": int(cast(pd.Series, segment_scores["left_count"]).max()),
             }
         )
-    return pd.DataFrame.from_records(rows, columns=SEGMENT_COLUMNS)
+    result = pd.DataFrame.from_records(rows, columns=SEGMENT_COLUMNS)
+    return _mark_prominent_segments(result, prominence_fraction=prominence_fraction)
 
 
 def _signal(scores: pd.Series, *, smooth: int) -> np.ndarray:
@@ -226,6 +250,107 @@ def _signal(scores: pd.Series, *, smooth: int) -> np.ndarray:
     if smooth > 1:
         values = values.rolling(smooth, center=True, min_periods=1).median()
     return values.to_numpy(dtype=float).reshape(-1, 1)
+
+
+def _mark_prominent_segments(
+    segments: pd.DataFrame,
+    *,
+    prominence_fraction: float,
+) -> pd.DataFrame:
+    if segments.empty:
+        return segments
+    result = segments.copy()
+    means = cast(pd.Series, result["score_mean"]).astype(float).reset_index(drop=True)
+    score_range = float(means.max() - means.min())
+    min_prominence = score_range * prominence_fraction
+    typical_points = float(
+        cast(pd.Series, result["n_points"]).astype(float).replace(0.0, np.nan).median()
+    )
+    if not np.isfinite(typical_points) or typical_points <= 0.0:
+        typical_points = 1.0
+    min_prominence_area = min_prominence * typical_points
+    contains_alarm = [False] * len(result)
+    prominences = [0.0] * len(result)
+    prominence_areas = [0.0] * len(result)
+    for index in range(1, len(result)):
+        previous_mean = float(means.iloc[index - 1])
+        current_mean = float(means.iloc[index])
+        next_mean = float(means.iloc[index + 1]) if index + 1 < len(result) else previous_mean
+        neighbor_floor = max(previous_mean, next_mean)
+        prominence = current_mean - neighbor_floor
+        prominences[index] = max(0.0, prominence)
+        prominence_areas[index] = prominences[index] * float(result.iloc[index]["n_points"])
+        contains_alarm[index] = current_mean > previous_mean and (
+            prominence >= min_prominence or prominence_areas[index] >= min_prominence_area
+        )
+    result["threshold"] = min_prominence
+    result["score_prominence"] = prominences
+    result["prominence_area"] = prominence_areas
+    result["contains_alarm"] = contains_alarm
+    result["alarm_count"] = [1 if value else 0 for value in contains_alarm]
+    return result
+
+
+def _multiscale_concept_timeline(scores: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
+    canonical = _canonical_period_sides(scores)
+    grouped = canonical.groupby("window_start", sort=True)
+    rows: list[dict[str, object]] = []
+    signal_rows: list[list[float]] = []
+    supports = sorted(int(value) for value in canonical["min_support"].unique())
+    for _anchor, anchor_rows in grouped:
+        score_by_support = (
+            anchor_rows.groupby("min_support")["score"].max().reindex(supports).astype(float)
+        )
+        signal_rows.append(score_by_support.tolist())
+        peak = cast(pd.Series, anchor_rows.sort_values("score", ascending=False).iloc[0])
+        rows.append(
+            {
+                "concept_id": str(peak["concept_id"]),
+                "window_start": cast(pd.Timestamp, peak["window_start"]),
+                "window_end": cast(pd.Timestamp, anchor_rows["window_end"].max()),
+                "comparison_start": cast(pd.Timestamp, anchor_rows["comparison_start"].min()),
+                "comparison_end": cast(pd.Timestamp, anchor_rows["comparison_end"].max()),
+                "score": float(cast(pd.Series, anchor_rows["score"]).max()),
+                "left_count": int(cast(pd.Series, anchor_rows["left_count"]).max()),
+                "right_count": int(cast(pd.Series, anchor_rows["right_count"]).max()),
+                "min_support": int(peak["min_support"]),
+                "method": "multiscale_ruptures_source",
+            }
+        )
+    ordered = pd.DataFrame.from_records(rows, columns=DRIFT_COLUMNS)
+    signal = np.asarray(signal_rows, dtype=float)
+    if signal.size:
+        column_medians = np.nanmedian(signal, axis=0)
+        column_medians = np.where(np.isnan(column_medians), 0.0, column_medians)
+        missing = np.isnan(signal)
+        if bool(missing.any()):
+            signal[missing] = np.take(column_medians, np.where(missing)[1])
+    return ordered, signal
+
+
+def _canonical_period_sides(scores: pd.DataFrame) -> pd.DataFrame:
+    frame = scores.copy()
+    adjacent = frame["method"].astype(str).str.endswith("_adjacent")
+    if not bool(adjacent.any()):
+        return frame
+    original_window_start = frame.loc[adjacent, "window_start"].copy()
+    original_window_end = frame.loc[adjacent, "window_end"].copy()
+    frame.loc[adjacent, "window_start"] = frame.loc[adjacent, "comparison_start"].to_numpy()
+    frame.loc[adjacent, "window_end"] = frame.loc[adjacent, "comparison_end"].to_numpy()
+    frame.loc[adjacent, "comparison_start"] = original_window_start.to_numpy()
+    frame.loc[adjacent, "comparison_end"] = original_window_end.to_numpy()
+    return frame
+
+
+def _smooth_signal(signal: np.ndarray, smooth: int) -> np.ndarray:
+    if smooth <= 1:
+        return signal
+    return (
+        pd.DataFrame(signal)
+        .rolling(smooth, center=True, min_periods=1)
+        .median()
+        .to_numpy(dtype=float)
+    )
 
 
 def _ruptures_breakpoints(
@@ -315,6 +440,7 @@ def _event_rows_from_segments(
         )
         support_start = _min_timestamp(event_rows, "window_start")
         support_end = _max_timestamp(event_rows, "window_end")
+        score_series = cast(pd.Series, event_rows["score"]).astype(float)
         rows.append(
             {
                 "concept_id": concept_id,
@@ -325,6 +451,7 @@ def _event_rows_from_segments(
                 "score": _period_event_score(event_rows, current, event_stat=event_stat),
                 "left_count": _max_count(baseline_rows, fallback=int(baseline["right_count_max"])),
                 "right_count": _max_count(event_rows, fallback=int(current["right_count_max"])),
+                "min_support": _max_count(event_rows, fallback=0, column="min_support"),
                 "method": "ruptures_score_segment",
                 "anchor_start": anchor_start,
                 "anchor_end": anchor_end,
@@ -335,6 +462,16 @@ def _event_rows_from_segments(
                 "comparison_anchor_start": comparison_anchor_start,
                 "comparison_anchor_end": comparison_anchor_end,
                 "evidence_mode": evidence_mode,
+                "source_window_count": len(event_rows),
+                "source_score_max": float(score_series.max()),
+                "source_score_median": float(score_series.median()),
+                "source_score_mean": float(score_series.mean()),
+                "source_score_prominence": _float_cell(
+                    cast(object, current.get("score_prominence", np.nan))
+                ),
+                "source_prominence_area": _float_cell(
+                    cast(object, current.get("prominence_area", np.nan))
+                ),
             }
         )
     return rows
@@ -362,7 +499,7 @@ def _event_evidence_interval(
         peak_start = _timestamp_cell(cast(object, peak["window_start"]))
         return peak_start, _next_anchor_end(rows, peak_start)
     if mode == "alarm-anchors":
-        threshold = _float_cell(cast(object, segment["threshold"]))
+        threshold = _float_cell(cast(object, segment["score_mean"]))
         alarm_rows = cast(pd.DataFrame, rows[cast(pd.Series, rows["score"]) > threshold])
         if alarm_rows.empty:
             return anchor_start, anchor_end
@@ -391,7 +528,7 @@ def _expanded_event_start_index(
     if event_onset_ratio is None:
         return start_index
     previous_start = _int_cell(cast(object, previous["row_start"]))
-    floor = _float_cell(cast(object, current["threshold"])) * event_onset_ratio
+    floor = _float_cell(cast(object, current["score_mean"])) * event_onset_ratio
     candidate = start_index
     score_column = cast(pd.Series, scores["score"])
     while candidate > previous_start:
@@ -418,10 +555,10 @@ def _period_event_score(
     return float(score_column.max())
 
 
-def _max_count(rows: pd.DataFrame, *, fallback: int) -> int:
+def _max_count(rows: pd.DataFrame, *, fallback: int, column: str = "right_count") -> int:
     if rows.empty:
         return fallback
-    return int(cast(pd.Series, rows["right_count"]).max())
+    return int(cast(pd.Series, rows[column]).max())
 
 
 def _min_timestamp(rows: pd.DataFrame, column: str) -> pd.Timestamp:

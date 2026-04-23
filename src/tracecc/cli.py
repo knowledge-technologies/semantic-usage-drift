@@ -468,13 +468,9 @@ def events(
         str,
         typer.Option(
             "--resolver",
-            help="Event resolver: prototype-segments or alarm-boundary.",
+            help="Event resolver: prototype-segments, alarm-boundary, or multiscale-ruptures.",
         ),
     ] = "alarm-boundary",
-    percentile: Annotated[
-        float,
-        typer.Option("--percentile", help="Per-target raw drift percentile used as candidates."),
-    ] = 0.95,
     merge_days: Annotated[
         str,
         typer.Option("--merge-days", help="Merge candidate windows with nearby midpoints."),
@@ -579,7 +575,6 @@ def events(
             load_scores(scores),
             method=method,
             resolver=resolver,
-            percentile=percentile,
             merge_days=merge_days,
             min_overlap=min_overlap,
             search_step=search_step,
@@ -618,10 +613,6 @@ def segment_events(
         str | None,
         typer.Option("--concept-id", help="Only segment one target concept."),
     ] = None,
-    percentile: Annotated[
-        float,
-        typer.Option("--percentile", help="Per-target drift percentile used as alarm labels."),
-    ] = 0.9,
     model: Annotated[
         str,
         typer.Option("--model", help="Ruptures cost model, e.g. l2 or rbf."),
@@ -675,7 +666,6 @@ def segment_events(
 
     segments, event_rows = segment_drift_timeline(
         load_scores(scores),
-        percentile=percentile,
         concept_id=concept_id,
         model=model,
         algorithm=algorithm,

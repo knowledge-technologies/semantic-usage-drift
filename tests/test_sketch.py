@@ -334,6 +334,64 @@ def test_adjacent_baseline_requires_baseline_support() -> None:
     assert scores.empty
 
 
+def test_adjacent_baseline_expands_previous_window_for_support() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _insert_vector(connection, "a", "2020-01-01", [1.0, 0.0])
+    _insert_vector(connection, "b", "2020-01-02", [1.0, 0.0])
+    _insert_vector(connection, "c", "2020-01-03", [-1.0, 0.0])
+    _insert_vector(connection, "d", "2020-01-04", [-1.0, 0.0])
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
+
+    scores = detect_drift(
+        connection,
+        window="1D",
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
+        seed=7,
+        baseline="adjacent",
+        min_current_count=1,
+        min_baseline_count=2,
+        window_step="1D",
+        max_window="2D",
+    )
+    expanded = scores[scores["comparison_start"] == pd.Timestamp("2020-01-03")]
+
+    assert not expanded.empty
+    assert expanded.iloc[0]["window_start"] == pd.Timestamp("2020-01-01")
+    assert expanded.iloc[0]["left_count"] == 2
+
+
+def test_detect_drift_emits_one_series_per_support_scale() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=6, freq="D")):
+        vector = [1.0, 0.0] if index < 3 else [-1.0, 0.0]
+        _insert_vector(connection, f"occ-{index}", str(timestamp.date()), vector)
+    build_sketches(connection, num_rows=4, num_bits=2, vector_dim=2, seed=7)
+
+    scores = detect_drift(
+        connection,
+        window="2D",
+        num_rows=4,
+        num_bits=2,
+        vector_dim=2,
+        mom_groups=2,
+        seed=7,
+        baseline="adjacent",
+        min_supports=[1, 2],
+        window_step="1D",
+        max_window="2D",
+    )
+
+    assert not scores.empty
+    assert set(scores["method"]) == {"srp_race_mom_adjacent"}
+    assert set(scores["min_support"]) == {1, 2}
+    assert scores.groupby("min_support").size().min() > 0
+
+
 def test_prefix_counts_match_atomic_counts() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -418,7 +476,6 @@ def test_resolve_drift_events_collapses_overlapping_windows(tmp_path: Path) -> N
         connection,
         raw_scores,
         method="race",
-        percentile=0.4,
         merge_days="7D",
         search_step="1D",
         window="2D",
@@ -484,7 +541,6 @@ def test_resolve_drift_events_supports_prototype_method() -> None:
         raw_scores,
         method="prototype",
         resolver="alarm-boundary",
-        percentile=0.4,
         merge_days="7D",
         search_step="1D",
         window="2D",
@@ -501,6 +557,52 @@ def test_resolve_drift_events_supports_prototype_method() -> None:
     assert events.iloc[0]["right_count"] >= 2
     assert events.iloc[0]["score"] > 0.0
     assert events.iloc[0]["apd_left_right"] > 0.0
+    assert events.iloc[0]["apd_right_right"] >= 0.0
+
+
+def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=6, freq="D")):
+        _insert_vector(connection, f"left-{index}", str(timestamp.date()), [1.0, 0.0])
+    for index, timestamp in enumerate(pd.date_range("2020-01-07", periods=6, freq="D")):
+        _insert_vector(connection, f"right-{index}", str(timestamp.date()), [-1.0, 0.0])
+    build_prototype_sketches(connection, vector_dim=2, precision="float16")
+    rows: list[dict[str, object]] = []
+    anchors = pd.date_range("2020-01-01", periods=6, freq="D")
+    scores_by_anchor = [0.02, 0.03, 0.9, 0.85, 0.04, 0.03]
+    for support in [10, 20]:
+        for anchor, score in zip(anchors, scores_by_anchor, strict=True):
+            rows.append(
+                {
+                    "concept_id": "concept",
+                    "window_start": anchor - pd.Timedelta(days=1),
+                    "window_end": anchor,
+                    "comparison_start": anchor,
+                    "comparison_end": anchor + pd.Timedelta(days=1),
+                    "score": score if support == 20 else score * 0.8,
+                    "left_count": support,
+                    "right_count": support,
+                    "min_support": support,
+                    "method": "prototype32_adjacent",
+                }
+            )
+    raw_scores = pd.DataFrame(rows)
+
+    events = resolve_drift_events(
+        connection,
+        raw_scores,
+        method="prototype",
+        resolver="multiscale-ruptures",
+        vector_dim=2,
+        precision="float16",
+    )
+
+    assert len(events) == 1
+    assert events.iloc[0]["method"] == "ruptures_score_segment"
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["apd_left_right"] >= 0.0
     assert events.iloc[0]["apd_right_right"] >= 0.0
 
 
@@ -543,7 +645,6 @@ def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
         connection,
         raw_scores,
         method="prototype",
-        percentile=0.5,
         min_support=1,
         event_min_support=1,
         vector_dim=2,
@@ -600,7 +701,6 @@ def test_prototype_segments_report_high_transition_without_drift_alarm() -> None
         connection,
         raw_scores,
         method="prototype",
-        percentile=0.5,
         min_support=1,
         event_min_support=1,
         vector_dim=2,
@@ -664,7 +764,6 @@ def test_resolve_expanding_previous_events_searches_inside_current_window_cluste
         connection,
         raw_scores,
         method="race",
-        percentile=0.4,
         merge_days="7D",
         search_step="1D",
         window="2D",
@@ -724,7 +823,6 @@ def test_resolve_events_can_start_before_alarm_window() -> None:
         connection,
         raw_scores,
         method="race",
-        percentile=0.4,
         merge_days="7D",
         search_step="1D",
         window="2D",
@@ -785,7 +883,6 @@ def test_resolve_events_can_localize_single_occurrence_evidence() -> None:
         connection,
         raw_scores,
         method="race",
-        percentile=0.4,
         merge_days="7D",
         search_step="1D",
         window="1D",
@@ -848,7 +945,6 @@ def test_resolve_events_emits_open_end_for_permanent_change() -> None:
         connection,
         raw_scores,
         method="race",
-        percentile=0.4,
         merge_days="7D",
         search_step="1D",
         window="2D",
@@ -923,7 +1019,6 @@ def test_resolve_events_do_not_reuse_prior_event_start() -> None:
         connection,
         raw_scores,
         method="race",
-        percentile=0.4,
         merge_days="10D",
         search_step="1D",
         window="2D",
