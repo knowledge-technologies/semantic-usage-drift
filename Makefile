@@ -51,9 +51,10 @@ MIN_SUPPORT ?= 10,20,30,40
 comma := ,
 EVENT_SOURCE_MIN_SUPPORT ?= $(firstword $(subst $(comma), ,$(MIN_SUPPORT)))
 BASELINE ?= adjacent
+DETECT_IMPL_VERSION ?= 2
 
-PERCENTILE ?= 0.90
 EVENT_RESOLVER ?= multiscale-ruptures
+EVENT_IMPL_VERSION ?= 3
 MERGE_DAYS ?= 90D
 EVENT_SEARCH_STEP ?= 1D
 EVENT_WINDOW ?= 7D
@@ -69,7 +70,8 @@ OPEN_ENDED ?= 1
 SNIPPET_TOP ?= 5
 CONTEXT_WORDS ?= 3
 REPORT_CONCEPT ?=
-TOP_PERIODS ?= 5
+TOP_PERIODS ?= 20
+PERIOD_SELECTION ?= auto
 TOP_SNIPPETS ?= 5
 REPORT_TITLE ?= High-Drift Representative Snippets
 HEATMAP_TOP ?= 40
@@ -149,7 +151,7 @@ help:
 >   '  make run-remote     sync, run reports remotely, sync DB/reports back' \
 >   '' \
 >   'Common parameters:' \
->   '  PERCENTILE=0.90 REPORT_CONCEPT=val TOP_PERIODS=5 TOP_SNIPPETS=5' \
+>   '  REPORT_CONCEPT=val TOP_PERIODS=20 PERIOD_SELECTION=auto TOP_SNIPPETS=5' \
 >   '  WINDOW=7D WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=expanding-previous' \
 >   '  SKETCH_METHOD=prototype VECTOR_DIM=32 PRECISION=float16' \
 >   '' \
@@ -206,7 +208,8 @@ $(STATE_DIR)/detect.params: Makefile | $(STATE_DIR)
 > WINDOW_STEP=$(WINDOW_STEP)
 > MAX_WINDOW=$(MAX_WINDOW)
 > MIN_SUPPORT=$(MIN_SUPPORT)
-> BASELINE=$(BASELINE))
+> BASELINE=$(BASELINE)
+> DETECT_IMPL_VERSION=$(DETECT_IMPL_VERSION))
 
 $(STATE_DIR)/events.params: Makefile | $(STATE_DIR)
 > $(call write_param_file,DB_PATH=$(DB_PATH)
@@ -216,8 +219,8 @@ $(STATE_DIR)/events.params: Makefile | $(STATE_DIR)
 > VECTOR_DIM=$(VECTOR_DIM)
 > PROTOTYPE_ARGS=$(PROTOTYPE_ARGS)
 > RACE_SCORE_ARGS=$(RACE_SCORE_ARGS)
-> PERCENTILE=$(PERCENTILE)
 > EVENT_RESOLVER=$(EVENT_RESOLVER)
+> EVENT_IMPL_VERSION=$(EVENT_IMPL_VERSION)
 > MERGE_DAYS=$(MERGE_DAYS)
 > EVENT_SEARCH_STEP=$(EVENT_SEARCH_STEP)
 > EVENT_WINDOW=$(EVENT_WINDOW)
@@ -248,6 +251,7 @@ $(STATE_DIR)/snippet-report.params: Makefile | $(STATE_DIR)
 > REPORT_HTML=$(REPORT_HTML)
 > REPORT_CONCEPT=$(REPORT_CONCEPT)
 > TOP_PERIODS=$(TOP_PERIODS)
+> PERIOD_SELECTION=$(PERIOD_SELECTION)
 > TOP_SNIPPETS=$(TOP_SNIPPETS)
 > REPORT_TITLE=$(REPORT_TITLE)
 > DRIFT_DIR=$(DRIFT_DIR))
@@ -293,7 +297,7 @@ $(DRIFT_DIR)/drift_scores.csv $(DRIFT_DIR)/drift_scores.parquet $(DETECT_STAMP):
 > touch $(DETECT_STAMP)
 
 $(EVENT_DIR)/event_scores.csv $(EVENT_DIR)/event_scores.parquet $(EVENTS_STAMP): $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/events.params | $(STATE_DIR)
-> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --method $(SKETCH_METHOD) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) $(RACE_SCORE_ARGS) --percentile $(PERCENTILE) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(EVENT_SOURCE_MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
+> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --method $(SKETCH_METHOD) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) $(RACE_SCORE_ARGS) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(EVENT_SOURCE_MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
 > touch $(EVENTS_STAMP)
 
 $(SNIPPET_DIR)/snippets.csv $(SNIPPET_DIR)/snippets.parquet $(SNIPPETS_STAMP): $(EVENT_DIR)/event_scores.csv $(STATE_DIR)/snippets.params | $(STATE_DIR)
@@ -301,7 +305,7 @@ $(SNIPPET_DIR)/snippets.csv $(SNIPPET_DIR)/snippets.parquet $(SNIPPETS_STAMP): $
 > touch $(SNIPPETS_STAMP)
 
 $(REPORT_HTML) $(REPORT_STAMP): $(SNIPPET_DIR)/snippets.csv $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/snippet-report.params | $(STATE_DIR)
-> $(TRACECC) snippet-report $(SNIPPET_DIR)/snippets.csv --output $(REPORT_HTML) $(REPORT_CONCEPT_ARG) --top-periods $(TOP_PERIODS) --top-snippets $(TOP_SNIPPETS) --title "$(REPORT_TITLE)" --timeline-scores $(DRIFT_DIR)/drift_scores.csv
+> $(TRACECC) snippet-report $(SNIPPET_DIR)/snippets.csv --db $(DB_PATH) --output $(REPORT_HTML) $(REPORT_CONCEPT_ARG) --top-periods $(TOP_PERIODS) --period-selection $(PERIOD_SELECTION) --top-snippets $(TOP_SNIPPETS) --title "$(REPORT_TITLE)" --timeline-scores $(DRIFT_DIR)/drift_scores.csv
 > touch $(REPORT_STAMP)
 
 $(HEATMAP_PNG) $(HEATMAP_STAMP): $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/heatmap.params | $(STATE_DIR)
@@ -322,11 +326,14 @@ detect: $(DRIFT_DIR)/drift_scores.csv
 events: $(EVENT_DIR)/event_scores.csv
 snippets: $(SNIPPET_DIR)/snippets.csv
 snippet-report: $(REPORT_HTML)
+report: $(SNIPPET_DIR)/snippets.csv $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/snippet-report.params | $(STATE_DIR)
+> $(TRACECC) snippet-report $(SNIPPET_DIR)/snippets.csv --db $(DB_PATH) --output $(REPORT_HTML) $(REPORT_CONCEPT_ARG) --top-periods $(TOP_PERIODS) --period-selection $(PERIOD_SELECTION) --top-snippets $(TOP_SNIPPETS) --title "$(REPORT_TITLE)" --timeline-scores $(DRIFT_DIR)/drift_scores.csv
+> touch $(REPORT_STAMP)
 heatmap: $(HEATMAP_PNG)
 timeline: $(TIMELINE_PNG)
 pipeline: detect
 reports: snippet-report heatmap $(TIMELINE_TARGET)
-.PHONY: ingest targets embed sketch detect events snippets snippet-report heatmap timeline pipeline reports
+.PHONY: ingest targets embed sketch detect events snippets snippet-report report heatmap timeline pipeline reports
 
 sync-to-remote:
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(RSYNC_EXCLUDES) ./ $(REMOTE_HOST):$(REMOTE_DIR)/

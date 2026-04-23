@@ -11,7 +11,11 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
-from tracecc.inventory import SenseInventory, build_sense_inventory, render_sense_inventory_html
+from tracecc.inventory import (
+    SenseInventory,
+    build_sense_inventory,
+    render_sense_inventory_html,
+)
 from tracecc.reports import load_scores
 
 
@@ -134,22 +138,23 @@ def write_timeline(
     import matplotlib.pyplot as plt
 
     scores = load_scores(input_path)
-    frame = cast(pd.DataFrame, scores[scores["concept_id"] == concept_id]).sort_values(
-        "window_start"
-    )
+    frame = cast(pd.DataFrame, scores[scores["concept_id"] == concept_id]).copy()
     if frame.empty:
         raise ValueError(f"no scores found for concept_id {concept_id!r}")
+    frame["_timeline_x"] = _timeline_x_values(frame)
+    frame = frame.sort_values(["_timeline_x", "min_support" if "min_support" in frame else "score"])
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     fig, axis = plt.subplots(figsize=(14, 5))
     _draw_timeline(axis, frame, periods=periods)
     axis.set_ylabel("Drift score")
-    axis.set_xlabel("Window start")
+    axis.set_xlabel(_timeline_x_label(frame))
     axis.set_title(title or f"Drift timeline: {concept_id}")
 
-    if "right_count" in frame.columns:
+    supports = _timeline_support_values(frame)
+    if "right_count" in frame.columns and len(supports) <= 1:
         count_axis = axis.twinx()
-        count_axis.plot(frame["window_start"], frame["right_count"], color="gray", alpha=0.35)
+        count_axis.plot(_timeline_x_values(frame), frame["right_count"], color="gray", alpha=0.35)
         count_axis.set_ylabel("Current window count")
 
     fig.tight_layout()
@@ -168,21 +173,27 @@ def write_snippet_report(
     top_snippets: int = 5,
     title: str = "High-Drift Representative Snippets",
     timeline_scores: Path | None = None,
+    period_selection: str = "top",
 ) -> Path:
     """Write a self-contained HTML report for presenting representative snippets."""
     if top_periods <= 0:
         raise ValueError("top_periods must be positive")
     if top_snippets <= 0:
         raise ValueError("top_snippets must be positive")
+    if period_selection not in {"top", "auto"}:
+        raise ValueError("period_selection must be 'top' or 'auto'")
 
     frame = load_snippets(input_path)
     if concept_id is not None:
         concept_values = cast(pd.Series, frame["concept_id"])
         frame = cast(pd.DataFrame, frame[concept_values == concept_id])
-        if frame.empty:
-            raise ValueError(f"no snippets found for concept_id {concept_id!r}")
     if frame.empty:
-        raise ValueError("snippet report is empty")
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(
+            empty_snippet_report_html(title=title, concept_id=concept_id),
+            encoding="utf-8",
+        )
+        return output_path
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     inventory_connection = None
@@ -198,6 +209,7 @@ def write_snippet_report(
                 top_periods=top_periods,
                 timeline_scores=timeline_scores,
                 top_snippets=top_snippets,
+                period_selection=period_selection,
                 inventory_connection=inventory_connection,
             ),
             encoding="utf-8",
@@ -208,6 +220,41 @@ def write_snippet_report(
     return output_path
 
 
+def empty_snippet_report_html(*, title: str, concept_id: str | None = None) -> str:
+    """Render a valid report when no representative snippets are available."""
+    scope = f" for {concept_id}" if concept_id is not None else ""
+    return "\n".join(
+        [
+            "<!doctype html>",
+            '<html lang="en">',
+            "<head>",
+            '<meta charset="utf-8">',
+            '<meta name="viewport" content="width=device-width, initial-scale=1">',
+            f"<title>{html.escape(title)}</title>",
+            "<style>",
+            _SNIPPET_REPORT_CSS,
+            "</style>",
+            "</head>",
+            "<body>",
+            '<main class="page">',
+            '<header class="hero">',
+            f"<h1>{html.escape(title)}</h1>",
+            f"<p>0 targets, 0 periods, 0 representative snippets{html.escape(scope)}.</p>",
+            "</header>",
+            '<section class="legend">',
+            "<h2>No Representative Snippets</h2>",
+            (
+                "<p>No snippet rows were available for the selected drift events. "
+                "The upstream event or snippet step may have produced an empty result.</p>"
+            ),
+            "</section>",
+            "</main>",
+            "</body>",
+            "</html>",
+        ]
+    )
+
+
 def snippet_report_html(
     frame: pd.DataFrame,
     *,
@@ -215,6 +262,7 @@ def snippet_report_html(
     top_periods: int,
     timeline_scores: Path | None = None,
     top_snippets: int = 5,
+    period_selection: str = "top",
     inventory_connection: Any | None = None,
 ) -> str:
     """Render snippet rows as presentation-friendly HTML."""
@@ -240,6 +288,11 @@ def snippet_report_html(
         "source_window_count",
         "source_score_max",
         "source_score_median",
+        "source_score_mean",
+        "source_score_prominence",
+        "source_prominence_area",
+        "apd_left_right",
+        "apd_right_right",
     ]
     period_columns.extend(column for column in optional_period_columns if column in frame.columns)
     period_frame = cast(pd.DataFrame, frame.loc[:, period_columns])
@@ -259,6 +312,7 @@ def snippet_report_html(
         periods,
         top_periods=top_periods,
         score_column=score_column,
+        period_selection=period_selection,
     )
     concept_order = sorted(
         selected_periods_by_concept,
@@ -342,6 +396,7 @@ def selected_snippet_periods_by_concept(
     *,
     top_periods: int,
     score_column: str | None = None,
+    period_selection: str = "top",
 ) -> dict[str, pd.DataFrame]:
     """Select strongest snippet periods per concept and order each concept timeline by time."""
     selected: dict[str, pd.DataFrame] = {}
@@ -353,7 +408,13 @@ def selected_snippet_periods_by_concept(
                 pd.DataFrame,
                 cast(Any, concept_periods).sort_values(score_column, ascending=False),
             )
-        selected[concept] = concept_periods.head(top_periods).sort_values("window_start")
+        period_count = _selected_period_count(
+            concept_periods,
+            score_column=score_column,
+            max_periods=top_periods,
+            period_selection=period_selection,
+        )
+        selected[concept] = concept_periods.head(period_count).sort_values("window_start")
     return selected
 
 
@@ -367,6 +428,45 @@ def _period_inventory_html(
     return render_sense_inventory_html(inventory), inventory
 
 
+def _selected_period_count(
+    periods: pd.DataFrame,
+    *,
+    score_column: str | None,
+    max_periods: int,
+    period_selection: str,
+) -> int:
+    if period_selection == "top" or score_column is None:
+        return min(max_periods, len(periods))
+    scores = (
+        cast(pd.Series, periods[score_column])
+        .astype(float)
+        .replace([np.inf, -np.inf], np.nan)
+        .dropna()
+        .to_numpy(dtype=float)
+    )
+    if len(scores) <= 2:
+        return min(max_periods, len(periods))
+    score_range = float(scores[0] - scores[-1])
+    if score_range <= 0.0:
+        return min(max_periods, len(periods))
+
+    normalized = (scores - scores[-1]) / score_range
+    gaps = normalized[:-1] - normalized[1:]
+    median_gap = float(np.median(gaps))
+    largest_gap_index = int(np.argmax(gaps))
+    largest_gap = float(gaps[largest_gap_index])
+    if largest_gap > max(0.05, median_gap * 2.0):
+        return min(max_periods, largest_gap_index + 1)
+
+    x = np.linspace(0.0, 1.0, len(normalized))
+    straight_line = 1.0 - x
+    knee_scores = normalized - straight_line
+    knee_index = int(np.argmax(knee_scores))
+    if float(knee_scores[knee_index]) > 0.05:
+        return min(max_periods, knee_index + 1)
+    return min(max_periods, len(periods))
+
+
 def _timeline_frames(
     timeline_scores: Path | None,
     concept_order: list[str],
@@ -378,7 +478,7 @@ def _timeline_frames(
         concept: cast(
             pd.DataFrame,
             scores[scores["concept_id"] == concept],
-        ).sort_values("window_start")
+        ).assign(_timeline_x=lambda frame: _timeline_x_values(frame)).sort_values("_timeline_x")
         for concept in concept_order
     }
 
@@ -388,17 +488,48 @@ def _period_timeline_html(
     *,
     concept: str,
     period: pd.Series,
+    expanded_baseline_start: pd.Timestamp | None = None,
+    expanded_baseline_end: pd.Timestamp | None = None,
+    expanded_current_start: pd.Timestamp | None = None,
+    expanded_current_end: pd.Timestamp | None = None,
 ) -> str:
     if timeline_frame is None or timeline_frame.empty:
         return ""
     period_frame = pd.DataFrame([period.to_dict()])
-    image = _timeline_data_uri(timeline_frame, concept=concept, periods=period_frame)
+    image = _timeline_data_uri(
+        timeline_frame,
+        concept=concept,
+        periods=period_frame,
+        expanded_baseline_start=expanded_baseline_start,
+        expanded_baseline_end=expanded_baseline_end,
+        expanded_current_start=expanded_current_start,
+        expanded_current_end=expanded_current_end,
+    )
+    has_expansion = any(
+        [
+            expanded_baseline_start is not None
+            and (
+                expanded_baseline_start != _as_timestamp(period["comparison_start"])
+                or expanded_baseline_end != _as_timestamp(period["comparison_end"])
+            ),
+            expanded_current_start is not None
+            and (
+                expanded_current_start != _as_timestamp(period["window_start"])
+                or expanded_current_end != _as_timestamp(period["window_end"])
+            ),
+        ]
+    )
+    legend = (
+        "solid: original range · shaded: expanded"
+        if has_expansion
+        else "red baseline, blue current"
+    )
     return "\n".join(
         [
             '<div class="periodTimeline">',
             '<div class="periodTimelineHeader">',
             "<span>timeline</span>",
-            "<strong>red baseline, blue current</strong>",
+            f"<strong>{legend}</strong>",
             "</div>",
             f'<img src="{image}" alt="Drift timeline for {html.escape(concept)} event">',
             "</div>",
@@ -411,15 +542,27 @@ def _timeline_data_uri(
     *,
     concept: str,
     periods: pd.DataFrame,
+    expanded_baseline_start: pd.Timestamp | None = None,
+    expanded_baseline_end: pd.Timestamp | None = None,
+    expanded_current_start: pd.Timestamp | None = None,
+    expanded_current_end: pd.Timestamp | None = None,
 ) -> str:
     _configure_matplotlib_cache()
     import matplotlib.pyplot as plt
 
     fig, axis = plt.subplots(figsize=(14, 4.8))
-    _draw_timeline(axis, frame, periods=periods)
+    _draw_timeline(
+        axis,
+        frame,
+        periods=periods,
+        expanded_baseline_start=expanded_baseline_start,
+        expanded_baseline_end=expanded_baseline_end,
+        expanded_current_start=expanded_current_start,
+        expanded_current_end=expanded_current_end,
+    )
     _format_timeline_xaxis(axis, frame)
     axis.set_ylabel("Drift score")
-    axis.set_xlabel("Window start")
+    axis.set_xlabel(_timeline_x_label(frame))
     axis.set_title(f"Drift timeline: {concept}")
     fig.tight_layout()
     buffer = BytesIO()
@@ -434,9 +577,23 @@ def _draw_timeline(
     frame: pd.DataFrame,
     *,
     periods: pd.DataFrame | None = None,
+    expanded_baseline_start: pd.Timestamp | None = None,
+    expanded_baseline_end: pd.Timestamp | None = None,
+    expanded_current_start: pd.Timestamp | None = None,
+    expanded_current_end: pd.Timestamp | None = None,
 ) -> None:
     if periods is not None:
         for _, period in periods.iterrows():
+            if expanded_baseline_start is not None and expanded_baseline_end is not None:
+                axis.axvspan(
+                    expanded_baseline_start,
+                    expanded_baseline_end,
+                    facecolor="#dc2626",
+                    alpha=0.06,
+                    edgecolor="#dc2626",
+                    linewidth=0.7,
+                    linestyle="--",
+                )
             axis.axvspan(
                 _as_timestamp(period["comparison_start"]),
                 _as_timestamp(period["comparison_end"]),
@@ -444,6 +601,16 @@ def _draw_timeline(
                 alpha=0.16,
                 linewidth=0,
             )
+            if expanded_current_start is not None and expanded_current_end is not None:
+                axis.axvspan(
+                    expanded_current_start,
+                    expanded_current_end,
+                    facecolor="#2563eb",
+                    alpha=0.06,
+                    edgecolor="#2563eb",
+                    linewidth=0.7,
+                    linestyle="--",
+                )
             axis.axvspan(
                 _as_timestamp(period["window_start"]),
                 _as_timestamp(period["window_end"]),
@@ -451,13 +618,79 @@ def _draw_timeline(
                 alpha=0.14,
                 linewidth=0,
             )
-    axis.plot(frame["window_start"], frame["score"], marker="o", linewidth=1.5, color="#111827")
+    supports = _timeline_support_values(frame)
+    timeline_x = _timeline_x_values(frame)
+    if len(supports) <= 1:
+        axis.plot(
+            timeline_x,
+            frame["score"],
+            marker="o",
+            linewidth=2.0,
+            color="#111827",
+            alpha=0.35,
+        )
+        return
+
+    colors = [
+        "#111827",
+        "#2563eb",
+        "#dc2626",
+        "#16a34a",
+        "#9333ea",
+        "#ea580c",
+        "#0891b2",
+        "#be123c",
+    ]
+    for index, support in enumerate(supports):
+        support_frame = cast(
+            pd.DataFrame,
+            frame[frame["min_support"].fillna(0).astype(int).eq(support)],
+        ).sort_values("_timeline_x" if "_timeline_x" in frame.columns else "window_start")
+        axis.plot(
+            _timeline_x_values(support_frame),
+            support_frame["score"],
+            marker="o",
+            markersize=3.5,
+            linewidth=2.1,
+            alpha=0.32,
+            color=colors[index % len(colors)],
+            label=f"support {support}",
+            zorder=10 + index,
+        )
+    axis.legend(title="Scale", loc="best")
+
+
+def _timeline_support_values(frame: pd.DataFrame) -> list[int]:
+    if "min_support" not in frame.columns:
+        return [0]
+    return sorted(int(value) for value in frame["min_support"].fillna(0).unique())
+
+
+def _timeline_x_values(frame: pd.DataFrame) -> pd.Series:
+    if "_timeline_x" in frame.columns:
+        return pd.to_datetime(cast(pd.Series, frame["_timeline_x"]))
+    window_start = pd.to_datetime(cast(pd.Series, frame["window_start"]))
+    if "method" not in frame.columns or "comparison_start" not in frame.columns:
+        return window_start
+    methods = cast(pd.Series, frame["method"]).astype(str)
+    adjacent = methods.str.endswith("_adjacent")
+    comparison_start = pd.to_datetime(cast(pd.Series, frame["comparison_start"]))
+    return cast(pd.Series, window_start.mask(adjacent, comparison_start))
+
+
+def _timeline_x_label(frame: pd.DataFrame) -> str:
+    if "method" not in frame.columns:
+        return "Window start"
+    methods = cast(pd.Series, frame["method"]).astype(str)
+    if bool(methods.str.endswith("_adjacent").any()):
+        return "Breakpoint"
+    return "Window start"
 
 
 def _format_timeline_xaxis(axis: Any, frame: pd.DataFrame) -> None:
     if frame.empty:
         return
-    dates = pd.to_datetime(frame["window_start"])
+    dates = _timeline_x_values(frame)
     first = cast(pd.Timestamp, dates.min())
     last = cast(pd.Timestamp, dates.max())
     years = range(first.year, last.year + 1)
@@ -497,22 +730,36 @@ def _snippet_period_card(
     comparison_end = _as_timestamp(period["comparison_end"])
     drift_score = _float_cell(period, score_column) if score_column is not None else 0.0
     drift_width = 0.0 if max_drift <= 0 else min(100.0, (drift_score / max_drift) * 100.0)
-    timeline_html = _period_timeline_html(timeline_frame, concept=concept, period=period)
-    snippet_html = _period_snippet_html(
-        frame,
+
+    expanded_baseline_start = (
+        inventory.baseline.expanded_start if inventory and inventory.baseline else None
+    )
+    expanded_baseline_end = (
+        inventory.baseline.expanded_end if inventory and inventory.baseline else None
+    )
+    expanded_current_start = (
+        inventory.current.expanded_start if inventory and inventory.current else None
+    )
+    expanded_current_end = (
+        inventory.current.expanded_end if inventory and inventory.current else None
+    )
+
+    timeline_html = _period_timeline_html(
+        timeline_frame,
         concept=concept,
-        window_start=window_start,
-        window_end=window_end,
-        comparison_start=comparison_start,
-        comparison_end=comparison_end,
-        top=top_snippets,
+        period=period,
+        expanded_baseline_start=expanded_baseline_start,
+        expanded_baseline_end=expanded_baseline_end,
+        expanded_current_start=expanded_current_start,
+        expanded_current_end=expanded_current_end,
     )
     period_note = _period_anchor_note(period)
     score_html = (
-        f'<div class="driftBadge">drift {drift_score:.3f}</div>'
+        f'<div class="driftBadge">{_score_badge_label(score_column)} {drift_score:.3f}</div>'
         if score_column is not None
         else '<div class="driftBadge">evidence</div>'
     )
+    stat_html = _period_stat_badges(period)
     return "\n".join(
         [
             '<article class="period">',
@@ -528,78 +775,20 @@ def _snippet_period_card(
             f"<strong>{_format_date(window_start)} to {_format_date(window_end)}</strong>",
             "</div>",
             "</div>",
+            '<div class="periodMetrics">',
             score_html,
-            f'<div class="driftMeter"><span style="width: {drift_width:.1f}%"></span></div>',
+            stat_html,
+            "</div>",
+            (
+                '<div class="driftMeter" aria-hidden="true">'
+                f'<span style="width: {drift_width:.1f}%"></span>'
+                "</div>"
+            ),
             "</div>",
             period_note,
             timeline_html,
-            snippet_html,
             inventory_html,
             "</article>",
-        ]
-    )
-
-
-def _period_snippet_html(
-    snippet_frame: pd.DataFrame | None,
-    *,
-    concept: str,
-    window_start: pd.Timestamp,
-    window_end: pd.Timestamp,
-    comparison_start: pd.Timestamp,
-    comparison_end: pd.Timestamp,
-    top: int,
-) -> str:
-    if snippet_frame is None or snippet_frame.empty:
-        return ""
-    mask = (
-        (snippet_frame["concept_id"] == concept)
-        & (snippet_frame["window_start"] == window_start)
-        & (snippet_frame["window_end"] == window_end)
-        & (snippet_frame["comparison_start"] == comparison_start)
-        & (snippet_frame["comparison_end"] == comparison_end)
-    )
-    rows = cast(pd.DataFrame, snippet_frame[mask]).sort_values("rank")
-    if rows.empty:
-        return ""
-    baseline_rows = cast(pd.DataFrame, rows[rows["side"].astype(str).eq("baseline")]).head(top)
-    current_rows = cast(pd.DataFrame, rows[rows["side"].astype(str).eq("current")]).head(top)
-    baseline_snippets = [_snippet_item(row) for _, row in baseline_rows.iterrows()]
-    current_snippets = [_snippet_item(row) for _, row in current_rows.iterrows()]
-    return "\n".join(
-        [
-            '<section class="snippetPanel">',
-            "<h4>Representative evidence snippets</h4>",
-            '<div class="snippetSides">',
-            '<div class="snippetSide baselineSnippetSide">',
-            "<h5>Baseline examples</h5>",
-            *(baseline_snippets or ['<p class="emptySide">No baseline snippets.</p>']),
-            "</div>",
-            '<div class="snippetSide currentSnippetSide">',
-            "<h5>Current examples</h5>",
-            *(current_snippets or ['<p class="emptySide">No current snippets.</p>']),
-            "</div>",
-            "</div>",
-            "</section>",
-        ]
-    )
-
-
-def _snippet_item(row: pd.Series) -> str:
-    timestamp = _as_timestamp(row["timestamp"])
-    term = html.escape(str(row["term"]))
-    snippet = html.escape(str(row["snippet"]))
-    score = _float_cell(row, "contribution_score")
-    return "\n".join(
-        [
-            '<div class="snippetItem">',
-            (
-                '<div class="snippetMeta">'
-                f"{_format_date(timestamp)} · {term} · score {score:.3f}"
-                "</div>"
-            ),
-            f"<blockquote>{snippet}</blockquote>",
-            "</div>",
         ]
     )
 
@@ -633,10 +822,39 @@ def _period_anchor_note(period: pd.Series) -> str:
 
 
 def _period_score_column(periods: pd.DataFrame) -> str | None:
-    for column in ["source_score_max", "drift_score", "score"]:
+    for column in [
+        "source_prominence_area",
+        "source_score_prominence",
+        "source_score_max",
+        "drift_score",
+        "score",
+    ]:
         if column in periods.columns and cast(pd.Series, periods[column]).notna().any():
             return column
     return None
+
+
+def _period_stat_badges(period: pd.Series) -> str:
+    badges: list[str] = []
+    for column, label in [
+        ("apd_left_right", "APD(left,right)"),
+        ("apd_right_right", "APD(right,right)"),
+    ]:
+        if column not in period.index or pd.isna(period[column]):
+            continue
+        badges.append(
+            f'<span class="periodStat"><strong>{label}</strong> '
+            f'{_float_cell(period, column):.3f}</span>'
+        )
+    if not badges:
+        return ""
+    return '<div class="periodStats">' + "".join(badges) + "</div>"
+
+
+def _score_badge_label(score_column: str | None) -> str:
+    if score_column in {"source_prominence_area", "source_score_prominence"}:
+        return "event"
+    return "drift"
 
 
 def _as_timestamp(value: object) -> pd.Timestamp:
@@ -684,6 +902,8 @@ _SNIPPET_REPORT_CSS = """
   --accent-strong: #084c61;
   --baseline: #9a3412;
   --baseline-soft: #ffedd5;
+  --current: #2563eb;
+  --current-soft: #dbeafe;
 }
 
 * {
@@ -771,6 +991,130 @@ h1 {
   border-radius: 6px;
 }
 
+.senseInventory {
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fafafa;
+}
+
+.senseInventory h4 {
+  margin: 0 0 10px;
+  color: var(--accent-strong);
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.senseInventoryIntro {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.senseInventoryIntro p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.inventoryPairs {
+  display: grid;
+  gap: 12px;
+}
+
+.inventoryPair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 96px minmax(0, 1fr);
+  gap: 12px;
+  align-items: stretch;
+}
+.inventoryPair > .inventoryCommunityBaseline { grid-column: 1; }
+.inventoryPair > .inventoryRelation { grid-column: 2; }
+.inventoryPair > .inventoryCommunityCurrent { grid-column: 3; }
+
+.inventoryCommunity {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
+}
+
+.inventoryCommunityHeader {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: baseline;
+}
+
+.inventoryCommunityLabel {
+  font-size: 14px;
+}
+
+.inventoryCommunitySize,
+.inventoryShare {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.inventoryBar {
+  overflow: hidden;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--baseline-soft);
+}
+
+.inventoryBar span {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+.inventoryBarBaseline span {
+  background: var(--baseline);
+}
+
+.inventoryBarCurrent {
+  background: var(--current-soft);
+}
+
+.inventoryBarCurrent span {
+  background: var(--current);
+}
+
+.inventoryRelation {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.inventoryRelation strong {
+  color: var(--accent-strong);
+  font-size: 16px;
+}
+
+.inventoryExamples {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.inventoryExamples li + li {
+  margin-top: 4px;
+}
+
+.inventoryCommunityEmpty,
+.inventoryEmpty {
+  display: none;
+}
+
 .target {
   margin: 0 0 34px;
 }
@@ -791,7 +1135,7 @@ h2 {
 
 .periodHeader {
   display: grid;
-  grid-template-columns: 1fr 90px 180px;
+  grid-template-columns: minmax(0, 1fr) minmax(160px, 220px) 180px;
   gap: 18px;
   align-items: center;
   margin-bottom: 14px;
@@ -833,6 +1177,34 @@ h2 {
 .driftBadge {
   color: var(--accent-strong);
   font-weight: 700;
+}
+
+.periodMetrics {
+  display: grid;
+  gap: 8px;
+}
+
+.periodStats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.periodStat {
+  display: inline-flex;
+  gap: 6px;
+  align-items: baseline;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.periodStat strong {
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .driftMeter {
@@ -942,12 +1314,20 @@ h2 {
     grid-template-columns: 1fr;
   }
 
+  .inventoryPair {
+    grid-template-columns: 1fr;
+  }
+
   .baselineSide {
     text-align: left;
   }
 
   .periodVs {
     display: none;
+  }
+
+  .inventoryRelation {
+    justify-items: start;
   }
 
 }

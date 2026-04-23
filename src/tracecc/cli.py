@@ -71,7 +71,8 @@ def _parse_min_support_values(values: int | str | Sequence[int | str] | None) ->
 
     parsed: list[int] = []
     for raw_value in raw_values:
-        for part in str(raw_value).split(","):
+        parts = str(raw_value).split(",")
+        for part in parts:
             text = part.strip()
             if not text:
                 continue
@@ -817,8 +818,15 @@ def snippet_report(
     ] = None,
     top_periods: Annotated[
         int,
-        typer.Option("--top-periods", help="Periods to show per target."),
+        typer.Option("--top-periods", help="Maximum periods to show per target."),
     ] = 3,
+    period_selection: Annotated[
+        str,
+        typer.Option(
+            "--period-selection",
+            help="Period selection rule: top or auto. Auto uses a ranked-score elbow.",
+        ),
+    ] = "top",
     top_snippets: Annotated[
         int,
         typer.Option("--top-snippets", help="Snippets to show per side and period."),
@@ -845,6 +853,7 @@ def snippet_report(
         db=db,
         concept_id=concept_id,
         top_periods=top_periods,
+        period_selection=period_selection,
         top_snippets=top_snippets,
         title=title,
         timeline_scores=timeline_scores,
