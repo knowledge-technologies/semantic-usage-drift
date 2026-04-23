@@ -807,6 +807,10 @@ def snippet_report(
         Path | None,
         typer.Option("--output", "-o", help="Output HTML path."),
     ] = None,
+    db: Annotated[
+        Path | None,
+        typer.Option("--db", help="DuckDB database path for the sense inventory."),
+    ] = None,
     concept_id: Annotated[
         str | None,
         typer.Option("--concept-id", help="Only render one target concept."),
@@ -838,6 +842,7 @@ def snippet_report(
     written = write_snippet_report(
         snippets,
         output_path,
+        db=db,
         concept_id=concept_id,
         top_periods=top_periods,
         top_snippets=top_snippets,

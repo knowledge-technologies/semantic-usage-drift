@@ -11,6 +11,7 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
+from tracecc.inventory import SenseInventory, build_sense_inventory, render_sense_inventory_html
 from tracecc.reports import load_scores
 
 
@@ -161,6 +162,7 @@ def write_snippet_report(
     input_path: Path,
     output_path: Path,
     *,
+    db: Path | None = None,
     concept_id: str | None = None,
     top_periods: int = 3,
     top_snippets: int = 5,
@@ -183,16 +185,26 @@ def write_snippet_report(
         raise ValueError("snippet report is empty")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        snippet_report_html(
-            frame,
-            title=title,
-            top_periods=top_periods,
-            timeline_scores=timeline_scores,
-            top_snippets=top_snippets,
-        ),
-        encoding="utf-8",
-    )
+    inventory_connection = None
+    if db is not None:
+        from tracecc.db import connect
+
+        inventory_connection = connect(db)
+    try:
+        output_path.write_text(
+            snippet_report_html(
+                frame,
+                title=title,
+                top_periods=top_periods,
+                timeline_scores=timeline_scores,
+                top_snippets=top_snippets,
+                inventory_connection=inventory_connection,
+            ),
+            encoding="utf-8",
+        )
+    finally:
+        if inventory_connection is not None:
+            inventory_connection.close()
     return output_path
 
 
@@ -203,6 +215,7 @@ def snippet_report_html(
     top_periods: int,
     timeline_scores: Path | None = None,
     top_snippets: int = 5,
+    inventory_connection: Any | None = None,
 ) -> str:
     """Render snippet rows as presentation-friendly HTML."""
     period_columns = [
@@ -257,17 +270,21 @@ def snippet_report_html(
     timeline_frames = _timeline_frames(timeline_scores, concept_order)
     for concept in concept_order:
         concept_periods = selected_periods_by_concept[concept]
-        period_cards = [
-            _snippet_period_card(
-                frame,
-                period,
-                max_drift,
-                top_snippets,
-                timeline_frame=timeline_frames.get(concept),
-                score_column=score_column,
+        period_cards = []
+        for _, period in concept_periods.iterrows():
+            inventory_html, inventory = _period_inventory_html(inventory_connection, period)
+            period_cards.append(
+                _snippet_period_card(
+                    frame,
+                    period,
+                    max_drift,
+                    top_snippets,
+                    timeline_frame=timeline_frames.get(concept),
+                    score_column=score_column,
+                    inventory_html=inventory_html,
+                    inventory=inventory,
+                )
             )
-            for _, period in concept_periods.iterrows()
-        ]
         sections.append(
             "\n".join(
                 [
@@ -338,6 +355,16 @@ def selected_snippet_periods_by_concept(
             )
         selected[concept] = concept_periods.head(top_periods).sort_values("window_start")
     return selected
+
+
+def _period_inventory_html(
+    connection: Any | None,
+    period: pd.Series,
+) -> tuple[str, SenseInventory | None]:
+    if connection is None:
+        return "", None
+    inventory = build_sense_inventory(connection, period)
+    return render_sense_inventory_html(inventory), inventory
 
 
 def _timeline_frames(
@@ -460,6 +487,8 @@ def _snippet_period_card(
     *,
     timeline_frame: pd.DataFrame | None = None,
     score_column: str | None = None,
+    inventory_html: str = "",
+    inventory: SenseInventory | None = None,
 ) -> str:
     concept = str(period["concept_id"])
     window_start = _as_timestamp(period["window_start"])
@@ -505,6 +534,7 @@ def _snippet_period_card(
             period_note,
             timeline_html,
             snippet_html,
+            inventory_html,
             "</article>",
         ]
     )
