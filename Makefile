@@ -47,11 +47,13 @@ SEED ?= 13
 WINDOW ?= 7D
 WINDOW_STEP ?= 1D
 MAX_WINDOW ?=
-MIN_SUPPORT ?= 10
-BASELINE ?= expanding-previous
+MIN_SUPPORT ?= 10,20,30,40
+comma := ,
+EVENT_SOURCE_MIN_SUPPORT ?= $(firstword $(subst $(comma), ,$(MIN_SUPPORT)))
+BASELINE ?= adjacent
 
 PERCENTILE ?= 0.90
-EVENT_RESOLVER ?= alarm-boundary
+EVENT_RESOLVER ?= multiscale-ruptures
 MERGE_DAYS ?= 90D
 EVENT_SEARCH_STEP ?= 1D
 EVENT_WINDOW ?= 7D
@@ -76,9 +78,9 @@ TIMELINE_CONCEPT ?= $(REPORT_CONCEPT)
 
 REPORT_ROOT ?= reports/social_services_$(SKETCH_METHOD)$(VECTOR_DIM)_support$(MIN_SUPPORT)
 DRIFT_DIR ?= $(REPORT_ROOT)/drift
-EVENT_DIR ?= $(REPORT_ROOT)/events_p$(PERCENTILE)
-SNIPPET_DIR ?= $(REPORT_ROOT)/snippets_p$(PERCENTILE)
-REPORT_HTML ?= $(REPORT_ROOT)/snippet_report_p$(PERCENTILE).html
+EVENT_DIR ?= $(REPORT_ROOT)/events
+SNIPPET_DIR ?= $(REPORT_ROOT)/snippets
+REPORT_HTML ?= $(REPORT_ROOT)/snippet_report.html
 HEATMAP_PNG ?= $(REPORT_ROOT)/drift_heatmap.png
 TIMELINE_PNG ?= $(REPORT_ROOT)/$(TIMELINE_CONCEPT)_timeline.png
 
@@ -222,6 +224,7 @@ $(STATE_DIR)/events.params: Makefile | $(STATE_DIR)
 > EVENT_WINDOW_STEP=$(EVENT_WINDOW_STEP)
 > EVENT_MAX_WINDOW=$(EVENT_MAX_WINDOW)
 > MIN_SUPPORT=$(MIN_SUPPORT)
+> EVENT_SOURCE_MIN_SUPPORT=$(EVENT_SOURCE_MIN_SUPPORT)
 > BOUNDARY_MIN_SUPPORT=$(BOUNDARY_MIN_SUPPORT)
 > EVENT_MIN_SUPPORT=$(EVENT_MIN_SUPPORT)
 > BOUNDARY_MAD_MULTIPLIER=$(BOUNDARY_MAD_MULTIPLIER)
@@ -290,7 +293,7 @@ $(DRIFT_DIR)/drift_scores.csv $(DRIFT_DIR)/drift_scores.parquet $(DETECT_STAMP):
 > touch $(DETECT_STAMP)
 
 $(EVENT_DIR)/event_scores.csv $(EVENT_DIR)/event_scores.parquet $(EVENTS_STAMP): $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/events.params | $(STATE_DIR)
-> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --method $(SKETCH_METHOD) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) $(RACE_SCORE_ARGS) --percentile $(PERCENTILE) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
+> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --method $(SKETCH_METHOD) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) $(RACE_SCORE_ARGS) --percentile $(PERCENTILE) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(EVENT_SOURCE_MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
 > touch $(EVENTS_STAMP)
 
 $(SNIPPET_DIR)/snippets.csv $(SNIPPET_DIR)/snippets.parquet $(SNIPPETS_STAMP): $(EVENT_DIR)/event_scores.csv $(STATE_DIR)/snippets.params | $(STATE_DIR)

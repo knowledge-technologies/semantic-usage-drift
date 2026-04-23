@@ -12,6 +12,9 @@ def load_scores(path: Path) -> pd.DataFrame:
     scores = pd.read_parquet(path) if path.suffix.lower() == ".parquet" else pd.read_csv(path)
     if "window_start" not in scores.columns:
         raise ValueError("score file must contain a window_start column")
+    if "min_support" not in scores.columns:
+        scores["min_support"] = 0
+    scores["min_support"] = scores["min_support"].fillna(0).astype(int)
     for column in [
         "window_start",
         "window_end",

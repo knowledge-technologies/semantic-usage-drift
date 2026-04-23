@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import zlib
 from bisect import bisect_right
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -24,6 +24,7 @@ DEFAULT_MOM_GROUPS = 8
 DEFAULT_SEGMENT_KEY = "default"
 DEFAULT_SKETCH_METHOD = "prototype"
 DEFAULT_PROTOTYPE_PRECISION = "float16"
+DEFAULT_MIN_SUPPORTS = (10, 20, 30, 40)
 
 _PrefixMap = dict[pd.Timestamp, tuple[int, np.ndarray]]
 _IntervalFn = Callable[
@@ -74,6 +75,7 @@ DRIFT_COLUMNS = [
     "score",
     "left_count",
     "right_count",
+    "min_support",
     "method",
 ]
 
@@ -457,6 +459,31 @@ def _normalize_drift_baseline(baseline: str) -> str:
     return normalized
 
 
+def _resolve_detection_supports(
+    *,
+    min_supports: Sequence[int] | None,
+    min_current_count: int | None,
+    min_baseline_count: int | None,
+) -> list[tuple[int, int, int]]:
+    if min_current_count is not None and min_current_count < 0:
+        raise ValueError("min_current_count must be non-negative")
+    if min_baseline_count is not None and min_baseline_count < 0:
+        raise ValueError("min_baseline_count must be non-negative")
+    if min_current_count is not None or min_baseline_count is not None:
+        current = 0 if min_current_count is None else min_current_count
+        baseline = 0 if min_baseline_count is None else min_baseline_count
+        label = current if current == baseline else 0
+        return [(label, current, baseline)]
+
+    supports = list(DEFAULT_MIN_SUPPORTS if min_supports is None else min_supports)
+    if not supports:
+        raise ValueError("min_supports must not be empty")
+    for support in supports:
+        if support < 0:
+            raise ValueError("min_supports must be non-negative")
+    return [(support, support, support) for support in supports]
+
+
 def detect_drift(
     connection: duckdb.DuckDBPyConnection,
     *,
@@ -465,14 +492,15 @@ def detect_drift(
     num_bits: int = DEFAULT_RACE_BITS,
     seed: int = 13,
     out_dir: Path | None = None,
-    baseline: str = "expanding-previous",
+    baseline: str = "adjacent",
     show_progress: bool = False,
     num_rows: int | None = None,
     vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
     mom_groups: int = DEFAULT_MOM_GROUPS,
     segment_key: str = DEFAULT_SEGMENT_KEY,
-    min_current_count: int = 0,
-    min_baseline_count: int = 0,
+    min_supports: Sequence[int] | None = DEFAULT_MIN_SUPPORTS,
+    min_current_count: int | None = None,
+    min_baseline_count: int | None = None,
     window_step: str = "10D",
     max_window: str | None = None,
 ) -> pd.DataFrame:
@@ -482,10 +510,11 @@ def detect_drift(
     _validate_race_params(num_rows=rows_count, num_bits=num_bits, vector_dim=vector_dim)
     if mom_groups <= 0:
         raise ValueError("mom_groups must be positive")
-    if min_current_count < 0:
-        raise ValueError("min_current_count must be non-negative")
-    if min_baseline_count < 0:
-        raise ValueError("min_baseline_count must be non-negative")
+    support_runs = _resolve_detection_supports(
+        min_supports=min_supports,
+        min_current_count=min_current_count,
+        min_baseline_count=min_baseline_count,
+    )
     ensure_race_schema(connection, num_bits=num_bits)
     config_id = race_config_id(
         num_rows=rows_count,
@@ -534,8 +563,7 @@ def detect_drift(
                 bucket_count=1 << num_bits,
                 mom_groups=mom_groups,
                 show_progress=show_progress,
-                min_current_count=min_current_count,
-                min_baseline_count=min_baseline_count,
+                support_runs=support_runs,
                 window_step_delta=window_step_delta,
                 max_window_delta=max_window_delta,
             )
@@ -559,21 +587,23 @@ def detect_prototype_drift(
     vector_dim: int = DEFAULT_RACE_VECTOR_DIM,
     precision: str = DEFAULT_PROTOTYPE_PRECISION,
     out_dir: Path | None = None,
-    baseline: str = "expanding-previous",
+    baseline: str = "adjacent",
     show_progress: bool = False,
     segment_key: str = DEFAULT_SEGMENT_KEY,
-    min_current_count: int = 0,
-    min_baseline_count: int = 0,
+    min_supports: Sequence[int] | None = DEFAULT_MIN_SUPPORTS,
+    min_current_count: int | None = None,
+    min_baseline_count: int | None = None,
     window_step: str = "10D",
     max_window: str | None = None,
 ) -> pd.DataFrame:
     """Score rolling windows from additive prototype prefix sketches."""
     baseline = _normalize_drift_baseline(baseline)
     _validate_prototype_params(vector_dim=vector_dim, precision=precision)
-    if min_current_count < 0:
-        raise ValueError("min_current_count must be non-negative")
-    if min_baseline_count < 0:
-        raise ValueError("min_baseline_count must be non-negative")
+    support_runs = _resolve_detection_supports(
+        min_supports=min_supports,
+        min_current_count=min_current_count,
+        min_baseline_count=min_baseline_count,
+    )
     ensure_prototype_schema(connection, vector_dim=vector_dim)
     config_id = prototype_config_id(vector_dim=vector_dim, precision=precision)
     prefix = connection.execute(
@@ -616,8 +646,7 @@ def detect_prototype_drift(
                 baseline=baseline,
                 vector_dim=vector_dim,
                 show_progress=show_progress,
-                min_current_count=min_current_count,
-                min_baseline_count=min_baseline_count,
+                support_runs=support_runs,
                 window_step_delta=window_step_delta,
                 max_window_delta=max_window_delta,
             )
@@ -1673,8 +1702,7 @@ def _detect_concept_dense_drift(
     bucket_count: int,
     mom_groups: int,
     show_progress: bool,
-    min_current_count: int,
-    min_baseline_count: int,
+    support_runs: Sequence[tuple[int, int, int]],
     window_step_delta: pd.Timedelta,
     max_window_delta: pd.Timedelta | None,
 ) -> list[dict[str, object]]:
@@ -1686,104 +1714,106 @@ def _detect_concept_dense_drift(
     first_start = dates[0] - pd.Timedelta(days=1)
     iterator = dates[1:] if baseline == "adjacent" else dates
     records: list[dict[str, object]] = []
-    for endpoint in progress_iter(
-        iterator,
-        enabled=show_progress,
-        total=len(iterator),
-        desc=f"{concept_id} {baseline} windows",
-        unit="windows",
-    ):
-        comparison_supported = True
-        current_supported = True
-        if baseline == "adjacent":
-            window_start = endpoint - window_delta
-            window_end = endpoint
-            comparison_start = endpoint
-            comparison_end, comparison_supported = _support_aware_end(
-                prefixes,
-                prefix_dates=prefix_dates,
-                start=comparison_start,
-                initial_delta=window_delta,
-                min_count=min_current_count,
-                step_delta=window_step_delta,
-                max_delta=max_window_delta,
-                num_rows=num_rows,
-                bucket_count=bucket_count,
-            )
-            method = "srp_race_mom_adjacent"
-        else:
-            window_start = endpoint - pd.Timedelta(days=1)
-            baseline_n, _baseline_counts = _interval_sketch(
-                prefixes,
-                prefix_dates=prefix_dates,
-                start=first_start,
-                end=window_start,
-                num_rows=num_rows,
-                bucket_count=bucket_count,
-            )
-            if baseline_n < min_baseline_count:
+    for min_support, min_current_count, min_baseline_count in support_runs:
+        for endpoint in progress_iter(
+            iterator,
+            enabled=show_progress,
+            total=len(iterator),
+            desc=f"{concept_id} {baseline} support {min_support} windows",
+            unit="windows",
+        ):
+            comparison_supported = True
+            current_supported = True
+            if baseline == "adjacent":
+                window_start = endpoint - window_delta
+                window_end = endpoint
+                comparison_start = endpoint
+                comparison_end, comparison_supported = _support_aware_end(
+                    prefixes,
+                    prefix_dates=prefix_dates,
+                    start=comparison_start,
+                    initial_delta=window_delta,
+                    min_count=min_current_count,
+                    step_delta=window_step_delta,
+                    max_delta=max_window_delta,
+                    num_rows=num_rows,
+                    bucket_count=bucket_count,
+                )
+                method = "srp_race_mom_adjacent"
+            else:
+                window_start = endpoint - pd.Timedelta(days=1)
+                baseline_n, _baseline_counts = _interval_sketch(
+                    prefixes,
+                    prefix_dates=prefix_dates,
+                    start=first_start,
+                    end=window_start,
+                    num_rows=num_rows,
+                    bucket_count=bucket_count,
+                )
+                if baseline_n < min_baseline_count:
+                    continue
+                window_end, current_supported = _support_aware_end(
+                    prefixes,
+                    prefix_dates=prefix_dates,
+                    start=window_start,
+                    initial_delta=window_delta,
+                    min_count=min_current_count,
+                    step_delta=window_step_delta,
+                    max_delta=max_window_delta,
+                    num_rows=num_rows,
+                    bucket_count=bucket_count,
+                )
+                comparison_start = first_start
+                comparison_end = window_start
+                method = "srp_race_mom_expanding_previous"
+
+            if baseline == "adjacent" and not comparison_supported:
                 continue
-            window_end, current_supported = _support_aware_end(
+            if baseline == "expanding-previous" and not current_supported:
+                continue
+
+            left_n, left_counts = _interval_sketch(
                 prefixes,
                 prefix_dates=prefix_dates,
-                start=window_start,
-                initial_delta=window_delta,
-                min_count=min_current_count,
-                step_delta=window_step_delta,
-                max_delta=max_window_delta,
+                start=window_start if baseline == "adjacent" else comparison_start,
+                end=window_end if baseline == "adjacent" else comparison_end,
                 num_rows=num_rows,
                 bucket_count=bucket_count,
             )
-            comparison_start = first_start
-            comparison_end = window_start
-            method = "srp_race_mom_expanding_previous"
-
-        if baseline == "adjacent" and not comparison_supported:
-            continue
-        if baseline == "expanding-previous" and not current_supported:
-            continue
-
-        left_n, left_counts = _interval_sketch(
-            prefixes,
-            prefix_dates=prefix_dates,
-            start=window_start if baseline == "adjacent" else comparison_start,
-            end=window_end if baseline == "adjacent" else comparison_end,
-            num_rows=num_rows,
-            bucket_count=bucket_count,
-        )
-        right_n, right_counts = _interval_sketch(
-            prefixes,
-            prefix_dates=prefix_dates,
-            start=comparison_start if baseline == "adjacent" else window_start,
-            end=comparison_end if baseline == "adjacent" else window_end,
-            num_rows=num_rows,
-            bucket_count=bucket_count,
-        )
-        if left_n == 0 or right_n == 0:
-            continue
-        if baseline == "adjacent" and left_n < min_baseline_count:
-            continue
-        if baseline == "adjacent" and right_n < min_current_count:
-            continue
-        records.append(
-            {
-                "concept_id": concept_id,
-                "window_start": window_start,
-                "window_end": window_end,
-                "comparison_start": comparison_start,
-                "comparison_end": comparison_end,
-                "score": dense_race_score(
-                    left_counts,
-                    right_counts,
-                    left_n=left_n,
-                    right_n=right_n,
-                    mom_groups=mom_groups,
-                ),
-                "left_count": left_n,
-                "right_count": right_n,
-                "method": method,
-            }
-        )
+            right_n, right_counts = _interval_sketch(
+                prefixes,
+                prefix_dates=prefix_dates,
+                start=comparison_start if baseline == "adjacent" else window_start,
+                end=comparison_end if baseline == "adjacent" else window_end,
+                num_rows=num_rows,
+                bucket_count=bucket_count,
+            )
+            if left_n == 0 or right_n == 0:
+                continue
+            if baseline == "adjacent" and left_n < min_baseline_count:
+                continue
+            if baseline == "adjacent" and right_n < min_current_count:
+                continue
+            records.append(
+                {
+                    "concept_id": concept_id,
+                    "window_start": window_start,
+                    "window_end": window_end,
+                    "comparison_start": comparison_start,
+                    "comparison_end": comparison_end,
+                    "score": dense_race_score(
+                        left_counts,
+                        right_counts,
+                        left_n=left_n,
+                        right_n=right_n,
+                        mom_groups=mom_groups,
+                    ),
+                    "left_count": left_n,
+                    "right_count": right_n,
+                    "min_support": min_support,
+                    "method": method,
+                }
+            )
     return records
 
 
@@ -1795,8 +1825,7 @@ def _detect_concept_prototype_drift(
     baseline: str,
     vector_dim: int,
     show_progress: bool,
-    min_current_count: int,
-    min_baseline_count: int,
+    support_runs: Sequence[tuple[int, int, int]],
     window_step_delta: pd.Timedelta,
     max_window_delta: pd.Timedelta | None,
 ) -> list[dict[str, object]]:
@@ -1808,106 +1837,108 @@ def _detect_concept_prototype_drift(
     first_start = dates[0] - pd.Timedelta(days=1)
     iterator = dates[1:] if baseline == "adjacent" else dates
     records: list[dict[str, object]] = []
-    for endpoint in progress_iter(
-        iterator,
-        enabled=show_progress,
-        total=len(iterator),
-        desc=f"{concept_id} {baseline} prototype windows",
-        unit="windows",
-    ):
-        comparison_supported = True
-        current_supported = True
-        if baseline == "adjacent":
-            window_start = endpoint - window_delta
-            window_end = endpoint
-            comparison_start = endpoint
-            comparison_end, comparison_supported = _prototype_support_aware_end(
-                prefixes,
-                prefix_dates=prefix_dates,
-                start=comparison_start,
-                initial_delta=window_delta,
-                min_count=min_current_count,
-                step_delta=window_step_delta,
-                max_delta=max_window_delta,
-                vector_dim=vector_dim,
-            )
-            method = (
-                "prototype32_adjacent"
-                if vector_dim == 32
-                else f"prototype{vector_dim}_adjacent"
-            )
-        else:
-            window_start = endpoint - pd.Timedelta(days=1)
-            baseline_n, _baseline_sum = _prototype_interval_sketch(
-                prefixes,
-                prefix_dates=prefix_dates,
-                start=first_start,
-                end=window_start,
-                vector_dim=vector_dim,
-            )
-            if baseline_n < min_baseline_count:
+    for min_support, min_current_count, min_baseline_count in support_runs:
+        for endpoint in progress_iter(
+            iterator,
+            enabled=show_progress,
+            total=len(iterator),
+            desc=f"{concept_id} {baseline} prototype support {min_support} windows",
+            unit="windows",
+        ):
+            comparison_supported = True
+            current_supported = True
+            if baseline == "adjacent":
+                window_start = endpoint - window_delta
+                window_end = endpoint
+                comparison_start = endpoint
+                comparison_end, comparison_supported = _prototype_support_aware_end(
+                    prefixes,
+                    prefix_dates=prefix_dates,
+                    start=comparison_start,
+                    initial_delta=window_delta,
+                    min_count=min_current_count,
+                    step_delta=window_step_delta,
+                    max_delta=max_window_delta,
+                    vector_dim=vector_dim,
+                )
+                method = (
+                    "prototype32_adjacent"
+                    if vector_dim == 32
+                    else f"prototype{vector_dim}_adjacent"
+                )
+            else:
+                window_start = endpoint - pd.Timedelta(days=1)
+                baseline_n, _baseline_sum = _prototype_interval_sketch(
+                    prefixes,
+                    prefix_dates=prefix_dates,
+                    start=first_start,
+                    end=window_start,
+                    vector_dim=vector_dim,
+                )
+                if baseline_n < min_baseline_count:
+                    continue
+                window_end, current_supported = _prototype_support_aware_end(
+                    prefixes,
+                    prefix_dates=prefix_dates,
+                    start=window_start,
+                    initial_delta=window_delta,
+                    min_count=min_current_count,
+                    step_delta=window_step_delta,
+                    max_delta=max_window_delta,
+                    vector_dim=vector_dim,
+                )
+                comparison_start = first_start
+                comparison_end = window_start
+                method = (
+                    "prototype32_expanding_previous"
+                    if vector_dim == 32
+                    else f"prototype{vector_dim}_expanding_previous"
+                )
+
+            if baseline == "adjacent" and not comparison_supported:
                 continue
-            window_end, current_supported = _prototype_support_aware_end(
+            if baseline == "expanding-previous" and not current_supported:
+                continue
+
+            left_n, left_sum = _prototype_interval_sketch(
                 prefixes,
                 prefix_dates=prefix_dates,
-                start=window_start,
-                initial_delta=window_delta,
-                min_count=min_current_count,
-                step_delta=window_step_delta,
-                max_delta=max_window_delta,
+                start=window_start if baseline == "adjacent" else comparison_start,
+                end=window_end if baseline == "adjacent" else comparison_end,
                 vector_dim=vector_dim,
             )
-            comparison_start = first_start
-            comparison_end = window_start
-            method = (
-                "prototype32_expanding_previous"
-                if vector_dim == 32
-                else f"prototype{vector_dim}_expanding_previous"
+            right_n, right_sum = _prototype_interval_sketch(
+                prefixes,
+                prefix_dates=prefix_dates,
+                start=comparison_start if baseline == "adjacent" else window_start,
+                end=comparison_end if baseline == "adjacent" else window_end,
+                vector_dim=vector_dim,
             )
-
-        if baseline == "adjacent" and not comparison_supported:
-            continue
-        if baseline == "expanding-previous" and not current_supported:
-            continue
-
-        left_n, left_sum = _prototype_interval_sketch(
-            prefixes,
-            prefix_dates=prefix_dates,
-            start=window_start if baseline == "adjacent" else comparison_start,
-            end=window_end if baseline == "adjacent" else comparison_end,
-            vector_dim=vector_dim,
-        )
-        right_n, right_sum = _prototype_interval_sketch(
-            prefixes,
-            prefix_dates=prefix_dates,
-            start=comparison_start if baseline == "adjacent" else window_start,
-            end=comparison_end if baseline == "adjacent" else window_end,
-            vector_dim=vector_dim,
-        )
-        if left_n == 0 or right_n == 0:
-            continue
-        if baseline == "adjacent" and left_n < min_baseline_count:
-            continue
-        if baseline == "adjacent" and right_n < min_current_count:
-            continue
-        records.append(
-            {
-                "concept_id": concept_id,
-                "window_start": window_start,
-                "window_end": window_end,
-                "comparison_start": comparison_start,
-                "comparison_end": comparison_end,
-                "score": prototype_score(
-                    left_sum,
-                    right_sum,
-                    left_n=left_n,
-                    right_n=right_n,
-                ),
-                "left_count": left_n,
-                "right_count": right_n,
-                "method": method,
-            }
-        )
+            if left_n == 0 or right_n == 0:
+                continue
+            if baseline == "adjacent" and left_n < min_baseline_count:
+                continue
+            if baseline == "adjacent" and right_n < min_current_count:
+                continue
+            records.append(
+                {
+                    "concept_id": concept_id,
+                    "window_start": window_start,
+                    "window_end": window_end,
+                    "comparison_start": comparison_start,
+                    "comparison_end": comparison_end,
+                    "score": prototype_score(
+                        left_sum,
+                        right_sum,
+                        left_n=left_n,
+                        right_n=right_n,
+                    ),
+                    "left_count": left_n,
+                    "right_count": right_n,
+                    "min_support": min_support,
+                    "method": method,
+                }
+            )
     return records
 
 
@@ -2711,6 +2742,8 @@ def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFr
     frame = scores.copy()
     frame["concept_id"] = frame["concept_id"].astype(str).astype(object)
     frame["method"] = frame["method"].astype(str).astype(object)
+    if "min_support" not in frame.columns:
+        frame["min_support"] = 0
     connection.register("_tracecc_drift_scores", frame)
     try:
         connection.execute(
@@ -2724,6 +2757,7 @@ def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFr
                 score,
                 left_count,
                 right_count,
+                min_support,
                 method
             )
             SELECT
@@ -2735,6 +2769,7 @@ def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFr
                 score,
                 left_count,
                 right_count,
+                min_support,
                 method
             FROM _tracecc_drift_scores
             """

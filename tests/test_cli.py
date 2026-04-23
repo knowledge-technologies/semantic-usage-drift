@@ -40,15 +40,31 @@ def test_events_help() -> None:
 
 def test_min_support_sets_both_thresholds() -> None:
     assert resolve_support_thresholds(
-        min_support=10,
+        min_support="10",
         min_current_count=None,
         min_baseline_count=None,
-    ) == (10, 10)
+    ) == [(10, 10, 10)]
+
+
+def test_min_support_defaults_to_multi_scale_thresholds() -> None:
+    assert resolve_support_thresholds(
+        min_support=None,
+        min_current_count=None,
+        min_baseline_count=None,
+    ) == [(10, 10, 10), (20, 20, 20), (30, 30, 30), (40, 40, 40)]
+
+
+def test_min_support_accepts_comma_separated_thresholds() -> None:
+    assert resolve_support_thresholds(
+        min_support=["10,20", "30"],
+        min_current_count=None,
+        min_baseline_count=None,
+    ) == [(10, 10, 10), (20, 20, 20), (30, 30, 30)]
 
 
 def test_specific_support_thresholds_override_min_support() -> None:
     assert resolve_support_thresholds(
-        min_support=10,
+        min_support="10",
         min_current_count=5,
         min_baseline_count=50,
-    ) == (5, 50)
+    ) == [(0, 5, 50)]

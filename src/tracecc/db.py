@@ -113,10 +113,14 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
             score DOUBLE NOT NULL,
             left_count INTEGER NOT NULL,
             right_count INTEGER NOT NULL,
+            min_support INTEGER NOT NULL DEFAULT 0,
             method TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """
+    )
+    connection.execute(
+        "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS min_support INTEGER DEFAULT 0"
     )
 
 

@@ -1,5 +1,6 @@
 """Command line interface for tracecc."""
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
@@ -10,6 +11,7 @@ from tracecc.db import connect
 from tracecc.ingest import ingest_corpus
 from tracecc.progress import StageProgress
 from tracecc.sketch import (
+    DEFAULT_MIN_SUPPORTS,
     DEFAULT_MOM_GROUPS,
     DEFAULT_PROTOTYPE_PRECISION,
     DEFAULT_RACE_BITS,
@@ -40,22 +42,49 @@ def version() -> None:
 
 def resolve_support_thresholds(
     *,
-    min_support: int | None,
+    min_support: int | str | Sequence[int | str] | None,
     min_current_count: int | None,
     min_baseline_count: int | None,
-) -> tuple[int, int]:
-    """Resolve shared and side-specific support thresholds."""
-    if min_support is not None and min_support < 0:
-        raise typer.BadParameter("min-support must be non-negative")
+) -> list[tuple[int, int, int]]:
+    """Resolve support labels plus current/baseline thresholds."""
     if min_current_count is not None and min_current_count < 0:
         raise typer.BadParameter("min-current-count must be non-negative")
     if min_baseline_count is not None and min_baseline_count < 0:
         raise typer.BadParameter("min-baseline-count must be non-negative")
-    support = min_support or 0
-    return (
-        support if min_current_count is None else min_current_count,
-        support if min_baseline_count is None else min_baseline_count,
-    )
+    if min_current_count is not None or min_baseline_count is not None:
+        support = _parse_min_support_values(min_support)[0] if min_support is not None else 0
+        current = support if min_current_count is None else min_current_count
+        baseline = support if min_baseline_count is None else min_baseline_count
+        label = current if current == baseline else 0
+        return [(label, current, baseline)]
+    return [(support, support, support) for support in _parse_min_support_values(min_support)]
+
+
+def _parse_min_support_values(values: int | str | Sequence[int | str] | None) -> list[int]:
+    raw_values: list[int | str]
+    if values is None:
+        raw_values = list(DEFAULT_MIN_SUPPORTS)
+    elif isinstance(values, int | str):
+        raw_values = [values]
+    else:
+        raw_values = list(values)
+
+    parsed: list[int] = []
+    for raw_value in raw_values:
+        for part in str(raw_value).split(","):
+            text = part.strip()
+            if not text:
+                continue
+            try:
+                support = int(text)
+            except ValueError as error:
+                raise typer.BadParameter("min-support values must be integers") from error
+            if support < 0:
+                raise typer.BadParameter("min-support must be non-negative")
+            parsed.append(support)
+    if not parsed:
+        raise typer.BadParameter("min-support must contain at least one value")
+    return parsed
 
 
 @app.command()
@@ -272,10 +301,10 @@ def detect(
     ] = DEFAULT_SKETCH_METHOD,
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
     min_support: Annotated[
-        int | None,
+        list[str] | None,
         typer.Option(
             "--min-support",
-            help="Use this occurrence support for both baseline and current sketches.",
+            help="Occurrence support scale(s), comma-separated or repeated.",
         ),
     ] = None,
     min_current_count: Annotated[
@@ -328,7 +357,7 @@ def detect(
             "--baseline",
             help="Drift baseline: expanding-previous or adjacent. 'previous' is an alias.",
         ),
-    ] = "expanding-previous",
+    ] = "adjacent",
     progress: Annotated[
         bool,
         typer.Option("--progress/--no-progress", help="Show detection progress bars."),
@@ -338,7 +367,7 @@ def detect(
     from tracecc.sketch import detect_drift, detect_prototype_drift
 
     normalized_method = method.lower()
-    current_support, baseline_support = resolve_support_thresholds(
+    support_runs = resolve_support_thresholds(
         min_support=min_support,
         min_current_count=min_current_count,
         min_baseline_count=min_baseline_count,
@@ -346,36 +375,73 @@ def detect(
     connection = connect(db)
     try:
         if normalized_method == "prototype":
-            scores = detect_prototype_drift(
-                connection,
-                window=window,
-                vector_dim=vector_dim,
-                precision=precision,
-                out_dir=out,
-                baseline=baseline,
-                show_progress=progress,
-                min_current_count=current_support,
-                min_baseline_count=baseline_support,
-                window_step=window_step,
-                max_window=max_window,
-            )
+            if len(support_runs) == 1 and (
+                min_current_count is not None or min_baseline_count is not None
+            ):
+                _support, current_support, baseline_support = support_runs[0]
+                scores = detect_prototype_drift(
+                    connection,
+                    window=window,
+                    vector_dim=vector_dim,
+                    precision=precision,
+                    out_dir=out,
+                    baseline=baseline,
+                    show_progress=progress,
+                    min_current_count=current_support,
+                    min_baseline_count=baseline_support,
+                    window_step=window_step,
+                    max_window=max_window,
+                )
+            else:
+                scores = detect_prototype_drift(
+                    connection,
+                    window=window,
+                    vector_dim=vector_dim,
+                    precision=precision,
+                    out_dir=out,
+                    baseline=baseline,
+                    show_progress=progress,
+                    min_supports=[support for support, _current, _baseline in support_runs],
+                    window_step=window_step,
+                    max_window=max_window,
+                )
         elif normalized_method == "race":
-            scores = detect_drift(
-                connection,
-                window=window,
-                num_rows=rows,
-                num_bits=bits,
-                vector_dim=vector_dim,
-                mom_groups=mom_groups,
-                seed=seed,
-                out_dir=out,
-                baseline=baseline,
-                show_progress=progress,
-                min_current_count=current_support,
-                min_baseline_count=baseline_support,
-                window_step=window_step,
-                max_window=max_window,
-            )
+            if len(support_runs) == 1 and (
+                min_current_count is not None or min_baseline_count is not None
+            ):
+                _support, current_support, baseline_support = support_runs[0]
+                scores = detect_drift(
+                    connection,
+                    window=window,
+                    num_rows=rows,
+                    num_bits=bits,
+                    vector_dim=vector_dim,
+                    mom_groups=mom_groups,
+                    seed=seed,
+                    out_dir=out,
+                    baseline=baseline,
+                    show_progress=progress,
+                    min_current_count=current_support,
+                    min_baseline_count=baseline_support,
+                    window_step=window_step,
+                    max_window=max_window,
+                )
+            else:
+                scores = detect_drift(
+                    connection,
+                    window=window,
+                    num_rows=rows,
+                    num_bits=bits,
+                    vector_dim=vector_dim,
+                    mom_groups=mom_groups,
+                    seed=seed,
+                    out_dir=out,
+                    baseline=baseline,
+                    show_progress=progress,
+                    min_supports=[support for support, _current, _baseline in support_runs],
+                    window_step=window_step,
+                    max_window=max_window,
+                )
         else:
             raise typer.BadParameter("method must be prototype or race")
     finally:
@@ -848,10 +914,10 @@ def run(
     ] = DEFAULT_PROTOTYPE_PRECISION,
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
     min_support: Annotated[
-        int | None,
+        list[str] | None,
         typer.Option(
             "--min-support",
-            help="Use this occurrence support for both baseline and current sketches.",
+            help="Occurrence support scale(s), comma-separated or repeated.",
         ),
     ] = None,
     min_current_count: Annotated[
@@ -882,7 +948,7 @@ def run(
             "--baseline",
             help="Drift baseline: expanding-previous or adjacent. 'previous' is an alias.",
         ),
-    ] = "expanding-previous",
+    ] = "adjacent",
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
     progress: Annotated[
         bool,
@@ -903,7 +969,7 @@ def run(
         if metadata_cols
         else None
     )
-    current_support, baseline_support = resolve_support_thresholds(
+    support_runs = resolve_support_thresholds(
         min_support=min_support,
         min_current_count=min_current_count,
         min_baseline_count=min_baseline_count,
@@ -960,36 +1026,73 @@ def run(
             raise typer.BadParameter("method must be prototype or race")
         stage_progress.update()
         if normalized_method == "prototype":
-            scores = detect_prototype_drift(
-                connection,
-                window=window,
-                vector_dim=vector_dim,
-                precision=precision,
-                out_dir=out,
-                baseline=baseline,
-                show_progress=progress,
-                min_current_count=current_support,
-                min_baseline_count=baseline_support,
-                window_step=window_step,
-                max_window=max_window,
-            )
+            if len(support_runs) == 1 and (
+                min_current_count is not None or min_baseline_count is not None
+            ):
+                _support, current_support, baseline_support = support_runs[0]
+                scores = detect_prototype_drift(
+                    connection,
+                    window=window,
+                    vector_dim=vector_dim,
+                    precision=precision,
+                    out_dir=out,
+                    baseline=baseline,
+                    show_progress=progress,
+                    min_current_count=current_support,
+                    min_baseline_count=baseline_support,
+                    window_step=window_step,
+                    max_window=max_window,
+                )
+            else:
+                scores = detect_prototype_drift(
+                    connection,
+                    window=window,
+                    vector_dim=vector_dim,
+                    precision=precision,
+                    out_dir=out,
+                    baseline=baseline,
+                    show_progress=progress,
+                    min_supports=[support for support, _current, _baseline in support_runs],
+                    window_step=window_step,
+                    max_window=max_window,
+                )
         else:
-            scores = detect_drift(
-                connection,
-                window=window,
-                num_rows=rows,
-                num_bits=bits,
-                vector_dim=vector_dim,
-                mom_groups=mom_groups,
-                seed=seed,
-                out_dir=out,
-                baseline=baseline,
-                show_progress=progress,
-                min_current_count=current_support,
-                min_baseline_count=baseline_support,
-                window_step=window_step,
-                max_window=max_window,
-            )
+            if len(support_runs) == 1 and (
+                min_current_count is not None or min_baseline_count is not None
+            ):
+                _support, current_support, baseline_support = support_runs[0]
+                scores = detect_drift(
+                    connection,
+                    window=window,
+                    num_rows=rows,
+                    num_bits=bits,
+                    vector_dim=vector_dim,
+                    mom_groups=mom_groups,
+                    seed=seed,
+                    out_dir=out,
+                    baseline=baseline,
+                    show_progress=progress,
+                    min_current_count=current_support,
+                    min_baseline_count=baseline_support,
+                    window_step=window_step,
+                    max_window=max_window,
+                )
+            else:
+                scores = detect_drift(
+                    connection,
+                    window=window,
+                    num_rows=rows,
+                    num_bits=bits,
+                    vector_dim=vector_dim,
+                    mom_groups=mom_groups,
+                    seed=seed,
+                    out_dir=out,
+                    baseline=baseline,
+                    show_progress=progress,
+                    min_supports=[support for support, _current, _baseline in support_runs],
+                    window_step=window_step,
+                    max_window=max_window,
+                )
         stage_progress.update()
     finally:
         stage_progress.close()
