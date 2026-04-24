@@ -725,6 +725,22 @@ def snippet_report(
 
 
 @app.command()
+def explorer(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="Bind port.")] = 8050,
+    debug: Annotated[
+        bool,
+        typer.Option("--debug/--no-debug", help="Enable Dash debug mode."),
+    ] = False,
+) -> None:
+    """Launch the interactive sense explorer for manual period comparison."""
+    from tracecc.explorer import run_explorer
+
+    run_explorer(db, host=host, port=port, debug=debug)
+
+
+@app.command()
 def run(
     corpus: Annotated[Path, typer.Argument(help="CSV or Parquet corpus file.")],
     target_file: Annotated[Path, typer.Argument(help="CSV or Parquet target file.")],

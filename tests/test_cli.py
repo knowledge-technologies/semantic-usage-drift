@@ -31,6 +31,13 @@ def test_snippet_report_help() -> None:
     assert "Render a presentation-friendly representative snippet HTML report" in result.stdout
 
 
+def test_explorer_help() -> None:
+    result = CliRunner().invoke(app, ["explorer", "--help"])
+
+    assert result.exit_code == 0
+    assert "Launch the interactive sense explorer" in result.stdout
+
+
 def test_events_help() -> None:
     result = CliRunner().invoke(app, ["events", "--help"])
 

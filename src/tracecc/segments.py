@@ -299,11 +299,10 @@ def _mark_prominent_segments(
 
 
 def _multiscale_concept_timeline(scores: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
-    canonical = _canonical_period_sides(scores)
-    grouped = canonical.groupby("window_start", sort=True)
+    grouped = scores.groupby("window_start", sort=True)
     rows: list[dict[str, object]] = []
     signal_rows: list[list[float]] = []
-    supports = sorted(int(value) for value in canonical["min_support"].unique())
+    supports = sorted(int(value) for value in scores["min_support"].unique())
     for _anchor, anchor_rows in grouped:
         score_by_support = (
             anchor_rows.groupby("min_support")["score"].max().reindex(supports).astype(float)
@@ -333,21 +332,6 @@ def _multiscale_concept_timeline(scores: pd.DataFrame) -> tuple[pd.DataFrame, np
         if bool(missing.any()):
             signal[missing] = np.take(column_medians, np.where(missing)[1])
     return ordered, signal
-
-
-def _canonical_period_sides(scores: pd.DataFrame) -> pd.DataFrame:
-    frame = scores.copy()
-    adjacent = frame["method"].astype(str).str.endswith("_adjacent")
-    if not bool(adjacent.any()):
-        return frame
-    original_window_start = frame.loc[adjacent, "window_start"].copy()
-    original_window_end = frame.loc[adjacent, "window_end"].copy()
-    frame.loc[adjacent, "window_start"] = frame.loc[adjacent, "comparison_start"].to_numpy()
-    frame.loc[adjacent, "window_end"] = frame.loc[adjacent, "comparison_end"].to_numpy()
-    frame.loc[adjacent, "comparison_start"] = original_window_start.to_numpy()
-    frame.loc[adjacent, "comparison_end"] = original_window_end.to_numpy()
-    return frame
-
 
 def _smooth_signal(signal: np.ndarray, smooth: int) -> np.ndarray:
     if smooth <= 1:
@@ -512,7 +496,9 @@ def _multiscale_event_rows_from_segments(
         end_segment = ordered_segments.iloc[end_index]
         event_start_row = _int_cell(cast(object, start_segment["row_start"]))
         event_end_row = _int_cell(cast(object, end_segment["row_end"]))
-        baseline_rows = scores.iloc[_int_cell(cast(object, baseline["row_start"])) : event_start_row]
+        baseline_rows = scores.iloc[
+            _int_cell(cast(object, baseline["row_start"])) : event_start_row
+        ]
         event_rows = scores.iloc[event_start_row:event_end_row]
         anchor_start = _timestamp_cell(cast(object, scores.iloc[event_start_row]["window_start"]))
         anchor_end = _timestamp_cell(cast(object, end_segment["segment_end"]))

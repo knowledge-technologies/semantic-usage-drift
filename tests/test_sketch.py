@@ -183,8 +183,8 @@ def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
 
     assert len(events) == 1
     assert events.iloc[0]["method"] == "ruptures_score_segment"
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-02")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
     assert events.iloc[0]["apd_left_right"] >= 0.0
     assert events.iloc[0]["apd_right_right"] >= 0.0
 

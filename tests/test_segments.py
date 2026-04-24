@@ -4,6 +4,7 @@ import pandas as pd
 
 from tracecc.segments import (
     _mark_prominent_segments,
+    _multiscale_concept_timeline,
     _multiscale_episode_ranges,
     segment_drift_timeline,
     write_segment_outputs,
@@ -119,11 +120,40 @@ def test_segment_drift_timeline_multiscale_uses_support_columns() -> None:
     assert len(segments) == 3
     assert segments["contains_alarm"].tolist() == [False, True, False]
     assert len(events) == 1
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-02")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
     assert events.iloc[0]["min_support"] == 20
     assert events.iloc[0]["source_window_count"] == 2
     assert events.iloc[0]["source_score_max"] == 0.9
+
+
+def test_multiscale_concept_timeline_keeps_original_adjacent_window_start() -> None:
+    rows: list[dict[str, object]] = []
+    anchors = pd.date_range("2020-01-01", periods=3, freq="D")
+    for support in [10, 20]:
+        for anchor, score in zip(anchors, [0.2, 0.5, 0.3], strict=True):
+            rows.append(
+                {
+                    "concept_id": "concept",
+                    "window_start": anchor - pd.Timedelta(days=2),
+                    "window_end": anchor,
+                    "comparison_start": anchor,
+                    "comparison_end": anchor + pd.Timedelta(days=3),
+                    "score": score,
+                    "left_count": support,
+                    "right_count": support,
+                    "min_support": support,
+                    "method": "prototype32_adjacent",
+                }
+            )
+    ordered, signal = _multiscale_concept_timeline(pd.DataFrame(rows))
+
+    assert ordered["window_start"].tolist() == [
+        pd.Timestamp("2019-12-30"),
+        pd.Timestamp("2019-12-31"),
+        pd.Timestamp("2020-01-01"),
+    ]
+    assert signal.shape == (3, 2)
 
 
 def test_multiscale_episode_ranges_include_elevated_left_shoulder() -> None:
@@ -244,7 +274,7 @@ def test_segment_drift_timeline_multiscale_builds_episode_from_adjacent_peaks() 
 
     assert len(events) == 1
     assert events.iloc[0]["source_window_count"] >= 4
-    assert events.iloc[0]["window_start"] <= pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["window_start"] <= pd.Timestamp("2020-01-02")
     assert events.iloc[0]["window_end"] >= pd.Timestamp("2020-01-08")
 
 
