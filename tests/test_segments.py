@@ -192,10 +192,10 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 6,
-            "window_start": pd.date_range("2020-01-01", periods=6, freq="D"),
-            "window_end": pd.date_range("2020-01-02", periods=6, freq="D"),
-            "comparison_start": pd.date_range("2019-12-01", periods=6, freq="D"),
-            "comparison_end": pd.date_range("2020-01-01", periods=6, freq="D"),
+            "window_start": pd.date_range("2020-01-01", periods=6, freq="7D"),
+            "window_end": pd.date_range("2020-01-08", periods=6, freq="7D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=6, freq="7D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=6, freq="7D"),
             "score": [0.10, 0.10, 0.14, 0.14, 0.10, 0.10],
             "left_count": [10] * 6,
             "right_count": [10] * 6,
@@ -206,8 +206,8 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
     _segments, events = segment_drift_timeline(scores, algorithm="binseg", n_bkps=2, min_size=2)
 
     assert len(events) == 1
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-05")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-15")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-29")
     assert events.iloc[0]["source_score_prominence"] > 0.0
     assert events.iloc[0]["source_prominence_area"] > events.iloc[0]["source_score_prominence"]
 

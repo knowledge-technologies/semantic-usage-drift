@@ -296,11 +296,9 @@ def quantized_normalized_prefix(
 
 def _normalize_drift_baseline(baseline: str) -> str:
     normalized = baseline.lower()
-    if normalized == "previous":
-        return "expanding-previous"
-    if normalized not in {"adjacent", "expanding-previous"}:
-        raise ValueError("baseline must be 'adjacent' or 'expanding-previous'")
-    return normalized
+    if normalized != "adjacent":
+        raise ValueError("baseline must be 'adjacent'")
+    return "adjacent"
 
 
 def _resolve_detection_supports(
@@ -1232,8 +1230,7 @@ def _detect_concept_prototype_drift(
         return []
     prefixes = _prototype_prefix_map(concept_rows, vector_dim=vector_dim)
     prefix_dates = sorted(prefixes)
-    first_start = dates[0] - pd.Timedelta(days=1)
-    iterator = dates[1:] if baseline == "adjacent" else dates
+    iterator = dates[1:]
     records: list[dict[str, object]] = []
     for min_support, min_current_count, min_baseline_count in support_runs:
         for endpoint in progress_iter(
@@ -1245,58 +1242,31 @@ def _detect_concept_prototype_drift(
         ):
             comparison_supported = True
             current_supported = True
-            if baseline == "adjacent":
-                window_end = endpoint
-                window_start, comparison_supported = _prototype_support_aware_start(
-                    prefixes,
-                    prefix_dates=prefix_dates,
-                    end=window_end,
-                    initial_delta=window_delta,
-                    min_count=min_baseline_count,
-                    step_delta=window_step_delta,
-                    max_delta=max_window_delta,
-                )
-                comparison_start = endpoint
-                comparison_end, current_supported = _prototype_support_aware_end(
-                    prefixes,
-                    prefix_dates=prefix_dates,
-                    start=comparison_start,
-                    initial_delta=window_delta,
-                    min_count=min_current_count,
-                    step_delta=window_step_delta,
-                    max_delta=max_window_delta,
-                )
-                method = (
-                    "prototype32_adjacent"
-                    if vector_dim == 32
-                    else f"prototype{vector_dim}_adjacent"
-                )
-            else:
-                window_start = endpoint - pd.Timedelta(days=1)
-                baseline_n = _interval_count(
-                    prefixes,
-                    prefix_dates=prefix_dates,
-                    start=first_start,
-                    end=window_start,
-                )
-                if baseline_n < min_baseline_count:
-                    continue
-                window_end, current_supported = _prototype_support_aware_end(
-                    prefixes,
-                    prefix_dates=prefix_dates,
-                    start=window_start,
-                    initial_delta=window_delta,
-                    min_count=min_current_count,
-                    step_delta=window_step_delta,
-                    max_delta=max_window_delta,
-                )
-                comparison_start = first_start
-                comparison_end = window_start
-                method = (
-                    "prototype32_expanding_previous"
-                    if vector_dim == 32
-                    else f"prototype{vector_dim}_expanding_previous"
-                )
+            window_end = endpoint
+            window_start, comparison_supported = _prototype_support_aware_start(
+                prefixes,
+                prefix_dates=prefix_dates,
+                end=window_end,
+                initial_delta=window_delta,
+                min_count=min_baseline_count,
+                step_delta=window_step_delta,
+                max_delta=max_window_delta,
+            )
+            comparison_start = endpoint
+            comparison_end, current_supported = _prototype_support_aware_end(
+                prefixes,
+                prefix_dates=prefix_dates,
+                start=comparison_start,
+                initial_delta=window_delta,
+                min_count=min_current_count,
+                step_delta=window_step_delta,
+                max_delta=max_window_delta,
+            )
+            method = (
+                "prototype32_adjacent"
+                if vector_dim == 32
+                else f"prototype{vector_dim}_adjacent"
+            )
 
             if not comparison_supported or not current_supported:
                 continue
@@ -1304,22 +1274,22 @@ def _detect_concept_prototype_drift(
             left_n, left_sum = _prototype_interval_sketch(
                 prefixes,
                 prefix_dates=prefix_dates,
-                start=window_start if baseline == "adjacent" else comparison_start,
-                end=window_end if baseline == "adjacent" else comparison_end,
+                start=window_start,
+                end=window_end,
                 vector_dim=vector_dim,
             )
             right_n, right_sum = _prototype_interval_sketch(
                 prefixes,
                 prefix_dates=prefix_dates,
-                start=comparison_start if baseline == "adjacent" else window_start,
-                end=comparison_end if baseline == "adjacent" else window_end,
+                start=comparison_start,
+                end=comparison_end,
                 vector_dim=vector_dim,
             )
             if left_n == 0 or right_n == 0:
                 continue
-            if baseline == "adjacent" and left_n < min_baseline_count:
+            if left_n < min_baseline_count:
                 continue
-            if baseline == "adjacent" and right_n < min_current_count:
+            if right_n < min_current_count:
                 continue
             records.append(
                 {

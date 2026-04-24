@@ -3,6 +3,7 @@ from pathlib import Path
 import duckdb
 import numpy as np
 import pandas as pd
+import pytest
 
 from tracecc.db import ensure_schema
 from tracecc.sketch import (
@@ -122,7 +123,7 @@ def test_detect_prototype_drift_expands_current_window_for_support() -> None:
         window="1D",
         vector_dim=2,
         precision="float16",
-        baseline="previous",
+        baseline="adjacent",
         min_current_count=2,
         window_step="1D",
         max_window="3D",
@@ -130,8 +131,16 @@ def test_detect_prototype_drift_expands_current_window_for_support() -> None:
     expanded = scores[scores["window_start"] == pd.Timestamp("2020-01-02")]
 
     assert not expanded.empty
-    assert expanded.iloc[0]["window_end"] == pd.Timestamp("2020-01-04")
+    assert expanded.iloc[0]["window_end"] == pd.Timestamp("2020-01-03")
     assert expanded.iloc[0]["right_count"] == 2
+
+
+def test_detect_prototype_drift_rejects_non_adjacent_baseline() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+
+    with pytest.raises(ValueError, match="baseline must be 'adjacent'"):
+        detect_prototype_drift(connection, baseline="expanding-previous")
 
 
 def test_resolve_drift_events_supports_multiscale_ruptures() -> None:

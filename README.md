@@ -43,7 +43,7 @@ tracecc sketch --db trace.duckdb --method prototype --vector-dim 32 --precision 
 tracecc detect --db trace.duckdb --method prototype --vector-dim 32 --precision float16 --out reports
 tracecc detect --db trace.duckdb --method prototype --vector-dim 32 --precision float16 \
   --window 30D --min-support 10 --window-step 10D --max-window 365D \
-  --baseline expanding-previous --out reports_support10
+  --baseline adjacent --out reports_support10
 tracecc events reports_support10/drift_scores.csv --db trace.duckdb --method prototype \
   --vector-dim 32 --precision float16 --out reports_support10/events
 tracecc snippets --db trace.duckdb --periods reports_support10/events/event_scores.csv \

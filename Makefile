@@ -147,7 +147,7 @@ help:
 >   '' \
 >   'Common parameters:' \
 >   '  REPORT_CONCEPT=val TOP_PERIODS=20 PERIOD_SELECTION=auto TOP_SNIPPETS=5' \
->   '  WINDOW=7D WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=expanding-previous' \
+>   '  WINDOW=7D WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=adjacent' \
 >   '  VECTOR_DIM=32 PRECISION=float16' \
 >   '' \
 >   'Put persistent local overrides in .config.mk.'

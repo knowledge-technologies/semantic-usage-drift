@@ -270,12 +270,13 @@ def _mark_prominent_segments(
     segment_mad = float((means - segment_median).abs().median())
     reference = max(0.0, segment_median - segment_mad)
     min_prominence = score_range * prominence_fraction
-    typical_points = float(
-        cast(pd.Series, result["n_points"]).astype(float).replace(0.0, np.nan).median()
+    time_days = (
+        (result["segment_end"] - result["segment_start"]).dt.total_seconds() / 86400.0
     )
-    if not np.isfinite(typical_points) or typical_points <= 0.0:
-        typical_points = 1.0
-    min_prominence_area = min_prominence * typical_points
+    typical_time_days = float(time_days.clip(lower=1.0).median())
+    if not np.isfinite(typical_time_days) or typical_time_days <= 0.0:
+        typical_time_days = 1.0
+    min_prominence_area = min_prominence * typical_time_days
     contains_alarm = [False] * len(result)
     prominences = [0.0] * len(result)
     prominence_areas = [0.0] * len(result)
@@ -285,7 +286,7 @@ def _mark_prominent_segments(
         neighbor_floor = reference
         prominence = current_mean - neighbor_floor
         prominences[index] = max(0.0, prominence)
-        prominence_areas[index] = prominences[index] * float(result.iloc[index]["n_points"])
+        prominence_areas[index] = prominences[index] * max(1.0, float(time_days.iloc[index]))
         contains_alarm[index] = current_mean > previous_mean and (
             prominence >= min_prominence or prominence_areas[index] >= min_prominence_area
         )

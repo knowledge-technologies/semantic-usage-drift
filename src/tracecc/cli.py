@@ -309,7 +309,7 @@ def detect(
         str,
         typer.Option(
             "--baseline",
-            help="Drift baseline: expanding-previous or adjacent. 'previous' is an alias.",
+            help="Drift baseline. Only 'adjacent' is supported.",
         ),
     ] = "adjacent",
     progress: Annotated[
@@ -796,7 +796,7 @@ def run(
         str,
         typer.Option(
             "--baseline",
-            help="Drift baseline: expanding-previous or adjacent. 'previous' is an alias.",
+            help="Drift baseline. Only 'adjacent' is supported.",
         ),
     ] = "adjacent",
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
