@@ -413,6 +413,14 @@ def test_centered_snippet_word_boundary_matches_standalone_word() -> None:
     assert "<strong>val</strong>" in rendered
 
 
+def test_centered_snippet_collapses_newlines_into_context() -> None:
+    result = _centered_snippet("alpha beta\nsense\ngamma delta", "sense", width=40)
+    rendered = _render_example(result)
+    assert "\n" not in rendered
+    assert "alpha beta" in rendered
+    assert "gamma delta" in rendered
+
+
 def test_community_examples_are_capped_at_five() -> None:
     members = pd.DataFrame(
         [

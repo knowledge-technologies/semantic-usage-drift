@@ -12,12 +12,8 @@ from tracecc.ingest import ingest_corpus
 from tracecc.progress import StageProgress
 from tracecc.sketch import (
     DEFAULT_MIN_SUPPORTS,
-    DEFAULT_MOM_GROUPS,
     DEFAULT_PROTOTYPE_PRECISION,
-    DEFAULT_RACE_BITS,
-    DEFAULT_RACE_ROWS,
-    DEFAULT_RACE_VECTOR_DIM,
-    DEFAULT_SKETCH_METHOD,
+    DEFAULT_VECTOR_DIM,
 )
 from tracecc.targets import load_targets, materialize_occurrences
 
@@ -238,23 +234,10 @@ def embed(
 @app.command()
 def sketch(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    method: Annotated[
-        str,
-        typer.Option("--method", help="Sketch method: prototype or race."),
-    ] = DEFAULT_SKETCH_METHOD,
-    rows: Annotated[
-        int,
-        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows for --method race."),
-    ] = DEFAULT_RACE_ROWS,
-    bits: Annotated[
-        int,
-        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
-    ] = DEFAULT_RACE_BITS,
     vector_dim: Annotated[
         int,
         typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_RACE_VECTOR_DIM,
-    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    ] = DEFAULT_VECTOR_DIM,
     precision: Annotated[
         str,
         typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
@@ -265,41 +248,24 @@ def sketch(
     ] = True,
 ) -> None:
     """Build per-day sketches from vectors."""
-    from tracecc.sketch import build_prototype_sketches, build_sketches
+    from tracecc.sketch import build_prototype_sketches
 
-    normalized_method = method.lower()
     connection = connect(db)
     try:
-        if normalized_method == "prototype":
-            count = build_prototype_sketches(
-                connection,
-                vector_dim=vector_dim,
-                precision=precision,
-                show_progress=progress,
-            )
-        elif normalized_method == "race":
-            count = build_sketches(
-                connection,
-                num_rows=rows,
-                num_bits=bits,
-                vector_dim=vector_dim,
-                seed=seed,
-                show_progress=progress,
-            )
-        else:
-            raise typer.BadParameter("method must be prototype or race")
+        count = build_prototype_sketches(
+            connection,
+            vector_dim=vector_dim,
+            precision=precision,
+            show_progress=progress,
+        )
     finally:
         connection.close()
-    typer.echo(f"Stored {count} {method} sketch rows")
+    typer.echo(f"Stored {count} prototype sketch rows")
 
 
 @app.command()
 def detect(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    method: Annotated[
-        str,
-        typer.Option("--method", help="Sketch method: prototype or race."),
-    ] = DEFAULT_SKETCH_METHOD,
     window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
     min_support: Annotated[
         list[str] | None,
@@ -331,23 +297,10 @@ def detect(
         typer.Option("--max-window", help="Maximum support-aware current window size."),
     ] = None,
     out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
-    rows: Annotated[
-        int,
-        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows for --method race."),
-    ] = DEFAULT_RACE_ROWS,
-    bits: Annotated[
-        int,
-        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
-    ] = DEFAULT_RACE_BITS,
     vector_dim: Annotated[
         int,
         typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_RACE_VECTOR_DIM,
-    mom_groups: Annotated[
-        int,
-        typer.Option("--mom-groups", help="Median-of-means row groups for --method race."),
-    ] = DEFAULT_MOM_GROUPS,
-    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    ] = DEFAULT_VECTOR_DIM,
     precision: Annotated[
         str,
         typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
@@ -365,9 +318,8 @@ def detect(
     ] = True,
 ) -> None:
     """Detect drift by comparing rolling windows to a temporal baseline."""
-    from tracecc.sketch import detect_drift, detect_prototype_drift
+    from tracecc.sketch import detect_prototype_drift
 
-    normalized_method = method.lower()
     support_runs = resolve_support_thresholds(
         min_support=min_support,
         min_current_count=min_current_count,
@@ -375,76 +327,36 @@ def detect(
     )
     connection = connect(db)
     try:
-        if normalized_method == "prototype":
-            if len(support_runs) == 1 and (
-                min_current_count is not None or min_baseline_count is not None
-            ):
-                _support, current_support, baseline_support = support_runs[0]
-                scores = detect_prototype_drift(
-                    connection,
-                    window=window,
-                    vector_dim=vector_dim,
-                    precision=precision,
-                    out_dir=out,
-                    baseline=baseline,
-                    show_progress=progress,
-                    min_current_count=current_support,
-                    min_baseline_count=baseline_support,
-                    window_step=window_step,
-                    max_window=max_window,
-                )
-            else:
-                scores = detect_prototype_drift(
-                    connection,
-                    window=window,
-                    vector_dim=vector_dim,
-                    precision=precision,
-                    out_dir=out,
-                    baseline=baseline,
-                    show_progress=progress,
-                    min_supports=[support for support, _current, _baseline in support_runs],
-                    window_step=window_step,
-                    max_window=max_window,
-                )
-        elif normalized_method == "race":
-            if len(support_runs) == 1 and (
-                min_current_count is not None or min_baseline_count is not None
-            ):
-                _support, current_support, baseline_support = support_runs[0]
-                scores = detect_drift(
-                    connection,
-                    window=window,
-                    num_rows=rows,
-                    num_bits=bits,
-                    vector_dim=vector_dim,
-                    mom_groups=mom_groups,
-                    seed=seed,
-                    out_dir=out,
-                    baseline=baseline,
-                    show_progress=progress,
-                    min_current_count=current_support,
-                    min_baseline_count=baseline_support,
-                    window_step=window_step,
-                    max_window=max_window,
-                )
-            else:
-                scores = detect_drift(
-                    connection,
-                    window=window,
-                    num_rows=rows,
-                    num_bits=bits,
-                    vector_dim=vector_dim,
-                    mom_groups=mom_groups,
-                    seed=seed,
-                    out_dir=out,
-                    baseline=baseline,
-                    show_progress=progress,
-                    min_supports=[support for support, _current, _baseline in support_runs],
-                    window_step=window_step,
-                    max_window=max_window,
-                )
+        if len(support_runs) == 1 and (
+            min_current_count is not None or min_baseline_count is not None
+        ):
+            _support, current_support, baseline_support = support_runs[0]
+            scores = detect_prototype_drift(
+                connection,
+                window=window,
+                vector_dim=vector_dim,
+                precision=precision,
+                out_dir=out,
+                baseline=baseline,
+                show_progress=progress,
+                min_current_count=current_support,
+                min_baseline_count=baseline_support,
+                window_step=window_step,
+                max_window=max_window,
+            )
         else:
-            raise typer.BadParameter("method must be prototype or race")
+            scores = detect_prototype_drift(
+                connection,
+                window=window,
+                vector_dim=vector_dim,
+                precision=precision,
+                out_dir=out,
+                baseline=baseline,
+                show_progress=progress,
+                min_supports=[support for support, _current, _baseline in support_runs],
+                window_step=window_step,
+                max_window=max_window,
+            )
     finally:
         connection.close()
     typer.echo(f"Wrote {len(scores)} drift scores to {out}")
@@ -458,20 +370,13 @@ def events(
     ],
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     out: Annotated[Path, typer.Option("--out", help="Event output directory.")],
-    method: Annotated[
-        str,
-        typer.Option(
-            "--method",
-            help="Sketch method used for event localization: prototype or race.",
-        ),
-    ] = DEFAULT_SKETCH_METHOD,
     resolver: Annotated[
         str,
         typer.Option(
             "--resolver",
             help="Event resolver: prototype-segments, alarm-boundary, or multiscale-ruptures.",
         ),
-    ] = "alarm-boundary",
+    ] = "prototype-segments",
     merge_days: Annotated[
         str,
         typer.Option("--merge-days", help="Merge candidate windows with nearby midpoints."),
@@ -539,23 +444,10 @@ def events(
             help="Emit events without a credible end as open-ended.",
         ),
     ] = True,
-    rows: Annotated[
-        int,
-        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows for --method race."),
-    ] = DEFAULT_RACE_ROWS,
-    bits: Annotated[
-        int,
-        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
-    ] = DEFAULT_RACE_BITS,
     vector_dim: Annotated[
         int,
         typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_RACE_VECTOR_DIM,
-    mom_groups: Annotated[
-        int,
-        typer.Option("--mom-groups", help="Median-of-means row groups for --method race."),
-    ] = DEFAULT_MOM_GROUPS,
-    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    ] = DEFAULT_VECTOR_DIM,
     precision: Annotated[
         str,
         typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
@@ -574,7 +466,6 @@ def events(
         event_rows = resolve_drift_events(
             connection,
             load_scores(scores),
-            method=method,
             resolver=resolver,
             merge_days=merge_days,
             min_overlap=min_overlap,
@@ -589,11 +480,7 @@ def events(
             boundary_lookback=boundary_lookback,
             boundary_lookahead=boundary_lookahead,
             open_ended=open_ended,
-            num_rows=rows,
-            num_bits=bits,
             vector_dim=vector_dim,
-            mom_groups=mom_groups,
-            seed=seed,
             precision=precision,
             out_dir=out,
             show_progress=progress,
@@ -691,32 +578,15 @@ def snippets(
         typer.Option("--periods", help="Event score CSV or Parquet file."),
     ],
     out: Annotated[Path, typer.Option("--out", help="Snippet output directory.")],
-    method: Annotated[
-        str,
-        typer.Option("--method", help="Sketch method: prototype or race."),
-    ] = DEFAULT_SKETCH_METHOD,
     top: Annotated[int, typer.Option("--top", help="Snippets to keep per period.")] = 5,
     context_words: Annotated[
         int,
         typer.Option("--context-words", help="Words to show on each side of the target."),
     ] = 3,
-    rows: Annotated[
-        int,
-        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows for --method race."),
-    ] = DEFAULT_RACE_ROWS,
-    bits: Annotated[
-        int,
-        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
-    ] = DEFAULT_RACE_BITS,
     vector_dim: Annotated[
         int,
         typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_RACE_VECTOR_DIM,
-    mom_groups: Annotated[
-        int,
-        typer.Option("--mom-groups", help="Median-of-means row groups for --method race."),
-    ] = DEFAULT_MOM_GROUPS,
-    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    ] = DEFAULT_VECTOR_DIM,
     precision: Annotated[
         str,
         typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
@@ -730,7 +600,6 @@ def snippets(
     from tracecc.reports import load_scores
     from tracecc.snippets import extract_evidence_snippets, write_snippet_outputs
 
-    normalized_method = method.lower()
     connection = connect(db)
     try:
         snippet_rows = extract_evidence_snippets(
@@ -738,12 +607,7 @@ def snippets(
             load_scores(periods),
             top=top,
             context_words=context_words,
-            num_rows=rows,
-            num_bits=bits,
             vector_dim=vector_dim,
-            mom_groups=mom_groups,
-            seed=seed,
-            method=normalized_method,
             precision=precision,
             show_progress=progress,
         )
@@ -797,7 +661,6 @@ def timeline(
     typer.echo(f"Wrote {written}")
 
 
-@app.command()
 @app.command()
 def snippet_report(
     snippets: Annotated[
@@ -891,27 +754,10 @@ def run(
         int,
         typer.Option("--max-length", help="Maximum tokenizer sequence length."),
     ] = DEFAULT_MAX_LENGTH,
-    method: Annotated[
-        str,
-        typer.Option("--method", help="Sketch method: prototype or race."),
-    ] = DEFAULT_SKETCH_METHOD,
-    rows: Annotated[
-        int,
-        typer.Option("--rows", "--num-tables", help="Number of dense RACE rows for --method race."),
-    ] = DEFAULT_RACE_ROWS,
-    bits: Annotated[
-        int,
-        typer.Option("--bits", "--num-bits", help="SRP bits concatenated per row."),
-    ] = DEFAULT_RACE_BITS,
     vector_dim: Annotated[
         int,
         typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_RACE_VECTOR_DIM,
-    mom_groups: Annotated[
-        int,
-        typer.Option("--mom-groups", help="Median-of-means row groups for --method race."),
-    ] = DEFAULT_MOM_GROUPS,
-    seed: Annotated[int, typer.Option("--seed", help="Deterministic sketch seed.")] = 13,
+    ] = DEFAULT_VECTOR_DIM,
     precision: Annotated[
         str,
         typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
@@ -961,12 +807,7 @@ def run(
 ) -> None:
     """Run the phase-one batch pipeline from corpus files to drift reports."""
     from tracecc.embeddings import embed_occurrences
-    from tracecc.sketch import (
-        build_prototype_sketches,
-        build_sketches,
-        detect_drift,
-        detect_prototype_drift,
-    )
+    from tracecc.sketch import build_prototype_sketches, detect_prototype_drift
 
     selected_metadata = (
         [column.strip() for column in metadata_cols.split(",") if column.strip()]
@@ -978,7 +819,6 @@ def run(
         min_current_count=min_current_count,
         min_baseline_count=min_baseline_count,
     )
-    normalized_method = method.lower()
     connection = connect(db)
     stage_progress = StageProgress(enabled=progress, total=6, desc="Pipeline")
     try:
@@ -1010,93 +850,43 @@ def run(
             show_progress=progress,
         )
         stage_progress.update()
-        if normalized_method == "prototype":
-            sketch_count = build_prototype_sketches(
+        sketch_count = build_prototype_sketches(
+            connection,
+            vector_dim=vector_dim,
+            precision=precision,
+            show_progress=progress,
+        )
+        stage_progress.update()
+        if len(support_runs) == 1 and (
+            min_current_count is not None or min_baseline_count is not None
+        ):
+            _support, current_support, baseline_support = support_runs[0]
+            scores = detect_prototype_drift(
                 connection,
+                window=window,
                 vector_dim=vector_dim,
                 precision=precision,
+                out_dir=out,
+                baseline=baseline,
                 show_progress=progress,
+                min_current_count=current_support,
+                min_baseline_count=baseline_support,
+                window_step=window_step,
+                max_window=max_window,
             )
-        elif normalized_method == "race":
-            sketch_count = build_sketches(
+        else:
+            scores = detect_prototype_drift(
                 connection,
-                num_rows=rows,
-                num_bits=bits,
+                window=window,
                 vector_dim=vector_dim,
-                seed=seed,
+                precision=precision,
+                out_dir=out,
+                baseline=baseline,
                 show_progress=progress,
+                min_supports=[support for support, _current, _baseline in support_runs],
+                window_step=window_step,
+                max_window=max_window,
             )
-        else:
-            raise typer.BadParameter("method must be prototype or race")
-        stage_progress.update()
-        if normalized_method == "prototype":
-            if len(support_runs) == 1 and (
-                min_current_count is not None or min_baseline_count is not None
-            ):
-                _support, current_support, baseline_support = support_runs[0]
-                scores = detect_prototype_drift(
-                    connection,
-                    window=window,
-                    vector_dim=vector_dim,
-                    precision=precision,
-                    out_dir=out,
-                    baseline=baseline,
-                    show_progress=progress,
-                    min_current_count=current_support,
-                    min_baseline_count=baseline_support,
-                    window_step=window_step,
-                    max_window=max_window,
-                )
-            else:
-                scores = detect_prototype_drift(
-                    connection,
-                    window=window,
-                    vector_dim=vector_dim,
-                    precision=precision,
-                    out_dir=out,
-                    baseline=baseline,
-                    show_progress=progress,
-                    min_supports=[support for support, _current, _baseline in support_runs],
-                    window_step=window_step,
-                    max_window=max_window,
-                )
-        else:
-            if len(support_runs) == 1 and (
-                min_current_count is not None or min_baseline_count is not None
-            ):
-                _support, current_support, baseline_support = support_runs[0]
-                scores = detect_drift(
-                    connection,
-                    window=window,
-                    num_rows=rows,
-                    num_bits=bits,
-                    vector_dim=vector_dim,
-                    mom_groups=mom_groups,
-                    seed=seed,
-                    out_dir=out,
-                    baseline=baseline,
-                    show_progress=progress,
-                    min_current_count=current_support,
-                    min_baseline_count=baseline_support,
-                    window_step=window_step,
-                    max_window=max_window,
-                )
-            else:
-                scores = detect_drift(
-                    connection,
-                    window=window,
-                    num_rows=rows,
-                    num_bits=bits,
-                    vector_dim=vector_dim,
-                    mom_groups=mom_groups,
-                    seed=seed,
-                    out_dir=out,
-                    baseline=baseline,
-                    show_progress=progress,
-                    min_supports=[support for support, _current, _baseline in support_runs],
-                    window_step=window_step,
-                    max_window=max_window,
-                )
         stage_progress.update()
     finally:
         stage_progress.close()

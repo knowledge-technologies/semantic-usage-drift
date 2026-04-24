@@ -16,7 +16,7 @@ def test_segment_drift_timeline_marks_high_drift_segments() -> None:
             "score": [0.02, 0.03, 0.9, 0.85, 0.04, 0.03],
             "left_count": [10] * 6,
             "right_count": [10] * 6,
-            "method": ["srp_race_mom_previous"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
         }
     )
 
@@ -44,7 +44,7 @@ def test_segment_drift_timeline_can_expand_event_onset_into_ramp() -> None:
             "score": [0.02, 0.05, 0.14, 0.22, 0.24, 0.03],
             "left_count": [10] * 6,
             "right_count": [10] * 6,
-            "method": ["srp_race_mom_previous"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
         }
     )
 
@@ -67,7 +67,7 @@ def test_segment_drift_timeline_can_use_alarm_anchor_evidence() -> None:
             "score": [0.02, 0.03, 0.9, 0.85, 0.04, 0.03],
             "left_count": [10] * 6,
             "right_count": [10] * 6,
-            "method": ["srp_race_mom_previous"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
         }
     )
 
@@ -132,7 +132,7 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
             "score": [0.10, 0.10, 0.14, 0.14, 0.10, 0.10],
             "left_count": [10] * 6,
             "right_count": [10] * 6,
-            "method": ["srp_race_mom_previous"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
         }
     )
 

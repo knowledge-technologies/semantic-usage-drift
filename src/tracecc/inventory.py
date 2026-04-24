@@ -628,6 +628,7 @@ _TERM_MARKER = "\x01"
 
 
 def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:
+    context_text = " ".join(context_text.split())
     match = re.search(rf"\b{re.escape(term)}\b", context_text)
     if match is None:
         return _TERM_MARKER + html_escape(term) + _TERM_MARKER
