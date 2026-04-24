@@ -287,6 +287,57 @@ def test_build_sense_inventory_expands_baseline_to_match_current_sample_size() -
     assert inventory.baseline.expanded_start < inventory.baseline.original_start
 
 
+def test_build_sense_inventory_downsamples_current_when_baseline_cannot_match() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    baseline_rows = [
+        ("b1", "doc-b1", "2020-01-03", [1.0, 0.0], "baseline alpha 1"),
+        ("b2", "doc-b2", "2020-01-04", [0.99, 0.01], "baseline alpha 2"),
+    ]
+    current_rows = [
+        ("c1", "doc-c1", "2020-02-01", [0.0, 1.0], "current beta 1"),
+        ("c2", "doc-c2", "2020-02-01", [0.01, 0.99], "current beta 2"),
+        ("c3", "doc-c3", "2020-02-01", [0.02, 0.98], "current beta 3"),
+        ("c4", "doc-c4", "2020-02-01", [0.03, 0.97], "current beta 4"),
+    ]
+    for occurrence_id, document_id, timestamp, vector, context_text in baseline_rows + current_rows:
+        _insert_occurrence(
+            connection,
+            occurrence_id=occurrence_id,
+            document_id=document_id,
+            timestamp=timestamp,
+            vector=vector,
+            context_text=context_text,
+        )
+
+    inventory = build_sense_inventory(
+        connection,
+        pd.Series(
+            {
+                "concept_id": "sense",
+                "window_start": pd.Timestamp("2020-02-01"),
+                "window_end": pd.Timestamp("2020-02-02"),
+                "comparison_start": pd.Timestamp("2020-01-03"),
+                "comparison_end": pd.Timestamp("2020-01-04"),
+            }
+        ),
+        sample_fraction=1.0,
+        min_sample=1,
+        max_sample=200,
+        mutual_k=2,
+        tiny_fraction=0.2,
+        seed=7,
+    )
+
+    assert inventory is not None
+    assert inventory.current is not None
+    assert inventory.baseline is not None
+    assert inventory.baseline.sampled_nodes == 2
+    assert inventory.current.sampled_nodes == 2
+    assert inventory.baseline.target_nodes == 2
+    assert inventory.current.target_nodes == 2
+
+
 def test_write_snippet_report_embeds_sense_inventory(tmp_path: Path) -> None:
     db_path = tmp_path / "inventory.duckdb"
     connection = duckdb.connect(str(db_path))

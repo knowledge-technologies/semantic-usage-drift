@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 from typing import Any, cast
 
@@ -125,6 +125,14 @@ def build_sense_inventory(
 
     baseline_sampled, baseline_meta = (
         baseline_result if baseline_result is not None else (pd.DataFrame(), None)
+    )
+
+    baseline_sampled, baseline_meta, current_sampled, current_meta = _rebalance_sampled_sides(
+        baseline_sampled=baseline_sampled,
+        baseline_meta=baseline_meta,
+        current_sampled=current_sampled,
+        current_meta=current_meta,
+        seed=seed,
     )
 
     if baseline_sampled.empty and current_sampled.empty:
@@ -305,6 +313,49 @@ def _sample_side(
         is_sparse=sampled_nodes < min_display_nodes,
     )
     return sampled, metadata
+
+
+def _rebalance_sampled_sides(
+    *,
+    baseline_sampled: pd.DataFrame,
+    baseline_meta: SideMetadata | None,
+    current_sampled: pd.DataFrame,
+    current_meta: SideMetadata | None,
+    seed: int,
+) -> tuple[pd.DataFrame, SideMetadata | None, pd.DataFrame, SideMetadata | None]:
+    if baseline_sampled.empty or current_sampled.empty:
+        return baseline_sampled, baseline_meta, current_sampled, current_meta
+
+    balanced_nodes = min(len(baseline_sampled), len(current_sampled))
+    if len(baseline_sampled) > balanced_nodes:
+        baseline_sampled = _sample_occurrences(
+            baseline_sampled,
+            sample_size=balanced_nodes,
+            seed=seed,
+        )
+    if len(current_sampled) > balanced_nodes:
+        current_sampled = _sample_occurrences(
+            current_sampled,
+            sample_size=balanced_nodes,
+            seed=seed + 1,
+        )
+
+    if baseline_meta is not None:
+        baseline_meta = replace(
+            baseline_meta,
+            target_nodes=balanced_nodes,
+            sampled_nodes=balanced_nodes,
+            is_sparse=balanced_nodes < baseline_meta.min_display_nodes,
+        )
+    if current_meta is not None:
+        current_meta = replace(
+            current_meta,
+            target_nodes=balanced_nodes,
+            sampled_nodes=balanced_nodes,
+            is_sparse=balanced_nodes < current_meta.min_display_nodes,
+        )
+
+    return baseline_sampled, baseline_meta, current_sampled, current_meta
 
 
 def _concept_calendar(connection: duckdb.DuckDBPyConnection, *, concept_id: str) -> pd.DataFrame:
