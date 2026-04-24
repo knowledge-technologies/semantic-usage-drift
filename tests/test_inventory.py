@@ -6,9 +6,14 @@ import pandas as pd
 
 from tracecc.db import ensure_schema
 from tracecc.inventory import (
+    _adaptive_resolution,
+    _build_mutual_graph,
+    _choose_adaptive_mutual_k,
+    _cluster_occurrences,
     _centered_snippet,
     _community_examples,
     _filter_display_communities,
+    _graph_stats,
     _merge_tiny_communities,
     _render_example,
     build_sense_inventory,
@@ -71,6 +76,16 @@ def _inventory_period_row() -> pd.Series:
     )
 
 
+def _cluster_frame(total_nodes: int) -> pd.DataFrame:
+    half = total_nodes // 2
+    rows: list[dict[str, object]] = []
+    for index in range(half):
+        rows.append({"vector": [1.0, 0.0], "side": "baseline", "term": "sense", "context_text": ""})
+    for index in range(total_nodes - half):
+        rows.append({"vector": [0.0, 1.0], "side": "current", "term": "sense", "context_text": ""})
+    return pd.DataFrame(rows)
+
+
 def test_build_sense_inventory_produces_communities() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -129,6 +144,8 @@ def test_build_sense_inventory_produces_communities() -> None:
     assert len(inventory.communities) >= 1
     total_joint = sum(c.baseline_size + c.current_size for c in inventory.communities)
     assert 0 < total_joint <= 26
+    assert inventory.realized_mutual_k <= inventory.mutual_k
+    assert 0.0 <= inventory.graph_density <= 1.0
     assert inventory.current.expanded_start == inventory.current.original_start
     assert inventory.current.expanded_end == inventory.current.original_end
 
@@ -143,6 +160,76 @@ def test_merge_tiny_communities_merges_below_ten() -> None:
     unique, counts = np.unique(merged, return_counts=True)
     assert len(unique) == 2
     assert all(c >= 10 for c in counts)
+
+
+def test_adaptive_resolution_rises_for_small_dense_graphs() -> None:
+    dense_small = _adaptive_resolution(node_count=20, density=0.4)
+    sparse_large = _adaptive_resolution(node_count=200, density=0.1)
+
+    assert dense_small > sparse_large
+    assert 0.05 <= sparse_large <= 0.5
+    assert 0.05 <= dense_small <= 0.5
+
+
+def test_choose_adaptive_mutual_k_avoids_complete_graph_at_twenty_nodes() -> None:
+    import torch
+
+    frame = _cluster_frame(20)
+    vectors = np.vstack(frame["vector"].to_numpy())
+    similarity = torch.from_numpy(vectors.astype(float)) @ torch.from_numpy(vectors.astype(float)).T
+    similarity.fill_diagonal_(float("-inf"))
+    _values, topk_indices = similarity.topk(19, dim=1)
+
+    realized_k = _choose_adaptive_mutual_k(topk_indices, node_count=20)
+    edge_indices, _edge_weights, density = _build_mutual_graph(topk_indices, k=realized_k)
+
+    assert realized_k < 19
+    assert density < 0.3
+    assert len(edge_indices) < 190
+
+
+def test_cluster_occurrences_preserves_separable_groups_for_twenty_nodes() -> None:
+    result = _cluster_occurrences(
+        _cluster_frame(20),
+        mutual_k=20,
+        tiny_fraction=0.02,
+        seed=7,
+    )
+
+    assert result.realized_mutual_k < 19
+    assert result.graph_density < 0.3
+    assert len(np.unique(result.raw_labels)) > 1
+
+
+def test_adaptive_k_scales_across_inventory_sizes() -> None:
+    expectations = {
+        10: 0.5,
+        20: 0.3,
+        50: 0.25,
+        200: 0.25,
+    }
+
+    for total_nodes, max_density in expectations.items():
+        result = _cluster_occurrences(
+            _cluster_frame(total_nodes),
+            mutual_k=20,
+            tiny_fraction=0.02,
+            seed=7,
+        )
+        assert result.realized_mutual_k <= 20
+        if total_nodes > 1:
+            assert result.realized_mutual_k < total_nodes - 1
+        assert result.graph_density <= max_density
+        assert len(np.unique(result.raw_labels)) > 1
+
+
+def test_graph_stats_reports_component_ratio_and_density() -> None:
+    stats = _graph_stats(node_count=4, edge_indices=[(0, 1), (1, 2)])
+
+    assert stats.edge_count == 2
+    assert np.isclose(stats.average_degree, 1.0)
+    assert np.isclose(stats.density, 2.0 / 6.0)
+    assert np.isclose(stats.largest_component_ratio, 0.75)
 
 
 def test_build_sense_inventory_expands_small_baseline(tmp_path: Path) -> None:
@@ -411,9 +498,10 @@ def test_write_snippet_report_embeds_sense_inventory(tmp_path: Path) -> None:
     assert "inventoryPair" in content
     assert "S1" in content
     assert "Sparse supporting data" in content
+    assert "density" in content
 
 
-def test_filter_display_communities_keeps_only_right_supported_senses() -> None:
+def test_filter_display_communities_uses_capped_max_side_threshold() -> None:
     kept = _filter_display_communities(
         [
             {"baseline_size": 20, "current_size": 6},
@@ -422,10 +510,14 @@ def test_filter_display_communities_keeps_only_right_supported_senses() -> None:
         ]
     )
 
-    assert [int(item["current_size"]) for item in kept] == [6, 5]
+    assert [(int(item["baseline_size"]), int(item["current_size"])) for item in kept] == [
+        (20, 6),
+        (5, 5),
+        (10, 4),
+    ]
 
 
-def test_filter_display_communities_keeps_largest_when_all_are_small() -> None:
+def test_filter_display_communities_keeps_only_senses_meeting_peak_side_threshold() -> None:
     kept = _filter_display_communities(
         [
             {"baseline_size": 20, "current_size": 3},
@@ -434,8 +526,72 @@ def test_filter_display_communities_keeps_largest_when_all_are_small() -> None:
         ]
     )
 
-    assert len(kept) == 1
-    assert int(kept[0]["current_size"]) == 4
+    assert [(int(item["baseline_size"]), int(item["current_size"])) for item in kept] == [
+        (10, 4),
+        (20, 3),
+        (5, 2),
+    ]
+
+
+def test_filter_display_communities_caps_threshold_at_five() -> None:
+    kept = _filter_display_communities(
+        [
+            {"baseline_size": 20, "current_size": 10},
+            {"baseline_size": 6, "current_size": 8},
+            {"baseline_size": 8, "current_size": 6},
+        ]
+    )
+
+    assert [(int(item["baseline_size"]), int(item["current_size"])) for item in kept] == [
+        (20, 10),
+        (6, 8),
+        (8, 6),
+    ]
+
+
+def test_filter_display_communities_uses_peak_size_when_below_five() -> None:
+    kept = _filter_display_communities(
+        [
+            {"baseline_size": 4, "current_size": 1},
+            {"baseline_size": 2, "current_size": 4},
+            {"baseline_size": 3, "current_size": 3},
+            {"baseline_size": 1, "current_size": 2},
+        ]
+    )
+
+    assert [(int(item["baseline_size"]), int(item["current_size"])) for item in kept] == [
+        (2, 4),
+        (4, 1),
+    ]
+
+
+def test_filter_display_communities_orders_by_current_size_descending() -> None:
+    kept = _filter_display_communities(
+        [
+            {"baseline_size": 6, "current_size": 7},
+            {"baseline_size": 20, "current_size": 5},
+            {"baseline_size": 8, "current_size": 9},
+        ]
+    )
+
+    assert [(int(item["baseline_size"]), int(item["current_size"])) for item in kept] == [
+        (8, 9),
+        (6, 7),
+        (20, 5),
+    ]
+
+
+def test_filter_display_communities_limits_to_ten_senses() -> None:
+    kept = _filter_display_communities(
+        [
+            {"baseline_size": 5 + index, "current_size": 20 - index}
+            for index in range(12)
+        ]
+    )
+
+    assert len(kept) == 10
+    assert int(kept[0]["current_size"]) == 20
+    assert int(kept[-1]["current_size"]) == 11
 
 
 def test_centered_snippet_centers_on_term() -> None:
@@ -462,6 +618,13 @@ def test_centered_snippet_word_boundary_matches_standalone_word() -> None:
     result = _centered_snippet("ta val je zelo velik", "val", width=30)
     rendered = _render_example(result)
     assert "<strong>val</strong>" in rendered
+
+
+def test_centered_snippet_matches_case_insensitively_and_preserves_source_case() -> None:
+    result = _centered_snippet("Invalidi v Idriji opozarjajo na težave", "invalidi", width=50)
+    rendered = _render_example(result)
+    assert "<strong>Invalidi</strong>" in rendered
+    assert "opozarjajo na težave" in rendered
 
 
 def test_centered_snippet_collapses_newlines_into_context() -> None:

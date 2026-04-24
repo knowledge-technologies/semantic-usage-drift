@@ -49,12 +49,32 @@ class SenseInventory:
     min_sample: int
     max_sample: int
     mutual_k: int
+    realized_mutual_k: int
+    graph_density: float
     tiny_fraction: float
     has_sparse_current_support: bool = False
 
 
+@dataclass(frozen=True)
+class _GraphStats:
+    edge_count: int
+    density: float
+    average_degree: float
+    largest_component_ratio: float
+
+
+@dataclass(frozen=True)
+class _ClusterResult:
+    labels: np.ndarray
+    raw_labels: np.ndarray
+    realized_mutual_k: int
+    graph_density: float
+    resolution: float
+
+
 CURRENT_MIN_SUPPORTING_ITEMS = 50
-MIN_RIGHT_COMMUNITY_SIZE = 5
+MAX_DISPLAY_COMMUNITY_THRESHOLD = 5
+MAX_DISPLAY_SENSES = 10
 
 
 def build_sense_inventory(
@@ -145,6 +165,8 @@ def build_sense_inventory(
             min_sample=min_sample,
             max_sample=max_sample,
             mutual_k=mutual_k,
+            realized_mutual_k=0,
+            graph_density=0.0,
             tiny_fraction=tiny_fraction,
             has_sparse_current_support=bool(current_meta and current_meta.is_sparse),
         )
@@ -164,7 +186,7 @@ def build_sense_inventory(
     baseline_total = int((joint["side"] == "baseline").sum())
     current_total = int((joint["side"] == "current").sum())
 
-    labels = _cluster_occurrences(
+    cluster_result = _cluster_occurrences(
         joint,
         mutual_k=mutual_k,
         tiny_fraction=tiny_fraction,
@@ -172,7 +194,7 @@ def build_sense_inventory(
     )
     communities = _summarize_joint_communities(
         joint,
-        labels,
+        cluster_result.labels,
         baseline_total=baseline_total,
         current_total=current_total,
     )
@@ -186,6 +208,8 @@ def build_sense_inventory(
         min_sample=min_sample,
         max_sample=max_sample,
         mutual_k=mutual_k,
+        realized_mutual_k=cluster_result.realized_mutual_k,
+        graph_density=cluster_result.graph_density,
         tiny_fraction=tiny_fraction,
         has_sparse_current_support=bool(current_meta and current_meta.is_sparse),
     )
@@ -197,7 +221,8 @@ def render_sense_inventory_html(inventory: SenseInventory | None) -> str:
 
     notes: list[str] = [
         (
-            f"Leiden inventory on a mutual k={inventory.mutual_k} cosine graph "
+            f"Leiden inventory on a mutual k={inventory.realized_mutual_k} cosine graph "
+            f"(cap {inventory.mutual_k}, density {inventory.graph_density:.3f}) "
             f"with {round(inventory.sample_fraction * 100)}% sampling."
         ),
         (
@@ -498,16 +523,19 @@ def _cluster_occurrences(
     mutual_k: int,
     tiny_fraction: float,
     seed: int,
-) -> np.ndarray:
+) -> _ClusterResult:
     if len(frame) <= 1:
-        return np.zeros(len(frame), dtype=int)
+        labels = np.zeros(len(frame), dtype=int)
+        return _ClusterResult(
+            labels=labels,
+            raw_labels=labels,
+            realized_mutual_k=0,
+            graph_density=0.0,
+            resolution=0.05,
+        )
 
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
     vectors = _normalize_rows(vectors)
-
-    k = min(mutual_k, len(frame) - 1)
-    if k <= 0:
-        return np.arange(len(frame), dtype=int)
 
     import torch
 
@@ -515,53 +543,177 @@ def _cluster_occurrences(
     similarity = t_vecs @ t_vecs.T
     similarity.fill_diagonal_(float("-inf"))
 
-    _topk_values, topk_indices = similarity.topk(k, dim=1)
+    max_k = min(mutual_k, len(frame) - 1)
+    if max_k <= 0:
+        labels = np.arange(len(frame), dtype=int)
+        return _ClusterResult(
+            labels=labels,
+            raw_labels=labels,
+            realized_mutual_k=0,
+            graph_density=0.0,
+            resolution=0.05,
+        )
 
-    node_count = len(frame)
+    _topk_values, topk_indices = similarity.topk(max_k, dim=1)
+    realized_k = _choose_adaptive_mutual_k(topk_indices, node_count=len(frame))
+    edge_indices, edge_weights, graph_density = _build_mutual_graph(topk_indices, k=realized_k)
+
+    if len(edge_indices) == 0:
+        labels = np.arange(len(frame), dtype=int)
+        merged = _merge_tiny_communities(frame, vectors, labels, tiny_fraction=tiny_fraction)
+        return _ClusterResult(
+            labels=merged,
+            raw_labels=labels,
+            realized_mutual_k=realized_k,
+            graph_density=graph_density,
+            resolution=_adaptive_resolution(node_count=len(frame), density=graph_density),
+        )
+
+    import igraph as ig
+    import leidenalg
+
+    graph = ig.Graph(n=len(frame), edges=edge_indices, directed=False)
+    graph.es["weight"] = edge_weights
+    resolution = _adaptive_resolution(node_count=len(frame), density=graph_density)
+    partition = leidenalg.find_partition(
+        graph,
+        leidenalg.CPMVertexPartition,
+        weights=graph.es["weight"],
+        resolution_parameter=resolution,
+        seed=seed,
+    )
+    labels = np.asarray(partition.membership, dtype=int)
+    merged = _merge_tiny_communities(frame, vectors, labels, tiny_fraction=tiny_fraction)
+    return _ClusterResult(
+        labels=merged,
+        raw_labels=labels,
+        realized_mutual_k=realized_k,
+        graph_density=graph_density,
+        resolution=resolution,
+    )
+
+
+def _build_mutual_graph(
+    topk_indices: Any,
+    *,
+    k: int,
+) -> tuple[list[tuple[int, int]], list[float], float]:
+    import torch
+
+    node_count = int(topk_indices.shape[0])
     rank_matrix = torch.zeros(node_count, node_count)
     rank_matrix.scatter_(
         1,
-        topk_indices,
+        topk_indices[:, :k],
         torch.arange(1, k + 1, dtype=torch.float32).unsqueeze(0).expand(node_count, -1),
     )
-
     mutual = (rank_matrix > 0) & (rank_matrix.T > 0)
     weight_matrix = torch.where(
         mutual,
         1.0 / (rank_matrix * rank_matrix.T).sqrt(),
         torch.zeros(node_count, node_count),
     )
-
     upper = torch.triu(torch.ones(node_count, node_count, dtype=torch.bool), diagonal=1)
     edge_mask = mutual & upper
-
     if not edge_mask.any():
-        labels = np.arange(len(frame), dtype=int)
-        return _merge_tiny_communities(frame, vectors, labels, tiny_fraction=tiny_fraction)
+        return [], [], 0.0
+    edge_pairs = [tuple(pair) for pair in edge_mask.nonzero(as_tuple=False).tolist()]
+    edge_weights = weight_matrix[edge_mask].tolist()
+    density = (2.0 * len(edge_pairs)) / float(node_count * max(node_count - 1, 1))
+    return edge_pairs, edge_weights, density
 
-    edge_indices = edge_mask.nonzero(as_tuple=False)
-    edge_weights = dict(
-        zip(
-            [tuple(pair) for pair in edge_indices.tolist()],
-            weight_matrix[edge_mask].tolist(),
-            strict=True,
+
+def _choose_adaptive_mutual_k(topk_indices: Any, *, node_count: int) -> int:
+    max_k = int(topk_indices.shape[1])
+    if max_k <= 0:
+        return 0
+
+    best_candidate = 1
+    best_stats = _graph_stats(node_count=node_count, edge_indices=[])
+    candidates_with_density_cap: list[tuple[int, _GraphStats]] = []
+    candidates_with_large_component: list[tuple[int, _GraphStats]] = []
+    for candidate_k in range(1, max_k + 1):
+        edge_indices, _weights, _density = _build_mutual_graph(topk_indices, k=candidate_k)
+        stats = _graph_stats(node_count=node_count, edge_indices=edge_indices)
+        min_average_degree = max(2.0, float(np.log2(node_count)))
+        if stats.density <= 0.25:
+            candidates_with_density_cap.append((candidate_k, stats))
+        if (
+            stats.largest_component_ratio >= 0.9
+            and stats.average_degree >= min_average_degree
+            and stats.density <= 0.25
+        ):
+            return candidate_k
+        if stats.largest_component_ratio >= 0.9:
+            candidates_with_large_component.append((candidate_k, stats))
+        if (
+            stats.largest_component_ratio > best_stats.largest_component_ratio
+            or (
+                stats.largest_component_ratio == best_stats.largest_component_ratio
+                and stats.density < best_stats.density
+            )
+        ):
+            best_candidate = candidate_k
+            best_stats = stats
+    if candidates_with_density_cap:
+        candidates_with_density_cap.sort(
+            key=lambda item: (
+                -item[1].largest_component_ratio,
+                -item[1].average_degree,
+                item[1].density,
+                item[0],
+            )
         )
+        return candidates_with_density_cap[0][0]
+    if candidates_with_large_component:
+        candidates_with_large_component.sort(key=lambda item: (item[1].density, item[0]))
+        return candidates_with_large_component[0][0]
+    return best_candidate
+
+
+def _graph_stats(node_count: int, edge_indices: list[tuple[int, int]]) -> _GraphStats:
+    edge_count = len(edge_indices)
+    if node_count <= 1:
+        return _GraphStats(
+            edge_count=edge_count,
+            density=0.0,
+            average_degree=0.0,
+            largest_component_ratio=1.0 if node_count == 1 else 0.0,
+        )
+    density = (2.0 * edge_count) / float(node_count * (node_count - 1))
+    average_degree = (2.0 * edge_count) / float(node_count)
+    adjacency = [[] for _ in range(node_count)]
+    for left, right in edge_indices:
+        adjacency[left].append(right)
+        adjacency[right].append(left)
+    visited = [False] * node_count
+    largest_component = 0
+    for start in range(node_count):
+        if visited[start]:
+            continue
+        stack = [start]
+        visited[start] = True
+        size = 0
+        while stack:
+            node = stack.pop()
+            size += 1
+            for neighbor in adjacency[node]:
+                if not visited[neighbor]:
+                    visited[neighbor] = True
+                    stack.append(neighbor)
+        largest_component = max(largest_component, size)
+    return _GraphStats(
+        edge_count=edge_count,
+        density=density,
+        average_degree=average_degree,
+        largest_component_ratio=largest_component / float(node_count),
     )
 
-    import igraph as ig
-    import leidenalg
 
-    graph = ig.Graph(n=len(frame), edges=list(edge_weights.keys()), directed=False)
-    graph.es["weight"] = list(edge_weights.values())
-    partition = leidenalg.find_partition(
-        graph,
-        leidenalg.CPMVertexPartition,
-        weights=graph.es["weight"],
-        resolution_parameter=0.1,
-        seed=seed,
-    )
-    labels = np.asarray(partition.membership, dtype=int)
-    return _merge_tiny_communities(frame, vectors, labels, tiny_fraction=tiny_fraction)
+def _adaptive_resolution(*, node_count: int, density: float) -> float:
+    density_factor = float(np.clip(density / 0.15 if density > 0 else 0.0, 0.5, 3.0))
+    size_factor = float(np.clip(20.0 / float(max(node_count, 1)), 0.5, 2.5))
+    return float(np.clip(0.1 * density_factor * size_factor, 0.05, 0.5))
 
 
 def _merge_tiny_communities(
@@ -666,13 +818,27 @@ def _summarize_joint_communities(
 def _filter_display_communities(communities: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not communities:
         return []
+    left_sizes = [int(item["baseline_size"]) for item in communities]
+    right_sizes = [int(item["current_size"]) for item in communities]
+    threshold = min(
+        MAX_DISPLAY_COMMUNITY_THRESHOLD,
+        max(left_sizes, default=0),
+        max(right_sizes, default=0),
+    )
     qualifying = [
-        item for item in communities if int(item["current_size"]) >= MIN_RIGHT_COMMUNITY_SIZE
+        item
+        for item in communities
+        if int(item["baseline_size"]) >= threshold or int(item["current_size"]) >= threshold
     ]
-    if qualifying:
-        return qualifying
-    largest = max(communities, key=lambda item: int(item["current_size"]))
-    return [largest]
+    displayed = qualifying if qualifying else communities
+    ordered = sorted(
+        displayed,
+        key=lambda item: (
+            -int(item["current_size"]),
+            -int(item["baseline_size"]),
+        ),
+    )
+    return ordered[:MAX_DISPLAY_SENSES]
 
 
 _TERM_MARKER = "\x01"
@@ -680,11 +846,12 @@ _TERM_MARKER = "\x01"
 
 def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:
     context_text = " ".join(context_text.split())
-    match = re.search(rf"\b{re.escape(term)}\b", context_text)
+    match = re.search(rf"\b{re.escape(term)}\b", context_text, flags=re.IGNORECASE)
     if match is None:
         return _TERM_MARKER + html_escape(term) + _TERM_MARKER
     pos = match.start()
     end = match.end()
+    matched_term = context_text[pos:end]
     head = context_text[:pos]
     tail = context_text[end:]
     budget = max(0, width - (end - pos))
@@ -701,7 +868,7 @@ def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:
     return (
         html_escape(snippet_head)
         + _TERM_MARKER
-        + html_escape(term)
+        + html_escape(matched_term)
         + _TERM_MARKER
         + html_escape(snippet_tail)
     )

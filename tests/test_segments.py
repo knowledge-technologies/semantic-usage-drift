@@ -2,7 +2,12 @@ from pathlib import Path
 
 import pandas as pd
 
-from tracecc.segments import _mark_prominent_segments, segment_drift_timeline, write_segment_outputs
+from tracecc.segments import (
+    _mark_prominent_segments,
+    _multiscale_episode_ranges,
+    segment_drift_timeline,
+    write_segment_outputs,
+)
 
 
 def test_segment_drift_timeline_marks_high_drift_segments() -> None:
@@ -121,6 +126,68 @@ def test_segment_drift_timeline_multiscale_uses_support_columns() -> None:
     assert events.iloc[0]["source_score_max"] == 0.9
 
 
+def test_multiscale_episode_ranges_include_elevated_left_shoulder() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 4, 0.02, False, 0.00, 0.00),
+            _segment_row(1, "2020-02-01", "2020-03-01", 4, 0.05, False, 0.00, 0.00),
+            _segment_row(2, "2020-03-01", "2020-04-01", 4, 0.08, True, 0.02, 0.08),
+            _segment_row(3, "2020-04-01", "2020-05-01", 4, 0.04, False, 0.00, 0.00),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 3, [2])]
+
+
+def test_multiscale_episode_ranges_merge_across_shallow_dip() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 4, 0.02, False, 0.00, 0.00),
+            _segment_row(1, "2020-02-01", "2020-03-01", 4, 0.10, True, 0.03, 0.12),
+            _segment_row(2, "2020-03-01", "2020-04-01", 4, 0.04, False, 0.00, 0.00),
+            _segment_row(3, "2020-04-01", "2020-05-01", 4, 0.09, True, 0.02, 0.09),
+            _segment_row(4, "2020-05-01", "2020-06-01", 4, 0.05, False, 0.00, 0.00),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 4, [1, 3])]
+
+
+def test_multiscale_episode_ranges_split_across_deep_dip() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 4, 0.02, False, 0.00, 0.00),
+            _segment_row(1, "2020-02-01", "2020-03-01", 4, 0.10, True, 0.03, 0.12),
+            _segment_row(2, "2020-03-01", "2020-04-01", 4, 0.02, False, 0.00, 0.00),
+            _segment_row(3, "2020-04-01", "2020-05-01", 4, 0.09, True, 0.02, 0.09),
+            _segment_row(4, "2020-05-01", "2020-06-01", 4, 0.05, False, 0.00, 0.00),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 1, [1]), (3, 4, [3])]
+
+
+def test_multiscale_episode_ranges_keep_area_based_alarm_seed() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 12, 0.014, False, 0.00, 0.00),
+            _segment_row(1, "2020-02-01", "2020-03-01", 24, 0.024, False, 0.00, 0.00),
+            _segment_row(2, "2020-03-01", "2020-04-01", 11, 0.033, True, 0.008, 0.096),
+            _segment_row(3, "2020-04-01", "2020-05-01", 20, 0.009, False, 0.00, 0.00),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 2, [2])]
+
+
 def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
     scores = pd.DataFrame(
         {
@@ -143,6 +210,42 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
     assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-05")
     assert events.iloc[0]["source_score_prominence"] > 0.0
     assert events.iloc[0]["source_prominence_area"] > events.iloc[0]["source_score_prominence"]
+
+
+def test_segment_drift_timeline_multiscale_builds_episode_from_adjacent_peaks() -> None:
+    rows: list[dict[str, object]] = []
+    anchors = pd.date_range("2020-01-01", periods=10, freq="D")
+    scores_by_anchor = [0.02, 0.03, 0.09, 0.11, 0.045, 0.10, 0.095, 0.05, 0.03, 0.02]
+    for support in [10, 20]:
+        for anchor, score in zip(anchors, scores_by_anchor, strict=True):
+            rows.append(
+                {
+                    "concept_id": "concept",
+                    "window_start": anchor - pd.Timedelta(days=1),
+                    "window_end": anchor,
+                    "comparison_start": anchor,
+                    "comparison_end": anchor + pd.Timedelta(days=1),
+                    "score": score if support == 20 else score * 0.8,
+                    "left_count": support,
+                    "right_count": support,
+                    "min_support": support,
+                    "method": "prototype32_adjacent",
+                }
+            )
+    scores = pd.DataFrame(rows)
+
+    _segments, events = segment_drift_timeline(
+        scores,
+        algorithm="binseg",
+        n_bkps=4,
+        min_size=2,
+        multiscale=True,
+    )
+
+    assert len(events) == 1
+    assert events.iloc[0]["source_window_count"] >= 4
+    assert events.iloc[0]["window_start"] <= pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["window_end"] >= pd.Timestamp("2020-01-08")
 
 
 def test_mark_prominent_segments_uses_area_for_sustained_hump() -> None:
@@ -302,3 +405,35 @@ def test_segment_outputs_are_written(tmp_path: Path) -> None:
     assert (tmp_path / "segments.parquet").exists()
     assert (tmp_path / "event_scores.csv").exists()
     assert (tmp_path / "event_scores.parquet").exists()
+
+
+def _segment_row(
+    segment_id: int,
+    segment_start: str,
+    segment_end: str,
+    n_points: int,
+    score_mean: float,
+    contains_alarm: bool,
+    score_prominence: float,
+    prominence_area: float,
+) -> dict[str, object]:
+    return {
+        "concept_id": "concept",
+        "segment_id": segment_id,
+        "segment_start": pd.Timestamp(segment_start),
+        "segment_end": pd.Timestamp(segment_end),
+        "row_start": segment_id * n_points,
+        "row_end": (segment_id + 1) * n_points,
+        "n_points": n_points,
+        "score_mean": score_mean,
+        "score_median": score_mean,
+        "score_max": score_mean,
+        "score_min": score_mean,
+        "threshold": 0.01,
+        "score_prominence": score_prominence,
+        "prominence_area": prominence_area,
+        "contains_alarm": contains_alarm,
+        "alarm_count": int(contains_alarm),
+        "right_count_max": 10,
+        "left_count_max": 10,
+    }

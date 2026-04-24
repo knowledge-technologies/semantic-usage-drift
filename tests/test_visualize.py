@@ -2,15 +2,27 @@ from pathlib import Path
 from typing import cast
 
 import pandas as pd
+import pytest
 
 from tracecc.reports import load_scores
 from tracecc.visualize import (
+    _aggregate_timeline_series,
     _draw_timeline,
+    _selected_period_count,
+    _smooth_timeline_series,
     _timeline_tick_label,
     heatmap_matrix,
     load_snippets,
     write_snippet_report,
 )
+
+
+class _FakeSpine:
+    def __init__(self) -> None:
+        self.visible = True
+
+    def set_visible(self, visible: bool) -> None:
+        self.visible = visible
 
 
 class _FakeAxis:
@@ -19,6 +31,9 @@ class _FakeAxis:
         self.legend_called = False
         self.plot_args: list[tuple[object, ...]] = []
         self.plot_kwargs: list[dict[str, object]] = []
+        self.grid_calls: list[dict[str, object]] = []
+        self.axis_below: bool | None = None
+        self.spines = {"top": _FakeSpine(), "right": _FakeSpine()}
 
     def plot(self, *args: object, **kwargs: object) -> None:
         self.plot_count += 1
@@ -27,6 +42,12 @@ class _FakeAxis:
 
     def legend(self, *_args: object, **_kwargs: object) -> None:
         self.legend_called = True
+
+    def grid(self, **kwargs: object) -> None:
+        self.grid_calls.append(kwargs)
+
+    def set_axisbelow(self, value: bool) -> None:
+        self.axis_below = value
 
 
 def test_load_scores_reads_csv_dates(tmp_path: Path) -> None:
@@ -68,7 +89,35 @@ def test_heatmap_matrix_filters_support_and_orders_by_max_score() -> None:
     assert "b" not in matrix.index
 
 
-def test_draw_timeline_draws_one_line_per_support_scale() -> None:
+def test_smooth_timeline_series_preserves_length_without_mutating_source() -> None:
+    series = pd.Series([0.0, 3.0, 0.0, 3.0, 0.0], dtype=float)
+    original = series.copy()
+
+    smoothed = _smooth_timeline_series(series)
+
+    assert len(smoothed) == len(series)
+    assert series.equals(original)
+    assert smoothed.iloc[1] < series.iloc[1]
+    assert smoothed.iloc[2] > series.iloc[2]
+
+
+def test_aggregate_timeline_series_uses_median_per_x_value() -> None:
+    frame = pd.DataFrame(
+        [
+            {"window_start": "2020-01-01", "score": 0.1, "min_support": 10},
+            {"window_start": "2020-01-01", "score": 0.7, "min_support": 20},
+            {"window_start": "2020-01-02", "score": 0.2, "min_support": 10},
+            {"window_start": "2020-01-02", "score": 0.8, "min_support": 20},
+        ]
+    )
+    frame["window_start"] = pd.to_datetime(frame["window_start"])
+
+    aggregated = _aggregate_timeline_series(frame)
+
+    assert aggregated["score"].tolist() == pytest.approx([0.4, 0.5])
+
+
+def test_draw_timeline_draws_aggregate_and_context_lines_for_support_scales() -> None:
     frame = pd.DataFrame(
         [
             {"window_start": "2020-01-01", "score": 0.2, "min_support": 10},
@@ -82,10 +131,18 @@ def test_draw_timeline_draws_one_line_per_support_scale() -> None:
 
     _draw_timeline(axis, frame)
 
-    assert axis.plot_count == 2
+    assert axis.plot_count == 3
     assert axis.legend_called
-    assert all(kwargs["alpha"] == 0.32 for kwargs in axis.plot_kwargs)
-    assert all(kwargs["linewidth"] == 2.1 for kwargs in axis.plot_kwargs)
+    aggregate_kwargs = axis.plot_kwargs[0]
+    support_kwargs = axis.plot_kwargs[1:]
+    assert aggregate_kwargs["label"] == "overall trend"
+    assert cast(float, aggregate_kwargs["alpha"]) > cast(float, support_kwargs[0]["alpha"])
+    assert cast(float, aggregate_kwargs["linewidth"]) > cast(float, support_kwargs[0]["linewidth"])
+    assert all(kwargs["label"] != "overall trend" for kwargs in support_kwargs)
+    assert axis.axis_below is True
+    assert axis.grid_calls
+    assert axis.spines["top"].visible is False
+    assert axis.spines["right"].visible is False
 
 
 def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
@@ -118,6 +175,24 @@ def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
         pd.Timestamp("2020-02-01"),
         pd.Timestamp("2020-02-10"),
     ]
+
+
+def test_draw_timeline_single_support_draws_smoothed_primary_line() -> None:
+    frame = pd.DataFrame(
+        [
+            {"window_start": "2020-01-01", "score": 0.0},
+            {"window_start": "2020-01-02", "score": 2.0},
+            {"window_start": "2020-01-03", "score": 0.0},
+        ]
+    )
+    frame["window_start"] = pd.to_datetime(frame["window_start"])
+    axis = _FakeAxis()
+
+    _draw_timeline(axis, frame)
+
+    plotted_y = pd.Series(axis.plot_args[0][1], dtype=float)
+    assert axis.plot_count == 1
+    assert plotted_y.tolist() == [1.0, 2.0 / 3.0, 1.0]
 
 
 def test_load_snippets_reads_dates(tmp_path: Path) -> None:
@@ -343,6 +418,32 @@ def test_write_snippet_report_auto_selects_periods_before_score_elbow(
     assert "2020-03-01 to 2020-04-01" in content
     assert "2020-04-01 to 2020-05-01" not in content
     assert "2020-05-01 to 2020-06-01" not in content
+
+
+def test_auto_period_selection_keeps_small_floor_for_long_event_rankings() -> None:
+    periods = pd.DataFrame(
+        [
+            {"concept_id": "val", "window_start": "2021-01-01", "source_prominence_area": 0.188558},
+            {"concept_id": "val", "window_start": "2021-02-01", "source_prominence_area": 0.186435},
+            {"concept_id": "val", "window_start": "2021-03-01", "source_prominence_area": 0.140842},
+            {"concept_id": "val", "window_start": "2021-04-01", "source_prominence_area": 0.134467},
+            {"concept_id": "val", "window_start": "2021-05-01", "source_prominence_area": 0.111565},
+            {"concept_id": "val", "window_start": "2021-06-01", "source_prominence_area": 0.095941},
+            {"concept_id": "val", "window_start": "2021-07-01", "source_prominence_area": 0.074032},
+            {"concept_id": "val", "window_start": "2021-08-01", "source_prominence_area": 0.068068},
+            {"concept_id": "val", "window_start": "2021-09-01", "source_prominence_area": 0.058539},
+            {"concept_id": "val", "window_start": "2021-10-01", "source_prominence_area": 0.056188},
+        ]
+    )
+
+    count = _selected_period_count(
+        periods,
+        score_column="source_prominence_area",
+        max_periods=20,
+        period_selection="auto",
+    )
+
+    assert count == 4
 
 
 def test_write_snippet_report_orders_target_sections_by_first_selected_period(

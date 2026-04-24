@@ -18,6 +18,7 @@ APPTAINER ?= apptainer
 RSYNC ?= rsync -4
 SSH ?= ssh -4
 RSYNC_REMOTE_FLAGS ?= -avzP --update
+TRACECC_SOURCES := $(wildcard src/tracecc/*.py)
 
 CONTAINER_DEF ?= container.def
 CONTAINER_SIF ?= out/container.sif
@@ -282,15 +283,15 @@ $(DRIFT_DIR)/drift_scores.csv $(DRIFT_DIR)/drift_scores.parquet $(DETECT_STAMP):
 > $(TRACECC) detect --db $(DB_PATH) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) --window $(WINDOW) --window-step $(WINDOW_STEP) $(MAX_WINDOW_ARG) --min-support $(MIN_SUPPORT) --baseline $(BASELINE) --out $(DRIFT_DIR) --progress
 > touch $(DETECT_STAMP)
 
-$(EVENT_DIR)/event_scores.csv $(EVENT_DIR)/event_scores.parquet $(EVENTS_STAMP): $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/events.params | $(STATE_DIR)
+$(EVENT_DIR)/event_scores.csv $(EVENT_DIR)/event_scores.parquet $(EVENTS_STAMP): $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/events.params $(TRACECC_SOURCES) | $(STATE_DIR)
 > $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(EVENT_SOURCE_MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
 > touch $(EVENTS_STAMP)
 
-$(SNIPPET_DIR)/snippets.csv $(SNIPPET_DIR)/snippets.parquet $(SNIPPETS_STAMP): $(EVENT_DIR)/event_scores.csv $(STATE_DIR)/snippets.params | $(STATE_DIR)
+$(SNIPPET_DIR)/snippets.csv $(SNIPPET_DIR)/snippets.parquet $(SNIPPETS_STAMP): $(EVENT_DIR)/event_scores.csv $(STATE_DIR)/snippets.params $(TRACECC_SOURCES) | $(STATE_DIR)
 > $(TRACECC) snippets --db $(DB_PATH) --periods $(EVENT_DIR)/event_scores.csv --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) --top $(SNIPPET_TOP) --context-words $(CONTEXT_WORDS) --out $(SNIPPET_DIR) --progress
 > touch $(SNIPPETS_STAMP)
 
-$(REPORT_HTML) $(REPORT_STAMP): $(SNIPPET_DIR)/snippets.csv $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/snippet-report.params | $(STATE_DIR)
+$(REPORT_HTML) $(REPORT_STAMP): $(SNIPPET_DIR)/snippets.csv $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/snippet-report.params $(TRACECC_SOURCES) | $(STATE_DIR)
 > $(TRACECC) snippet-report $(SNIPPET_DIR)/snippets.csv --db $(DB_PATH) --output $(REPORT_HTML) $(REPORT_CONCEPT_ARG) --top-periods $(TOP_PERIODS) --period-selection $(PERIOD_SELECTION) --top-snippets $(TOP_SNIPPETS) --title "$(REPORT_TITLE)" --timeline-scores $(DRIFT_DIR)/drift_scores.csv
 > touch $(REPORT_STAMP)
 

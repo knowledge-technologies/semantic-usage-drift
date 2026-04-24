@@ -444,6 +444,11 @@ def _selected_period_count(
         .dropna()
         .to_numpy(dtype=float)
     )
+    minimum_periods = _auto_min_period_count(
+        score_column=score_column,
+        available=len(scores),
+        max_periods=max_periods,
+    )
     if len(scores) <= 2:
         return min(max_periods, len(periods))
     score_range = float(scores[0] - scores[-1])
@@ -456,15 +461,30 @@ def _selected_period_count(
     largest_gap_index = int(np.argmax(gaps))
     largest_gap = float(gaps[largest_gap_index])
     if largest_gap > max(0.05, median_gap * 2.0):
-        return min(max_periods, largest_gap_index + 1)
+        return max(minimum_periods, min(max_periods, largest_gap_index + 1))
 
     x = np.linspace(0.0, 1.0, len(normalized))
     straight_line = 1.0 - x
     knee_scores = normalized - straight_line
     knee_index = int(np.argmax(knee_scores))
     if float(knee_scores[knee_index]) > 0.05:
-        return min(max_periods, knee_index + 1)
+        return max(minimum_periods, min(max_periods, knee_index + 1))
     return min(max_periods, len(periods))
+
+
+def _auto_min_period_count(
+    *,
+    score_column: str,
+    available: int,
+    max_periods: int,
+) -> int:
+    if score_column not in {"source_prominence_area", "source_score_prominence"}:
+        return 1
+    if available >= 8:
+        return min(max_periods, 4)
+    if available >= 5:
+        return min(max_periods, 3)
+    return 1
 
 
 def _timeline_frames(
@@ -550,7 +570,7 @@ def _timeline_data_uri(
     _configure_matplotlib_cache()
     import matplotlib.pyplot as plt
 
-    fig, axis = plt.subplots(figsize=(14, 4.8))
+    fig, axis = plt.subplots(figsize=(14, 5.4))
     _draw_timeline(
         axis,
         frame,
@@ -582,6 +602,7 @@ def _draw_timeline(
     expanded_current_start: pd.Timestamp | None = None,
     expanded_current_end: pd.Timestamp | None = None,
 ) -> None:
+    _style_timeline_axis(axis)
     if periods is not None:
         for _, period in periods.iterrows():
             if expanded_baseline_start is not None and expanded_baseline_end is not None:
@@ -589,16 +610,16 @@ def _draw_timeline(
                     expanded_baseline_start,
                     expanded_baseline_end,
                     facecolor="#dc2626",
-                    alpha=0.06,
+                    alpha=0.04,
                     edgecolor="#dc2626",
-                    linewidth=0.7,
+                    linewidth=0.6,
                     linestyle="--",
                 )
             axis.axvspan(
                 _as_timestamp(period["comparison_start"]),
                 _as_timestamp(period["comparison_end"]),
                 color="#dc2626",
-                alpha=0.16,
+                alpha=0.10,
                 linewidth=0,
             )
             if expanded_current_start is not None and expanded_current_end is not None:
@@ -606,58 +627,98 @@ def _draw_timeline(
                     expanded_current_start,
                     expanded_current_end,
                     facecolor="#2563eb",
-                    alpha=0.06,
+                    alpha=0.04,
                     edgecolor="#2563eb",
-                    linewidth=0.7,
+                    linewidth=0.6,
                     linestyle="--",
                 )
             axis.axvspan(
                 _as_timestamp(period["window_start"]),
                 _as_timestamp(period["window_end"]),
                 color="#2563eb",
-                alpha=0.14,
+                alpha=0.09,
                 linewidth=0,
             )
     supports = _timeline_support_values(frame)
     timeline_x = _timeline_x_values(frame)
     if len(supports) <= 1:
+        smoothed = _smooth_timeline_series(cast(pd.Series, frame["score"]))
         axis.plot(
             timeline_x,
-            frame["score"],
-            marker="o",
-            linewidth=2.0,
+            smoothed,
+            marker="o" if len(frame) <= 6 else None,
+            markersize=3.2,
+            linewidth=2.4,
             color="#111827",
-            alpha=0.35,
+            alpha=0.88,
+            zorder=12,
         )
         return
 
     colors = [
-        "#111827",
-        "#2563eb",
-        "#dc2626",
-        "#16a34a",
-        "#9333ea",
-        "#ea580c",
-        "#0891b2",
-        "#be123c",
+        "#64748b",
+        "#3b82f6",
+        "#ef4444",
+        "#10b981",
+        "#8b5cf6",
+        "#f97316",
+        "#06b6d4",
+        "#ec4899",
     ]
+    aggregate_frame = _aggregate_timeline_series(frame)
+    aggregate_x = _timeline_x_values(aggregate_frame)
+    aggregate_y = _smooth_timeline_series(cast(pd.Series, aggregate_frame["score"]))
+    axis.plot(
+        aggregate_x,
+        aggregate_y,
+        linewidth=2.8,
+        color="#111827",
+        alpha=0.92,
+        label="overall trend",
+        zorder=18,
+    )
     for index, support in enumerate(supports):
         support_frame = cast(
             pd.DataFrame,
             frame[frame["min_support"].fillna(0).astype(int).eq(support)],
         ).sort_values("_timeline_x" if "_timeline_x" in frame.columns else "window_start")
+        support_y = _smooth_timeline_series(cast(pd.Series, support_frame["score"]))
         axis.plot(
             _timeline_x_values(support_frame),
-            support_frame["score"],
-            marker="o",
-            markersize=3.5,
-            linewidth=2.1,
-            alpha=0.32,
+            support_y,
+            linewidth=1.45,
+            alpha=0.30,
             color=colors[index % len(colors)],
             label=f"support {support}",
             zorder=10 + index,
         )
-    axis.legend(title="Scale", loc="best")
+    axis.legend(title="Support context", loc="best", frameon=False)
+
+
+def _style_timeline_axis(axis: Any) -> None:
+    axis.grid(axis="y", color="#cbd5e1", linewidth=0.8, alpha=0.55)
+    axis.set_axisbelow(True)
+    for side in ["top", "right"]:
+        spine = getattr(axis, "spines", {}).get(side)
+        if spine is not None:
+            spine.set_visible(False)
+
+
+def _smooth_timeline_series(series: pd.Series) -> pd.Series:
+    if series.empty:
+        return series
+    window = 5 if len(series) >= 8 else 3
+    return cast(pd.Series, series.astype(float).rolling(window=window, center=True, min_periods=1).mean())
+
+
+def _aggregate_timeline_series(frame: pd.DataFrame) -> pd.DataFrame:
+    aggregated = (
+        frame.assign(_timeline_x=_timeline_x_values(frame))
+        .groupby("_timeline_x", as_index=False)["score"]
+        .median()
+        .sort_values("_timeline_x")
+    )
+    return cast(pd.DataFrame, aggregated)
 
 
 def _timeline_support_values(frame: pd.DataFrame) -> list[int]:

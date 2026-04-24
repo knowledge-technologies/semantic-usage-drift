@@ -50,6 +50,9 @@ SEGMENT_EVENT_EXTRA_COLUMNS = [
     "source_prominence_area",
 ]
 
+EPISODE_EXPAND_RATIO = 0.10
+EPISODE_BRIDGE_RATIO = 0.10
+
 
 def segment_drift_timeline(
     scores: pd.DataFrame,
@@ -134,6 +137,7 @@ def segment_drift_timeline(
                 event_stat=event_stat,
                 event_onset_ratio=event_onset_ratio,
                 evidence_mode=evidence_mode,
+                multiscale=multiscale,
             )
         )
 
@@ -262,6 +266,9 @@ def _mark_prominent_segments(
     result = segments.copy()
     means = cast(pd.Series, result["score_mean"]).astype(float).reset_index(drop=True)
     score_range = float(means.max() - means.min())
+    segment_median = float(means.median())
+    segment_mad = float((means - segment_median).abs().median())
+    reference = max(0.0, segment_median - segment_mad)
     min_prominence = score_range * prominence_fraction
     typical_points = float(
         cast(pd.Series, result["n_points"]).astype(float).replace(0.0, np.nan).median()
@@ -275,8 +282,7 @@ def _mark_prominent_segments(
     for index in range(1, len(result)):
         previous_mean = float(means.iloc[index - 1])
         current_mean = float(means.iloc[index])
-        next_mean = float(means.iloc[index + 1]) if index + 1 < len(result) else previous_mean
-        neighbor_floor = max(previous_mean, next_mean)
+        neighbor_floor = reference
         prominence = current_mean - neighbor_floor
         prominences[index] = max(0.0, prominence)
         prominence_areas[index] = prominences[index] * float(result.iloc[index]["n_points"])
@@ -411,7 +417,16 @@ def _event_rows_from_segments(
     event_stat: str,
     event_onset_ratio: float | None,
     evidence_mode: str,
+    multiscale: bool,
 ) -> list[dict[str, object]]:
+    if multiscale:
+        return _multiscale_event_rows_from_segments(
+            concept_id,
+            scores,
+            segments,
+            event_stat=event_stat,
+            evidence_mode=evidence_mode,
+        )
     rows: list[dict[str, object]] = []
     ordered_segments = segments.sort_values("segment_id").reset_index(drop=True)
     for index in range(1, len(ordered_segments)):
@@ -475,6 +490,242 @@ def _event_rows_from_segments(
             }
         )
     return rows
+
+
+def _multiscale_event_rows_from_segments(
+    concept_id: str,
+    scores: pd.DataFrame,
+    segments: pd.DataFrame,
+    *,
+    event_stat: str,
+    evidence_mode: str,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    ordered_segments = segments.sort_values("segment_id").reset_index(drop=True)
+    for start_index, end_index, alarm_indices in _multiscale_episode_ranges(ordered_segments):
+        baseline_index = _episode_baseline_index(ordered_segments, start_index)
+        if baseline_index is None:
+            continue
+        baseline = ordered_segments.iloc[baseline_index]
+        start_segment = ordered_segments.iloc[start_index]
+        end_segment = ordered_segments.iloc[end_index]
+        event_start_row = _int_cell(cast(object, start_segment["row_start"]))
+        event_end_row = _int_cell(cast(object, end_segment["row_end"]))
+        baseline_rows = scores.iloc[_int_cell(cast(object, baseline["row_start"])) : event_start_row]
+        event_rows = scores.iloc[event_start_row:event_end_row]
+        anchor_start = _timestamp_cell(cast(object, scores.iloc[event_start_row]["window_start"]))
+        anchor_end = _timestamp_cell(cast(object, end_segment["segment_end"]))
+        comparison_anchor_start = _timestamp_cell(cast(object, baseline["segment_start"]))
+        comparison_anchor_end = anchor_start
+        evidence_start, evidence_end = _event_evidence_interval(
+            event_rows,
+            ordered_segments.iloc[alarm_indices[0]],
+            anchor_start=anchor_start,
+            anchor_end=anchor_end,
+            mode=evidence_mode,
+        )
+        support_start = _min_timestamp(event_rows, "window_start")
+        support_end = _max_timestamp(event_rows, "window_end")
+        score_series = cast(pd.Series, event_rows["score"]).astype(float)
+        alarm_segments = ordered_segments.iloc[alarm_indices]
+        rows.append(
+            {
+                "concept_id": concept_id,
+                "window_start": evidence_start,
+                "window_end": evidence_end,
+                "comparison_start": comparison_anchor_start,
+                "comparison_end": comparison_anchor_end,
+                "score": _period_event_score(
+                    event_rows,
+                    ordered_segments.iloc[alarm_indices[0]],
+                    event_stat=event_stat,
+                ),
+                "left_count": _max_count(baseline_rows, fallback=int(baseline["right_count_max"])),
+                "right_count": _max_count(event_rows, fallback=int(end_segment["right_count_max"])),
+                "min_support": _max_count(event_rows, fallback=0, column="min_support"),
+                "method": "ruptures_score_segment",
+                "anchor_start": anchor_start,
+                "anchor_end": anchor_end,
+                "evidence_start": evidence_start,
+                "evidence_end": evidence_end,
+                "support_start": support_start,
+                "support_end": support_end,
+                "comparison_anchor_start": comparison_anchor_start,
+                "comparison_anchor_end": comparison_anchor_end,
+                "evidence_mode": evidence_mode,
+                "source_window_count": len(event_rows),
+                "source_score_max": float(score_series.max()),
+                "source_score_median": float(score_series.median()),
+                "source_score_mean": float(score_series.mean()),
+                "source_score_prominence": float(
+                    cast(pd.Series, alarm_segments["score_prominence"]).astype(float).max()
+                ),
+                "source_prominence_area": float(
+                    cast(pd.Series, alarm_segments["prominence_area"]).astype(float).max()
+                ),
+            }
+        )
+    return rows
+
+
+def _multiscale_episode_ranges(segments: pd.DataFrame) -> list[tuple[int, int, list[int]]]:
+    if segments.empty:
+        return []
+    ordered = segments.sort_values("segment_id").reset_index(drop=True)
+    alarm_indices = [
+        index for index in range(len(ordered)) if bool(ordered.iloc[index]["contains_alarm"])
+    ]
+    seed_order = sorted(
+        alarm_indices,
+        key=lambda index: (
+            -_float_cell(cast(object, ordered.iloc[index].get("prominence_area", 0.0))),
+            index,
+        ),
+    )
+    consumed: set[int] = set()
+    episodes: list[tuple[int, int, list[int]]] = []
+    for seed_index in seed_order:
+        if seed_index in consumed:
+            continue
+        start_index = seed_index
+        end_index = seed_index
+        alarm_members = {seed_index}
+        while True:
+            expanded = False
+            left = _expand_episode_side(
+                ordered,
+                start_index=start_index,
+                end_index=end_index,
+                alarm_indices=alarm_members,
+                direction=-1,
+            )
+            if left is not None:
+                start_index, end_index, alarm_members = left
+                expanded = True
+            right = _expand_episode_side(
+                ordered,
+                start_index=start_index,
+                end_index=end_index,
+                alarm_indices=alarm_members,
+                direction=1,
+            )
+            if right is not None:
+                start_index, end_index, alarm_members = right
+                expanded = True
+            if not expanded:
+                break
+        consumed.update(alarm_members)
+        episodes.append((start_index, end_index, sorted(alarm_members)))
+    return _coalesce_overlapping_episodes(sorted(episodes, key=lambda episode: episode[0]))
+
+
+def _coalesce_overlapping_episodes(
+    episodes: list[tuple[int, int, list[int]]],
+) -> list[tuple[int, int, list[int]]]:
+    if not episodes:
+        return []
+    merged: list[tuple[int, int, list[int]]] = [episodes[0]]
+    for start_index, end_index, alarm_indices in episodes[1:]:
+        previous_start, previous_end, previous_alarms = merged[-1]
+        if start_index <= previous_end:
+            merged[-1] = (
+                previous_start,
+                max(previous_end, end_index),
+                sorted(set(previous_alarms).union(alarm_indices)),
+            )
+            continue
+        merged.append((start_index, end_index, alarm_indices))
+    return merged
+
+
+def _expand_episode_side(
+    segments: pd.DataFrame,
+    *,
+    start_index: int,
+    end_index: int,
+    alarm_indices: set[int],
+    direction: int,
+) -> tuple[int, int, set[int]] | None:
+    candidate = start_index - 1 if direction < 0 else end_index + 1
+    if candidate < 0 or candidate >= len(segments):
+        return None
+    proposal = _episode_thresholds(
+        segments,
+        start_index=min(start_index, candidate),
+        end_index=max(end_index, candidate),
+        alarm_indices=alarm_indices,
+    )
+    if proposal is not None:
+        _baseline_index, floor, _bridge_floor = proposal
+        candidate_mean = _float_cell(cast(object, segments.iloc[candidate]["score_mean"]))
+        if candidate_mean >= floor:
+            updated = set(alarm_indices)
+            if bool(segments.iloc[candidate]["contains_alarm"]):
+                updated.add(candidate)
+            return (
+                min(start_index, candidate),
+                max(end_index, candidate),
+                updated,
+            )
+
+    bridge = candidate - 1 if direction < 0 else candidate + 1
+    if bridge < 0 or bridge >= len(segments):
+        return None
+    proposed_start = min(start_index, candidate, bridge)
+    proposed_end = max(end_index, candidate, bridge)
+    updated = set(alarm_indices)
+    if bool(segments.iloc[bridge]["contains_alarm"]):
+        updated.add(bridge)
+    proposal = _episode_thresholds(
+        segments,
+        start_index=proposed_start,
+        end_index=proposed_end,
+        alarm_indices=updated,
+    )
+    if proposal is None:
+        return None
+    _baseline_index, floor, bridge_floor = proposal
+    candidate_mean = _float_cell(cast(object, segments.iloc[candidate]["score_mean"]))
+    bridge_mean = _float_cell(cast(object, segments.iloc[bridge]["score_mean"]))
+    if (
+        candidate_mean >= bridge_floor
+        and (bool(segments.iloc[bridge]["contains_alarm"]) or bridge_mean >= floor)
+    ):
+        return (proposed_start, proposed_end, updated)
+    return None
+
+
+def _episode_thresholds(
+    segments: pd.DataFrame,
+    *,
+    start_index: int,
+    end_index: int,
+    alarm_indices: set[int],
+) -> tuple[int, float, float] | None:
+    baseline_index = _episode_baseline_index(segments, start_index)
+    if baseline_index is None or not alarm_indices:
+        return None
+    baseline_mean = _float_cell(cast(object, segments.iloc[baseline_index]["score_mean"]))
+    peak_mean = max(
+        _float_cell(cast(object, segments.iloc[index]["score_mean"]))
+        for index in alarm_indices
+        if start_index <= index <= end_index
+    )
+    peak_lift = peak_mean - baseline_mean
+    if peak_lift <= 0.0:
+        return None
+    return (
+        baseline_index,
+        baseline_mean + (EPISODE_EXPAND_RATIO * peak_lift),
+        baseline_mean + (EPISODE_BRIDGE_RATIO * peak_lift),
+    )
+
+
+def _episode_baseline_index(segments: pd.DataFrame, start_index: int) -> int | None:
+    for index in range(start_index - 1, -1, -1):
+        if not bool(segments.iloc[index]["contains_alarm"]):
+            return index
+    return start_index - 1 if start_index > 0 else None
 
 
 def _event_evidence_interval(
