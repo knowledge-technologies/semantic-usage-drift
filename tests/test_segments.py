@@ -121,13 +121,81 @@ def test_segment_drift_timeline_multiscale_uses_support_columns() -> None:
     assert segments["contains_alarm"].tolist() == [False, True, False]
     assert len(events) == 1
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-02")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
     assert events.iloc[0]["min_support"] == 20
     assert events.iloc[0]["source_window_count"] == 2
     assert events.iloc[0]["source_score_max"] == 0.9
 
 
-def test_multiscale_concept_timeline_keeps_original_adjacent_window_start() -> None:
+def test_segment_drift_timeline_multiscale_localizes_onset_from_shortest_support() -> None:
+    scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2020-01-01"),
+                "window_end": pd.Timestamp("2020-01-10"),
+                "comparison_start": pd.Timestamp("2020-01-10"),
+                "comparison_end": pd.Timestamp("2020-01-20"),
+                "score": 0.8,
+                "left_count": 10,
+                "right_count": 10,
+                "min_support": 10,
+                "method": "prototype32_adjacent",
+            },
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2020-01-07"),
+                "window_end": pd.Timestamp("2020-01-10"),
+                "comparison_start": pd.Timestamp("2020-01-10"),
+                "comparison_end": pd.Timestamp("2020-01-14"),
+                "score": 0.9,
+                "left_count": 20,
+                "right_count": 20,
+                "min_support": 20,
+                "method": "prototype32_adjacent",
+            },
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2019-12-01"),
+                "window_end": pd.Timestamp("2020-01-01"),
+                "comparison_start": pd.Timestamp("2020-01-01"),
+                "comparison_end": pd.Timestamp("2020-01-05"),
+                "score": 0.02,
+                "left_count": 10,
+                "right_count": 10,
+                "min_support": 10,
+                "method": "prototype32_adjacent",
+            },
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2019-12-28"),
+                "window_end": pd.Timestamp("2020-01-01"),
+                "comparison_start": pd.Timestamp("2020-01-01"),
+                "comparison_end": pd.Timestamp("2020-01-03"),
+                "score": 0.03,
+                "left_count": 20,
+                "right_count": 20,
+                "min_support": 20,
+                "method": "prototype32_adjacent",
+            },
+        ]
+    )
+
+    _segments, events = segment_drift_timeline(
+        scores,
+        algorithm="binseg",
+        n_bkps=1,
+        min_size=1,
+        multiscale=True,
+        smooth=1,
+    )
+
+    assert len(events) == 1
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-07")
+    assert events.iloc[0]["support_start"] == pd.Timestamp("2020-01-01")
+
+
+def test_multiscale_concept_timeline_uses_adjacent_transition_anchor() -> None:
     rows: list[dict[str, object]] = []
     anchors = pd.date_range("2020-01-01", periods=3, freq="D")
     for support in [10, 20]:
@@ -149,9 +217,9 @@ def test_multiscale_concept_timeline_keeps_original_adjacent_window_start() -> N
     ordered, signal = _multiscale_concept_timeline(pd.DataFrame(rows))
 
     assert ordered["window_start"].tolist() == [
-        pd.Timestamp("2019-12-30"),
-        pd.Timestamp("2019-12-31"),
         pd.Timestamp("2020-01-01"),
+        pd.Timestamp("2020-01-02"),
+        pd.Timestamp("2020-01-03"),
     ]
     assert signal.shape == (3, 2)
 
@@ -171,20 +239,63 @@ def test_multiscale_episode_ranges_include_elevated_left_shoulder() -> None:
     assert episodes == [(1, 3, [2])]
 
 
-def test_multiscale_episode_ranges_merge_across_shallow_dip() -> None:
+def test_multiscale_episode_ranges_split_across_shallow_dip() -> None:
     segments = pd.DataFrame(
         [
             _segment_row(0, "2020-01-01", "2020-02-01", 4, 0.02, False, 0.00, 0.00),
             _segment_row(1, "2020-02-01", "2020-03-01", 4, 0.10, True, 0.03, 0.12),
-            _segment_row(2, "2020-03-01", "2020-04-01", 4, 0.04, False, 0.00, 0.00),
-            _segment_row(3, "2020-04-01", "2020-05-01", 4, 0.09, True, 0.02, 0.09),
-            _segment_row(4, "2020-05-01", "2020-06-01", 4, 0.05, False, 0.00, 0.00),
+            _segment_row(2, "2020-03-01", "2020-03-15", 4, 0.04, False, 0.00, 0.00),
+            _segment_row(3, "2020-03-15", "2020-04-15", 4, 0.09, True, 0.02, 0.09),
+            _segment_row(4, "2020-04-15", "2020-05-15", 4, 0.05, False, 0.00, 0.00),
         ]
     )
 
     episodes = _multiscale_episode_ranges(segments)
 
-    assert episodes == [(1, 4, [1, 3])]
+    assert episodes == [(1, 2, [1]), (2, 4, [3])]
+
+
+def test_multiscale_episode_ranges_split_long_bimodal_gap_above_reference() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(
+                0, "2020-01-01", "2020-02-01", 4, 0.010, False, 0.00, 0.00, reference=0.010
+            ),
+            _segment_row(
+                1, "2020-02-01", "2020-03-01", 4, 0.120, True, 0.05, 0.20, reference=0.010
+            ),
+            _segment_row(
+                2, "2020-03-01", "2020-04-01", 4, 0.017, False, 0.00, 0.00, reference=0.010
+            ),
+            _segment_row(
+                3, "2020-04-01", "2020-05-01", 4, 0.080, True, 0.03, 0.10, reference=0.010
+            ),
+            _segment_row(
+                4, "2020-05-01", "2020-06-01", 4, 0.030, False, 0.00, 0.00, reference=0.010
+            ),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 1, [1]), (2, 4, [3])]
+
+
+def test_multiscale_episode_ranges_do_not_chain_short_bridges() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 4, 0.020, False, 0.00, 0.00),
+            _segment_row(1, "2020-02-01", "2020-03-01", 4, 0.120, True, 0.05, 0.20),
+            _segment_row(2, "2020-03-01", "2020-03-10", 4, 0.040, False, 0.00, 0.00),
+            _segment_row(3, "2020-03-10", "2020-04-01", 4, 0.100, True, 0.04, 0.16),
+            _segment_row(4, "2020-04-01", "2020-04-10", 4, 0.040, False, 0.00, 0.00),
+            _segment_row(5, "2020-04-10", "2020-05-01", 4, 0.090, True, 0.03, 0.12),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 2, [1]), (2, 4, [3]), (5, 5, [5])]
 
 
 def test_multiscale_episode_ranges_split_across_deep_dip() -> None:
@@ -195,6 +306,32 @@ def test_multiscale_episode_ranges_split_across_deep_dip() -> None:
             _segment_row(2, "2020-03-01", "2020-04-01", 4, 0.02, False, 0.00, 0.00),
             _segment_row(3, "2020-04-01", "2020-05-01", 4, 0.09, True, 0.02, 0.09),
             _segment_row(4, "2020-05-01", "2020-06-01", 4, 0.05, False, 0.00, 0.00),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 1, [1]), (3, 4, [3])]
+
+
+def test_multiscale_episode_ranges_do_not_merge_bimodal_gap_below_threshold() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(
+                0, "2020-01-01", "2020-02-01", 4, 0.010, False, 0.00, 0.00, reference=0.010
+            ),
+            _segment_row(
+                1, "2020-02-01", "2020-03-01", 4, 0.120, True, 0.05, 0.20, reference=0.010
+            ),
+            _segment_row(
+                2, "2020-03-01", "2020-04-01", 4, 0.012, False, 0.00, 0.00, reference=0.010
+            ),
+            _segment_row(
+                3, "2020-04-01", "2020-05-01", 4, 0.080, True, 0.03, 0.10, reference=0.010
+            ),
+            _segment_row(
+                4, "2020-05-01", "2020-06-01", 4, 0.030, False, 0.00, 0.00, reference=0.010
+            ),
         ]
     )
 
@@ -274,7 +411,7 @@ def test_segment_drift_timeline_multiscale_builds_episode_from_adjacent_peaks() 
 
     assert len(events) == 1
     assert events.iloc[0]["source_window_count"] >= 4
-    assert events.iloc[0]["window_start"] <= pd.Timestamp("2020-01-02")
+    assert events.iloc[0]["window_start"] <= pd.Timestamp("2020-01-03")
     assert events.iloc[0]["window_end"] >= pd.Timestamp("2020-01-08")
 
 
@@ -388,6 +525,8 @@ def test_mark_prominent_segments_uses_area_for_sustained_hump() -> None:
 
     assert bool(marked.iloc[1]["contains_alarm"])
     assert bool(marked.iloc[3]["contains_alarm"])
+    assert "reference" in marked.columns
+    assert float(marked["reference"].iloc[0]) > 0.0
 
 
 def test_segment_outputs_are_written(tmp_path: Path) -> None:
@@ -446,6 +585,7 @@ def _segment_row(
     contains_alarm: bool,
     score_prominence: float,
     prominence_area: float,
+    reference: float = 0.0,
 ) -> dict[str, object]:
     return {
         "concept_id": "concept",
@@ -460,6 +600,7 @@ def _segment_row(
         "score_max": score_mean,
         "score_min": score_mean,
         "threshold": 0.01,
+        "reference": reference,
         "score_prominence": score_prominence,
         "prominence_area": prominence_area,
         "contains_alarm": contains_alarm,

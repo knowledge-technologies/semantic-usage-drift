@@ -7,6 +7,11 @@ import pytest
 
 from tracecc.db import ensure_schema
 from tracecc.sketch import (
+    DEFAULT_PROTOTYPE_PRECISION,
+    DEFAULT_SEGMENT_KEY,
+    EVENT_COLUMNS,
+    _load_event_prefix_rows,
+    _merge_semantically_continuous_events,
     build_prototype_sketches,
     cosine_distance,
     detect_prototype_drift,
@@ -184,7 +189,7 @@ def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
     assert len(events) == 1
     assert events.iloc[0]["method"] == "ruptures_score_segment"
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-02")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
     assert events.iloc[0]["apd_left_right"] >= 0.0
     assert events.iloc[0]["apd_right_right"] >= 0.0
 
@@ -242,3 +247,202 @@ def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
     assert events.iloc[0]["score"] > 1.0
     assert events.iloc[0]["apd_left_right"] > 1.0
     assert events.iloc[0]["apd_right_right"] == 0.0
+
+
+def test_merge_semantically_continuous_events_merges_matching_bursts() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for day in ["2020-01-01", "2020-01-02", "2020-01-11", "2020-01-12"]:
+        _insert_vector(connection, f"base-{day}", day, [1.0, 0.0])
+    for day in ["2020-01-04", "2020-01-05", "2020-01-14", "2020-01-15"]:
+        _insert_vector(connection, f"burst-{day}", day, [0.0, 1.0])
+    build_prototype_sketches(connection, vector_dim=2, precision=DEFAULT_PROTOTYPE_PRECISION)
+    prefix_rows = _load_event_prefix_rows(
+        connection,
+        concept_ids=["concept"],
+        segment_key=DEFAULT_SEGMENT_KEY,
+        vector_dim=2,
+        precision=DEFAULT_PROTOTYPE_PRECISION,
+    )
+    events = pd.DataFrame.from_records(
+        [
+            _event_row(
+                window_start="2020-01-04",
+                window_end="2020-01-06",
+                comparison_start="2020-01-01",
+                comparison_end="2020-01-03",
+            ),
+            _event_row(
+                window_start="2020-01-14",
+                window_end="2020-01-16",
+                comparison_start="2020-01-11",
+                comparison_end="2020-01-13",
+            ),
+        ],
+        columns=EVENT_COLUMNS,
+    )
+
+    merged = _merge_semantically_continuous_events(events, prefix_rows=prefix_rows, vector_dim=2)
+
+    assert len(merged) == 1
+    assert merged.iloc[0]["window_start"] == pd.Timestamp("2020-01-04")
+    assert merged.iloc[0]["window_end"] == pd.Timestamp("2020-01-16")
+
+
+def test_merge_semantically_continuous_events_keeps_distinct_bursts_separate() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for day in ["2020-01-01", "2020-01-02", "2020-01-11", "2020-01-12"]:
+        _insert_vector(connection, f"base-{day}", day, [1.0, 0.0])
+    for day in ["2020-01-04", "2020-01-05"]:
+        _insert_vector(connection, f"burst-a-{day}", day, [0.0, 1.0])
+    for day in ["2020-01-14", "2020-01-15"]:
+        _insert_vector(connection, f"burst-b-{day}", day, [0.0, -1.0])
+    build_prototype_sketches(connection, vector_dim=2, precision=DEFAULT_PROTOTYPE_PRECISION)
+    prefix_rows = _load_event_prefix_rows(
+        connection,
+        concept_ids=["concept"],
+        segment_key=DEFAULT_SEGMENT_KEY,
+        vector_dim=2,
+        precision=DEFAULT_PROTOTYPE_PRECISION,
+    )
+    events = pd.DataFrame.from_records(
+        [
+            _event_row(
+                window_start="2020-01-04",
+                window_end="2020-01-06",
+                comparison_start="2020-01-01",
+                comparison_end="2020-01-03",
+            ),
+            _event_row(
+                window_start="2020-01-14",
+                window_end="2020-01-16",
+                comparison_start="2020-01-11",
+                comparison_end="2020-01-13",
+            ),
+        ],
+        columns=EVENT_COLUMNS,
+    )
+
+    merged = _merge_semantically_continuous_events(events, prefix_rows=prefix_rows, vector_dim=2)
+
+    assert len(merged) == 2
+
+
+def test_merge_semantically_continuous_events_prefers_matching_current_prototypes() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for day in ["2020-01-01", "2020-01-02"]:
+        _insert_vector(connection, f"base-a-{day}", day, [1.0, 0.0])
+    for day in ["2020-01-11", "2020-01-12"]:
+        _insert_vector(connection, f"base-b-{day}", day, [0.0, -1.0])
+    for day in ["2020-01-04", "2020-01-05", "2020-01-14", "2020-01-15"]:
+        _insert_vector(connection, f"burst-{day}", day, [0.0, 1.0])
+    build_prototype_sketches(connection, vector_dim=2, precision=DEFAULT_PROTOTYPE_PRECISION)
+    prefix_rows = _load_event_prefix_rows(
+        connection,
+        concept_ids=["concept"],
+        segment_key=DEFAULT_SEGMENT_KEY,
+        vector_dim=2,
+        precision=DEFAULT_PROTOTYPE_PRECISION,
+    )
+    events = pd.DataFrame.from_records(
+        [
+            _event_row(
+                window_start="2020-01-04",
+                window_end="2020-01-06",
+                comparison_start="2020-01-01",
+                comparison_end="2020-01-03",
+            ),
+            _event_row(
+                window_start="2020-01-14",
+                window_end="2020-01-16",
+                comparison_start="2020-01-11",
+                comparison_end="2020-01-13",
+            ),
+        ],
+        columns=EVENT_COLUMNS,
+    )
+
+    merged = _merge_semantically_continuous_events(events, prefix_rows=prefix_rows, vector_dim=2)
+
+    assert len(merged) == 1
+
+
+def test_merge_semantically_continuous_events_uses_transition_gap_not_localized_overlap() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for day in ["2020-01-01", "2020-01-02", "2020-10-01", "2020-10-02"]:
+        _insert_vector(connection, f"base-{day}", day, [1.0, 0.0])
+    for day in ["2020-01-04", "2020-01-05", "2020-10-04", "2020-10-05"]:
+        _insert_vector(connection, f"burst-{day}", day, [0.0, 1.0])
+    build_prototype_sketches(connection, vector_dim=2, precision=DEFAULT_PROTOTYPE_PRECISION)
+    prefix_rows = _load_event_prefix_rows(
+        connection,
+        concept_ids=["concept"],
+        segment_key=DEFAULT_SEGMENT_KEY,
+        vector_dim=2,
+        precision=DEFAULT_PROTOTYPE_PRECISION,
+    )
+    events = pd.DataFrame.from_records(
+        [
+            _event_row(
+                window_start="2020-01-04",
+                window_end="2020-08-01",
+                comparison_start="2020-01-01",
+                comparison_end="2020-01-03",
+            ),
+            _event_row(
+                window_start="2020-07-20",
+                window_end="2020-10-06",
+                comparison_start="2020-10-01",
+                comparison_end="2020-10-03",
+            ),
+        ],
+        columns=EVENT_COLUMNS,
+    )
+
+    merged = _merge_semantically_continuous_events(events, prefix_rows=prefix_rows, vector_dim=2)
+
+    assert len(merged) == 2
+
+
+def _event_row(
+    *,
+    window_start: str,
+    window_end: str,
+    comparison_start: str,
+    comparison_end: str,
+) -> dict[str, object]:
+    start = pd.Timestamp(window_start)
+    end = pd.Timestamp(window_end)
+    return {
+        "concept_id": "concept",
+        "window_start": start,
+        "window_end": end,
+        "comparison_start": pd.Timestamp(comparison_start),
+        "comparison_end": pd.Timestamp(comparison_end),
+        "score": 0.5,
+        "left_count": 10,
+        "right_count": 10,
+        "min_support": 10,
+        "method": "ruptures_score_segment",
+        "event_date": start,
+        "event_start": start,
+        "event_end": end,
+        "boundary_status": "bounded",
+        "start_boundary_score": 0.0,
+        "end_boundary_score": 0.0,
+        "boundary_floor": 0.0,
+        "boundary_min_support": 10,
+        "event_min_support": 10,
+        "start_left_count": 10,
+        "start_right_count": 10,
+        "end_left_count": 10,
+        "end_right_count": 10,
+        "source_window_count": 2,
+        "source_score_max": 0.5,
+        "source_score_median": 0.5,
+        "apd_left_right": np.nan,
+        "apd_right_right": np.nan,
+    }

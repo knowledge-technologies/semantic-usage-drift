@@ -13,6 +13,7 @@ from tracecc.visualize import (
     _timeline_tick_label,
     heatmap_matrix,
     load_snippets,
+    selected_snippet_periods_by_concept,
     write_snippet_report,
 )
 
@@ -406,7 +407,7 @@ def test_write_snippet_report_auto_selects_periods_before_score_elbow(
     write_snippet_report(
         path,
         output,
-        top_periods=5,
+        top_periods=2,
         top_snippets=1,
         period_selection="auto",
     )
@@ -418,6 +419,47 @@ def test_write_snippet_report_auto_selects_periods_before_score_elbow(
     assert "2020-03-01 to 2020-04-01" in content
     assert "2020-04-01 to 2020-05-01" not in content
     assert "2020-05-01 to 2020-06-01" not in content
+
+
+def test_auto_period_selection_ranks_globally_with_concept_floor() -> None:
+    periods = pd.DataFrame(
+        [
+            {
+                "concept_id": "dense",
+                "window_start": pd.Timestamp("2020-01-01"),
+                "source_prominence_area": 10.0,
+                "source_score_max": 0.05,
+                "source_score_prominence": 0.02,
+            },
+            {
+                "concept_id": "dense",
+                "window_start": pd.Timestamp("2020-02-01"),
+                "source_prominence_area": 0.10,
+                "source_score_max": 0.50,
+                "source_score_prominence": 0.40,
+            },
+            {
+                "concept_id": "sparse",
+                "window_start": pd.Timestamp("2020-03-01"),
+                "source_prominence_area": 0.20,
+                "source_score_max": 0.02,
+                "source_score_prominence": 0.01,
+            },
+        ]
+    )
+
+    selected = selected_snippet_periods_by_concept(
+        periods,
+        top_periods=2,
+        score_column="source_prominence_area",
+        period_selection="auto",
+    )
+
+    assert selected["dense"]["window_start"].tolist() == [
+        pd.Timestamp("2020-01-01"),
+        pd.Timestamp("2020-02-01"),
+    ]
+    assert selected["sparse"]["window_start"].tolist() == [pd.Timestamp("2020-03-01")]
 
 
 def test_auto_period_selection_keeps_small_floor_for_long_event_rankings() -> None:

@@ -399,6 +399,14 @@ def selected_snippet_periods_by_concept(
     period_selection: str = "top",
 ) -> dict[str, pd.DataFrame]:
     """Select strongest snippet periods per concept and order each concept timeline by time."""
+    periods = periods.reset_index(drop=True)
+    if period_selection == "auto":
+        return _selected_auto_periods_by_concept(
+            periods,
+            top_periods=top_periods,
+            score_column=score_column,
+        )
+
     selected: dict[str, pd.DataFrame] = {}
     concepts = sorted(str(value) for value in periods["concept_id"].unique())
     for concept in concepts:
@@ -416,6 +424,90 @@ def selected_snippet_periods_by_concept(
         )
         selected[concept] = concept_periods.head(period_count).sort_values("window_start")
     return selected
+
+
+def _selected_auto_periods_by_concept(
+    periods: pd.DataFrame,
+    *,
+    top_periods: int,
+    score_column: str | None,
+) -> dict[str, pd.DataFrame]:
+    if periods.empty:
+        return {}
+    ranked = periods.copy()
+    ranked["_auto_salience"] = _auto_salience_scores(ranked, fallback_column=score_column)
+    ranked = cast(
+        pd.DataFrame,
+        cast(Any, ranked).sort_values(
+            ["_auto_salience", "window_start"],
+            ascending=[False, True],
+        ),
+    )
+
+    selected_indices = set(ranked.head(top_periods).index.tolist())
+    for concept in sorted(str(value) for value in ranked["concept_id"].unique()):
+        concept_periods = cast(pd.DataFrame, ranked[ranked["concept_id"].astype(str).eq(concept)])
+        if concept_periods.empty or selected_indices.intersection(concept_periods.index):
+            continue
+        selected_indices.add(int(concept_periods.index[0]))
+
+    selected: dict[str, pd.DataFrame] = {}
+    selected_rows = ranked.loc[sorted(selected_indices)].drop(columns=["_auto_salience"])
+    for concept in sorted(str(value) for value in selected_rows["concept_id"].unique()):
+        concept_rows = cast(
+            pd.DataFrame,
+            selected_rows[selected_rows["concept_id"].astype(str).eq(concept)],
+        )
+        selected[concept] = concept_rows.sort_values("window_start")
+    return selected
+
+
+def _auto_salience_scores(
+    periods: pd.DataFrame,
+    *,
+    fallback_column: str | None,
+) -> pd.Series:
+    columns = [
+        "source_prominence_area",
+        "source_score_max",
+        "source_score_prominence",
+    ]
+    normalized: list[pd.Series] = []
+    for column in columns:
+        if column not in periods.columns:
+            continue
+        series = (
+            cast(pd.Series, periods[column])
+            .astype(float)
+            .replace([np.inf, -np.inf], np.nan)
+        )
+        if not series.notna().any():
+            continue
+        normalized.append(_normalize_salience_component(series))
+    if normalized:
+        return pd.concat(normalized, axis=1).max(axis=1).fillna(0.0)
+    if fallback_column is not None and fallback_column in periods.columns:
+        fallback = (
+            cast(pd.Series, periods[fallback_column])
+            .astype(float)
+            .replace([np.inf, -np.inf], np.nan)
+        )
+        return _normalize_salience_component(fallback)
+    return pd.Series(np.ones(len(periods), dtype=float), index=periods.index)
+
+
+def _normalize_salience_component(series: pd.Series) -> pd.Series:
+    finite = series.dropna()
+    if finite.empty:
+        return pd.Series(np.zeros(len(series), dtype=float), index=series.index)
+    minimum = float(finite.min())
+    maximum = float(finite.max())
+    if maximum <= minimum:
+        return pd.Series(np.ones(len(series), dtype=float), index=series.index).where(
+            series.notna(),
+            0.0,
+        )
+    return ((series - minimum) / (maximum - minimum)).fillna(0.0)
 
 
 def _period_inventory_html(
@@ -708,7 +800,10 @@ def _smooth_timeline_series(series: pd.Series) -> pd.Series:
     if series.empty:
         return series
     window = 5 if len(series) >= 8 else 3
-    return cast(pd.Series, series.astype(float).rolling(window=window, center=True, min_periods=1).mean())
+    return cast(
+        pd.Series,
+        series.astype(float).rolling(window=window, center=True, min_periods=1).mean(),
+    )
 
 
 def _aggregate_timeline_series(frame: pd.DataFrame) -> pd.DataFrame:

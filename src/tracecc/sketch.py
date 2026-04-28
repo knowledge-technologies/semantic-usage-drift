@@ -99,6 +99,11 @@ EVENT_COLUMNS = [
     "apd_right_right",
 ]
 
+SEMANTIC_MERGE_MAX_GAP_DAYS = 60.0
+SEMANTIC_MERGE_CURRENT_SIMILARITY = 0.97
+SEMANTIC_MERGE_STRONG_CURRENT_SIMILARITY = 0.985
+SEMANTIC_MERGE_DELTA_SIMILARITY = 0.95
+
 
 def prototype_config_id(*, vector_dim: int, precision: str) -> int:
     """Return a stable 16-bit identifier for one prototype sketch configuration."""
@@ -488,12 +493,27 @@ def resolve_drift_events(
             prominence_fraction=0.10,
         )
         if not result.empty:
+            prefix_rows = _load_event_prefix_rows(
+                connection,
+                concept_ids=sorted(
+                    str(value) for value in result["concept_id"].astype(str).unique()
+                ),
+                segment_key=segment_key,
+                vector_dim=vector_dim,
+                precision=precision,
+            )
+            result = _merge_semantically_continuous_events(
+                result,
+                prefix_rows=prefix_rows,
+                vector_dim=vector_dim,
+            )
             result = _annotate_prototype_event_metrics(
                 connection,
                 result,
                 vector_dim=vector_dim,
                 precision=precision,
                 segment_key=segment_key,
+                prefix_rows=prefix_rows,
             )
         if out_dir is not None:
             write_segment_outputs(segments=segments, events=result, out_dir=out_dir)
@@ -891,25 +911,24 @@ def _annotate_prototype_event_metrics(
     vector_dim: int,
     precision: str,
     segment_key: str,
+    prefix_rows: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    concept_ids = sorted(str(value) for value in events["concept_id"].astype(str).unique())
-    prefix_rows = _load_event_prefix_rows(
-        connection,
-        concept_ids=concept_ids,
-        segment_key=segment_key,
-        vector_dim=vector_dim,
-        precision=precision,
-    )
+    if prefix_rows is None:
+        concept_ids = sorted(str(value) for value in events["concept_id"].astype(str).unique())
+        prefix_rows = _load_event_prefix_rows(
+            connection,
+            concept_ids=concept_ids,
+            segment_key=segment_key,
+            vector_dim=vector_dim,
+            precision=precision,
+        )
     if prefix_rows.empty:
         frame = events.copy()
         frame["apd_left_right"] = np.nan
         frame["apd_right_right"] = np.nan
         return frame
 
-    prefix_groups = {
-        str(concept_id): _prototype_prefix_map(group, vector_dim=vector_dim)
-        for concept_id, group in prefix_rows.groupby("concept_id")
-    }
+    prefix_groups = _prototype_prefix_groups(prefix_rows, vector_dim=vector_dim)
     annotated = events.copy()
     apd_left_right: list[float] = []
     apd_right_right: list[float] = []
@@ -946,6 +965,203 @@ def _annotate_prototype_event_metrics(
     annotated["apd_left_right"] = apd_left_right
     annotated["apd_right_right"] = apd_right_right
     return annotated
+
+
+def _merge_semantically_continuous_events(
+    events: pd.DataFrame,
+    *,
+    prefix_rows: pd.DataFrame,
+    vector_dim: int,
+) -> pd.DataFrame:
+    if events.empty or prefix_rows.empty:
+        return events
+    prefix_groups = _prototype_prefix_groups(prefix_rows, vector_dim=vector_dim)
+    merged_rows: list[pd.Series] = []
+    for concept_id, concept_events in events.groupby("concept_id", sort=True):
+        prefixes = prefix_groups.get(str(concept_id))
+        if not prefixes:
+            merged_rows.extend(row for _, row in concept_events.iterrows())
+            continue
+        prefix_dates = sorted(prefixes)
+        ordered = concept_events.sort_values("window_start").reset_index(drop=True)
+        current = ordered.iloc[0].copy()
+        current_signature = _event_semantic_signature(
+            current,
+            prefixes=prefixes,
+            prefix_dates=prefix_dates,
+            vector_dim=vector_dim,
+        )
+        for _, next_row in ordered.iloc[1:].iterrows():
+            candidate = next_row.copy()
+            candidate_signature = _event_semantic_signature(
+                candidate,
+                prefixes=prefixes,
+                prefix_dates=prefix_dates,
+                vector_dim=vector_dim,
+            )
+            if _should_merge_semantic_event_pair(
+                current,
+                candidate,
+                current_signature=current_signature,
+                candidate_signature=candidate_signature,
+            ):
+                current = _merge_semantic_event_pair(current, candidate)
+                current_signature = _event_semantic_signature(
+                    current,
+                    prefixes=prefixes,
+                    prefix_dates=prefix_dates,
+                    vector_dim=vector_dim,
+                )
+                continue
+            merged_rows.append(current)
+            current = candidate
+            current_signature = candidate_signature
+        merged_rows.append(current)
+    merged = pd.DataFrame(merged_rows).reset_index(drop=True)
+    return cast(pd.DataFrame, merged.loc[:, events.columns])
+
+
+def _prototype_prefix_groups(
+    prefix_rows: pd.DataFrame,
+    *,
+    vector_dim: int,
+) -> dict[str, _PrefixMap]:
+    return {
+        str(concept_id): _prototype_prefix_map(group, vector_dim=vector_dim)
+        for concept_id, group in prefix_rows.groupby("concept_id")
+    }
+
+
+def _event_semantic_signature(
+    event: pd.Series,
+    *,
+    prefixes: _PrefixMap,
+    prefix_dates: list[pd.Timestamp],
+    vector_dim: int,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    left_n, left_sum = _prototype_interval_sketch(
+        prefixes,
+        prefix_dates=prefix_dates,
+        start=cast(pd.Timestamp, event["comparison_start"]),
+        end=cast(pd.Timestamp, event["comparison_end"]),
+        vector_dim=vector_dim,
+    )
+    right_n, right_sum = _prototype_interval_sketch(
+        prefixes,
+        prefix_dates=prefix_dates,
+        start=cast(pd.Timestamp, event["window_start"]),
+        end=cast(pd.Timestamp, event["window_end"]),
+        vector_dim=vector_dim,
+    )
+    left_mean, right_mean = _prototype_means(
+        left_sum,
+        right_sum,
+        left_n=left_n,
+        right_n=right_n,
+    )
+    if left_mean is None or right_mean is None:
+        return None, None
+    return right_mean, right_mean - left_mean
+
+
+def _should_merge_semantic_event_pair(
+    left_event: pd.Series,
+    right_event: pd.Series,
+    *,
+    current_signature: tuple[np.ndarray | None, np.ndarray | None],
+    candidate_signature: tuple[np.ndarray | None, np.ndarray | None],
+) -> bool:
+    left_transition = _semantic_transition_start(left_event)
+    right_transition = _semantic_transition_start(right_event)
+    gap_days = max(
+        0.0,
+        float(
+            (
+                right_transition
+                - left_transition
+            ).total_seconds()
+            / 86400.0
+        ),
+    )
+    if gap_days > SEMANTIC_MERGE_MAX_GAP_DAYS:
+        return False
+    current_mean, current_delta = current_signature
+    candidate_mean, candidate_delta = candidate_signature
+    current_similarity = _cosine_similarity(current_mean, candidate_mean)
+    delta_similarity = _cosine_similarity(current_delta, candidate_delta)
+    return current_similarity >= SEMANTIC_MERGE_STRONG_CURRENT_SIMILARITY or (
+        current_similarity >= SEMANTIC_MERGE_CURRENT_SIMILARITY
+        and delta_similarity >= SEMANTIC_MERGE_DELTA_SIMILARITY
+    )
+
+
+def _semantic_transition_start(event: pd.Series) -> pd.Timestamp:
+    if "comparison_end" in event.index:
+        return cast(pd.Timestamp, event["comparison_end"])
+    return cast(pd.Timestamp, event["window_start"])
+
+
+def _merge_semantic_event_pair(left: pd.Series, right: pd.Series) -> pd.Series:
+    merged = left.copy()
+    left_windows = int(left.get("source_window_count", 0))
+    right_windows = int(right.get("source_window_count", 0))
+    total_windows = max(1, left_windows + right_windows)
+    merged["window_end"] = right["window_end"]
+    if "event_date" in merged.index and "event_date" in right.index:
+        merged["event_date"] = left["event_date"]
+    if "event_end" in merged.index:
+        merged["event_end"] = right.get("event_end", right["window_end"])
+    if "event_start" in merged.index:
+        merged["event_start"] = left.get("event_start", left["window_start"])
+    merged["score"] = max(float(left["score"]), float(right["score"]))
+    merged["left_count"] = max(int(left["left_count"]), int(right["left_count"]))
+    merged["right_count"] = max(int(left["right_count"]), int(right["right_count"]))
+    merged["min_support"] = min(int(left["min_support"]), int(right["min_support"]))
+    merged["source_window_count"] = total_windows
+    merged["source_score_max"] = max(
+        float(left.get("source_score_max", 0.0)),
+        float(right.get("source_score_max", 0.0)),
+    )
+    if "source_score_median" in merged.index and "source_score_median" in right.index:
+        merged["source_score_median"] = float(
+            np.median([float(left["source_score_median"]), float(right["source_score_median"])])
+        )
+    if "source_score_mean" in merged.index and "source_score_mean" in right.index:
+        merged["source_score_mean"] = (
+            (float(left.get("source_score_mean", 0.0)) * left_windows)
+            + (float(right.get("source_score_mean", 0.0)) * right_windows)
+        ) / float(total_windows)
+    if "source_score_prominence" in merged.index and "source_score_prominence" in right.index:
+        merged["source_score_prominence"] = max(
+            float(left.get("source_score_prominence", 0.0)),
+            float(right.get("source_score_prominence", 0.0)),
+        )
+    if "source_prominence_area" in merged.index and "source_prominence_area" in right.index:
+        merged["source_prominence_area"] = float(left.get("source_prominence_area", 0.0)) + float(
+            right.get("source_prominence_area", 0.0)
+        )
+    for column in [
+        "anchor_end",
+        "evidence_end",
+        "support_end",
+        "comparison_anchor_end",
+        "end_boundary_score",
+        "end_left_count",
+        "end_right_count",
+    ]:
+        if column in merged.index and column in right.index:
+            merged[column] = right[column]
+    return merged
+
+
+def _cosine_similarity(left: np.ndarray | None, right: np.ndarray | None) -> float:
+    if left is None or right is None:
+        return -1.0
+    left_norm = float(np.linalg.norm(left))
+    right_norm = float(np.linalg.norm(right))
+    if left_norm == 0.0 or right_norm == 0.0:
+        return -1.0
+    return float(np.dot(left, right) / (left_norm * right_norm))
 
 
 def _scores_overlapping_period(
