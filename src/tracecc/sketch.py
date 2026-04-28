@@ -31,6 +31,7 @@ _SupportStartFn = Callable[
     [
         _PrefixMap,
         list[pd.Timestamp],
+        np.ndarray,
         pd.Timestamp,
         pd.Timedelta,
         int,
@@ -43,6 +44,7 @@ _SupportEndFn = Callable[
     [
         _PrefixMap,
         list[pd.Timestamp],
+        np.ndarray,
         pd.Timestamp,
         pd.Timedelta,
         int,
@@ -63,6 +65,13 @@ class _EventSketchOps:
     support_end: _SupportEndFn
     score: _ScoreFn
     metrics: _MetricFn | None = None
+
+
+@dataclass(frozen=True)
+class _PrototypePrefixData:
+    prefixes: _PrefixMap
+    dates: list[pd.Timestamp]
+    counts: np.ndarray
 
 DRIFT_COLUMNS = [
     "concept_id",
@@ -598,14 +607,14 @@ def resolve_drift_events(
         concept_prefix = prefix_groups.get(concept_key)
         if concept_prefix is None:
             continue
-        prefixes = _prototype_prefix_map(concept_prefix, vector_dim=vector_dim)
-        prefix_dates = sorted(prefixes)
+        prefix_data = _prototype_prefix_map(concept_prefix, vector_dim=vector_dim)
         records.extend(
             _resolve_concept_events(
                 concept_key,
                 concept_candidates,
-                prefixes=prefixes,
-                prefix_dates=prefix_dates,
+                prefixes=prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
+                prefix_counts=prefix_data.counts,
                 merge_delta=merge_delta,
                 min_overlap=min_overlap,
                 search_step_delta=search_step_delta,
@@ -934,22 +943,21 @@ def _annotate_prototype_event_metrics(
     apd_right_right: list[float] = []
     for _, row in annotated.iterrows():
         concept_id = str(row["concept_id"])
-        prefixes = prefix_groups.get(concept_id)
-        if not prefixes:
+        prefix_data = prefix_groups.get(concept_id)
+        if prefix_data is None:
             apd_left_right.append(np.nan)
             apd_right_right.append(np.nan)
             continue
-        prefix_dates = sorted(prefixes)
         left_n, left_sum = _prototype_interval_sketch(
-            prefixes,
-            prefix_dates=prefix_dates,
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
             start=cast(pd.Timestamp, row["comparison_start"]),
             end=cast(pd.Timestamp, row["comparison_end"]),
             vector_dim=vector_dim,
         )
         right_n, right_sum = _prototype_interval_sketch(
-            prefixes,
-            prefix_dates=prefix_dates,
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
             start=cast(pd.Timestamp, row["window_start"]),
             end=cast(pd.Timestamp, row["window_end"]),
             vector_dim=vector_dim,
@@ -978,25 +986,24 @@ def _merge_semantically_continuous_events(
     prefix_groups = _prototype_prefix_groups(prefix_rows, vector_dim=vector_dim)
     merged_rows: list[pd.Series] = []
     for concept_id, concept_events in events.groupby("concept_id", sort=True):
-        prefixes = prefix_groups.get(str(concept_id))
-        if not prefixes:
+        prefix_data = prefix_groups.get(str(concept_id))
+        if prefix_data is None:
             merged_rows.extend(row for _, row in concept_events.iterrows())
             continue
-        prefix_dates = sorted(prefixes)
         ordered = concept_events.sort_values("window_start").reset_index(drop=True)
         current = ordered.iloc[0].copy()
         current_signature = _event_semantic_signature(
             current,
-            prefixes=prefixes,
-            prefix_dates=prefix_dates,
+            prefixes=prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
             vector_dim=vector_dim,
         )
         for _, next_row in ordered.iloc[1:].iterrows():
             candidate = next_row.copy()
             candidate_signature = _event_semantic_signature(
                 candidate,
-                prefixes=prefixes,
-                prefix_dates=prefix_dates,
+                prefixes=prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
                 vector_dim=vector_dim,
             )
             if _should_merge_semantic_event_pair(
@@ -1008,8 +1015,8 @@ def _merge_semantically_continuous_events(
                 current = _merge_semantic_event_pair(current, candidate)
                 current_signature = _event_semantic_signature(
                     current,
-                    prefixes=prefixes,
-                    prefix_dates=prefix_dates,
+                    prefixes=prefix_data.prefixes,
+                    prefix_dates=prefix_data.dates,
                     vector_dim=vector_dim,
                 )
                 continue
@@ -1025,7 +1032,7 @@ def _prototype_prefix_groups(
     prefix_rows: pd.DataFrame,
     *,
     vector_dim: int,
-) -> dict[str, _PrefixMap]:
+) -> dict[str, _PrototypePrefixData]:
     return {
         str(concept_id): _prototype_prefix_map(group, vector_dim=vector_dim)
         for concept_id, group in prefix_rows.groupby("concept_id")
@@ -1209,10 +1216,11 @@ def _prototype_event_ops(*, vector_dim: int) -> _EventSketchOps:
             end=end,
             vector_dim=vector_dim,
         ),
-        support_start=lambda prefixes, dates, end, initial, min_count, step, max_delta: (
+        support_start=lambda prefixes, dates, counts, end, initial, min_count, step, max_delta: (
             _prototype_support_aware_start(
                 prefixes,
                 prefix_dates=dates,
+                prefix_counts=counts,
                 end=end,
                 initial_delta=initial,
                 min_count=min_count,
@@ -1220,10 +1228,11 @@ def _prototype_event_ops(*, vector_dim: int) -> _EventSketchOps:
                 max_delta=max_delta,
             )
         ),
-        support_end=lambda prefixes, dates, start, initial, min_count, step, max_delta: (
+        support_end=lambda prefixes, dates, counts, start, initial, min_count, step, max_delta: (
             _prototype_support_aware_end(
                 prefixes,
                 prefix_dates=dates,
+                prefix_counts=counts,
                 start=start,
                 initial_delta=initial,
                 min_count=min_count,
@@ -1444,8 +1453,7 @@ def _detect_concept_prototype_drift(
     dates = sorted(pd.to_datetime(concept_rows["atom_end"].unique()))
     if len(dates) < 2:
         return []
-    prefixes = _prototype_prefix_map(concept_rows, vector_dim=vector_dim)
-    prefix_dates = sorted(prefixes)
+    prefix_data = _prototype_prefix_map(concept_rows, vector_dim=vector_dim)
     iterator = dates[1:]
     records: list[dict[str, object]] = []
     for min_support, min_current_count, min_baseline_count in support_runs:
@@ -1460,8 +1468,9 @@ def _detect_concept_prototype_drift(
             current_supported = True
             window_end = endpoint
             window_start, comparison_supported = _prototype_support_aware_start(
-                prefixes,
-                prefix_dates=prefix_dates,
+                prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
+                prefix_counts=prefix_data.counts,
                 end=window_end,
                 initial_delta=window_delta,
                 min_count=min_baseline_count,
@@ -1470,8 +1479,9 @@ def _detect_concept_prototype_drift(
             )
             comparison_start = endpoint
             comparison_end, current_supported = _prototype_support_aware_end(
-                prefixes,
-                prefix_dates=prefix_dates,
+                prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
+                prefix_counts=prefix_data.counts,
                 start=comparison_start,
                 initial_delta=window_delta,
                 min_count=min_current_count,
@@ -1488,15 +1498,15 @@ def _detect_concept_prototype_drift(
                 continue
 
             left_n, left_sum = _prototype_interval_sketch(
-                prefixes,
-                prefix_dates=prefix_dates,
+                prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
                 start=window_start,
                 end=window_end,
                 vector_dim=vector_dim,
             )
             right_n, right_sum = _prototype_interval_sketch(
-                prefixes,
-                prefix_dates=prefix_dates,
+                prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
                 start=comparison_start,
                 end=comparison_end,
                 vector_dim=vector_dim,
@@ -1623,6 +1633,7 @@ def _resolve_concept_events(
     *,
     prefixes: _PrefixMap,
     prefix_dates: list[pd.Timestamp],
+    prefix_counts: np.ndarray,
     merge_delta: pd.Timedelta,
     min_overlap: float,
     search_step_delta: pd.Timedelta,
@@ -1650,6 +1661,7 @@ def _resolve_concept_events(
             cluster,
             prefixes=prefixes,
             prefix_dates=prefix_dates,
+            prefix_counts=prefix_counts,
             search_step_delta=search_step_delta,
             initial_delta=initial_delta,
             support_step_delta=support_step_delta,
@@ -1795,6 +1807,7 @@ def _resolve_event_boundaries(
     *,
     prefixes: _PrefixMap,
     prefix_dates: list[pd.Timestamp],
+    prefix_counts: np.ndarray,
     search_step_delta: pd.Timedelta,
     initial_delta: pd.Timedelta,
     support_step_delta: pd.Timedelta,
@@ -1823,6 +1836,7 @@ def _resolve_event_boundaries(
     start_boundary, start_floor = _best_start_boundary(
         prefixes,
         prefix_dates=prefix_dates,
+        prefix_counts=prefix_counts,
         peak_start=peak_start,
         peak_end=peak_end,
         lookback_delta=lookback_delta,
@@ -1844,6 +1858,7 @@ def _resolve_event_boundaries(
     end_boundary, end_floor = _best_end_boundary(
         prefixes,
         prefix_dates=prefix_dates,
+        prefix_counts=prefix_counts,
         event_start=event_start,
         peak_start=peak_start,
         peak_end=peak_end,
@@ -1949,6 +1964,7 @@ def _best_start_boundary(
     prefixes: _PrefixMap,
     *,
     prefix_dates: list[pd.Timestamp],
+    prefix_counts: np.ndarray,
     peak_start: pd.Timestamp,
     peak_end: pd.Timestamp,
     lookback_delta: pd.Timedelta | None,
@@ -1974,6 +1990,7 @@ def _best_start_boundary(
         baseline_start, baseline_supported = ops.support_start(
             prefixes,
             prefix_dates,
+            prefix_counts,
             split,
             initial_delta,
             min_support,
@@ -2031,6 +2048,7 @@ def _best_end_boundary(
     prefixes: _PrefixMap,
     *,
     prefix_dates: list[pd.Timestamp],
+    prefix_counts: np.ndarray,
     event_start: pd.Timestamp,
     peak_start: pd.Timestamp,
     peak_end: pd.Timestamp,
@@ -2054,6 +2072,7 @@ def _best_end_boundary(
         post_end, post_supported = ops.support_end(
             prefixes,
             prefix_dates,
+            prefix_counts,
             split,
             initial_delta,
             min_support,
@@ -2153,135 +2172,6 @@ def _event_search_bounds(cluster: pd.DataFrame) -> tuple[pd.Timestamp, pd.Timest
         cast(pd.Timestamp, cluster["window_end"].max()),
     )
 
-
-def _support_aware_start(
-    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
-    *,
-    prefix_dates: list[pd.Timestamp],
-    end: pd.Timestamp,
-    initial_delta: pd.Timedelta,
-    min_count: int,
-    step_delta: pd.Timedelta,
-    max_delta: pd.Timedelta | None,
-) -> tuple[pd.Timestamp, bool]:
-    if min_count <= 0:
-        return end - initial_delta, True
-
-    limit_delta = max_delta or (end - prefix_dates[0])
-    if limit_delta < initial_delta:
-        limit_delta = initial_delta
-    delta, supported = _min_support_delta(
-        initial_delta=initial_delta,
-        step_delta=step_delta,
-        limit_delta=limit_delta,
-        count_at_delta=lambda delta: _interval_count(
-            prefixes,
-            prefix_dates=prefix_dates,
-            start=end - delta,
-            end=end,
-        ),
-        min_count=min_count,
-    )
-    return end - delta, supported
-
-
-def _support_aware_end(
-    prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
-    *,
-    prefix_dates: list[pd.Timestamp],
-    start: pd.Timestamp,
-    initial_delta: pd.Timedelta,
-    min_count: int,
-    step_delta: pd.Timedelta,
-    max_delta: pd.Timedelta | None,
-) -> tuple[pd.Timestamp, bool]:
-    if min_count <= 0:
-        return start + initial_delta, True
-
-    limit_delta = max_delta or (prefix_dates[-1] - start)
-    if limit_delta < initial_delta:
-        limit_delta = initial_delta
-    delta, supported = _min_support_delta(
-        initial_delta=initial_delta,
-        step_delta=step_delta,
-        limit_delta=limit_delta,
-        count_at_delta=lambda delta: _interval_count(
-            prefixes,
-            prefix_dates=prefix_dates,
-            start=start,
-            end=start + delta,
-        ),
-        min_count=min_count,
-    )
-    return start + delta, supported
-
-
-def _min_support_delta(
-    *,
-    initial_delta: pd.Timedelta,
-    step_delta: pd.Timedelta,
-    limit_delta: pd.Timedelta,
-    count_at_delta: Callable[[pd.Timedelta], int],
-    min_count: int,
-) -> tuple[pd.Timedelta, bool]:
-    if count_at_delta(limit_delta) < min_count:
-        return limit_delta, False
-
-    candidate_count = _support_candidate_count(
-        initial_delta=initial_delta,
-        step_delta=step_delta,
-        limit_delta=limit_delta,
-    )
-    low = 0
-    high = candidate_count - 1
-    while low < high:
-        mid = (low + high) // 2
-        delta = _support_delta_at(
-            index=mid,
-            initial_delta=initial_delta,
-            step_delta=step_delta,
-            limit_delta=limit_delta,
-        )
-        if count_at_delta(delta) >= min_count:
-            high = mid
-        else:
-            low = mid + 1
-    return (
-        _support_delta_at(
-            index=low,
-            initial_delta=initial_delta,
-            step_delta=step_delta,
-            limit_delta=limit_delta,
-        ),
-        True,
-    )
-
-
-def _support_candidate_count(
-    *,
-    initial_delta: pd.Timedelta,
-    step_delta: pd.Timedelta,
-    limit_delta: pd.Timedelta,
-) -> int:
-    span = limit_delta - initial_delta
-    if span <= pd.Timedelta(0):
-        return 1
-    whole_steps = int(span // step_delta)
-    last_aligned = initial_delta + (whole_steps * step_delta)
-    return whole_steps + 1 + int(last_aligned < limit_delta)
-
-
-def _support_delta_at(
-    *,
-    index: int,
-    initial_delta: pd.Timedelta,
-    step_delta: pd.Timedelta,
-    limit_delta: pd.Timedelta,
-) -> pd.Timedelta:
-    delta = initial_delta + (index * step_delta)
-    return min(delta, limit_delta)
-
-
 def _prefix_map(
     rows: pd.DataFrame,
     *,
@@ -2307,7 +2197,7 @@ def _prototype_prefix_map(
     rows: pd.DataFrame,
     *,
     vector_dim: int,
-) -> dict[pd.Timestamp, tuple[int, np.ndarray]]:
+) -> _PrototypePrefixData:
     prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]] = {}
     for atom_end, date_rows in rows.groupby("atom_end"):
         row = date_rows.iloc[-1]
@@ -2316,7 +2206,9 @@ def _prototype_prefix_map(
             int(row["cum_n"]),
             np.asarray(row["cum_vector_sum"], dtype=np.float32),
         )
-    return prefixes
+    dates = sorted(prefixes)
+    counts = np.fromiter((prefixes[timestamp][0] for timestamp in dates), dtype=np.int64)
+    return _PrototypePrefixData(prefixes=prefixes, dates=dates, counts=counts)
 
 
 def _interval_sketch(
@@ -2423,6 +2315,7 @@ def _prototype_support_aware_start(
     prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
     *,
     prefix_dates: list[pd.Timestamp],
+    prefix_counts: np.ndarray,
     end: pd.Timestamp,
     initial_delta: pd.Timedelta,
     min_count: int,
@@ -2432,30 +2325,39 @@ def _prototype_support_aware_start(
     if min_count <= 0:
         return end - initial_delta, True
 
-    delta = initial_delta
     limit_delta = max_delta or (end - prefix_dates[0])
     if limit_delta < initial_delta:
         limit_delta = initial_delta
+    initial_start = end - initial_delta
+    limit_start = end - limit_delta
+    end_index = bisect_right(prefix_dates, end) - 1
+    end_count = 0 if end_index < 0 else int(prefix_counts[end_index])
+    limit_index = bisect_right(prefix_dates, limit_start) - 1
+    limit_count = 0 if limit_index < 0 else int(prefix_counts[limit_index])
+    if end_count - limit_count < min_count:
+        return limit_start, False
 
-    while True:
-        start = end - delta
-        count = _interval_count(
-            prefixes,
-            prefix_dates=prefix_dates,
-            start=start,
-            end=end,
-        )
-        if count >= min_count:
-            return start, True
-        if delta >= limit_delta:
-            return start, False
-        delta = min(delta + step_delta, limit_delta)
+    threshold = end_count - min_count
+    next_disallowed_index = int(np.searchsorted(prefix_counts, threshold, side="right"))
+    if next_disallowed_index >= len(prefix_dates):
+        return initial_start, True
+    latest_valid_start = prefix_dates[next_disallowed_index] - pd.Timedelta(1, unit="ns")
+    return (
+        _step_aligned_start_at_or_before(
+            latest_valid_start,
+            initial_start=initial_start,
+            step_delta=step_delta,
+            limit_start=limit_start,
+        ),
+        True,
+    )
 
 
 def _prototype_support_aware_end(
     prefixes: dict[pd.Timestamp, tuple[int, np.ndarray]],
     *,
     prefix_dates: list[pd.Timestamp],
+    prefix_counts: np.ndarray,
     start: pd.Timestamp,
     initial_delta: pd.Timedelta,
     min_count: int,
@@ -2465,24 +2367,61 @@ def _prototype_support_aware_end(
     if min_count <= 0:
         return start + initial_delta, True
 
-    delta = initial_delta
     limit_delta = max_delta or (prefix_dates[-1] - start)
     if limit_delta < initial_delta:
         limit_delta = initial_delta
+    initial_end = start + initial_delta
+    limit_end = start + limit_delta
+    start_index = bisect_right(prefix_dates, start) - 1
+    start_count = 0 if start_index < 0 else int(prefix_counts[start_index])
+    limit_index = bisect_right(prefix_dates, limit_end) - 1
+    if limit_index < 0 or int(prefix_counts[limit_index]) - start_count < min_count:
+        return limit_end, False
 
-    while True:
-        end = start + delta
-        count = _interval_count(
-            prefixes,
-            prefix_dates=prefix_dates,
-            start=start,
-            end=end,
-        )
-        if count >= min_count:
-            return end, True
-        if delta >= limit_delta:
-            return end, False
-        delta = min(delta + step_delta, limit_delta)
+    target = start_count + min_count
+    required_index = int(np.searchsorted(prefix_counts, target, side="left"))
+    required_end = prefix_dates[required_index]
+    return (
+        _step_aligned_end_at_or_after(
+            required_end,
+            initial_end=initial_end,
+            step_delta=step_delta,
+            limit_end=limit_end,
+        ),
+        True,
+    )
+
+
+def _step_aligned_start_at_or_before(
+    latest_valid_start: pd.Timestamp,
+    *,
+    initial_start: pd.Timestamp,
+    step_delta: pd.Timedelta,
+    limit_start: pd.Timestamp,
+) -> pd.Timestamp:
+    if initial_start <= latest_valid_start:
+        return initial_start
+    step_ns = step_delta.value
+    offset_ns = initial_start.value - latest_valid_start.value
+    steps = (offset_ns + step_ns - 1) // step_ns
+    candidate = initial_start - (steps * step_delta)
+    return max(candidate, limit_start)
+
+
+def _step_aligned_end_at_or_after(
+    earliest_valid_end: pd.Timestamp,
+    *,
+    initial_end: pd.Timestamp,
+    step_delta: pd.Timedelta,
+    limit_end: pd.Timestamp,
+) -> pd.Timestamp:
+    if earliest_valid_end <= initial_end:
+        return initial_end
+    step_ns = step_delta.value
+    offset_ns = earliest_valid_end.value - initial_end.value
+    steps = (offset_ns + step_ns - 1) // step_ns
+    candidate = initial_end + (steps * step_delta)
+    return min(candidate, limit_end)
 
 
 def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFrame) -> None:

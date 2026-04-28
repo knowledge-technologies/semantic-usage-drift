@@ -12,6 +12,9 @@ from tracecc.sketch import (
     EVENT_COLUMNS,
     _load_event_prefix_rows,
     _merge_semantically_continuous_events,
+    _prototype_prefix_map,
+    _prototype_support_aware_end,
+    _prototype_support_aware_start,
     build_prototype_sketches,
     cosine_distance,
     detect_prototype_drift,
@@ -138,6 +141,56 @@ def test_detect_prototype_drift_expands_current_window_for_support() -> None:
     assert not expanded.empty
     assert expanded.iloc[0]["window_end"] == pd.Timestamp("2020-01-03")
     assert expanded.iloc[0]["right_count"] == 2
+
+
+def test_prototype_support_aware_end_aligns_to_window_step() -> None:
+    rows = pd.DataFrame(
+        [
+            {"atom_end": "2020-01-02", "cum_n": 1, "cum_vector_sum": [1.0, 0.0]},
+            {"atom_end": "2020-01-03", "cum_n": 2, "cum_vector_sum": [2.0, 0.0]},
+            {"atom_end": "2020-01-04", "cum_n": 3, "cum_vector_sum": [3.0, 0.0]},
+        ]
+    )
+    prefix_data = _prototype_prefix_map(rows, vector_dim=2)
+
+    end, supported = _prototype_support_aware_end(
+        prefix_data.prefixes,
+        prefix_dates=prefix_data.dates,
+        prefix_counts=prefix_data.counts,
+        start=pd.Timestamp("2020-01-01"),
+        initial_delta=pd.Timedelta("1D"),
+        min_count=2,
+        step_delta=pd.Timedelta("2D"),
+        max_delta=pd.Timedelta("3D"),
+    )
+
+    assert supported
+    assert end == pd.Timestamp("2020-01-04")
+
+
+def test_prototype_support_aware_start_uses_limit_tail_when_needed() -> None:
+    rows = pd.DataFrame(
+        [
+            {"atom_end": "2020-01-01 18:00:00", "cum_n": 1, "cum_vector_sum": [1.0, 0.0]},
+            {"atom_end": "2020-01-02 12:00:00", "cum_n": 2, "cum_vector_sum": [2.0, 0.0]},
+            {"atom_end": "2020-01-03 12:00:00", "cum_n": 3, "cum_vector_sum": [3.0, 0.0]},
+        ]
+    )
+    prefix_data = _prototype_prefix_map(rows, vector_dim=2)
+
+    start, supported = _prototype_support_aware_start(
+        prefix_data.prefixes,
+        prefix_dates=prefix_data.dates,
+        prefix_counts=prefix_data.counts,
+        end=pd.Timestamp("2020-01-04"),
+        initial_delta=pd.Timedelta("1D"),
+        min_count=3,
+        step_delta=pd.Timedelta("1D"),
+        max_delta=pd.Timedelta("2.5D"),
+    )
+
+    assert supported
+    assert start == pd.Timestamp("2020-01-01 12:00:00")
 
 
 def test_detect_prototype_drift_rejects_non_adjacent_baseline() -> None:

@@ -16,6 +16,7 @@ from tracecc.sketch import (
     DEFAULT_PROTOTYPE_PRECISION,
     DEFAULT_SEGMENT_KEY,
     DEFAULT_VECTOR_DIM,
+    _PrototypePrefixData,
     _prototype_interval_sketch,
     _prototype_prefix_map,
     _prototype_prefix_table,
@@ -81,7 +82,7 @@ PERIOD_METADATA_COLUMNS = [
     "apd_right_right",
 ]
 
-PrefixCacheValue = tuple[dict[pd.Timestamp, tuple[int, np.ndarray]], list[pd.Timestamp]]
+PrefixCacheValue = _PrototypePrefixData
 
 
 def extract_evidence_snippets(
@@ -134,19 +135,18 @@ def extract_evidence_snippets(
                 segment_key=segment_key,
                 vector_dim=vector_dim,
             )
-            prefixes = _prototype_prefix_map(concept_prefix, vector_dim=vector_dim)
-            prefix_cache[concept_id] = (prefixes, sorted(prefixes))
-        prefixes, prefix_dates = prefix_cache[concept_id]
+            prefix_cache[concept_id] = _prototype_prefix_map(concept_prefix, vector_dim=vector_dim)
+        prefix_data = prefix_cache[concept_id]
         baseline_n, baseline_sum = _prototype_interval_sketch(
-            prefixes,
-            prefix_dates=prefix_dates,
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
             start=baseline_start,
             end=baseline_end,
             vector_dim=vector_dim,
         )
         current_n, current_sum = _prototype_interval_sketch(
-            prefixes,
-            prefix_dates=prefix_dates,
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
             start=window_start,
             end=window_end,
             vector_dim=vector_dim,
