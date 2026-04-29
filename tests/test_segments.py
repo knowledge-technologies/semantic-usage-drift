@@ -37,7 +37,7 @@ def test_segment_drift_timeline_marks_high_drift_segments() -> None:
     assert segments["contains_alarm"].tolist() == [False, True, False]
     assert len(events) == 1
     assert events.iloc[0]["comparison_start"] == pd.Timestamp("2020-01-01")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
     assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-05")
     assert events.iloc[0]["score"] == 0.9
@@ -64,7 +64,7 @@ def test_segment_drift_timeline_can_expand_event_onset_into_ramp() -> None:
     )
 
     assert events.iloc[0]["anchor_start"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
 
 
 def test_segment_drift_timeline_can_use_alarm_anchor_evidence() -> None:
@@ -534,9 +534,9 @@ def test_event_rows_from_segments_compare_second_mode_against_intervening_segmen
 
     assert len(events) == 2
     assert events[0]["comparison_start"] == pd.Timestamp("2020-01-01")
-    assert events[0]["comparison_end"] == pd.Timestamp("2020-01-03")
+    assert events[0]["comparison_end"] == pd.Timestamp("2020-01-02")
     assert events[1]["comparison_start"] == pd.Timestamp("2020-01-05")
-    assert events[1]["comparison_end"] == pd.Timestamp("2020-01-07")
+    assert events[1]["comparison_end"] == pd.Timestamp("2020-01-06")
 
 
 def test_event_rows_split_assigned_and_overlap_scores() -> None:

@@ -754,7 +754,7 @@ def _event_rows_from_segments(
         anchor_start = cast(pd.Timestamp, anchors.iloc[event_start_index])
         anchor_end = _timestamp_cell(cast(object, current["segment_end"]))
         comparison_anchor_start = _timestamp_cell(cast(object, baseline["segment_start"]))
-        comparison_anchor_end = anchor_start
+        comparison_anchor_end = _inclusive_baseline_end(anchor_start)
         support_start = _min_timestamp(event_rows, "window_start")
         support_end = _max_timestamp(event_rows, "window_end")
         overlap_rows = _overlap_event_rows(scores, support_start, support_end)
@@ -1040,7 +1040,7 @@ def _multiscale_event_rows_from_segments(
         )
         anchor_end = _timestamp_cell(cast(object, end_segment["segment_end"]))
         comparison_anchor_start = _timestamp_cell(cast(object, baseline["segment_start"]))
-        comparison_anchor_end = transition_start
+        comparison_anchor_end = _inclusive_baseline_end(transition_start)
         support_start = _timestamp_cell(
             cast(
                 object,
@@ -1338,6 +1338,10 @@ def _overlap_event_rows(
     if not overlapping.empty:
         return overlapping
     return cast(pd.DataFrame, scores[(starts >= start) & (starts < end)])
+
+
+def _inclusive_baseline_end(current_start: pd.Timestamp) -> pd.Timestamp:
+    return cast(pd.Timestamp, current_start - pd.Timedelta(days=1))
 
 
 def _next_anchor_end(rows: pd.DataFrame, anchor_start: pd.Timestamp) -> pd.Timestamp:
