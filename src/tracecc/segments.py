@@ -54,6 +54,11 @@ SEGMENT_EVENT_EXTRA_COLUMNS = [
 EPISODE_EXPAND_RATIO = 0.10
 EPISODE_BRIDGE_RATIO = 0.10
 CUSTOM_COST_PENALTY_MULTIPLIER = 0.4
+SEMANTIC_COST_PENALTY_MULTIPLIER = 4.0
+SEMANTIC_EVENT_MERGE_MAX_GAP_DAYS = 60.0
+SEMANTIC_EVENT_MERGE_CURRENT_SIMILARITY = 0.97
+SEMANTIC_EVENT_MERGE_STRONG_CURRENT_SIMILARITY = 0.985
+SEMANTIC_EVENT_MERGE_DELTA_SIMILARITY = 0.95
 
 
 def segment_drift_timeline(
@@ -133,17 +138,16 @@ def segment_drift_timeline(
                     continue
                 segments["scale"] = scale
                 segment_frames.append(segments)
-                event_rows.extend(
-                    _event_rows_from_segments(
-                        str(concept_value),
-                        scale_scores,
-                        segments,
-                        event_stat=event_stat,
-                        event_onset_ratio=event_onset_ratio,
-                        evidence_mode=evidence_mode,
-                        multiscale=False,
-                    )
+                scale_events = _event_rows_from_segments(
+                    str(concept_value),
+                    scale_scores,
+                    segments,
+                    event_stat=event_stat,
+                    event_onset_ratio=event_onset_ratio,
+                    evidence_mode=evidence_mode,
+                    multiscale=False,
                 )
+                event_rows.extend(_merge_semantically_similar_events(scale_events))
         else:
             ordered = concept_scores.sort_values(["window_start", "window_end"]).reset_index(
                 drop=True
@@ -221,7 +225,7 @@ def _normalize_scores(scores: pd.DataFrame) -> pd.DataFrame:
     if missing:
         missing_text = ", ".join(sorted(missing))
         raise ValueError(f"missing score columns: {missing_text}")
-    frame = scores.loc[:, DRIFT_COLUMNS].copy()
+    frame = scores.copy()
     frame["concept_id"] = frame["concept_id"].astype(str)
     frame["method"] = frame["method"].astype(str)
     for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
@@ -256,6 +260,8 @@ def _segment_concept_scores(
     prepared_signal = (
         _signal(score_column, smooth=smooth) if signal is None else _smooth_signal(signal, smooth)
     )
+    semantic_current_vectors = _semantic_vector_matrix(scores, column="_semantic_current_mean")
+    semantic_delta_vectors = _semantic_vector_matrix(scores, column="_semantic_delta_mean")
     breakpoints = _ruptures_breakpoints(
         prepared_signal,
         model=model,
@@ -265,6 +271,8 @@ def _segment_concept_scores(
         min_size=min_size,
         jump=jump,
         custom_cost=custom_cost,
+        semantic_current_vectors=semantic_current_vectors,
+        semantic_delta_vectors=semantic_delta_vectors,
     )
     bounds = _breakpoint_bounds(len(scores), breakpoints)
     rows: list[dict[str, object]] = []
@@ -442,10 +450,10 @@ def _smooth_signal(signal: np.ndarray, smooth: int) -> np.ndarray:
 
 
 def _multiscale_signal_features(scores: pd.DataFrame) -> np.ndarray:
+    weighted_signal = _normalized_weighted_signal(scores)
     return np.column_stack(
         [
-            cast(pd.Series, scores["weighted_score"]).astype(float).to_numpy(),
-            cast(pd.Series, scores["score"]).astype(float).to_numpy(),
+            weighted_signal,
             cast(pd.Series, scores["left_impurity"]).astype(float).to_numpy(),
             cast(pd.Series, scores["right_impurity"]).astype(float).to_numpy(),
             cast(pd.Series, scores["left_count"]).astype(float).to_numpy(),
@@ -457,13 +465,22 @@ def _multiscale_signal_features(scores: pd.DataFrame) -> np.ndarray:
 class _WeightedImpurityCost:
     model = "weighted_impurity"
 
+    def __init__(
+        self,
+        *,
+        semantic_current_vectors: np.ndarray | None = None,
+        semantic_delta_vectors: np.ndarray | None = None,
+    ) -> None:
+        self.semantic_current_vectors = semantic_current_vectors
+        self.semantic_delta_vectors = semantic_delta_vectors
+
     def fit(self, signal: np.ndarray) -> "_WeightedImpurityCost":
         self.signal = np.asarray(signal, dtype=float)
         weighted_score = self.signal[:, 0]
-        left_impurity = self.signal[:, 2]
-        right_impurity = self.signal[:, 3]
-        left_count = np.maximum(self.signal[:, 4], 1.0)
-        right_count = np.maximum(self.signal[:, 5], 1.0)
+        left_impurity = self.signal[:, 1]
+        right_impurity = self.signal[:, 2]
+        left_count = np.maximum(self.signal[:, 3], 1.0)
+        right_count = np.maximum(self.signal[:, 4], 1.0)
         effective_weight = np.maximum(
             (left_count * right_count) / np.maximum(left_count + right_count, 1.0),
             1e-8,
@@ -478,6 +495,22 @@ class _WeightedImpurityCost:
         self._prefix_y2 = np.concatenate(
             [[0.0], np.cumsum(reliability * weighted_score * weighted_score)]
         )
+        self._prefix_semantic_current = _semantic_prefix_sums(
+            reliability,
+            self.semantic_current_vectors,
+        )
+        self._prefix_semantic_current_sq = _semantic_prefix_norm_sums(
+            reliability,
+            self.semantic_current_vectors,
+        )
+        self._prefix_semantic_delta = _semantic_prefix_sums(
+            reliability,
+            self.semantic_delta_vectors,
+        )
+        self._prefix_semantic_delta_sq = _semantic_prefix_norm_sums(
+            reliability,
+            self.semantic_delta_vectors,
+        )
         return self
 
     def error(self, start: int, end: int) -> float:
@@ -487,7 +520,21 @@ class _WeightedImpurityCost:
         score_sum = self._prefix_y[end] - self._prefix_y[start]
         score_sq_sum = self._prefix_y2[end] - self._prefix_y2[start]
         score_cost = score_sq_sum - (score_sum * score_sum / weight)
-        return float(max(0.0, score_cost))
+        current_cost = _semantic_scatter_cost(
+            prefix_sums=self._prefix_semantic_current,
+            prefix_norm_sums=self._prefix_semantic_current_sq,
+            start=start,
+            end=end,
+            weight=weight,
+        )
+        delta_cost = _semantic_scatter_cost(
+            prefix_sums=self._prefix_semantic_delta,
+            prefix_norm_sums=self._prefix_semantic_delta_sq,
+            start=start,
+            end=end,
+            weight=weight,
+        )
+        return float(max(0.0, score_cost) + current_cost + delta_cost)
 
 
 def _ruptures_breakpoints(
@@ -500,6 +547,8 @@ def _ruptures_breakpoints(
     min_size: int,
     jump: int,
     custom_cost: bool,
+    semantic_current_vectors: np.ndarray | None = None,
+    semantic_delta_vectors: np.ndarray | None = None,
 ) -> list[int]:
     n_points = int(signal.shape[0])
     if n_points == 0:
@@ -509,7 +558,14 @@ def _ruptures_breakpoints(
 
     import ruptures as rpt
 
-    cost = _WeightedImpurityCost().fit(signal) if custom_cost else None
+    cost = (
+        _WeightedImpurityCost(
+            semantic_current_vectors=semantic_current_vectors,
+            semantic_delta_vectors=semantic_delta_vectors,
+        ).fit(signal)
+        if custom_cost
+        else None
+    )
 
     if n_bkps is not None:
         max_bkps = max(0, (n_points // min_size) - 1)
@@ -524,7 +580,14 @@ def _ruptures_breakpoints(
         return cast(list[int], estimator.predict(n_bkps=requested_bkps))
 
     effective_penalty = (
-        _default_penalty(signal, custom_cost=custom_cost) if penalty is None else penalty
+        _default_penalty(
+            signal,
+            custom_cost=custom_cost,
+            semantic_current_vectors=semantic_current_vectors,
+            semantic_delta_vectors=semantic_delta_vectors,
+        )
+        if penalty is None
+        else penalty
     )
     estimator = (
         rpt.Pelt(custom_cost=cost, min_size=min_size, jump=jump).fit(signal)
@@ -534,11 +597,33 @@ def _ruptures_breakpoints(
     return estimator.predict(pen=effective_penalty)
 
 
-def _default_penalty(signal: np.ndarray, *, custom_cost: bool = False) -> float:
+def _default_penalty(
+    signal: np.ndarray,
+    *,
+    custom_cost: bool = False,
+    semantic_current_vectors: np.ndarray | None = None,
+    semantic_delta_vectors: np.ndarray | None = None,
+) -> float:
     array = np.asarray(signal, dtype=float)
     if array.ndim == 1:
         array = array.reshape(-1, 1)
     n_points = max(int(signal.shape[0]), 2)
+    if custom_cost and (
+        semantic_current_vectors is not None or semantic_delta_vectors is not None
+    ):
+        score_variance = float(np.var(array[:, 0]))
+        semantic_variance = 0.0
+        for vectors in (semantic_current_vectors, semantic_delta_vectors):
+            if vectors is None:
+                continue
+            semantic_variance += float(np.sum(np.var(np.asarray(vectors, dtype=float), axis=0)))
+        return max(
+            1e-8,
+            np.log(n_points)
+            * n_points
+            * max(score_variance + semantic_variance, 1e-8)
+            * SEMANTIC_COST_PENALTY_MULTIPLIER,
+        )
     if custom_cost and array.shape[1] > 1:
         variances = np.var(array, axis=0)
         stable = variances[np.isfinite(variances) & (variances > 1e-12)]
@@ -557,6 +642,62 @@ def _default_penalty(signal: np.ndarray, *, custom_cost: bool = False) -> float:
         )
     variance = float(np.var(array))
     return max(1e-8, np.log(n_points) * max(variance, 1e-8))
+
+
+def _semantic_vector_matrix(scores: pd.DataFrame, *, column: str) -> np.ndarray | None:
+    if column not in scores.columns:
+        return None
+    values = list(scores[column])
+    if not values:
+        return None
+    first = values[0]
+    if first is None:
+        return None
+    matrix = np.vstack([np.asarray(value, dtype=float) for value in values])
+    return matrix if matrix.size else None
+
+
+def _normalized_weighted_signal(scores: pd.DataFrame) -> np.ndarray:
+    weighted = cast(pd.Series, scores["weighted_score"]).astype(float).to_numpy()
+    positive = weighted[weighted > 0.0]
+    if positive.size == 0:
+        return weighted
+    scale = float(np.quantile(positive, 0.75))
+    if not np.isfinite(scale) or scale <= 0.0:
+        scale = float(np.max(positive))
+    if not np.isfinite(scale) or scale <= 0.0:
+        scale = 1.0
+    return weighted / scale
+
+
+def _semantic_prefix_sums(weights: np.ndarray, vectors: np.ndarray | None) -> np.ndarray | None:
+    if vectors is None:
+        return None
+    weighted = vectors * weights[:, None]
+    return np.vstack([np.zeros((1, weighted.shape[1]), dtype=float), np.cumsum(weighted, axis=0)])
+
+
+def _semantic_prefix_norm_sums(weights: np.ndarray, vectors: np.ndarray | None) -> np.ndarray | None:
+    if vectors is None:
+        return None
+    weighted_norms = weights * np.sum(vectors * vectors, axis=1)
+    return np.concatenate([[0.0], np.cumsum(weighted_norms)])
+
+
+def _semantic_scatter_cost(
+    *,
+    prefix_sums: np.ndarray | None,
+    prefix_norm_sums: np.ndarray | None,
+    start: int,
+    end: int,
+    weight: float,
+) -> float:
+    if prefix_sums is None or prefix_norm_sums is None or weight <= 0.0:
+        return 0.0
+    segment_sum = prefix_sums[end] - prefix_sums[start]
+    segment_norm_sum = float(prefix_norm_sums[end] - prefix_norm_sums[start])
+    segment_scatter = segment_norm_sum - (float(np.dot(segment_sum, segment_sum)) / weight)
+    return float(max(0.0, segment_scatter))
 
 
 def _breakpoint_bounds(n_points: int, breakpoints: list[int]) -> list[tuple[int, int]]:
@@ -620,6 +761,9 @@ def _event_rows_from_segments(
         support_start = _min_timestamp(event_rows, "window_start")
         support_end = _max_timestamp(event_rows, "window_end")
         score_series = cast(pd.Series, event_rows["weighted_score"]).astype(float)
+        semantic_current_signature, semantic_delta_signature = _event_semantic_signatures(
+            event_rows
+        )
         rows.append(
             {
                 "concept_id": concept_id,
@@ -667,9 +811,179 @@ def _event_rows_from_segments(
                 "source_prominence_area": _float_cell(
                     cast(object, current.get("prominence_area", np.nan))
                 ),
+                "_semantic_current_signature": semantic_current_signature,
+                "_semantic_delta_signature": semantic_delta_signature,
             }
         )
     return rows
+
+
+def _event_semantic_signatures(
+    rows: pd.DataFrame,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    return (
+        _weighted_semantic_signature(rows, column="_semantic_current_mean"),
+        _weighted_semantic_signature(rows, column="_semantic_delta_mean"),
+    )
+
+
+def _weighted_semantic_signature(rows: pd.DataFrame, *, column: str) -> np.ndarray | None:
+    if rows.empty or column not in rows.columns:
+        return None
+    values = list(rows[column])
+    if not values or any(value is None for value in values):
+        return None
+    matrix = np.vstack([np.asarray(value, dtype=float) for value in values])
+    if matrix.size == 0:
+        return None
+    weights = cast(pd.Series, rows["weighted_score"]).astype(float).to_numpy()
+    weights = np.where(np.isfinite(weights) & (weights > 0.0), weights, 0.0)
+    if float(np.sum(weights)) <= 0.0:
+        weights = np.ones(len(matrix), dtype=float)
+    return np.average(matrix, axis=0, weights=weights)
+
+
+def _merge_semantically_similar_events(
+    events: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    if len(events) < 2:
+        return events
+    ordered = sorted(
+        events,
+        key=lambda event: (
+            str(event.get("concept_id", "")),
+            str(event.get("scale", "")),
+            _timestamp_cell(cast(object, event.get("anchor_start", event["window_start"]))),
+        ),
+    )
+    merged: list[dict[str, object]] = [ordered[0].copy()]
+    for candidate in ordered[1:]:
+        current = merged[-1]
+        if _should_merge_semantic_event_pair(current, candidate):
+            merged[-1] = _merge_semantic_event_pair(current, candidate)
+            continue
+        merged.append(candidate.copy())
+    return merged
+
+
+def _should_merge_semantic_event_pair(
+    left: dict[str, object],
+    right: dict[str, object],
+) -> bool:
+    if str(left.get("concept_id", "")) != str(right.get("concept_id", "")):
+        return False
+    if str(left.get("scale", "")) != str(right.get("scale", "")):
+        return False
+    left_anchor_end = _timestamp_cell(cast(object, left.get("anchor_end", left["window_end"])))
+    right_anchor_start = _timestamp_cell(
+        cast(object, right.get("anchor_start", right["window_start"]))
+    )
+    gap_days = max(
+        0.0,
+        float((right_anchor_start - left_anchor_end).total_seconds() / 86400.0),
+    )
+    if gap_days > SEMANTIC_EVENT_MERGE_MAX_GAP_DAYS:
+        return False
+    left_current = cast(np.ndarray | None, left.get("_semantic_current_signature"))
+    right_current = cast(np.ndarray | None, right.get("_semantic_current_signature"))
+    left_delta = cast(np.ndarray | None, left.get("_semantic_delta_signature"))
+    right_delta = cast(np.ndarray | None, right.get("_semantic_delta_signature"))
+    current_similarity = _cosine_similarity(left_current, right_current)
+    delta_similarity = _cosine_similarity(left_delta, right_delta)
+    return current_similarity >= SEMANTIC_EVENT_MERGE_STRONG_CURRENT_SIMILARITY or (
+        current_similarity >= SEMANTIC_EVENT_MERGE_CURRENT_SIMILARITY
+        and delta_similarity >= SEMANTIC_EVENT_MERGE_DELTA_SIMILARITY
+    )
+
+
+def _merge_semantic_event_pair(
+    left: dict[str, object],
+    right: dict[str, object],
+) -> dict[str, object]:
+    merged = left.copy()
+    left_windows = int(left.get("source_window_count", 0))
+    right_windows = int(right.get("source_window_count", 0))
+    total_windows = max(1, left_windows + right_windows)
+    merged["window_end"] = right["window_end"]
+    merged["anchor_end"] = right.get("anchor_end", right["window_end"])
+    merged["evidence_end"] = right.get("evidence_end", right["window_end"])
+    merged["support_end"] = right.get("support_end", right["window_end"])
+    merged["score"] = max(float(left["score"]), float(right["score"]))
+    merged["weighted_score"] = max(float(left["weighted_score"]), float(right["weighted_score"]))
+    merged["left_count"] = max(int(left["left_count"]), int(right["left_count"]))
+    merged["right_count"] = max(int(left["right_count"]), int(right["right_count"]))
+    merged["min_support"] = min(int(left["min_support"]), int(right["min_support"]))
+    merged["left_impurity"] = max(float(left["left_impurity"]), float(right["left_impurity"]))
+    merged["right_impurity"] = max(
+        float(left["right_impurity"]),
+        float(right["right_impurity"]),
+    )
+    merged["source_window_count"] = total_windows
+    merged["source_score_max"] = max(
+        float(left.get("source_score_max", 0.0)),
+        float(right.get("source_score_max", 0.0)),
+    )
+    merged["source_score_median"] = float(
+        np.median(
+            [
+                float(left.get("source_score_median", 0.0)),
+                float(right.get("source_score_median", 0.0)),
+            ]
+        )
+    )
+    merged["source_score_mean"] = (
+        (float(left.get("source_score_mean", 0.0)) * left_windows)
+        + (float(right.get("source_score_mean", 0.0)) * right_windows)
+    ) / float(total_windows)
+    merged["source_score_prominence"] = max(
+        float(left.get("source_score_prominence", 0.0)),
+        float(right.get("source_score_prominence", 0.0)),
+    )
+    merged["source_prominence_area"] = float(left.get("source_prominence_area", 0.0)) + float(
+        right.get("source_prominence_area", 0.0)
+    )
+    left_signature = cast(np.ndarray | None, left.get("_semantic_current_signature"))
+    right_signature = cast(np.ndarray | None, right.get("_semantic_current_signature"))
+    merged["_semantic_current_signature"] = _merge_signature_vectors(
+        left_signature,
+        right_signature,
+        left_weight=left_windows,
+        right_weight=right_windows,
+    )
+    left_delta_signature = cast(np.ndarray | None, left.get("_semantic_delta_signature"))
+    right_delta_signature = cast(np.ndarray | None, right.get("_semantic_delta_signature"))
+    merged["_semantic_delta_signature"] = _merge_signature_vectors(
+        left_delta_signature,
+        right_delta_signature,
+        left_weight=left_windows,
+        right_weight=right_windows,
+    )
+    return merged
+
+
+def _merge_signature_vectors(
+    left: np.ndarray | None,
+    right: np.ndarray | None,
+    *,
+    left_weight: int,
+    right_weight: int,
+) -> np.ndarray | None:
+    if left is None:
+        return right
+    if right is None:
+        return left
+    total = max(1, left_weight + right_weight)
+    return ((left * left_weight) + (right * right_weight)) / float(total)
+
+
+def _cosine_similarity(left: np.ndarray | None, right: np.ndarray | None) -> float:
+    if left is None or right is None:
+        return -1.0
+    left_norm = float(np.linalg.norm(left))
+    right_norm = float(np.linalg.norm(right))
+    if left_norm == 0.0 or right_norm == 0.0:
+        return -1.0
+    return float(np.dot(left, right) / (left_norm * right_norm))
 
 
 def _multiscale_event_rows_from_segments(

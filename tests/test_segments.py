@@ -6,7 +6,9 @@ import pandas as pd
 from tracecc.segments import (
     _default_penalty,
     _WeightedImpurityCost,
+    _event_rows_from_segments,
     _mark_prominent_segments,
+    _merge_semantically_similar_events,
     _multiscale_concept_timeline,
     _multiscale_episode_ranges,
     segment_drift_timeline,
@@ -119,7 +121,7 @@ def test_segment_drift_timeline_multiscale_segments_one_scale_independently() ->
 
     assert not segments.empty
     assert set(segments["scale"]) == {"14D"}
-    assert set(events["scale"]) == {"14D"}
+    assert events.empty
 
 
 def test_segment_drift_timeline_multiscale_requires_pelt() -> None:
@@ -491,6 +493,189 @@ def test_segment_drift_timeline_multiscale_uses_anchor_time_for_event_boundary()
     assert events.iloc[0]["anchor_start"] == pd.Timestamp("2021-07-16 12:00:00")
 
 
+def test_event_rows_from_segments_compare_second_mode_against_intervening_segment() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 10,
+            "window_start": pd.date_range("2020-01-01", periods=10, freq="D"),
+            "window_end": pd.date_range("2020-01-02", periods=10, freq="D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=10, freq="D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=10, freq="D"),
+            "score": [0.02, 0.02, 0.10, 0.10, 0.03, 0.03, 0.09, 0.09, 0.02, 0.02],
+            "weighted_score": [0.10, 0.10, 0.50, 0.50, 0.15, 0.15, 0.45, 0.45, 0.10, 0.10],
+            "left_impurity": [0.1] * 10,
+            "right_impurity": [0.1] * 10,
+            "left_count": [10] * 10,
+            "right_count": [10] * 10,
+            "min_support": [10] * 10,
+            "scale": ["30D"] * 10,
+            "method": ["prototype32_adjacent"] * 10,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-01-03", 2, 0.10, False, 0.0, 0.0),
+            _segment_row(1, "2020-01-03", "2020-01-05", 2, 0.50, True, 0.2, 0.4),
+            _segment_row(2, "2020-01-05", "2020-01-07", 2, 0.15, False, 0.0, 0.0),
+            _segment_row(3, "2020-01-07", "2020-01-09", 2, 0.45, True, 0.15, 0.3),
+            _segment_row(4, "2020-01-09", "2020-01-11", 2, 0.10, False, 0.0, 0.0),
+        ]
+    )
+
+    events = _event_rows_from_segments(
+        "concept",
+        scores,
+        segments,
+        event_stat="max",
+        event_onset_ratio=None,
+        evidence_mode="anchor",
+        multiscale=False,
+    )
+
+    assert len(events) == 2
+    assert events[0]["comparison_start"] == pd.Timestamp("2020-01-01")
+    assert events[0]["comparison_end"] == pd.Timestamp("2020-01-03")
+    assert events[1]["comparison_start"] == pd.Timestamp("2020-01-05")
+    assert events[1]["comparison_end"] == pd.Timestamp("2020-01-07")
+
+
+def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separate() -> None:
+    events = [
+        {
+            "concept_id": "concept",
+            "scale": "30D",
+            "window_start": pd.Timestamp("2020-01-03"),
+            "window_end": pd.Timestamp("2020-01-05"),
+            "comparison_start": pd.Timestamp("2020-01-01"),
+            "comparison_end": pd.Timestamp("2020-01-03"),
+            "anchor_start": pd.Timestamp("2020-01-03"),
+            "anchor_end": pd.Timestamp("2020-01-05"),
+            "evidence_start": pd.Timestamp("2020-01-03"),
+            "evidence_end": pd.Timestamp("2020-01-05"),
+            "support_start": pd.Timestamp("2020-01-01"),
+            "support_end": pd.Timestamp("2020-01-05"),
+            "left_impurity": 0.1,
+            "right_impurity": 0.1,
+            "left_count": 10,
+            "right_count": 10,
+            "min_support": 10,
+            "score": 0.5,
+            "weighted_score": 0.5,
+            "source_window_count": 2,
+            "source_score_max": 0.5,
+            "source_score_median": 0.5,
+            "source_score_mean": 0.5,
+            "source_score_prominence": 0.2,
+            "source_prominence_area": 0.4,
+            "_semantic_current_signature": np.array([1.0, 0.0]),
+            "_semantic_delta_signature": np.array([1.0, 0.0]),
+        },
+        {
+            "concept_id": "concept",
+            "scale": "30D",
+            "window_start": pd.Timestamp("2020-01-07"),
+            "window_end": pd.Timestamp("2020-01-09"),
+            "comparison_start": pd.Timestamp("2020-01-05"),
+            "comparison_end": pd.Timestamp("2020-01-07"),
+            "anchor_start": pd.Timestamp("2020-01-07"),
+            "anchor_end": pd.Timestamp("2020-01-09"),
+            "evidence_start": pd.Timestamp("2020-01-07"),
+            "evidence_end": pd.Timestamp("2020-01-09"),
+            "support_start": pd.Timestamp("2020-01-05"),
+            "support_end": pd.Timestamp("2020-01-09"),
+            "left_impurity": 0.1,
+            "right_impurity": 0.1,
+            "left_count": 10,
+            "right_count": 10,
+            "min_support": 10,
+            "score": 0.45,
+            "weighted_score": 0.45,
+            "source_window_count": 2,
+            "source_score_max": 0.45,
+            "source_score_median": 0.45,
+            "source_score_mean": 0.45,
+            "source_score_prominence": 0.15,
+            "source_prominence_area": 0.3,
+            "_semantic_current_signature": np.array([0.0, 1.0]),
+            "_semantic_delta_signature": np.array([0.0, 1.0]),
+        },
+    ]
+
+    merged = _merge_semantically_similar_events(events)
+
+    assert len(merged) == 2
+
+
+def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> None:
+    events = [
+        {
+            "concept_id": "concept",
+            "scale": "30D",
+            "window_start": pd.Timestamp("2020-01-03"),
+            "window_end": pd.Timestamp("2020-01-05"),
+            "comparison_start": pd.Timestamp("2020-01-01"),
+            "comparison_end": pd.Timestamp("2020-01-03"),
+            "anchor_start": pd.Timestamp("2020-01-03"),
+            "anchor_end": pd.Timestamp("2020-01-05"),
+            "evidence_start": pd.Timestamp("2020-01-03"),
+            "evidence_end": pd.Timestamp("2020-01-05"),
+            "support_start": pd.Timestamp("2020-01-01"),
+            "support_end": pd.Timestamp("2020-01-05"),
+            "left_impurity": 0.1,
+            "right_impurity": 0.1,
+            "left_count": 10,
+            "right_count": 10,
+            "min_support": 10,
+            "score": 0.5,
+            "weighted_score": 0.5,
+            "source_window_count": 2,
+            "source_score_max": 0.5,
+            "source_score_median": 0.5,
+            "source_score_mean": 0.5,
+            "source_score_prominence": 0.2,
+            "source_prominence_area": 0.4,
+            "_semantic_current_signature": np.array([1.0, 0.0]),
+            "_semantic_delta_signature": np.array([1.0, 0.0]),
+        },
+        {
+            "concept_id": "concept",
+            "scale": "30D",
+            "window_start": pd.Timestamp("2020-01-07"),
+            "window_end": pd.Timestamp("2020-01-09"),
+            "comparison_start": pd.Timestamp("2020-01-05"),
+            "comparison_end": pd.Timestamp("2020-01-07"),
+            "anchor_start": pd.Timestamp("2020-01-07"),
+            "anchor_end": pd.Timestamp("2020-01-09"),
+            "evidence_start": pd.Timestamp("2020-01-07"),
+            "evidence_end": pd.Timestamp("2020-01-09"),
+            "support_start": pd.Timestamp("2020-01-05"),
+            "support_end": pd.Timestamp("2020-01-09"),
+            "left_impurity": 0.1,
+            "right_impurity": 0.1,
+            "left_count": 10,
+            "right_count": 10,
+            "min_support": 10,
+            "score": 0.45,
+            "weighted_score": 0.45,
+            "source_window_count": 2,
+            "source_score_max": 0.45,
+            "source_score_median": 0.45,
+            "source_score_mean": 0.45,
+            "source_score_prominence": 0.15,
+            "source_prominence_area": 0.3,
+            "_semantic_current_signature": np.array([0.9999, 0.0001]),
+            "_semantic_delta_signature": np.array([0.9999, 0.0001]),
+        },
+    ]
+
+    merged = _merge_semantically_similar_events(events)
+
+    assert len(merged) == 1
+    assert merged[0]["comparison_start"] == pd.Timestamp("2020-01-01")
+    assert merged[0]["window_end"] == pd.Timestamp("2020-01-09")
+    assert merged[0]["source_window_count"] == 4
+
+
 def test_default_penalty_for_custom_cost_uses_robust_feature_scale() -> None:
     signal = pd.DataFrame(
         {
@@ -510,23 +695,100 @@ def test_default_penalty_for_custom_cost_uses_robust_feature_scale() -> None:
     assert penalty < naive_penalty
 
 
-def test_weighted_impurity_cost_ignores_auxiliary_raw_score_feature() -> None:
+def test_default_penalty_with_semantic_vectors_uses_custom_cost_scale() -> None:
+    signal = np.array(
+        [
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+        ],
+        dtype=float,
+    )
+    semantic = np.array(
+        [
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+        ],
+        dtype=float,
+    )
+
+    penalty = _default_penalty(
+        signal,
+        custom_cost=True,
+        semantic_current_vectors=semantic,
+        semantic_delta_vectors=semantic,
+    )
+
+    assert penalty > 0.0
+    assert penalty < 100.0
+
+
+def test_weighted_impurity_cost_tracks_weighted_score_feature() -> None:
     base = np.array(
         [
-            [0.10, 0.01, 0.10, 0.10, 10.0, 12.0],
-            [0.12, 0.02, 0.10, 0.10, 20.0, 22.0],
-            [0.40, 0.03, 0.10, 0.10, 30.0, 32.0],
-            [0.38, 0.04, 0.10, 0.10, 40.0, 42.0],
+            [0.10, 0.10, 0.10, 10.0, 12.0],
+            [0.12, 0.10, 0.10, 20.0, 22.0],
+            [0.40, 0.10, 0.10, 30.0, 32.0],
+            [0.38, 0.10, 0.10, 40.0, 42.0],
+        ],
+        dtype=float,
+    )
+    base_semantic = np.array(
+        [
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 1.0],
         ],
         dtype=float,
     )
     altered = base.copy()
-    altered[:, 1] = [10.0, 20.0, 30.0, 40.0]
+    altered[:, 0] = [10.0, 20.0, 30.0, 40.0]
 
-    base_cost = _WeightedImpurityCost().fit(base).error(0, len(base))
-    altered_cost = _WeightedImpurityCost().fit(altered).error(0, len(altered))
+    base_cost = _WeightedImpurityCost(
+        semantic_current_vectors=base_semantic,
+        semantic_delta_vectors=base_semantic,
+    ).fit(base).error(0, len(base))
+    altered_cost = _WeightedImpurityCost(
+        semantic_current_vectors=base_semantic,
+        semantic_delta_vectors=base_semantic,
+    ).fit(altered).error(0, len(altered))
 
-    assert base_cost == altered_cost
+    assert base_cost != altered_cost
+
+
+def test_weighted_impurity_cost_adds_prefix_computable_semantic_scatter() -> None:
+    signal = np.array(
+        [
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+        ],
+        dtype=float,
+    )
+    semantic = np.array(
+        [
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+        ],
+        dtype=float,
+    )
+    cost = _WeightedImpurityCost(
+        semantic_current_vectors=semantic,
+        semantic_delta_vectors=semantic,
+    ).fit(signal)
+
+    unsplit = cost.error(0, len(signal))
+    split = cost.error(0, 2) + cost.error(2, len(signal))
+
+    assert unsplit > 0.0
+    assert split < unsplit
 
 
 def test_mark_prominent_segments_uses_area_for_sustained_hump() -> None:
