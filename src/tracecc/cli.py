@@ -475,6 +475,13 @@ def events(
             help="Emit events without a credible end as open-ended.",
         ),
     ] = True,
+    ruptures_penalty: Annotated[
+        float | None,
+        typer.Option(
+            "--ruptures-penalty",
+            help="PELT penalty for multiscale-ruptures. Defaults to a variance-based heuristic.",
+        ),
+    ] = None,
     vector_dim: Annotated[
         int,
         typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
@@ -511,6 +518,7 @@ def events(
             boundary_lookback=boundary_lookback,
             boundary_lookahead=boundary_lookahead,
             open_ended=open_ended,
+            ruptures_penalty=ruptures_penalty,
             vector_dim=vector_dim,
             precision=precision,
             out_dir=out,

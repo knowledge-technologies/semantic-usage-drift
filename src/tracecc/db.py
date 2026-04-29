@@ -86,9 +86,13 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
             comparison_start TIMESTAMP NOT NULL,
             comparison_end TIMESTAMP NOT NULL,
             score DOUBLE NOT NULL,
+            weighted_score DOUBLE,
+            left_impurity DOUBLE,
+            right_impurity DOUBLE,
             left_count INTEGER NOT NULL,
             right_count INTEGER NOT NULL,
             min_support INTEGER NOT NULL DEFAULT 0,
+            scale TEXT DEFAULT '',
             method TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -97,6 +101,16 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     connection.execute(
         "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS min_support INTEGER DEFAULT 0"
     )
+    connection.execute(
+        "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS weighted_score DOUBLE"
+    )
+    connection.execute(
+        "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS left_impurity DOUBLE"
+    )
+    connection.execute(
+        "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS right_impurity DOUBLE"
+    )
+    connection.execute("ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS scale TEXT DEFAULT ''")
 
 
 def ensure_prototype_schema(connection: duckdb.DuckDBPyConnection, *, vector_dim: int) -> None:

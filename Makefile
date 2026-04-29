@@ -63,10 +63,12 @@ BOUNDARY_MAD_MULTIPLIER ?= 3.0
 BOUNDARY_LOOKBACK ?=
 BOUNDARY_LOOKAHEAD ?=
 OPEN_ENDED ?= 1
+RUPTURES_PENALTY ?=
+RUPTURES_PENALTY ?=
 
 SNIPPET_TOP ?= 5
 CONTEXT_WORDS ?= 3
-REPORT_CONCEPT ?=
+REPORT_CONCEPT ?= val
 TOP_PERIODS ?= 20
 PERIOD_SELECTION ?= auto
 TOP_SNIPPETS ?= 5
@@ -125,6 +127,7 @@ BOUNDARY_LOOKAHEAD_ARG := $(if $(BOUNDARY_LOOKAHEAD),--boundary-lookahead $(BOUN
 LOCAL_FILES_ONLY_ARG := $(if $(filter 1 true yes,$(LOCAL_FILES_ONLY)),--local-files-only,)
 REPORT_CONCEPT_ARG := $(if $(REPORT_CONCEPT),--concept-id $(REPORT_CONCEPT),)
 OPEN_ENDED_ARG := $(if $(filter 1 true yes,$(OPEN_ENDED)),--open-ended,--no-open-ended)
+RUPTURES_PENALTY_ARG := $(if $(RUPTURES_PENALTY),--ruptures-penalty $(RUPTURES_PENALTY),)
 PROTOTYPE_ARGS := --precision $(PRECISION)
 
 ifeq ($(strip $(TIMELINE_CONCEPT)),)
@@ -140,7 +143,7 @@ help:
 > @printf '%s\n' \
 >   'Main targets:' \
 >   '  make pipeline       ingest, targets, embed, sketch, detect' \
->   '  make reports        full pipeline plus events, snippets, HTML report, heatmap' \
+>   '  make reports        full pipeline plus events, snippets, val HTML report, heatmap' \
 >   '  make timeline TIMELINE_CONCEPT=val' \
 >   '  make embed-remote   run ingest, targets, embed remotely, then sync DB back' \
 >   '  make run-remote     sync, run reports remotely, sync DB/reports back' \
@@ -148,6 +151,7 @@ help:
 >   'Common parameters:' \
 >   '  REPORT_CONCEPT=val TOP_PERIODS=20 PERIOD_SELECTION=auto TOP_SNIPPETS=5' \
 >   '  WINDOW=30D,6M,2Y WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=adjacent' \
+>   '  EVENT_RESOLVER=multiscale-ruptures RUPTURES_PENALTY=' \
 >   '  VECTOR_DIM=32 PRECISION=float16' \
 >   '' \
 >   'Put persistent local overrides in .config.mk.'
@@ -222,6 +226,7 @@ $(STATE_DIR)/events.params: Makefile | $(STATE_DIR)
 > BOUNDARY_MAD_MULTIPLIER=$(BOUNDARY_MAD_MULTIPLIER)
 > BOUNDARY_LOOKBACK=$(BOUNDARY_LOOKBACK)
 > BOUNDARY_LOOKAHEAD=$(BOUNDARY_LOOKAHEAD)
+> RUPTURES_PENALTY=$(RUPTURES_PENALTY)
 > OPEN_ENDED=$(OPEN_ENDED))
 
 $(STATE_DIR)/snippets.params: Makefile | $(STATE_DIR)
@@ -284,7 +289,7 @@ $(DRIFT_DIR)/drift_scores.csv $(DRIFT_DIR)/drift_scores.parquet $(DETECT_STAMP):
 > touch $(DETECT_STAMP)
 
 $(EVENT_DIR)/event_scores.csv $(EVENT_DIR)/event_scores.parquet $(EVENTS_STAMP): $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/events.params $(TRACECC_SOURCES) | $(STATE_DIR)
-> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(EVENT_SOURCE_MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) --out $(EVENT_DIR) --progress
+> $(TRACECC) events $(DRIFT_DIR)/drift_scores.csv --db $(DB_PATH) --resolver $(EVENT_RESOLVER) --vector-dim $(VECTOR_DIM) $(PROTOTYPE_ARGS) --merge-days $(MERGE_DAYS) --search-step $(EVENT_SEARCH_STEP) --window $(EVENT_WINDOW) --window-step $(EVENT_WINDOW_STEP) $(EVENT_MAX_WINDOW_ARG) --min-support $(EVENT_SOURCE_MIN_SUPPORT) --boundary-min-support $(BOUNDARY_MIN_SUPPORT) --event-min-support $(EVENT_MIN_SUPPORT) --boundary-mad-multiplier $(BOUNDARY_MAD_MULTIPLIER) $(BOUNDARY_LOOKBACK_ARG) $(BOUNDARY_LOOKAHEAD_ARG) $(OPEN_ENDED_ARG) $(RUPTURES_PENALTY_ARG) --out $(EVENT_DIR) --progress
 > touch $(EVENTS_STAMP)
 
 $(SNIPPET_DIR)/snippets.csv $(SNIPPET_DIR)/snippets.parquet $(SNIPPETS_STAMP): $(EVENT_DIR)/event_scores.csv $(STATE_DIR)/snippets.params $(TRACECC_SOURCES) | $(STATE_DIR)

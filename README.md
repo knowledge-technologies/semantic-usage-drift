@@ -26,10 +26,9 @@ tracecc run corpus.csv targets.csv \
   --text-col text \
   --timestamp-col timestamp \
   --metadata-cols source,genre \
-  --method prototype \
   --vector-dim 32 \
   --precision float16 \
-  --window 7D \
+  --window 14D,30D,180D \
   --out reports
 ```
 
@@ -39,15 +38,15 @@ Individual pipeline steps are also available:
 tracecc ingest corpus.csv --db trace.duckdb
 tracecc targets targets.csv --db trace.duckdb
 tracecc embed --db trace.duckdb
-tracecc sketch --db trace.duckdb --method prototype --vector-dim 32 --precision float16
-tracecc detect --db trace.duckdb --method prototype --vector-dim 32 --precision float16 --out reports
-tracecc detect --db trace.duckdb --method prototype --vector-dim 32 --precision float16 \
+tracecc sketch --db trace.duckdb --vector-dim 32 --precision float16
+tracecc detect --db trace.duckdb --vector-dim 32 --precision float16 --out reports
+tracecc detect --db trace.duckdb --vector-dim 32 --precision float16 \
   --window 30D --min-support 10 --window-step 10D --max-window 365D \
   --baseline adjacent --out reports_support10
-tracecc events reports_support10/drift_scores.csv --db trace.duckdb --method prototype \
+tracecc events reports_support10/drift_scores.csv --db trace.duckdb \
   --vector-dim 32 --precision float16 --out reports_support10/events
 tracecc snippets --db trace.duckdb --periods reports_support10/events/event_scores.csv \
-  --method prototype --vector-dim 32 --precision float16 --out reports_support10/snippets
+  --vector-dim 32 --precision float16 --out reports_support10/snippets
 tracecc heatmap reports/drift_scores.csv --output reports/drift_heatmap.png
 tracecc timeline reports/drift_scores.csv socialno_delo --output reports/socialno_delo_timeline.png
 ```
@@ -57,10 +56,15 @@ L2-normalized 32-D embedding prefixes, quantized before summing according to
 `--precision`. DuckDB stores these sums as `FLOAT[32]`; `float16` and `bfloat16`
 control the quantization applied before aggregation, not the DuckDB column type.
 
-Dense SRP/RACE sketches remain available for comparison with `--method race`
-and the RACE-specific `--rows`, `--bits`, `--mom-groups`, and `--seed` options.
-Existing DuckDB files created with the older sparse `sketches` table should be
-rebuilt by rerunning `sketch` and `detect`, or by rerunning the full pipeline.
+The current implementation uses additive prototype sketches throughout. Existing
+DuckDB files created with older sketch schemas should be rebuilt by rerunning
+`sketch` and `detect`, or by rerunning the full pipeline.
+
+The Slovene word-usage benchmark can be rendered as a TRACE-native HTML report with:
+
+```bash
+python slovene-demo/trace_word_usage_report.py --local-files-only
+```
 
 Development checks:
 
@@ -121,7 +125,11 @@ Instead, the system can operate with very fine-grained temporal units, including
 - a **single day** as a temporal unit
 - any other narrow interval supported by the corpus density
 
-This is appropriate because the Phase 1 comparison layer is based on **RACE sketches**, which support efficient comparison between distributions associated with different periods. Since the sketching layer is designed for fast approximate comparison, there is no strong methodological reason to force large predefined periods such as years or decades at the representation stage.
+This is appropriate because the Phase 1 comparison layer is based on compact
+prototype sketches, which support efficient comparison between distributions
+associated with different periods. Since the sketching layer is designed for
+fast approximate comparison, there is no strong methodological reason to force
+large predefined periods such as years or decades at the representation stage.
 
 A more precise way to think about the temporal setup is:
 
@@ -378,9 +386,13 @@ For each target concept, the system:
 - maps them into a sketchable representation
 - maintains approximate summaries over chosen temporal windows
 
-In this design, concept-instance vectors are mapped to a **RACE sketch**, which allows efficient approximate comparison between periods. A KDE-like view can then be used over the sketch representation to estimate and compare distributions.
+In this design, concept-instance vectors are mapped to a compact additive
+prototype sketch, which allows efficient approximate comparison between periods.
+A KDE-like view can then be used over the sketch representation to estimate and
+compare distributions.
 
-A key point is that because RACE enables fast comparison, temporal units can remain fine-grained:
+A key point is that because the sketch layer enables fast comparison, temporal
+units can remain fine-grained:
 
 - single documents
 - days
@@ -719,7 +731,7 @@ Add sparse semantic-neighbor borrowing only for similar words present in the sam
 
 ### Step 5: Sketching layer
 
-Map concept-instance vectors into RACE sketches and maintain fine-grained temporal updates.
+Map concept-instance vectors into prototype sketches and maintain fine-grained temporal updates.
 
 ### Step 6: Temporal comparison and change ranking
 
@@ -789,4 +801,13 @@ This formulation is broad enough for interdisciplinary use while remaining techn
 
 ## 16. Concise Summary
 
-The system models each target term in a document as a **document-conditioned concept instance** derived from a sense-aware word representation enriched by local co-occurrence structure and semantically related lexical realizations present in the same document. In Phase 1, distributions of these concept instances are tracked over time using approximate sketches such as RACE, allowing efficient comparison between fine-grained temporal units, including individual documents or days. This phase detects and localizes candidate concept changes at scale. In Phase 2, flagged concept-time intervals are analyzed with richer, slower methods to determine the substantive nature of the shift, such as lexical-semantic drift, thematic recontextualization, or framing change.
+The system models each target term in a document as a **document-conditioned
+concept instance** derived from a sense-aware word representation enriched by
+local co-occurrence structure and semantically related lexical realizations
+present in the same document. In Phase 1, distributions of these concept
+instances are tracked over time using compact prototype sketches, allowing
+efficient comparison between fine-grained temporal units, including individual
+documents or days. This phase detects and localizes candidate concept changes
+at scale. In Phase 2, flagged concept-time intervals are analyzed with richer,
+slower methods to determine the substantive nature of the shift, such as
+lexical-semantic drift, thematic recontextualization, or framing change.

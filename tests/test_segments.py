@@ -7,7 +7,10 @@ import pytest
 from tracecc.segments import (
     _default_penalty,
     _WeightedImpurityCost,
+    _effective_smooth_for_scale,
+    _event_candidate_rows_from_segments,
     _event_rows_from_segments,
+    _finalize_event_rows_from_candidates,
     _mark_prominent_segments,
     _merge_semantically_similar_events,
     _multiscale_concept_timeline,
@@ -37,10 +40,10 @@ def test_segment_drift_timeline_marks_high_drift_segments() -> None:
     assert len(segments) == 3
     assert segments["contains_alarm"].tolist() == [False, True, False]
     assert len(events) == 1
-    assert events.iloc[0]["comparison_start"] == pd.Timestamp("2020-01-01")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-05")
+    assert events.iloc[0]["comparison_start"] == pd.Timestamp("2020-01-01 00:00:00")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02 12:00:00")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03 12:00:00")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-04 12:00:00")
     assert events.iloc[0]["score"] == 0.9
     assert events.iloc[0]["method"] == "ruptures_score_segment"
 
@@ -62,8 +65,8 @@ def test_segment_drift_timeline_uses_detected_segment_boundaries() -> None:
 
     _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03 12:00:00")
+    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02 12:00:00")
     assert "support_start" not in events.columns
 
 
@@ -84,8 +87,8 @@ def test_segment_drift_timeline_summarizes_from_segment_rows_only() -> None:
 
     _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-05")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-08 00:00:00")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-09 00:00:00")
     assert events.iloc[0]["source_window_count"] == 2
     assert events.iloc[0]["source_score_max"] == 0.9
 
@@ -245,9 +248,9 @@ def test_multiscale_concept_timeline_uses_current_interval_start() -> None:
     ordered, signal = _multiscale_concept_timeline(pd.DataFrame(rows))
 
     assert ordered["window_start"].tolist() == [
-        pd.Timestamp("2019-12-30"),
         pd.Timestamp("2019-12-31"),
         pd.Timestamp("2020-01-01"),
+        pd.Timestamp("2020-01-02"),
     ]
     assert signal.shape == (3, 2)
 
@@ -401,8 +404,8 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
     _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
     assert len(events) == 1
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-15")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-29")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-18 12:00:00")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-25 12:00:00")
     assert events.iloc[0]["source_score_prominence"] > 0.0
     assert events.iloc[0]["source_prominence_area"] > events.iloc[0]["source_score_prominence"]
 
@@ -493,7 +496,7 @@ def test_segment_drift_timeline_uses_breakpoint_for_event_boundary() -> None:
     _segments, events = segment_drift_timeline(scores, algorithm="pelt", penalty=1e-4, min_size=2)
 
     assert len(events) == 1
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2021-07-01")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2021-11-19 00:00:00")
 
 
 def test_event_rows_from_segments_compare_second_mode_against_intervening_segment() -> None:
@@ -534,9 +537,9 @@ def test_event_rows_from_segments_compare_second_mode_against_intervening_segmen
 
     assert len(events) == 2
     assert events[0]["comparison_start"] == pd.Timestamp("2020-01-01")
-    assert events[0]["comparison_end"] == pd.Timestamp("2020-01-02")
+    assert events[0]["comparison_end"] == pd.Timestamp("2020-01-03")
     assert events[1]["comparison_start"] == pd.Timestamp("2020-01-05")
-    assert events[1]["comparison_end"] == pd.Timestamp("2020-01-06")
+    assert events[1]["comparison_end"] == pd.Timestamp("2020-01-07")
 
 
 def test_event_rows_use_only_segment_assigned_scores() -> None:
@@ -597,6 +600,109 @@ def test_event_rows_use_only_segment_assigned_scores() -> None:
     assert event["source_score_median"] == pytest.approx(0.395)
     assert event["window_start"] == pd.Timestamp("2020-01-03")
     assert event["window_end"] == pd.Timestamp("2020-01-05")
+
+
+def test_event_rows_normalize_baseline_span_for_short_baseline() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 6,
+            "window_start": pd.to_datetime(
+                [
+                    "2020-01-01",
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-07-01",
+                    "2020-08-01",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                    "2021-01-01",
+                    "2021-02-01",
+                ]
+            ),
+            "comparison_start": pd.date_range("2019-01-01", periods=6, freq="MS"),
+            "comparison_end": pd.date_range("2019-02-01", periods=6, freq="MS"),
+            "score": [0.02, 0.02, 0.02, 0.02, 0.50, 0.55],
+            "weighted_score": [0.10, 0.10, 0.10, 0.10, 0.50, 0.55],
+            "left_impurity": [0.1] * 6,
+            "right_impurity": [0.1] * 6,
+            "left_count": [10] * 6,
+            "right_count": [10] * 6,
+            "min_support": [10] * 6,
+            "scale": ["180D"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            {**_segment_row(0, "2020-01-01", "2020-02-01", 1, 0.02, False, 0.0, 0.0), "row_start": 0, "row_end": 1},
+            {**_segment_row(1, "2020-02-01", "2020-03-01", 1, 0.02, False, 0.0, 0.0), "row_start": 1, "row_end": 2},
+            {**_segment_row(2, "2020-03-01", "2020-04-01", 1, 0.02, False, 0.0, 0.0), "row_start": 2, "row_end": 3},
+            {**_segment_row(3, "2020-04-01", "2020-05-01", 1, 0.02, False, 0.0, 0.0), "row_start": 3, "row_end": 4},
+            {**_segment_row(4, "2020-07-01", "2021-01-01", 2, 0.50, True, 0.2, 20.0), "row_start": 4, "row_end": 6},
+        ]
+    )
+
+    events = _event_rows_from_segments("concept", scores, segments, event_stat="max")
+
+    assert len(events) == 1
+    assert events[0]["comparison_start"] == pd.Timestamp("2020-01-01")
+    assert events[0]["comparison_end"] == pd.Timestamp("2020-05-01")
+
+
+def test_event_rows_trim_overlong_baseline_span() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 5,
+            "window_start": pd.to_datetime(
+                [
+                    "2010-01-01",
+                    "2014-01-01",
+                    "2018-01-01",
+                    "2020-01-01",
+                    "2020-02-01",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2014-01-01",
+                    "2018-01-01",
+                    "2020-01-01",
+                    "2020-02-01",
+                    "2020-03-01",
+                ]
+            ),
+            "comparison_start": pd.date_range("2009-01-01", periods=5, freq="YS"),
+            "comparison_end": pd.date_range("2009-02-01", periods=5, freq="YS"),
+            "score": [0.02, 0.02, 0.02, 0.12, 0.11],
+            "weighted_score": [0.10, 0.10, 0.10, 0.12, 0.11],
+            "left_impurity": [0.1] * 5,
+            "right_impurity": [0.1] * 5,
+            "left_count": [10] * 5,
+            "right_count": [10] * 5,
+            "min_support": [10] * 5,
+            "scale": ["30D"] * 5,
+            "method": ["prototype32_adjacent"] * 5,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2010-01-01", "2020-01-01", 3, 0.02, False, 0.0, 0.0),
+            _segment_row(1, "2020-01-01", "2020-03-01", 2, 0.12, True, 0.05, 7.2),
+        ]
+    )
+
+    events = _event_rows_from_segments("concept", scores, segments, event_stat="max")
+
+    assert len(events) == 1
+    assert events[0]["comparison_start"] == pd.Timestamp("2019-09-03")
+    assert events[0]["comparison_end"] == pd.Timestamp("2020-01-01")
 
 
 def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separate() -> None:
@@ -710,6 +816,149 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
     assert merged[0]["comparison_start"] == pd.Timestamp("2020-01-01")
     assert merged[0]["window_end"] == pd.Timestamp("2020-01-09")
     assert merged[0]["source_window_count"] == 4
+
+
+def test_merge_semantically_similar_events_uses_scale_aware_gap_limit() -> None:
+    events = [
+        {
+            "concept_id": "concept",
+            "scale": "2Y",
+            "window_start": pd.Timestamp("2017-09-01"),
+            "window_end": pd.Timestamp("2018-09-01"),
+            "comparison_start": pd.Timestamp("2017-01-01"),
+            "comparison_end": pd.Timestamp("2017-09-01"),
+            "left_impurity": 0.1,
+            "right_impurity": 0.1,
+            "left_count": 10,
+            "right_count": 10,
+            "min_support": 10,
+            "score": 1.98,
+            "weighted_score": 1.98,
+            "source_window_count": 2,
+            "source_score_max": 1.98,
+            "source_score_median": 1.98,
+            "source_score_mean": 1.98,
+            "source_score_prominence": 0.8,
+            "source_prominence_area": 20.0,
+            "_semantic_current_signature": np.array([1.0, 0.0]),
+            "_semantic_delta_signature": np.array([1.0, 0.0]),
+        },
+        {
+            "concept_id": "concept",
+            "scale": "2Y",
+            "window_start": pd.Timestamp("2018-11-01"),
+            "window_end": pd.Timestamp("2019-10-01"),
+            "comparison_start": pd.Timestamp("2018-09-01"),
+            "comparison_end": pd.Timestamp("2018-11-01"),
+            "left_impurity": 0.1,
+            "right_impurity": 0.1,
+            "left_count": 10,
+            "right_count": 10,
+            "min_support": 10,
+            "score": 1.77,
+            "weighted_score": 1.77,
+            "source_window_count": 2,
+            "source_score_max": 1.77,
+            "source_score_median": 1.77,
+            "source_score_mean": 1.77,
+            "source_score_prominence": 0.7,
+            "source_prominence_area": 18.0,
+            "_semantic_current_signature": np.array([0.9999, 0.0001]),
+            "_semantic_delta_signature": np.array([0.9999, 0.0001]),
+        },
+    ]
+
+    merged = _merge_semantically_similar_events(events)
+
+    assert len(merged) == 1
+
+
+def test_finalize_event_rows_selects_baseline_after_semantic_merge() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 8,
+            "window_start": pd.to_datetime(
+                [
+                    "2020-01-01",
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                    "2020-06-01",
+                    "2020-07-01",
+                    "2020-08-01",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                    "2020-06-01",
+                    "2020-07-01",
+                    "2020-08-01",
+                    "2020-09-01",
+                ]
+            ),
+            "comparison_start": pd.date_range("2019-01-01", periods=8, freq="MS"),
+            "comparison_end": pd.date_range("2019-02-01", periods=8, freq="MS"),
+            "score": [0.02, 0.02, 0.55, 0.56, 0.03, 0.54, 0.53, 0.02],
+            "weighted_score": [0.10, 0.10, 0.55, 0.56, 0.12, 0.54, 0.53, 0.10],
+            "left_impurity": [0.1] * 8,
+            "right_impurity": [0.1] * 8,
+            "left_count": [10] * 8,
+            "right_count": [10] * 8,
+            "min_support": [10] * 8,
+            "scale": ["2Y"] * 8,
+            "method": ["prototype32_adjacent"] * 8,
+            "_semantic_current_mean": [
+                np.array([0.0, 1.0]),
+                np.array([0.0, 1.0]),
+                np.array([1.0, 0.0]),
+                np.array([1.0, 0.0]),
+                np.array([0.8, 0.2]),
+                np.array([0.9999, 0.0001]),
+                np.array([0.9999, 0.0001]),
+                np.array([0.0, 1.0]),
+            ],
+            "_semantic_delta_mean": [
+                np.array([0.0, 1.0]),
+                np.array([0.0, 1.0]),
+                np.array([1.0, 0.0]),
+                np.array([1.0, 0.0]),
+                np.array([0.8, 0.2]),
+                np.array([0.9999, 0.0001]),
+                np.array([0.9999, 0.0001]),
+                np.array([0.0, 1.0]),
+            ],
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-03-01", 2, 0.10, False, 0.0, 0.0),
+            _segment_row(1, "2020-03-01", "2020-05-01", 2, 0.56, True, 0.2, 12.0),
+            _segment_row(2, "2020-05-01", "2020-06-01", 1, 0.12, False, 0.0, 0.0),
+            _segment_row(3, "2020-06-01", "2020-08-01", 2, 0.54, True, 0.2, 11.0),
+            _segment_row(4, "2020-08-01", "2020-09-01", 1, 0.10, False, 0.0, 0.0),
+        ]
+    )
+
+    candidates = _event_candidate_rows_from_segments("concept", scores, segments, event_stat="max")
+    merged = _merge_semantically_similar_events(candidates)
+    events = _finalize_event_rows_from_candidates(scores, segments, merged)
+
+    assert len(events) == 1
+    assert events[0]["comparison_start"] == pd.Timestamp("2020-01-01")
+    assert events[0]["comparison_end"] == pd.Timestamp("2020-03-01")
+    assert events[0]["window_start"] == pd.Timestamp("2020-03-01")
+    assert events[0]["window_end"] == pd.Timestamp("2020-08-01")
+
+
+def test_effective_smooth_for_scale_reduces_short_scale_smoothing() -> None:
+    assert _effective_smooth_for_scale("30D", 3) == 1
+    assert _effective_smooth_for_scale("180D", 3) == 2
+    assert _effective_smooth_for_scale("2Y", 3) == 3
 
 
 def test_default_penalty_for_custom_cost_uses_robust_feature_scale() -> None:

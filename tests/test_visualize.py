@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import cast
 
@@ -7,6 +8,7 @@ import pytest
 from tracecc.reports import load_scores
 from tracecc.visualize import (
     _aggregate_timeline_series,
+    _configure_matplotlib_cache,
     _draw_timeline,
     _materialize_period_rank_scores,
     _normalize_display_weighted_score,
@@ -79,6 +81,28 @@ def test_load_scores_reads_csv_dates(tmp_path: Path) -> None:
 
     assert pd.api.types.is_datetime64_any_dtype(scores["window_start"])
     assert pd.api.types.is_datetime64_any_dtype(scores["comparison_start"])
+
+
+def test_configure_matplotlib_cache_sets_headless_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MPLCONFIGDIR", raising=False)
+    monkeypatch.delenv("MPLBACKEND", raising=False)
+
+    _configure_matplotlib_cache()
+
+    assert os.environ["MPLCONFIGDIR"] == "/tmp"
+    assert os.environ["MPLBACKEND"] == "Agg"
+
+
+def test_configure_matplotlib_cache_preserves_explicit_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MPLBACKEND", "module://custom.backend")
+
+    _configure_matplotlib_cache()
+
+    assert os.environ["MPLBACKEND"] == "Agg"
 
 
 def test_heatmap_matrix_filters_support_and_orders_by_max_score() -> None:
@@ -280,8 +304,8 @@ def test_draw_timeline_highlights_selected_multiscale_period() -> None:
         for kwargs in axis.plot_kwargs
         if "label" in kwargs and "alpha" in kwargs
     }
-    assert alphas_by_label["short 30D weighted (scaled)"] > alphas_by_label["14D weighted (scaled)"]
-    assert alphas_by_label["short 30D raw"] > alphas_by_label["14D raw"]
+    assert alphas_by_label["30D weighted (scaled)"] > alphas_by_label["14D weighted (scaled)"]
+    assert alphas_by_label["30D raw"] > alphas_by_label["14D raw"]
 
 
 def test_normalize_display_weighted_score_scales_per_series_with_robust_cap() -> None:
@@ -597,40 +621,50 @@ def test_selected_periods_are_chosen_independently_per_scale() -> None:
         [
             {
                 "concept_id": "term",
-                "scale": "2Y",
+                "scale": "90D",
+                "window_start": pd.Timestamp("2021-03-01"),
+                "window_end": pd.Timestamp("2021-06-01"),
+                "comparison_start": pd.Timestamp("2020-12-01"),
+                "comparison_end": pd.Timestamp("2021-03-01"),
+                "source_prominence_area": 3.0,
+                "source_score_max": 0.65,
+            },
+            {
+                "concept_id": "term",
+                "scale": "18M",
                 "window_start": pd.Timestamp("2020-01-01"),
-                "window_end": pd.Timestamp("2022-01-01"),
-                "comparison_start": pd.Timestamp("2018-01-01"),
+                "window_end": pd.Timestamp("2021-07-01"),
+                "comparison_start": pd.Timestamp("2018-07-01"),
                 "comparison_end": pd.Timestamp("2020-01-01"),
                 "source_prominence_area": 12.0,
                 "source_score_max": 0.95,
             },
             {
                 "concept_id": "term",
-                "scale": "2Y",
+                "scale": "18M",
                 "window_start": pd.Timestamp("2021-01-01"),
-                "window_end": pd.Timestamp("2023-01-01"),
-                "comparison_start": pd.Timestamp("2019-01-01"),
+                "window_end": pd.Timestamp("2022-07-01"),
+                "comparison_start": pd.Timestamp("2019-07-01"),
                 "comparison_end": pd.Timestamp("2021-01-01"),
                 "source_prominence_area": 11.0,
                 "source_score_max": 0.90,
             },
             {
                 "concept_id": "term",
-                "scale": "30D",
+                "scale": "14D",
                 "window_start": pd.Timestamp("2021-06-01"),
-                "window_end": pd.Timestamp("2021-07-01"),
-                "comparison_start": pd.Timestamp("2021-05-01"),
+                "window_end": pd.Timestamp("2021-06-15"),
+                "comparison_start": pd.Timestamp("2021-05-18"),
                 "comparison_end": pd.Timestamp("2021-06-01"),
                 "source_prominence_area": 0.40,
                 "source_score_max": 0.45,
             },
             {
                 "concept_id": "term",
-                "scale": "30D",
+                "scale": "14D",
                 "window_start": pd.Timestamp("2021-08-01"),
-                "window_end": pd.Timestamp("2021-09-01"),
-                "comparison_start": pd.Timestamp("2021-07-01"),
+                "window_end": pd.Timestamp("2021-08-15"),
+                "comparison_start": pd.Timestamp("2021-07-18"),
                 "comparison_end": pd.Timestamp("2021-08-01"),
                 "source_prominence_area": 0.30,
                 "source_score_max": 0.35,
@@ -640,16 +674,19 @@ def test_selected_periods_are_chosen_independently_per_scale() -> None:
 
     selected = selected_snippet_periods_by_concept(
         periods,
-        top_periods=1,
+        top_periods=2,
         score_column="source_prominence_area",
         period_selection="top",
     )
 
     selected_rows = selected["term"]
-    assert selected_rows["scale"].tolist() == ["2Y", "30D"]
+    assert selected_rows["scale"].tolist() == ["14D", "14D", "90D", "18M", "18M"]
     assert selected_rows["window_start"].tolist() == [
-        pd.Timestamp("2020-01-01"),
         pd.Timestamp("2021-06-01"),
+        pd.Timestamp("2021-08-01"),
+        pd.Timestamp("2021-03-01"),
+        pd.Timestamp("2020-01-01"),
+        pd.Timestamp("2021-01-01"),
     ]
 
 

@@ -9,7 +9,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
-from tracecc.sketch import DRIFT_COLUMNS
+from tracecc.sketch import DRIFT_COLUMNS, parse_window_spec
 
 SEGMENT_COLUMNS = [
     "concept_id",
@@ -45,11 +45,17 @@ SEGMENT_EVENT_EXTRA_COLUMNS = [
 EPISODE_EXPAND_RATIO = 0.10
 EPISODE_BRIDGE_RATIO = 0.10
 CUSTOM_COST_PENALTY_MULTIPLIER = 0.4
-SEMANTIC_COST_PENALTY_MULTIPLIER = 4.0
+SEMANTIC_COST_PENALTY_MULTIPLIER = 1.0
 SEMANTIC_EVENT_MERGE_MAX_GAP_DAYS = 60.0
 SEMANTIC_EVENT_MERGE_CURRENT_SIMILARITY = 0.97
 SEMANTIC_EVENT_MERGE_STRONG_CURRENT_SIMILARITY = 0.985
 SEMANTIC_EVENT_MERGE_DELTA_SIMILARITY = 0.95
+EVENT_BASELINE_MIN_SCALE_FRACTION = 0.5
+EVENT_BASELINE_MAX_SCALE_FRACTION = 2.0
+EVENT_BASELINE_MIN_EVENT_FRACTION = 0.5
+EVENT_BASELINE_MAX_EVENT_FRACTION = 2.0
+SHORT_SCALE_MAX_DAYS = 45.0
+MID_SCALE_MAX_DAYS = 365.2425
 
 
 def segment_drift_timeline(
@@ -112,7 +118,7 @@ def segment_drift_timeline(
                 n_bkps=n_bkps,
                 min_size=min_size,
                 jump=jump,
-                smooth=smooth,
+                smooth=_effective_smooth_for_scale(scale, smooth),
                 signal=_multiscale_signal_features(ordered),
                 prominence_fraction=prominence_fraction,
                 custom_cost=True,
@@ -121,13 +127,20 @@ def segment_drift_timeline(
                 continue
             segments["scale"] = scale
             segment_frames.append(segments)
-            scale_events = _event_rows_from_segments(
+            scale_event_candidates = _event_candidate_rows_from_segments(
                 str(concept_value),
                 ordered,
                 segments,
                 event_stat=event_stat,
             )
-            event_rows.extend(_merge_semantically_similar_events(scale_events))
+            merged_candidates = _merge_semantically_similar_events(scale_event_candidates)
+            event_rows.extend(
+                _finalize_event_rows_from_candidates(
+                    ordered,
+                    segments,
+                    merged_candidates,
+                )
+            )
 
     segment_result = (
         pd.concat(segment_frames, ignore_index=True)
@@ -227,18 +240,13 @@ def _segment_concept_scores(
         segment_scores = scores.iloc[start_index:end_index]
         if segment_scores.empty:
             continue
-        next_start = (
-            cast(pd.Timestamp, anchors.iloc[end_index])
-            if end_index < len(scores)
-            else cast(pd.Timestamp, segment_scores["window_end"].max())
-        )
         score_series = cast(pd.Series, segment_scores["weighted_score"])
         rows.append(
             {
                 "concept_id": str(segment_scores.iloc[0]["concept_id"]),
                 "segment_id": segment_id,
                 "segment_start": cast(pd.Timestamp, anchors.iloc[start_index]),
-                "segment_end": next_start,
+                "segment_end": cast(pd.Timestamp, anchors.iloc[end_index - 1]),
                 "row_start": start_index,
                 "row_end": end_index,
                 "n_points": len(segment_scores),
@@ -267,10 +275,16 @@ def _signal(scores: pd.Series, *, smooth: int) -> np.ndarray:
     return values.to_numpy(dtype=float).reshape(-1, 1)
 
 
+def _window_midpoint_values(scores: pd.DataFrame) -> pd.Series:
+    starts = pd.to_datetime(cast(pd.Series, scores["window_start"]))
+    ends = pd.to_datetime(cast(pd.Series, scores["window_end"]))
+    return starts + ((ends - starts) / 2)
+
+
 def _score_anchor_values(scores: pd.DataFrame) -> pd.Series:
     if "_timeline_x" in scores.columns:
         return pd.to_datetime(cast(pd.Series, scores["_timeline_x"]))
-    return pd.to_datetime(cast(pd.Series, scores["window_start"]))
+    return _window_midpoint_values(scores)
 
 
 def _mark_prominent_segments(
@@ -375,7 +389,7 @@ def _scale_timeline_frames(scores: pd.DataFrame) -> dict[str, pd.DataFrame]:
 
 
 def _multiscale_anchor_values(scores: pd.DataFrame) -> pd.Series:
-    return pd.to_datetime(cast(pd.Series, scores["window_start"]))
+    return _window_midpoint_values(scores)
 
 def _smooth_signal(signal: np.ndarray, smooth: int) -> np.ndarray:
     if smooth <= 1:
@@ -659,20 +673,33 @@ def _event_rows_from_segments(
     *,
     event_stat: str,
 ) -> list[dict[str, object]]:
+    candidates = _event_candidate_rows_from_segments(
+        concept_id,
+        scores,
+        segments,
+        event_stat=event_stat,
+    )
+    return _finalize_event_rows_from_candidates(scores, segments, candidates)
+
+
+def _event_candidate_rows_from_segments(
+    concept_id: str,
+    scores: pd.DataFrame,
+    segments: pd.DataFrame,
+    *,
+    event_stat: str,
+) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     ordered_segments = segments.sort_values("segment_id").reset_index(drop=True)
     for index in range(1, len(ordered_segments)):
         current = ordered_segments.iloc[index]
         if not bool(current["contains_alarm"]):
             continue
-        baseline = ordered_segments.iloc[index - 1]
         current_start_index = _int_cell(cast(object, current["row_start"]))
-        baseline_rows = scores.iloc[int(baseline["row_start"]) : current_start_index]
-        current_rows = scores.iloc[current_start_index : int(current["row_end"])]
+        current_end_index = _int_cell(cast(object, current["row_end"]))
+        current_rows = scores.iloc[current_start_index:current_end_index]
         current_start = _timestamp_cell(cast(object, current["segment_start"]))
         current_end = _timestamp_cell(cast(object, current["segment_end"]))
-        comparison_start = _timestamp_cell(cast(object, baseline["segment_start"]))
-        comparison_end = _inclusive_baseline_end(current_start)
         score_series = cast(pd.Series, current_rows["weighted_score"]).astype(float)
         semantic_current_signature, semantic_delta_signature = _event_semantic_signatures(
             current_rows
@@ -682,23 +709,13 @@ def _event_rows_from_segments(
                 "concept_id": concept_id,
                 "window_start": current_start,
                 "window_end": current_end,
-                "comparison_start": comparison_start,
-                "comparison_end": comparison_end,
                 "score": _period_event_score(current_rows, current, event_stat=event_stat),
                 "weighted_score": float(score_series.max()),
-                "left_impurity": float(
-                    cast(pd.Series, baseline_rows.get("right_impurity", pd.Series([0.0]))).astype(
-                        float
-                    ).max()
-                )
-                if not baseline_rows.empty
-                else float(cast(object, current.get("left_impurity", 0.0))),
                 "right_impurity": float(
                     cast(pd.Series, current_rows.get("right_impurity", pd.Series([0.0]))).astype(
                         float
                     ).max()
                 ),
-                "left_count": _max_count(baseline_rows, fallback=int(baseline["right_count_max"])),
                 "right_count": _max_count(current_rows, fallback=int(current["right_count_max"])),
                 "min_support": _max_count(current_rows, fallback=0, column="min_support"),
                 "scale": str(current_rows.iloc[0].get("scale", "")),
@@ -715,8 +732,55 @@ def _event_rows_from_segments(
                 ),
                 "_semantic_current_signature": semantic_current_signature,
                 "_semantic_delta_signature": semantic_delta_signature,
+                "_segment_start_index": index,
+                "_segment_end_index": index,
             }
         )
+    return rows
+
+
+def _finalize_event_rows_from_candidates(
+    scores: pd.DataFrame,
+    segments: pd.DataFrame,
+    candidates: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    if not candidates:
+        return []
+    ordered_segments = segments.sort_values("segment_id").reset_index(drop=True)
+    rows: list[dict[str, object]] = []
+    for candidate in candidates:
+        baseline = _select_event_baseline(
+            scores,
+            ordered_segments,
+            event=candidate,
+        )
+        if baseline is None:
+            continue
+        comparison_start, comparison_end, baseline_rows = baseline
+        current_rows = _rows_overlapping_interval(
+            scores,
+            start=_timestamp_cell(cast(object, candidate["window_start"])),
+            end=_timestamp_cell(cast(object, candidate["window_end"])),
+        )
+        if current_rows.empty:
+            continue
+        row = candidate.copy()
+        row["comparison_start"] = comparison_start
+        row["comparison_end"] = comparison_end
+        row["left_impurity"] = float(
+            cast(pd.Series, baseline_rows.get("right_impurity", pd.Series([0.0]))).astype(
+                float
+            ).max()
+        )
+        row["right_impurity"] = float(
+            cast(pd.Series, current_rows.get("right_impurity", pd.Series([0.0]))).astype(float).max()
+        )
+        row["left_count"] = _max_count(baseline_rows, fallback=0)
+        row["right_count"] = _max_count(
+            current_rows,
+            fallback=int(candidate.get("right_count", 0)),
+        )
+        rows.append(row)
     return rows
 
 
@@ -782,7 +846,7 @@ def _should_merge_semantic_event_pair(
         0.0,
         float((right_event_start - left_event_end).total_seconds() / 86400.0),
     )
-    if gap_days > SEMANTIC_EVENT_MERGE_MAX_GAP_DAYS:
+    if gap_days > _semantic_event_merge_gap_days(str(left.get("scale", ""))):
         return False
     left_current = cast(np.ndarray | None, left.get("_semantic_current_signature"))
     right_current = cast(np.ndarray | None, right.get("_semantic_current_signature"))
@@ -819,14 +883,16 @@ def _merge_semantic_event_pair(
     merged["window_end"] = right["window_end"]
     merged["score"] = max(float(left["score"]), float(right["score"]))
     merged["weighted_score"] = max(float(left["weighted_score"]), float(right["weighted_score"]))
-    merged["left_count"] = max(int(left["left_count"]), int(right["left_count"]))
-    merged["right_count"] = max(int(left["right_count"]), int(right["right_count"]))
+    if "left_count" in left or "left_count" in right:
+        merged["left_count"] = max(int(left.get("left_count", 0)), int(right.get("left_count", 0)))
+    merged["right_count"] = max(int(left.get("right_count", 0)), int(right.get("right_count", 0)))
     merged["min_support"] = min(int(left["min_support"]), int(right["min_support"]))
-    merged["left_impurity"] = max(float(left["left_impurity"]), float(right["left_impurity"]))
-    merged["right_impurity"] = max(
-        float(left["right_impurity"]),
-        float(right["right_impurity"]),
-    )
+    if "left_impurity" in left or "left_impurity" in right:
+        merged["left_impurity"] = max(
+            float(left.get("left_impurity", 0.0)),
+            float(right.get("left_impurity", 0.0)),
+        )
+    merged["right_impurity"] = max(float(left["right_impurity"]), float(right["right_impurity"]))
     merged["source_window_count"] = total_windows
     merged["source_score_max"] = max(
         float(left.get("source_score_max", 0.0)),
@@ -867,6 +933,14 @@ def _merge_semantic_event_pair(
         left_weight=left_windows,
         right_weight=right_windows,
     )
+    merged["_segment_start_index"] = min(
+        int(left.get("_segment_start_index", 0)),
+        int(right.get("_segment_start_index", 0)),
+    )
+    merged["_segment_end_index"] = max(
+        int(left.get("_segment_end_index", 0)),
+        int(right.get("_segment_end_index", 0)),
+    )
     return merged
 
 
@@ -893,6 +967,116 @@ def _cosine_similarity(left: np.ndarray | None, right: np.ndarray | None) -> flo
     if left_norm == 0.0 or right_norm == 0.0:
         return -1.0
     return float(np.dot(left, right) / (left_norm * right_norm))
+
+
+def _effective_smooth_for_scale(scale: str, smooth: int) -> int:
+    if smooth <= 1:
+        return 1
+    scale_days = _scale_duration_days(scale)
+    if scale_days is None:
+        return smooth
+    if scale_days <= SHORT_SCALE_MAX_DAYS:
+        return 1
+    if scale_days <= MID_SCALE_MAX_DAYS:
+        return max(1, smooth - 1)
+    return smooth
+
+
+def _select_event_baseline(
+    scores: pd.DataFrame,
+    segments: pd.DataFrame,
+    *,
+    event: dict[str, object],
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.DataFrame] | None:
+    start_segment_index = int(event.get("_segment_start_index", -1))
+    if start_segment_index <= 0 or start_segment_index >= len(segments):
+        return None
+    event_start = _timestamp_cell(cast(object, event["window_start"]))
+    event_end = _timestamp_cell(cast(object, event["window_end"]))
+    scale = str(event.get("scale", ""))
+    event_min_support = max(1, int(event.get("min_support", 0)))
+
+    calm_start_index = start_segment_index - 1
+    if bool(segments.iloc[calm_start_index]["contains_alarm"]):
+        return None
+    baseline_start = _timestamp_cell(cast(object, segments.iloc[calm_start_index]["segment_start"]))
+    comparison_end = _timestamp_cell(cast(object, segments.iloc[calm_start_index]["segment_end"]))
+    for index in range(calm_start_index - 1, -1, -1):
+        candidate = segments.iloc[index]
+        if bool(candidate["contains_alarm"]):
+            break
+        baseline_start = _timestamp_cell(cast(object, candidate["segment_start"]))
+
+    available_duration = comparison_end - baseline_start
+    if available_duration <= pd.Timedelta(0):
+        return None
+    scale_duration_days = _scale_duration_days(scale)
+    event_duration = max(pd.Timedelta(days=1), event_end - event_start)
+    scale_duration = (
+        _scale_duration_timedelta(scale) if scale_duration_days is not None else event_duration
+    )
+    min_duration = max(
+        pd.Timedelta(days=1),
+        scale_duration * EVENT_BASELINE_MIN_SCALE_FRACTION,
+        event_duration * EVENT_BASELINE_MIN_EVENT_FRACTION,
+    )
+    max_duration = max(
+        min_duration,
+        scale_duration * EVENT_BASELINE_MAX_SCALE_FRACTION,
+        event_duration * EVENT_BASELINE_MAX_EVENT_FRACTION,
+    )
+
+    selected_start = max(baseline_start, comparison_end - max_duration)
+    candidate_rows = _rows_overlapping_interval(
+        scores,
+        start=selected_start,
+        end=comparison_end,
+    )
+    if candidate_rows.empty:
+        return None
+    if selected_start <= baseline_start:
+        selected_start = pd.to_datetime(cast(pd.Series, candidate_rows["window_start"])).min()
+    baseline_rows = _rows_overlapping_interval(
+        scores,
+        start=selected_start,
+        end=comparison_end,
+    )
+    if baseline_rows.empty:
+        return None
+    if _max_count(baseline_rows, fallback=0) < event_min_support:
+        return None
+    return selected_start, comparison_end, baseline_rows
+
+
+def _rows_overlapping_interval(rows: pd.DataFrame, *, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
+    if rows.empty:
+        return rows
+    starts = pd.to_datetime(cast(pd.Series, rows["window_start"]))
+    ends = pd.to_datetime(cast(pd.Series, rows["window_end"]))
+    return cast(pd.DataFrame, rows[(starts < end) & (ends > start)])
+
+
+def _semantic_event_merge_gap_days(scale: str) -> float:
+    scale_days = _scale_duration_days(scale)
+    if scale_days is None:
+        return SEMANTIC_EVENT_MERGE_MAX_GAP_DAYS
+    return min(90.0, max(14.0, scale_days / 3.0))
+
+
+def _scale_duration_timedelta(scale: str) -> pd.Timedelta:
+    try:
+        _label, delta = parse_window_spec(scale)
+    except ValueError:
+        return pd.Timedelta(days=30)
+    return delta
+
+
+def _scale_duration_days(scale: str) -> float | None:
+    try:
+        _label, delta = parse_window_spec(scale)
+    except ValueError:
+        return None
+    return max(1.0, delta / pd.Timedelta(days=1))
 
 
 def _multiscale_episode_ranges(segments: pd.DataFrame) -> list[tuple[int, int, list[int]]]:
@@ -1070,10 +1254,6 @@ def _episode_baseline_index(segments: pd.DataFrame, start_index: int) -> int | N
         if not bool(segments.iloc[index]["contains_alarm"]):
             return index
     return start_index - 1 if start_index > 0 else None
-
-
-def _inclusive_baseline_end(current_start: pd.Timestamp) -> pd.Timestamp:
-    return cast(pd.Timestamp, current_start - pd.Timedelta(days=1))
 
 
 def _period_event_score(

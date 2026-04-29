@@ -17,6 +17,7 @@ from tracecc.inventory import (
     render_sense_inventory_html,
 )
 from tracecc.reports import load_scores
+from tracecc.sketch import parse_window_spec
 
 EVENT_RANK_SCORE_COLUMN = "event_rank_score"
 
@@ -470,7 +471,7 @@ def _select_periods_by_scale(
     if not selected_groups:
         return periods.iloc[0:0].copy()
     combined = pd.concat(selected_groups, ignore_index=False)
-    return combined.sort_values(["window_start", "scale" if "scale" in combined.columns else "concept_id"])
+    return _sort_periods_for_report(combined)
 
 
 def _auto_select_periods_for_group(
@@ -502,9 +503,58 @@ def _period_scale_groups(periods: pd.DataFrame) -> list[tuple[str, pd.DataFrame]
     if not non_empty:
         return [("", periods)]
     groups: list[tuple[str, pd.DataFrame]] = []
-    for scale_key, scale_periods in normalized.groupby("_scale_key", sort=True):
+    scale_keys = sorted(
+        (str(value) for value in normalized["_scale_key"].unique()),
+        key=_scale_group_sort_key,
+    )
+    for scale_key in scale_keys:
+        scale_periods = cast(
+            pd.DataFrame,
+            normalized[normalized["_scale_key"] == scale_key],
+        )
         groups.append((str(scale_key), cast(pd.DataFrame, scale_periods.drop(columns=["_scale_key"]))))
     return groups
+
+
+def _sort_periods_for_report(periods: pd.DataFrame) -> pd.DataFrame:
+    ordered = periods.copy()
+    sort_columns: list[str] = []
+    ascending: list[bool] = []
+    if "scale" in ordered.columns:
+        ordered["_scale_order"] = (
+            cast(pd.Series, ordered["scale"]).fillna("").astype(str).map(_scale_sort_rank)
+        )
+        sort_columns.append("_scale_order")
+        ascending.append(True)
+    sort_columns.append("window_start")
+    ascending.append(True)
+    if "window_end" in ordered.columns:
+        sort_columns.append("window_end")
+        ascending.append(True)
+    sorted_periods = cast(
+        pd.DataFrame,
+        cast(Any, ordered).sort_values(sort_columns, ascending=ascending, kind="stable"),
+    )
+    return (
+        sorted_periods.drop(columns=["_scale_order"])
+        if "_scale_order" in sorted_periods.columns
+        else sorted_periods
+    )
+
+
+def _scale_group_sort_key(scale: str) -> tuple[int, str]:
+    return (_scale_sort_rank(scale), scale)
+
+
+def _scale_sort_rank(scale: str) -> int:
+    normalized = scale.strip()
+    if not normalized:
+        return -1
+    try:
+        _label, delta = parse_window_spec(normalized)
+    except ValueError:
+        return int(pd.Timedelta.max.value)
+    return int(delta.value)
 
 
 def _auto_salience_scores(
@@ -851,23 +901,29 @@ def _draw_multiscale_timeline(
     *,
     highlighted_scale: str | None = None,
 ) -> None:
-    colors = {
-        "30D": "#2563eb",
-        "6M": "#f97316",
-        "2Y": "#10b981",
-    }
-    scale_titles = {
-        "30D": "short 30D",
-        "6M": "mid 6M",
-        "2Y": "long 2Y",
-    }
-    for scale, scale_frame in frame.groupby("scale", sort=False):
+    palette = [
+        "#2563eb",
+        "#f97316",
+        "#10b981",
+        "#8b5cf6",
+        "#ec4899",
+        "#06b6d4",
+        "#eab308",
+        "#ef4444",
+    ]
+    scale_order = sorted(
+        (str(value) for value in cast(pd.Series, frame["scale"]).dropna().astype(str).unique()),
+        key=_scale_group_sort_key,
+    )
+    colors = {scale: palette[index % len(palette)] for index, scale in enumerate(scale_order)}
+    for scale in scale_order:
+        scale_frame = cast(pd.DataFrame, frame[frame["scale"].astype(str) == scale])
         ordered = cast(
             pd.DataFrame,
             scale_frame.sort_values("_timeline_x" if "_timeline_x" in scale_frame.columns else "window_start"),
         )
         color = colors.get(str(scale), "#64748b")
-        label_prefix = scale_titles.get(str(scale), str(scale))
+        label_prefix = str(scale)
         is_highlighted = highlighted_scale is None or str(scale) == highlighted_scale
         raw_alpha = 0.35 if is_highlighted else 0.10
         weighted_alpha = 0.78 if is_highlighted else 0.18
@@ -1192,10 +1248,14 @@ def _format_date(value: pd.Timestamp) -> str:
 
 
 def _configure_matplotlib_cache() -> None:
-    """Keep matplotlib cache writes inside /tmp when the user config dir is read-only."""
+    """Keep matplotlib headless and cache writes inside /tmp."""
     import os
 
-    os.environ.setdefault("MPLCONFIGDIR", "/tmp")
+    os.environ["MPLCONFIGDIR"] = "/tmp"
+    os.environ["MPLBACKEND"] = "Agg"
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
 
 
 _SNIPPET_REPORT_CSS = """

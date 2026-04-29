@@ -4,6 +4,8 @@ import duckdb
 import numpy as np
 import pandas as pd
 import pytest
+import tracecc.segments as segments_module
+import tracecc.sketch as sketch_module
 
 from tracecc.db import ensure_schema
 from tracecc.sketch import (
@@ -239,6 +241,119 @@ def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
     assert set(events["method"]) == {"ruptures_score_segment"}
     assert bool((events["apd_left_right"] >= 0.0).all())
     assert bool((events["apd_right_right"] >= 0.0).all())
+
+
+def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    raw_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2019-07-01"),
+                "window_end": pd.Timestamp("2019-07-15"),
+                "comparison_start": pd.Timestamp("2019-07-15"),
+                "comparison_end": pd.Timestamp("2019-07-29"),
+                "score": 0.5,
+                "left_count": 10,
+                "right_count": 10,
+                "min_support": 10,
+                "method": "prototype32_adjacent",
+            }
+        ]
+    )
+    multiscale_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2019-07-01"),
+                "window_end": pd.Timestamp("2019-08-01"),
+                "comparison_start": pd.Timestamp("2019-06-01"),
+                "comparison_end": pd.Timestamp("2019-07-01"),
+                "score": 0.5,
+                "weighted_score": 0.5,
+                "left_count": 10,
+                "right_count": 10,
+                "min_support": 10,
+                "scale": "30D",
+            }
+        ]
+    )
+    captured: dict[str, float | None] = {"penalty": None}
+
+    def fake_detect_prototype_drift(*_args: object, **_kwargs: object) -> pd.DataFrame:
+        return multiscale_scores.copy()
+
+    def fake_load_event_prefix_rows(*_args: object, **_kwargs: object) -> pd.DataFrame:
+        return pd.DataFrame()
+
+    def fake_attach_prototype_score_semantics(
+        scores: pd.DataFrame, **_kwargs: object
+    ) -> pd.DataFrame:
+        return scores.copy()
+
+    def fake_segment_drift_timeline(
+        scores: pd.DataFrame, **kwargs: object
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        captured["penalty"] = kwargs.get("penalty")
+        event_rows = pd.DataFrame(
+            [
+                {
+                    "concept_id": "concept",
+                    "window_start": pd.Timestamp("2019-07-01"),
+                    "window_end": pd.Timestamp("2019-08-01"),
+                    "comparison_start": pd.Timestamp("2019-06-01"),
+                    "comparison_end": pd.Timestamp("2019-07-01"),
+                    "score": 0.5,
+                    "weighted_score": 0.5,
+                    "left_count": 10,
+                    "right_count": 10,
+                    "min_support": 10,
+                    "method": "ruptures_score_segment",
+                    "scale": "30D",
+                    "source_window_count": 1,
+                    "source_score_max": 0.5,
+                    "source_score_median": 0.5,
+                    "source_score_mean": 0.5,
+                    "source_score_prominence": 0.5,
+                    "source_prominence_area": 0.5,
+                    "apd_left_right": 0.0,
+                    "apd_right_right": 0.0,
+                }
+            ]
+        )
+        return pd.DataFrame(), event_rows
+
+    monkeypatch.setattr(sketch_module, "detect_prototype_drift", fake_detect_prototype_drift)
+    monkeypatch.setattr(sketch_module, "_load_event_prefix_rows", fake_load_event_prefix_rows)
+    monkeypatch.setattr(
+        sketch_module,
+        "_attach_prototype_score_semantics",
+        fake_attach_prototype_score_semantics,
+    )
+    monkeypatch.setattr(
+        sketch_module,
+        "_merge_semantically_continuous_events",
+        lambda events, **_kwargs: events,
+    )
+    monkeypatch.setattr(
+        sketch_module,
+        "_annotate_prototype_event_metrics",
+        lambda _connection, events, **_kwargs: events,
+    )
+    monkeypatch.setattr(segments_module, "segment_drift_timeline", fake_segment_drift_timeline)
+
+    events = resolve_drift_events(
+        connection,
+        raw_scores,
+        resolver="multiscale-ruptures",
+        ruptures_penalty=0.25,
+        vector_dim=2,
+        precision="float16",
+    )
+
+    assert not events.empty
+    assert captured["penalty"] == 0.25
 
 
 def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:

@@ -53,12 +53,12 @@ def test_min_support_sets_both_thresholds() -> None:
     ) == [(10, 10, 10)]
 
 
-def test_min_support_defaults_to_multi_scale_thresholds() -> None:
+def test_min_support_defaults_to_single_threshold() -> None:
     assert resolve_support_thresholds(
         min_support=None,
         min_current_count=None,
         min_baseline_count=None,
-    ) == [(10, 10, 10), (20, 20, 20), (30, 30, 30), (40, 40, 40)]
+    ) == [(10, 10, 10)]
 
 
 def test_min_support_accepts_comma_separated_thresholds() -> None:
