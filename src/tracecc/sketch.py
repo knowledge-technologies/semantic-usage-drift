@@ -580,8 +580,6 @@ def resolve_drift_events(
             jump=1,
             smooth=3,
             event_stat="max",
-            evidence_mode="anchor",
-            multiscale=True,
             prominence_fraction=0.10,
         )
         if not result.empty:

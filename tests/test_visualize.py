@@ -143,7 +143,7 @@ def test_draw_timeline_draws_aggregate_and_context_lines_for_support_scales() ->
     assert axis.legend_called
 
 
-def test_timeline_x_values_use_adjacent_breakpoint() -> None:
+def test_timeline_x_values_use_window_midpoint() -> None:
     frame = pd.DataFrame(
         [
             {
@@ -157,10 +157,10 @@ def test_timeline_x_values_use_adjacent_breakpoint() -> None:
 
     anchors = _timeline_x_values(frame)
 
-    assert anchors.iloc[0] == pd.Timestamp("2021-07-01")
+    assert anchors.iloc[0] == pd.Timestamp("2021-11-19 00:00:00")
 
 
-def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
+def test_draw_timeline_uses_window_midpoints_for_x_axis() -> None:
     frame = pd.DataFrame(
         [
             {
@@ -189,8 +189,8 @@ def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
 
     plotted_x = pd.Series(axis.plot_args[0][0])
     assert plotted_x.tolist() == [
-        pd.Timestamp("2020-01-01"),
-        pd.Timestamp("2020-01-10"),
+        pd.Timestamp("2020-01-31 00:00:00"),
+        pd.Timestamp("2020-02-09 00:00:00"),
     ]
 
 
@@ -477,8 +477,6 @@ def test_period_score_column_prefers_geometric_event_rank_score() -> None:
                 "concept_id": "concept",
                 "window_start": pd.Timestamp("2020-01-01"),
                 "window_end": pd.Timestamp("2020-01-04"),
-                "support_start": pd.Timestamp("2020-01-01"),
-                "support_end": pd.Timestamp("2020-01-10"),
                 "source_score_mean": 0.25,
                 "source_prominence_area": 10.0,
             }
@@ -703,15 +701,7 @@ def test_write_snippet_report_ignores_empty_event_interval_fields(tmp_path: Path
     output = tmp_path / "report.html"
     rows = []
     for row in snippet_frame().to_dict("records"):
-        rows.append(
-            {
-                **row,
-                "evidence_start": pd.NaT,
-                "evidence_end": pd.NaT,
-                "support_start": pd.NaT,
-                "support_end": pd.NaT,
-            }
-        )
+        rows.append({**row, "source_score_max": pd.NA, "source_score_mean": pd.NA})
     pd.DataFrame(rows).to_csv(path, index=False)
 
     written = write_snippet_report(path, output, top_periods=1, top_snippets=1)
@@ -721,7 +711,7 @@ def test_write_snippet_report_ignores_empty_event_interval_fields(tmp_path: Path
     assert "High-Drift Representative Snippets" in content
 
 
-def test_write_snippet_report_distinguishes_assignment_from_coverage(tmp_path: Path) -> None:
+def test_write_snippet_report_summarizes_segment_peak_and_mean(tmp_path: Path) -> None:
     path = tmp_path / "snippets.csv"
     output = tmp_path / "report.html"
     rows = []
@@ -729,12 +719,9 @@ def test_write_snippet_report_distinguishes_assignment_from_coverage(tmp_path: P
         rows.append(
             {
                 **row,
-                "evidence_start": "2020-02-02",
-                "evidence_end": "2020-02-06",
-                "support_start": "2020-02-01",
-                "support_end": "2020-02-10",
-                "assigned_score_max": 0.42,
-                "overlap_score_max": 0.91,
+                "source_window_count": 4,
+                "source_score_max": 0.42,
+                "source_score_mean": 0.21,
             }
         )
     pd.DataFrame(rows).to_csv(path, index=False)
@@ -742,10 +729,9 @@ def test_write_snippet_report_distinguishes_assignment_from_coverage(tmp_path: P
     written = write_snippet_report(path, output, top_periods=1, top_snippets=1)
 
     content = written.read_text(encoding="utf-8")
-    assert "event evidence 2020-02-02 to 2020-02-06" in content
-    assert "support coverage 2020-02-01 to 2020-02-10" in content
-    assert "assigned peak 0.420" in content
-    assert "overlap peak 0.910" in content
+    assert "segment windows 4" in content
+    assert "peak 0.420" in content
+    assert "mean 0.210" in content
 
 
 def test_timeline_tick_label_formats_first_decades_and_years() -> None:

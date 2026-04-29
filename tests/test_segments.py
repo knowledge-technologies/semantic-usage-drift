@@ -2,6 +2,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from tracecc.segments import (
     _default_penalty,
@@ -31,7 +32,7 @@ def test_segment_drift_timeline_marks_high_drift_segments() -> None:
         }
     )
 
-    segments, events = segment_drift_timeline(scores, algorithm="binseg", n_bkps=2, min_size=2)
+    segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
     assert len(segments) == 3
     assert segments["contains_alarm"].tolist() == [False, True, False]
@@ -44,7 +45,7 @@ def test_segment_drift_timeline_marks_high_drift_segments() -> None:
     assert events.iloc[0]["method"] == "ruptures_score_segment"
 
 
-def test_segment_drift_timeline_can_expand_event_onset_into_ramp() -> None:
+def test_segment_drift_timeline_uses_detected_segment_boundaries() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 6,
@@ -59,16 +60,14 @@ def test_segment_drift_timeline_can_expand_event_onset_into_ramp() -> None:
         }
     )
 
-    _segments, events = segment_drift_timeline(
-        scores, algorithm="binseg", n_bkps=2, min_size=2, event_onset_ratio=0.5
-    )
+    _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
     assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
-    assert events.iloc[0]["support_start"] == pd.Timestamp("2020-01-03")
+    assert "support_start" not in events.columns
 
 
-def test_segment_drift_timeline_can_use_alarm_anchor_evidence() -> None:
+def test_segment_drift_timeline_summarizes_from_segment_rows_only() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 6,
@@ -83,18 +82,15 @@ def test_segment_drift_timeline_can_use_alarm_anchor_evidence() -> None:
         }
     )
 
-    _segments, events = segment_drift_timeline(
-        scores, algorithm="binseg", n_bkps=2, min_size=2, evidence_mode="alarm-anchors"
-    )
+    _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
     assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-05")
-    assert events.iloc[0]["evidence_end"] == pd.Timestamp("2020-01-04")
-    assert events.iloc[0]["support_end"] == pd.Timestamp("2020-01-14")
-    assert events.iloc[0]["evidence_mode"] == "alarm-anchors"
+    assert events.iloc[0]["source_window_count"] == 2
+    assert events.iloc[0]["source_score_max"] == 0.9
 
 
-def test_segment_drift_timeline_multiscale_segments_one_scale_independently() -> None:
+def test_segment_drift_timeline_segments_one_scale_independently() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 6,
@@ -114,19 +110,14 @@ def test_segment_drift_timeline_multiscale_segments_one_scale_independently() ->
         }
     )
 
-    segments, events = segment_drift_timeline(
-        scores,
-        algorithm="pelt",
-        min_size=2,
-        multiscale=True,
-    )
+    segments, events = segment_drift_timeline(scores, algorithm="pelt", min_size=2)
 
     assert not segments.empty
     assert set(segments["scale"]) == {"14D"}
     assert events.empty
 
 
-def test_segment_drift_timeline_multiscale_requires_pelt() -> None:
+def test_segment_drift_timeline_rejects_non_pelt_algorithm() -> None:
     scores = pd.DataFrame(
         [
             {
@@ -200,15 +191,36 @@ def test_segment_drift_timeline_multiscale_requires_pelt() -> None:
         segment_drift_timeline(
             scores,
             algorithm="binseg",
-            n_bkps=1,
             min_size=1,
-            multiscale=True,
             smooth=1,
         )
     except ValueError as error:
-        assert "multiscale segmentation requires algorithm='pelt'" in str(error)
+        assert "algorithm must be 'pelt'" in str(error)
     else:
-        raise AssertionError("expected multiscale binseg to be rejected")
+        raise AssertionError("expected non-pelt segmentation to be rejected")
+
+
+def test_segment_drift_timeline_rejects_fixed_breakpoint_mode() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 4,
+            "window_start": pd.date_range("2020-01-01", periods=4, freq="D"),
+            "window_end": pd.date_range("2020-01-02", periods=4, freq="D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=4, freq="D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=4, freq="D"),
+            "score": [0.02, 0.03, 0.9, 0.04],
+            "left_count": [10] * 4,
+            "right_count": [10] * 4,
+            "method": ["prototype32_adjacent"] * 4,
+        }
+    )
+
+    try:
+        segment_drift_timeline(scores, n_bkps=1, min_size=1)
+    except ValueError as error:
+        assert "fixed n_bkps segmentation is no longer supported" in str(error)
+    else:
+        raise AssertionError("expected fixed-breakpoint segmentation to be rejected")
 
 
 def test_multiscale_concept_timeline_uses_current_interval_start() -> None:
@@ -386,7 +398,7 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
         }
     )
 
-    _segments, events = segment_drift_timeline(scores, algorithm="binseg", n_bkps=2, min_size=2)
+    _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
     assert len(events) == 1
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-15")
@@ -395,7 +407,7 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
     assert events.iloc[0]["source_prominence_area"] > events.iloc[0]["source_score_prominence"]
 
 
-def test_segment_drift_timeline_multiscale_builds_episode_from_adjacent_peaks() -> None:
+def test_segment_drift_timeline_builds_episode_from_adjacent_peaks_per_scale() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 10,
@@ -415,19 +427,14 @@ def test_segment_drift_timeline_multiscale_builds_episode_from_adjacent_peaks() 
         }
     )
 
-    segments, events = segment_drift_timeline(
-        scores,
-        algorithm="pelt",
-        min_size=2,
-        multiscale=True,
-    )
+    segments, events = segment_drift_timeline(scores, algorithm="pelt", min_size=2)
 
     assert not segments.empty
     assert set(segments["scale"]) == {"30D"}
-    assert set(events.columns).issuperset({"scale", "support_start", "support_end"})
+    assert set(events.columns).issuperset({"scale", "source_window_count", "source_score_max"})
 
 
-def test_segment_drift_timeline_multiscale_uses_breakpoint_for_event_boundary() -> None:
+def test_segment_drift_timeline_uses_breakpoint_for_event_boundary() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 6,
@@ -483,13 +490,7 @@ def test_segment_drift_timeline_multiscale_uses_breakpoint_for_event_boundary() 
         }
     )
 
-    _segments, events = segment_drift_timeline(
-        scores,
-        algorithm="pelt",
-        penalty=1e-4,
-        min_size=2,
-        multiscale=True,
-    )
+    _segments, events = segment_drift_timeline(scores, algorithm="pelt", penalty=1e-4, min_size=2)
 
     assert len(events) == 1
     assert events.iloc[0]["window_start"] == pd.Timestamp("2021-07-01")
@@ -529,9 +530,6 @@ def test_event_rows_from_segments_compare_second_mode_against_intervening_segmen
         scores,
         segments,
         event_stat="max",
-        event_onset_ratio=None,
-        evidence_mode="anchor",
-        multiscale=False,
     )
 
     assert len(events) == 2
@@ -541,7 +539,7 @@ def test_event_rows_from_segments_compare_second_mode_against_intervening_segmen
     assert events[1]["comparison_end"] == pd.Timestamp("2020-01-06")
 
 
-def test_event_rows_split_assigned_and_overlap_scores() -> None:
+def test_event_rows_use_only_segment_assigned_scores() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 5,
@@ -589,22 +587,16 @@ def test_event_rows_split_assigned_and_overlap_scores() -> None:
         scores,
         segments,
         event_stat="max",
-        event_onset_ratio=None,
-        evidence_mode="peak-row",
-        multiscale=False,
     )
 
     assert len(events) == 1
     event = events[0]
-    assert event["assigned_window_count"] == 2
-    assert event["overlap_window_count"] == 5
-    assert event["assigned_score_max"] == 0.4
-    assert event["overlap_score_max"] == 0.95
-    assert event["source_score_max"] == 0.95
+    assert event["source_window_count"] == 2
+    assert event["source_score_max"] == 0.4
+    assert event["source_score_mean"] == pytest.approx(0.395)
+    assert event["source_score_median"] == pytest.approx(0.395)
     assert event["window_start"] == pd.Timestamp("2020-01-03")
     assert event["window_end"] == pd.Timestamp("2020-01-05")
-    assert event["evidence_start"] == pd.Timestamp("2020-01-02")
-    assert event["evidence_end"] == pd.Timestamp("2020-01-05")
 
 
 def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separate() -> None:
@@ -616,10 +608,6 @@ def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separa
             "window_end": pd.Timestamp("2020-01-05"),
             "comparison_start": pd.Timestamp("2020-01-01"),
             "comparison_end": pd.Timestamp("2020-01-03"),
-            "evidence_start": pd.Timestamp("2020-01-03"),
-            "evidence_end": pd.Timestamp("2020-01-05"),
-            "support_start": pd.Timestamp("2020-01-01"),
-            "support_end": pd.Timestamp("2020-01-05"),
             "left_impurity": 0.1,
             "right_impurity": 0.1,
             "left_count": 10,
@@ -627,10 +615,6 @@ def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separa
             "min_support": 10,
             "score": 0.5,
             "weighted_score": 0.5,
-            "assigned_window_count": 2,
-            "overlap_window_count": 2,
-            "assigned_score_max": 0.5,
-            "overlap_score_max": 0.5,
             "source_window_count": 2,
             "source_score_max": 0.5,
             "source_score_median": 0.5,
@@ -647,10 +631,6 @@ def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separa
             "window_end": pd.Timestamp("2020-01-09"),
             "comparison_start": pd.Timestamp("2020-01-05"),
             "comparison_end": pd.Timestamp("2020-01-07"),
-            "evidence_start": pd.Timestamp("2020-01-07"),
-            "evidence_end": pd.Timestamp("2020-01-09"),
-            "support_start": pd.Timestamp("2020-01-05"),
-            "support_end": pd.Timestamp("2020-01-09"),
             "left_impurity": 0.1,
             "right_impurity": 0.1,
             "left_count": 10,
@@ -658,10 +638,6 @@ def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separa
             "min_support": 10,
             "score": 0.45,
             "weighted_score": 0.45,
-            "assigned_window_count": 2,
-            "overlap_window_count": 2,
-            "assigned_score_max": 0.45,
-            "overlap_score_max": 0.45,
             "source_window_count": 2,
             "source_score_max": 0.45,
             "source_score_median": 0.45,
@@ -687,10 +663,6 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
             "window_end": pd.Timestamp("2020-01-05"),
             "comparison_start": pd.Timestamp("2020-01-01"),
             "comparison_end": pd.Timestamp("2020-01-03"),
-            "evidence_start": pd.Timestamp("2020-01-03"),
-            "evidence_end": pd.Timestamp("2020-01-05"),
-            "support_start": pd.Timestamp("2020-01-01"),
-            "support_end": pd.Timestamp("2020-01-05"),
             "left_impurity": 0.1,
             "right_impurity": 0.1,
             "left_count": 10,
@@ -698,10 +670,6 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
             "min_support": 10,
             "score": 0.5,
             "weighted_score": 0.5,
-            "assigned_window_count": 2,
-            "overlap_window_count": 2,
-            "assigned_score_max": 0.5,
-            "overlap_score_max": 0.5,
             "source_window_count": 2,
             "source_score_max": 0.5,
             "source_score_median": 0.5,
@@ -718,10 +686,6 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
             "window_end": pd.Timestamp("2020-01-09"),
             "comparison_start": pd.Timestamp("2020-01-05"),
             "comparison_end": pd.Timestamp("2020-01-07"),
-            "evidence_start": pd.Timestamp("2020-01-07"),
-            "evidence_end": pd.Timestamp("2020-01-09"),
-            "support_start": pd.Timestamp("2020-01-05"),
-            "support_end": pd.Timestamp("2020-01-09"),
             "left_impurity": 0.1,
             "right_impurity": 0.1,
             "left_count": 10,
@@ -729,10 +693,6 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
             "min_support": 10,
             "score": 0.45,
             "weighted_score": 0.45,
-            "assigned_window_count": 2,
-            "overlap_window_count": 2,
-            "assigned_score_max": 0.45,
-            "overlap_score_max": 0.45,
             "source_window_count": 2,
             "source_score_max": 0.45,
             "source_score_median": 0.45,
@@ -749,10 +709,6 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
     assert len(merged) == 1
     assert merged[0]["comparison_start"] == pd.Timestamp("2020-01-01")
     assert merged[0]["window_end"] == pd.Timestamp("2020-01-09")
-    assert merged[0]["assigned_window_count"] == 4
-    assert merged[0]["overlap_window_count"] == 4
-    assert merged[0]["assigned_score_max"] == 0.5
-    assert merged[0]["overlap_score_max"] == 0.5
     assert merged[0]["source_window_count"] == 4
 
 

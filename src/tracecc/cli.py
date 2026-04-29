@@ -11,7 +11,8 @@ from tracecc.db import connect
 from tracecc.ingest import ingest_corpus
 from tracecc.progress import StageProgress
 from tracecc.sketch import (
-    DEFAULT_MIN_SUPPORTS,
+    DEFAULT_MIN_SUPPORT,
+    DEFAULT_MULTISCALE_WINDOWS,
     DEFAULT_PROTOTYPE_PRECISION,
     DEFAULT_VECTOR_DIM,
 )
@@ -59,7 +60,7 @@ def resolve_support_thresholds(
 def _parse_min_support_values(values: int | str | Sequence[int | str] | None) -> list[int]:
     raw_values: list[int | str]
     if values is None:
-        raw_values = list(DEFAULT_MIN_SUPPORTS)
+        raw_values = [DEFAULT_MIN_SUPPORT]
     elif isinstance(values, int | str):
         raw_values = [values]
     else:
@@ -81,6 +82,27 @@ def _parse_min_support_values(values: int | str | Sequence[int | str] | None) ->
             parsed.append(support)
     if not parsed:
         raise typer.BadParameter("min-support must contain at least one value")
+    return parsed
+
+
+def _parse_window_values(values: str | Sequence[str] | None) -> list[str]:
+    raw_values: list[str]
+    if values is None:
+        raw_values = list(DEFAULT_MULTISCALE_WINDOWS)
+    elif isinstance(values, str):
+        raw_values = [values]
+    else:
+        raw_values = list(values)
+
+    parsed: list[str] = []
+    for raw_value in raw_values:
+        parts = str(raw_value).split(",")
+        for part in parts:
+            text = part.strip()
+            if text:
+                parsed.append(text)
+    if not parsed:
+        raise typer.BadParameter("window must contain at least one value")
     return parsed
 
 
@@ -266,12 +288,18 @@ def sketch(
 @app.command()
 def detect(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    window: Annotated[
+        str,
+        typer.Option(
+            "--window",
+            help="One or more rolling comparison windows, comma-separated. Defaults to 14D,30D,180D.",
+        ),
+    ] = ",".join(DEFAULT_MULTISCALE_WINDOWS),
     min_support: Annotated[
         list[str] | None,
         typer.Option(
             "--min-support",
-            help="Occurrence support scale(s), comma-separated or repeated.",
+            help="Occurrence support threshold. Defaults to a single support-aware threshold.",
         ),
     ] = None,
     min_current_count: Annotated[
@@ -325,6 +353,7 @@ def detect(
         min_current_count=min_current_count,
         min_baseline_count=min_baseline_count,
     )
+    windows = _parse_window_values(window)
     connection = connect(db)
     try:
         if len(support_runs) == 1 and (
@@ -334,6 +363,7 @@ def detect(
             scores = detect_prototype_drift(
                 connection,
                 window=window,
+                windows=windows,
                 vector_dim=vector_dim,
                 precision=precision,
                 out_dir=out,
@@ -347,7 +377,8 @@ def detect(
         else:
             scores = detect_prototype_drift(
                 connection,
-                window=window,
+                window=windows[0],
+                windows=windows,
                 vector_dim=vector_dim,
                 precision=precision,
                 out_dir=out,
@@ -505,17 +536,9 @@ def segment_events(
         str,
         typer.Option("--model", help="Ruptures cost model, e.g. l2 or rbf."),
     ] = "l2",
-    algorithm: Annotated[
-        str,
-        typer.Option("--algorithm", help="Segmentation algorithm: pelt or binseg."),
-    ] = "pelt",
     penalty: Annotated[
         float | None,
         typer.Option("--penalty", help="PELT penalty. Defaults to a variance-based heuristic."),
-    ] = None,
-    n_bkps: Annotated[
-        int | None,
-        typer.Option("--n-bkps", help="Fixed number of changepoints; uses Binseg when set."),
     ] = None,
     min_size: Annotated[
         int,
@@ -533,20 +556,6 @@ def segment_events(
         str,
         typer.Option("--event-stat", help="Segment score used in event_scores: max, mean, median."),
     ] = "max",
-    event_onset_ratio: Annotated[
-        float | None,
-        typer.Option(
-            "--event-onset-ratio",
-            help="Expand event starts into contiguous preceding points above this threshold ratio.",
-        ),
-    ] = None,
-    evidence_mode: Annotated[
-        str,
-        typer.Option(
-            "--evidence-mode",
-            help="Current evidence interval: anchor, alarm-anchors, peak-day, or peak-row.",
-        ),
-    ] = "anchor",
 ) -> None:
     """Segment drift timelines into contiguous regimes with ruptures."""
     from tracecc.reports import load_scores
@@ -556,15 +565,13 @@ def segment_events(
         load_scores(scores),
         concept_id=concept_id,
         model=model,
-        algorithm=algorithm,
+        algorithm="pelt",
         penalty=penalty,
-        n_bkps=n_bkps,
+        n_bkps=None,
         min_size=min_size,
         jump=jump,
         smooth=smooth,
         event_stat=event_stat,
-        event_onset_ratio=event_onset_ratio,
-        evidence_mode=evidence_mode,
     )
     write_segment_outputs(segments=segments, events=event_rows, out_dir=out)
     typer.echo(f"Wrote {len(segments)} segments and {len(event_rows)} event rows to {out}")
@@ -778,12 +785,18 @@ def run(
         str,
         typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
     ] = DEFAULT_PROTOTYPE_PRECISION,
-    window: Annotated[str, typer.Option("--window", help="Rolling comparison window.")] = "7D",
+    window: Annotated[
+        str,
+        typer.Option(
+            "--window",
+            help="One or more rolling comparison windows, comma-separated. Defaults to 14D,30D,180D.",
+        ),
+    ] = ",".join(DEFAULT_MULTISCALE_WINDOWS),
     min_support: Annotated[
         list[str] | None,
         typer.Option(
             "--min-support",
-            help="Occurrence support scale(s), comma-separated or repeated.",
+            help="Occurrence support threshold. Defaults to a single support-aware threshold.",
         ),
     ] = None,
     min_current_count: Annotated[
@@ -835,6 +848,7 @@ def run(
         min_current_count=min_current_count,
         min_baseline_count=min_baseline_count,
     )
+    windows = _parse_window_values(window)
     connection = connect(db)
     stage_progress = StageProgress(enabled=progress, total=6, desc="Pipeline")
     try:
@@ -879,7 +893,8 @@ def run(
             _support, current_support, baseline_support = support_runs[0]
             scores = detect_prototype_drift(
                 connection,
-                window=window,
+                window=windows[0],
+                windows=windows,
                 vector_dim=vector_dim,
                 precision=precision,
                 out_dir=out,
@@ -893,7 +908,8 @@ def run(
         else:
             scores = detect_prototype_drift(
                 connection,
-                window=window,
+                window=windows[0],
+                windows=windows,
                 vector_dim=vector_dim,
                 precision=precision,
                 out_dir=out,

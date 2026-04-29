@@ -279,15 +279,6 @@ def snippet_report_html(
         "scale",
         "drift_score",
         "score",
-        "evidence_start",
-        "evidence_end",
-        "support_start",
-        "support_end",
-        "evidence_mode",
-        "assigned_window_count",
-        "overlap_window_count",
-        "assigned_score_max",
-        "overlap_score_max",
         "source_window_count",
         "source_score_max",
         "source_score_median",
@@ -787,13 +778,6 @@ def _draw_timeline(
                     linestyle="--",
                 )
             axis.axvspan(
-                _as_timestamp(period.get("support_start", period["window_start"])),
-                _as_timestamp(period.get("support_end", period["window_end"])),
-                color="#2563eb",
-                alpha=0.07,
-                linewidth=0,
-            )
-            axis.axvspan(
                 _as_timestamp(period["window_start"]),
                 _as_timestamp(period["window_end"]),
                 facecolor="none",
@@ -946,17 +930,18 @@ def _timeline_support_values(frame: pd.DataFrame) -> list[int]:
 
 
 def _timeline_x_values(frame: pd.DataFrame) -> pd.Series:
+    if "window_start" in frame.columns and "window_end" in frame.columns:
+        starts = pd.to_datetime(cast(pd.Series, frame["window_start"]))
+        ends = pd.to_datetime(cast(pd.Series, frame["window_end"]))
+        return starts + ((ends - starts) / 2)
     if "_timeline_x" in frame.columns:
         return pd.to_datetime(cast(pd.Series, frame["_timeline_x"]))
     return pd.to_datetime(cast(pd.Series, frame["window_start"]))
 
 
 def _timeline_x_label(frame: pd.DataFrame) -> str:
-    if "method" not in frame.columns:
-        return "Window start"
-    methods = cast(pd.Series, frame["method"]).astype(str)
-    if bool(methods.str.endswith("_adjacent").any()):
-        return "Breakpoint"
+    if "window_start" in frame.columns and "window_end" in frame.columns:
+        return "Window midpoint"
     return "Window start"
 
 
@@ -1070,25 +1055,12 @@ def _snippet_period_card(
 
 def _period_interval_note(period: pd.Series) -> str:
     parts: list[str] = []
-    if _has_timestamp_value(period, "evidence_start") and _has_timestamp_value(period, "evidence_end"):
-        evidence_start = _as_timestamp(period["evidence_start"])
-        evidence_end = _as_timestamp(period["evidence_end"])
-        parts.append(f"event evidence {_format_date(evidence_start)} to {_format_date(evidence_end)}")
-    if _has_timestamp_value(period, "support_start") and _has_timestamp_value(
-        period,
-        "support_end",
-    ):
-        support_start = _as_timestamp(period["support_start"])
-        support_end = _as_timestamp(period["support_end"])
-        parts.append(
-            f"support coverage {_format_date(support_start)} to {_format_date(support_end)}"
-        )
-    if "assigned_score_max" in period.index and not pd.isna(period["assigned_score_max"]):
-        parts.append(f"assigned peak {_float_cell(period, 'assigned_score_max'):.3f}")
-    if "overlap_score_max" in period.index and not pd.isna(period["overlap_score_max"]):
-        parts.append(f"overlap peak {_float_cell(period, 'overlap_score_max'):.3f}")
-    if "evidence_mode" in period.index and not pd.isna(period["evidence_mode"]):
-        parts.append(f"mode {html.escape(str(period['evidence_mode']))}")
+    if "source_window_count" in period.index and not pd.isna(period["source_window_count"]):
+        parts.append(f"segment windows {int(period['source_window_count'])}")
+    if "source_score_max" in period.index and not pd.isna(period["source_score_max"]):
+        parts.append(f"peak {_float_cell(period, 'source_score_max'):.3f}")
+    if "source_score_mean" in period.index and not pd.isna(period["source_score_mean"]):
+        parts.append(f"mean {_float_cell(period, 'source_score_mean'):.3f}")
     if not parts:
         return ""
     return f'<p class="periodNote">{"; ".join(parts)}</p>'
@@ -1108,7 +1080,6 @@ def _period_score_column(periods: pd.DataFrame) -> str | None:
         EVENT_RANK_SCORE_COLUMN,
         "source_prominence_area",
         "source_score_prominence",
-        "overlap_score_max",
         "source_score_max",
         "drift_score",
         "score",
@@ -1158,7 +1129,7 @@ def _materialize_period_rank_scores(periods: pd.DataFrame) -> pd.DataFrame:
 
 
 def _period_average_score(periods: pd.DataFrame) -> pd.Series | None:
-    for column in ["source_score_mean", "overlap_score_max", "source_score_max", "score"]:
+    for column in ["source_score_mean", "source_score_max", "score"]:
         if column not in periods.columns:
             continue
         series = (
@@ -1170,8 +1141,8 @@ def _period_average_score(periods: pd.DataFrame) -> pd.Series | None:
 
 
 def _period_duration_days(periods: pd.DataFrame) -> pd.Series | None:
-    start_column = "support_start" if "support_start" in periods.columns else "window_start"
-    end_column = "support_end" if "support_end" in periods.columns else "window_end"
+    start_column = "window_start"
+    end_column = "window_end"
     if start_column not in periods.columns or end_column not in periods.columns:
         return None
     starts = pd.to_datetime(cast(pd.Series, periods[start_column]), errors="coerce")

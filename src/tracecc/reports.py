@@ -22,10 +22,6 @@ def load_scores(path: Path) -> pd.DataFrame:
         "window_end",
         "comparison_start",
         "comparison_end",
-        "evidence_start",
-        "evidence_end",
-        "support_start",
-        "support_end",
     ]:
         if column in scores.columns:
             scores[column] = pd.to_datetime(scores[column])
