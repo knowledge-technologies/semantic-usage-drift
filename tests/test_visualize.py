@@ -9,6 +9,7 @@ from tracecc.visualize import (
     _aggregate_timeline_series,
     _draw_timeline,
     _materialize_period_rank_scores,
+    _normalize_display_weighted_score,
     _period_score_column,
     _selected_period_count,
     _smooth_timeline_series,
@@ -279,8 +280,17 @@ def test_draw_timeline_highlights_selected_multiscale_period() -> None:
         for kwargs in axis.plot_kwargs
         if "label" in kwargs and "alpha" in kwargs
     }
-    assert alphas_by_label["short 30D weighted"] > alphas_by_label["14D weighted"]
+    assert alphas_by_label["short 30D weighted (scaled)"] > alphas_by_label["14D weighted (scaled)"]
     assert alphas_by_label["short 30D raw"] > alphas_by_label["14D raw"]
+
+
+def test_normalize_display_weighted_score_scales_per_series_with_robust_cap() -> None:
+    normalized = _normalize_display_weighted_score(pd.Series([1.0, 2.0, 100.0], dtype=float))
+
+    assert normalized.iloc[0] > 0.0
+    assert normalized.iloc[1] > normalized.iloc[0]
+    assert normalized.iloc[2] == pytest.approx(1.0)
+    assert float(normalized.max()) <= 1.0
 
 
 def test_load_snippets_reads_dates(tmp_path: Path) -> None:

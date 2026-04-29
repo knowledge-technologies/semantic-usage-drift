@@ -869,8 +869,8 @@ def _draw_multiscale_timeline(
         color = colors.get(str(scale), "#64748b")
         label_prefix = scale_titles.get(str(scale), str(scale))
         is_highlighted = highlighted_scale is None or str(scale) == highlighted_scale
-        raw_alpha = 0.35 if is_highlighted else 0.16
-        weighted_alpha = 0.78 if is_highlighted else 0.24
+        raw_alpha = 0.35 if is_highlighted else 0.10
+        weighted_alpha = 0.78 if is_highlighted else 0.18
         axis.plot(
             _timeline_x_values(ordered),
             _smooth_timeline_series(cast(pd.Series, ordered["score"])),
@@ -882,16 +882,31 @@ def _draw_multiscale_timeline(
             zorder=10 if is_highlighted else 8,
         )
         weighted = cast(pd.Series, ordered.get("weighted_score", ordered["score"]))
+        normalized_weighted = _normalize_display_weighted_score(weighted)
         axis.plot(
             _timeline_x_values(ordered),
-            _smooth_timeline_series(weighted),
+            _smooth_timeline_series(normalized_weighted),
             linewidth=2.3,
             alpha=weighted_alpha,
             color=color,
-            label=f"{label_prefix} weighted",
+            label=f"{label_prefix} weighted (scaled)",
             zorder=12 if is_highlighted else 9,
         )
     axis.legend(title="Scale and signal", loc="best", frameon=False)
+
+
+def _normalize_display_weighted_score(series: pd.Series) -> pd.Series:
+    values = pd.to_numeric(series, errors="coerce").astype(float)
+    finite = values[np.isfinite(values)]
+    if finite.empty:
+        return pd.Series(np.zeros(len(values), dtype=float), index=series.index, dtype=float)
+    scale = float(finite.quantile(0.95))
+    if scale <= 0.0:
+        scale = float(finite.max())
+    if scale <= 0.0:
+        return pd.Series(np.zeros(len(values), dtype=float), index=series.index, dtype=float)
+    normalized = np.clip(values / scale, 0.0, 1.0)
+    return pd.Series(normalized, index=series.index, dtype=float)
 
 
 def _style_timeline_axis(axis: Any) -> None:

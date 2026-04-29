@@ -16,6 +16,7 @@ from tracecc.explorer_data import (
     search_terms,
     smooth_series,
 )
+from tracecc.visualize import _normalize_display_weighted_score
 
 
 def run_explorer(
@@ -169,7 +170,7 @@ def run_explorer(
             xaxis_title="Date",
             yaxis_title="Occurrences",
             yaxis2={
-                "title": "Drift score",
+                "title": "Drift score / scaled weighted",
                 "overlaying": "y",
                 "side": "right",
                 "showgrid": False,
@@ -214,18 +215,19 @@ def run_explorer(
                         scores[scores["scale"].astype(str).eq(scale)].sort_values("timeline_x"),
                     )
                     weighted = cast(pd.Series, scale_frame.get("weighted_score", scale_frame["score"]))
+                    weighted_scaled = _normalize_display_weighted_score(weighted)
                     fig.add_trace(
                         go.Scatter(
                             x=scale_frame["timeline_x"],
-                            y=smooth_series(weighted),
+                            y=smooth_series(weighted_scaled),
                             mode="lines",
-                            name=f"{scale} weighted",
+                            name=f"{scale} weighted (scaled)",
                             yaxis="y2",
                             line={"color": colors.get(scale, "#64748b"), "width": 2.4},
                             opacity=0.78,
                             hovertemplate=(
                                 "%{x|%Y-%m-%d}<br>"
-                                f"{scale} weighted drift %{{y:.4f}}<extra></extra>"
+                                f"{scale} scaled weighted drift %{{y:.4f}}<extra></extra>"
                             ),
                         )
                     )
