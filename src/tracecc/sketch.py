@@ -110,6 +110,17 @@ EVENT_COLUMNS = [
     "source_window_count",
     "source_score_max",
     "source_score_median",
+    "source_score_mean",
+    "source_score_prominence",
+    "source_prominence_area",
+    "evidence_mode",
+    "episode_segment_start",
+    "episode_segment_end",
+    "episode_alarm_count",
+    "pelt_alarm_segment_count",
+    "pelt_support_score",
+    "pelt_boundary_aligned_start",
+    "pelt_boundary_aligned_end",
     "apd_left_right",
     "apd_right_right",
 ]
@@ -1834,9 +1845,24 @@ def _resolve_concept_events(
 def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
     """Merge clusters that resolve to the same final event interval."""
     frame = events.copy()
-    for column in ["apd_left_right", "apd_right_right"]:
+    defaults: dict[str, object] = {
+        "apd_left_right": np.nan,
+        "apd_right_right": np.nan,
+        "source_score_mean": np.nan,
+        "source_score_prominence": np.nan,
+        "source_prominence_area": np.nan,
+        "evidence_mode": np.nan,
+        "episode_segment_start": np.nan,
+        "episode_segment_end": np.nan,
+        "episode_alarm_count": np.nan,
+        "pelt_alarm_segment_count": np.nan,
+        "pelt_support_score": np.nan,
+        "pelt_boundary_aligned_start": np.nan,
+        "pelt_boundary_aligned_end": np.nan,
+    }
+    for column, default in defaults.items():
         if column not in frame.columns:
-            frame[column] = np.nan
+            frame[column] = default
     group_columns = [
         "concept_id",
         "window_start",
@@ -1868,6 +1894,17 @@ def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
             source_window_count=("source_window_count", "sum"),
             source_score_max=("source_score_max", "max"),
             source_score_median=("source_score_median", "median"),
+            source_score_mean=("source_score_mean", "median"),
+            source_score_prominence=("source_score_prominence", "max"),
+            source_prominence_area=("source_prominence_area", "sum"),
+            evidence_mode=("evidence_mode", "first"),
+            episode_segment_start=("episode_segment_start", "min"),
+            episode_segment_end=("episode_segment_end", "max"),
+            episode_alarm_count=("episode_alarm_count", "sum"),
+            pelt_alarm_segment_count=("pelt_alarm_segment_count", "sum"),
+            pelt_support_score=("pelt_support_score", "max"),
+            pelt_boundary_aligned_start=("pelt_boundary_aligned_start", "first"),
+            pelt_boundary_aligned_end=("pelt_boundary_aligned_end", "first"),
             apd_left_right=("apd_left_right", "max"),
             apd_right_right=("apd_right_right", "max"),
         )

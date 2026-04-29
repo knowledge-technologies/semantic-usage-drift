@@ -40,6 +40,14 @@ SEGMENT_EVENT_EXTRA_COLUMNS = [
     "source_score_mean",
     "source_score_prominence",
     "source_prominence_area",
+    "evidence_mode",
+    "episode_segment_start",
+    "episode_segment_end",
+    "episode_alarm_count",
+    "pelt_alarm_segment_count",
+    "pelt_support_score",
+    "pelt_boundary_aligned_start",
+    "pelt_boundary_aligned_end",
 ]
 
 EPISODE_EXPAND_RATIO = 0.10
@@ -127,13 +135,16 @@ def segment_drift_timeline(
                 continue
             segments["scale"] = scale
             segment_frames.append(segments)
-            scale_event_candidates = _event_candidate_rows_from_segments(
+            episode_ranges = _multiscale_episode_ranges(segments)
+            scale_event_candidates = _event_candidate_rows_from_episodes(
                 str(concept_value),
                 ordered,
                 segments,
+                episode_ranges,
                 event_stat=event_stat,
             )
             merged_candidates = _merge_semantically_similar_events(scale_event_candidates)
+            merged_candidates = _dedupe_overlapping_episode_candidates(merged_candidates)
             event_rows.extend(
                 _finalize_event_rows_from_candidates(
                     ordered,
@@ -739,6 +750,88 @@ def _event_candidate_rows_from_segments(
     return rows
 
 
+def _event_candidate_rows_from_episodes(
+    concept_id: str,
+    scores: pd.DataFrame,
+    segments: pd.DataFrame,
+    episodes: list[tuple[int, int, list[int]]],
+    *,
+    event_stat: str,
+) -> list[dict[str, object]]:
+    if not episodes:
+        return []
+    rows: list[dict[str, object]] = []
+    ordered_segments = segments.sort_values("segment_id").reset_index(drop=True)
+    for start_index, end_index, alarm_indices in episodes:
+        if start_index < 0 or end_index >= len(ordered_segments) or start_index > end_index:
+            continue
+        segment_slice = ordered_segments.iloc[start_index : end_index + 1]
+        row_start = _int_cell(cast(object, segment_slice.iloc[0]["row_start"]))
+        row_end = _int_cell(cast(object, segment_slice.iloc[-1]["row_end"]))
+        current_rows = scores.iloc[row_start:row_end]
+        if current_rows.empty:
+            continue
+        score_series = cast(pd.Series, current_rows["weighted_score"]).astype(float)
+        semantic_current_signature, semantic_delta_signature = _event_semantic_signatures(
+            current_rows
+        )
+        alarm_segments = ordered_segments.iloc[alarm_indices] if alarm_indices else ordered_segments.iloc[0:0]
+        alarm_prominence_area = float(
+            cast(pd.Series, alarm_segments.get("prominence_area", pd.Series(dtype=float)))
+            .fillna(0.0)
+            .astype(float)
+            .sum()
+        )
+        rows.append(
+            {
+                "concept_id": concept_id,
+                "window_start": _timestamp_cell(cast(object, segment_slice.iloc[0]["segment_start"])),
+                "window_end": _timestamp_cell(cast(object, segment_slice.iloc[-1]["segment_end"])),
+                "score": _period_event_score(current_rows, segment_slice.iloc[0], event_stat=event_stat),
+                "weighted_score": float(score_series.max()),
+                "right_impurity": float(
+                    cast(pd.Series, current_rows.get("right_impurity", pd.Series([0.0]))).astype(
+                        float
+                    ).max()
+                ),
+                "right_count": _max_count(
+                    current_rows,
+                    fallback=int(cast(pd.Series, segment_slice["right_count_max"]).max()),
+                ),
+                "min_support": _max_count(current_rows, fallback=0, column="min_support"),
+                "scale": str(current_rows.iloc[0].get("scale", "")),
+                "method": "ruptures_episode",
+                "source_window_count": len(current_rows),
+                "source_score_max": float(score_series.max()),
+                "source_score_median": float(score_series.median()),
+                "source_score_mean": float(score_series.mean()),
+                "source_score_prominence": float(
+                    cast(pd.Series, segment_slice.get("score_prominence", pd.Series(dtype=float)))
+                    .fillna(0.0)
+                    .astype(float)
+                    .max()
+                ),
+                "source_prominence_area": alarm_prominence_area,
+                "evidence_mode": "episode_primary_pelt_support",
+                "episode_segment_start": start_index,
+                "episode_segment_end": end_index,
+                "episode_alarm_count": len(alarm_indices),
+                "pelt_alarm_segment_count": len(alarm_indices),
+                "pelt_support_score": _episode_pelt_support_score(
+                    segment_slice=segment_slice,
+                    alarm_indices=alarm_indices,
+                ),
+                "pelt_boundary_aligned_start": True,
+                "pelt_boundary_aligned_end": True,
+                "_semantic_current_signature": semantic_current_signature,
+                "_semantic_delta_signature": semantic_delta_signature,
+                "_segment_start_index": start_index,
+                "_segment_end_index": end_index,
+            }
+        )
+    return rows
+
+
 def _finalize_event_rows_from_candidates(
     scores: pd.DataFrame,
     segments: pd.DataFrame,
@@ -917,6 +1010,36 @@ def _merge_semantic_event_pair(
     merged["source_prominence_area"] = float(left.get("source_prominence_area", 0.0)) + float(
         right.get("source_prominence_area", 0.0)
     )
+    if "episode_segment_start" in left or "episode_segment_start" in right:
+        merged["episode_segment_start"] = min(
+            int(left.get("episode_segment_start", left.get("_segment_start_index", 0))),
+            int(right.get("episode_segment_start", right.get("_segment_start_index", 0))),
+        )
+        merged["episode_segment_end"] = max(
+            int(left.get("episode_segment_end", left.get("_segment_end_index", 0))),
+            int(right.get("episode_segment_end", right.get("_segment_end_index", 0))),
+        )
+        merged["episode_alarm_count"] = int(left.get("episode_alarm_count", 0)) + int(
+            right.get("episode_alarm_count", 0)
+        )
+        merged["pelt_alarm_segment_count"] = int(left.get("pelt_alarm_segment_count", 0)) + int(
+            right.get("pelt_alarm_segment_count", 0)
+        )
+        merged["pelt_support_score"] = min(
+            1.0,
+            (
+                (float(left.get("pelt_support_score", 0.0)) * left_windows)
+                + (float(right.get("pelt_support_score", 0.0)) * right_windows)
+            )
+            / float(total_windows),
+        )
+        merged["pelt_boundary_aligned_start"] = bool(
+            left.get("pelt_boundary_aligned_start", True)
+        )
+        merged["pelt_boundary_aligned_end"] = bool(right.get("pelt_boundary_aligned_end", True))
+        merged["evidence_mode"] = str(
+            left.get("evidence_mode", right.get("evidence_mode", "episode_primary_pelt_support"))
+        )
     left_signature = cast(np.ndarray | None, left.get("_semantic_current_signature"))
     right_signature = cast(np.ndarray | None, right.get("_semantic_current_signature"))
     merged["_semantic_current_signature"] = _merge_signature_vectors(
@@ -942,6 +1065,78 @@ def _merge_semantic_event_pair(
         int(right.get("_segment_end_index", 0)),
     )
     return merged
+
+
+def _dedupe_overlapping_episode_candidates(
+    candidates: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    if len(candidates) < 2:
+        return candidates
+    ordered = sorted(
+        candidates,
+        key=lambda event: (
+            str(event.get("concept_id", "")),
+            str(event.get("scale", "")),
+            -float(event.get("score", 0.0)),
+            -int(event.get("source_window_count", 0)),
+            _timestamp_cell(cast(object, event["window_start"])),
+        ),
+    )
+    kept: list[dict[str, object]] = []
+    for candidate in ordered:
+        duplicate = False
+        for current in kept:
+            if _near_duplicate_episode_candidate(current, candidate):
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(candidate)
+    return sorted(
+        kept,
+        key=lambda event: (
+            str(event.get("concept_id", "")),
+            str(event.get("scale", "")),
+            _timestamp_cell(cast(object, event["window_start"])),
+        ),
+    )
+
+
+def _near_duplicate_episode_candidate(
+    left: dict[str, object],
+    right: dict[str, object],
+) -> bool:
+    if str(left.get("concept_id", "")) != str(right.get("concept_id", "")):
+        return False
+    if str(left.get("scale", "")) != str(right.get("scale", "")):
+        return False
+    if _temporal_overlap_ratio(left, right) < 0.8:
+        return False
+    left_current = cast(np.ndarray | None, left.get("_semantic_current_signature"))
+    right_current = cast(np.ndarray | None, right.get("_semantic_current_signature"))
+    left_delta = cast(np.ndarray | None, left.get("_semantic_delta_signature"))
+    right_delta = cast(np.ndarray | None, right.get("_semantic_delta_signature"))
+    current_similarity = _cosine_similarity(left_current, right_current)
+    delta_similarity = _cosine_similarity(left_delta, right_delta)
+    return current_similarity >= SEMANTIC_EVENT_MERGE_CURRENT_SIMILARITY and (
+        delta_similarity >= SEMANTIC_EVENT_MERGE_DELTA_SIMILARITY
+        or current_similarity >= SEMANTIC_EVENT_MERGE_STRONG_CURRENT_SIMILARITY
+    )
+
+
+def _temporal_overlap_ratio(
+    left: dict[str, object],
+    right: dict[str, object],
+) -> float:
+    left_start = _timestamp_cell(cast(object, left["window_start"]))
+    left_end = _timestamp_cell(cast(object, left["window_end"]))
+    right_start = _timestamp_cell(cast(object, right["window_start"]))
+    right_end = _timestamp_cell(cast(object, right["window_end"]))
+    overlap = min(left_end, right_end) - max(left_start, right_start)
+    if overlap <= pd.Timedelta(0):
+        return 0.0
+    left_duration = max(pd.Timedelta(days=1), left_end - left_start)
+    right_duration = max(pd.Timedelta(days=1), right_end - right_start)
+    return float(overlap / min(left_duration, right_duration))
 
 
 def _merge_signature_vectors(
@@ -1284,6 +1479,31 @@ def _segment_event_score(row: pd.Series, *, event_stat: str) -> float:
     if event_stat == "median":
         return _float_cell(cast(object, row["score_median"]))
     return _float_cell(cast(object, row["score_max"]))
+
+
+def _episode_pelt_support_score(
+    *,
+    segment_slice: pd.DataFrame,
+    alarm_indices: list[int],
+) -> float:
+    total_segments = max(1, len(segment_slice))
+    alarm_fraction = len(alarm_indices) / float(total_segments)
+    durations = (
+        pd.to_datetime(cast(pd.Series, segment_slice["segment_end"]))
+        - pd.to_datetime(cast(pd.Series, segment_slice["segment_start"]))
+    ).dt.total_seconds() / 86400.0
+    references = cast(pd.Series, segment_slice.get("reference", pd.Series([0.0] * len(segment_slice)))).fillna(0.0).astype(float)
+    means = cast(pd.Series, segment_slice["score_mean"]).astype(float)
+    episode_lift_area = float(np.maximum(means.to_numpy() - references.to_numpy(), 0.0).dot(np.maximum(durations.to_numpy(), 1.0)))
+    alarm_area = float(
+        cast(pd.Series, segment_slice.get("prominence_area", pd.Series([0.0] * len(segment_slice))))
+        .fillna(0.0)
+        .astype(float)
+        .sum()
+    )
+    concentration = 0.0 if episode_lift_area <= 0.0 else min(1.0, alarm_area / episode_lift_area)
+    edge_bonus = 0.1 if bool(segment_slice.iloc[0]["contains_alarm"]) and bool(segment_slice.iloc[-1]["contains_alarm"]) else 0.0
+    return min(1.0, (0.6 * alarm_fraction) + (0.3 * concentration) + edge_bonus)
 
 
 def _float_cell(value: object) -> float:

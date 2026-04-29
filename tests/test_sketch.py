@@ -238,7 +238,11 @@ def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
 
     assert not events.empty
     assert set(events["scale"]).issubset({"30D", "6M", "2Y"})
-    assert set(events["method"]) == {"ruptures_score_segment"}
+    assert set(events["method"]) == {"ruptures_episode"}
+    assert set(events["evidence_mode"]) == {"episode_primary_pelt_support"}
+    assert {"episode_segment_start", "episode_segment_end", "pelt_support_score"}.issubset(
+        events.columns
+    )
     assert bool((events["apd_left_right"] >= 0.0).all())
     assert bool((events["apd_right_right"] >= 0.0).all())
 
@@ -309,7 +313,7 @@ def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.Monkey
                     "left_count": 10,
                     "right_count": 10,
                     "min_support": 10,
-                    "method": "ruptures_score_segment",
+                    "method": "ruptures_episode",
                     "scale": "30D",
                     "source_window_count": 1,
                     "source_score_max": 0.5,
@@ -317,6 +321,14 @@ def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.Monkey
                     "source_score_mean": 0.5,
                     "source_score_prominence": 0.5,
                     "source_prominence_area": 0.5,
+                    "evidence_mode": "episode_primary_pelt_support",
+                    "episode_segment_start": 1,
+                    "episode_segment_end": 1,
+                    "episode_alarm_count": 1,
+                    "pelt_alarm_segment_count": 1,
+                    "pelt_support_score": 1.0,
+                    "pelt_boundary_aligned_start": True,
+                    "pelt_boundary_aligned_end": True,
                     "apd_left_right": 0.0,
                     "apd_right_right": 0.0,
                 }

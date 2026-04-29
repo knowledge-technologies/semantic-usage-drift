@@ -6,9 +6,11 @@ import pytest
 
 from tracecc.segments import (
     _default_penalty,
+    _dedupe_overlapping_episode_candidates,
     _WeightedImpurityCost,
     _effective_smooth_for_scale,
     _event_candidate_rows_from_segments,
+    _event_candidate_rows_from_episodes,
     _event_rows_from_segments,
     _finalize_event_rows_from_candidates,
     _mark_prominent_segments,
@@ -45,7 +47,7 @@ def test_segment_drift_timeline_marks_high_drift_segments() -> None:
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03 12:00:00")
     assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-04 12:00:00")
     assert events.iloc[0]["score"] == 0.9
-    assert events.iloc[0]["method"] == "ruptures_score_segment"
+    assert events.iloc[0]["method"] == "ruptures_episode"
 
 
 def test_segment_drift_timeline_uses_detected_segment_boundaries() -> None:
@@ -434,7 +436,126 @@ def test_segment_drift_timeline_builds_episode_from_adjacent_peaks_per_scale() -
 
     assert not segments.empty
     assert set(segments["scale"]) == {"30D"}
-    assert set(events.columns).issuperset({"scale", "source_window_count", "source_score_max"})
+    assert set(events.columns).issuperset(
+        {
+            "scale",
+            "source_window_count",
+            "source_score_max",
+            "evidence_mode",
+            "pelt_support_score",
+        }
+    )
+
+
+def test_episode_candidates_span_full_episode_and_carry_pelt_evidence() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 8,
+            "window_start": pd.date_range("2020-01-01", periods=8, freq="D"),
+            "window_end": pd.date_range("2020-01-02", periods=8, freq="D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=8, freq="D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=8, freq="D"),
+            "score": [0.02, 0.03, 0.10, 0.11, 0.05, 0.09, 0.08, 0.02],
+            "weighted_score": [0.1, 0.15, 0.5, 0.55, 0.25, 0.45, 0.4, 0.1],
+            "left_impurity": [0.1] * 8,
+            "right_impurity": [0.1] * 8,
+            "left_count": [10] * 8,
+            "right_count": [10] * 8,
+            "min_support": [10] * 8,
+            "scale": ["30D"] * 8,
+            "method": ["prototype32_adjacent"] * 8,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-01-03", 2, 0.10, False, 0.0, 0.0),
+            _segment_row(1, "2020-01-03", "2020-01-05", 2, 0.50, True, 0.2, 0.4),
+            _segment_row(2, "2020-01-05", "2020-01-07", 2, 0.25, False, 0.0, 0.0),
+            _segment_row(3, "2020-01-07", "2020-01-09", 2, 0.45, True, 0.15, 0.3),
+        ]
+    )
+
+    candidates = _event_candidate_rows_from_episodes(
+        "concept",
+        scores,
+        segments,
+        [(1, 3, [1, 3])],
+        event_stat="max",
+    )
+
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate["window_start"] == pd.Timestamp("2020-01-03")
+    assert candidate["window_end"] == pd.Timestamp("2020-01-09")
+    assert candidate["source_window_count"] == 6
+    assert candidate["method"] == "ruptures_episode"
+    assert candidate["evidence_mode"] == "episode_primary_pelt_support"
+    assert candidate["episode_segment_start"] == 1
+    assert candidate["episode_segment_end"] == 3
+    assert candidate["episode_alarm_count"] == 2
+    assert candidate["pelt_alarm_segment_count"] == 2
+    assert 0.0 < candidate["pelt_support_score"] <= 1.0
+    assert candidate["pelt_boundary_aligned_start"] is True
+    assert candidate["pelt_boundary_aligned_end"] is True
+
+
+def test_dedupe_overlapping_episode_candidates_keeps_semantically_distinct_overlap() -> None:
+    candidates = [
+        {
+            "concept_id": "concept",
+            "scale": "30D",
+            "window_start": pd.Timestamp("2020-01-03"),
+            "window_end": pd.Timestamp("2020-01-09"),
+            "score": 0.6,
+            "source_window_count": 6,
+            "_semantic_current_signature": np.array([1.0, 0.0]),
+            "_semantic_delta_signature": np.array([1.0, 0.0]),
+        },
+        {
+            "concept_id": "concept",
+            "scale": "30D",
+            "window_start": pd.Timestamp("2020-01-04"),
+            "window_end": pd.Timestamp("2020-01-08"),
+            "score": 0.55,
+            "source_window_count": 5,
+            "_semantic_current_signature": np.array([0.0, 1.0]),
+            "_semantic_delta_signature": np.array([0.0, 1.0]),
+        },
+    ]
+
+    deduped = _dedupe_overlapping_episode_candidates(candidates)
+
+    assert len(deduped) == 2
+
+
+def test_dedupe_overlapping_episode_candidates_drops_near_duplicate_overlap() -> None:
+    candidates = [
+        {
+            "concept_id": "concept",
+            "scale": "30D",
+            "window_start": pd.Timestamp("2020-01-03"),
+            "window_end": pd.Timestamp("2020-01-09"),
+            "score": 0.6,
+            "source_window_count": 6,
+            "_semantic_current_signature": np.array([1.0, 0.0]),
+            "_semantic_delta_signature": np.array([1.0, 0.0]),
+        },
+        {
+            "concept_id": "concept",
+            "scale": "30D",
+            "window_start": pd.Timestamp("2020-01-04"),
+            "window_end": pd.Timestamp("2020-01-08"),
+            "score": 0.55,
+            "source_window_count": 5,
+            "_semantic_current_signature": np.array([0.9999, 0.0001]),
+            "_semantic_delta_signature": np.array([0.9999, 0.0001]),
+        },
+    ]
+
+    deduped = _dedupe_overlapping_episode_candidates(candidates)
+
+    assert len(deduped) == 1
+    assert deduped[0]["window_start"] == pd.Timestamp("2020-01-03")
 
 
 def test_segment_drift_timeline_uses_breakpoint_for_event_boundary() -> None:
