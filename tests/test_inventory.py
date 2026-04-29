@@ -8,6 +8,7 @@ from tracecc.db import ensure_schema
 from tracecc.inventory import (
     _adaptive_resolution,
     _build_mutual_graph,
+    _candidate_mutual_k_limit,
     _choose_adaptive_mutual_k,
     _cluster_occurrences,
     _centered_snippet,
@@ -144,13 +145,16 @@ def test_build_sense_inventory_produces_communities() -> None:
     assert len(inventory.communities) >= 1
     total_joint = sum(c.baseline_size + c.current_size for c in inventory.communities)
     assert 0 < total_joint <= 26
-    assert inventory.realized_mutual_k <= inventory.mutual_k
+    assert inventory.realized_mutual_k <= _candidate_mutual_k_limit(
+        mutual_k=inventory.mutual_k,
+        node_count=26,
+    )
     assert 0.0 <= inventory.graph_density <= 1.0
     assert inventory.current.expanded_start == inventory.current.original_start
     assert inventory.current.expanded_end == inventory.current.original_end
 
 
-def test_merge_tiny_communities_merges_below_ten() -> None:
+def test_merge_tiny_communities_uses_relative_threshold_for_small_samples() -> None:
     vectors = np.array(
         [[1, 0]] * 10 + [[0, 1]] * 10 + [[1, 1]],
         dtype=float,
@@ -162,13 +166,30 @@ def test_merge_tiny_communities_merges_below_ten() -> None:
     assert all(c >= 10 for c in counts)
 
 
+def test_merge_tiny_communities_does_not_impose_ten_item_floor_on_twenty_nodes() -> None:
+    vectors = np.array(
+        [[1, 0]] * 8 + [[0, 1]] * 7 + [[1, 1]] * 5,
+        dtype=float,
+    )
+    labels = np.array([0] * 8 + [1] * 7 + [2] * 5)
+
+    merged = _merge_tiny_communities(None, vectors, labels, tiny_fraction=0.02)
+
+    unique, counts = np.unique(merged, return_counts=True)
+    assert len(unique) == 3
+    assert sorted(counts.tolist()) == [5, 7, 8]
+
+
 def test_adaptive_resolution_rises_for_small_dense_graphs() -> None:
     dense_small = _adaptive_resolution(node_count=20, density=0.4)
     sparse_large = _adaptive_resolution(node_count=200, density=0.1)
+    same_density_small = _adaptive_resolution(node_count=20, density=0.15)
+    same_density_large = _adaptive_resolution(node_count=200, density=0.15)
 
     assert dense_small > sparse_large
     assert 0.05 <= sparse_large <= 0.5
     assert 0.05 <= dense_small <= 0.5
+    assert same_density_small / same_density_large < 2.0
 
 
 def test_choose_adaptive_mutual_k_avoids_complete_graph_at_twenty_nodes() -> None:
@@ -221,6 +242,24 @@ def test_adaptive_k_scales_across_inventory_sizes() -> None:
             assert result.realized_mutual_k < total_nodes - 1
         assert result.graph_density <= max_density
         assert len(np.unique(result.raw_labels)) > 1
+
+
+def test_candidate_mutual_k_limit_grows_with_square_root_of_inventory_size() -> None:
+    assert _candidate_mutual_k_limit(mutual_k=20, node_count=20) == 20
+    assert _candidate_mutual_k_limit(mutual_k=20, node_count=500) == 23
+    assert _candidate_mutual_k_limit(mutual_k=20, node_count=2000) == 45
+
+
+def test_cluster_occurrences_avoids_micro_components_for_large_samples() -> None:
+    result = _cluster_occurrences(
+        _cluster_frame(2000),
+        mutual_k=20,
+        tiny_fraction=0.02,
+        seed=7,
+    )
+
+    assert result.realized_mutual_k >= 20
+    assert len(np.unique(result.labels)) < 200
 
 
 def test_graph_stats_reports_component_ratio_and_density() -> None:

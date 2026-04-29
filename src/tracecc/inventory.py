@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from math import ceil
+from math import sqrt
 from typing import Any, cast
 
 import duckdb
@@ -543,7 +544,7 @@ def _cluster_occurrences(
     similarity = t_vecs @ t_vecs.T
     similarity.fill_diagonal_(float("-inf"))
 
-    max_k = min(mutual_k, len(frame) - 1)
+    max_k = min(_candidate_mutual_k_limit(mutual_k=mutual_k, node_count=len(frame)), len(frame) - 1)
     if max_k <= 0:
         labels = np.arange(len(frame), dtype=int)
         return _ClusterResult(
@@ -557,6 +558,16 @@ def _cluster_occurrences(
     _topk_values, topk_indices = similarity.topk(max_k, dim=1)
     realized_k = _choose_adaptive_mutual_k(topk_indices, node_count=len(frame))
     edge_indices, edge_weights, graph_density = _build_mutual_graph(topk_indices, k=realized_k)
+    graph_stats = _graph_stats(node_count=len(frame), edge_indices=edge_indices)
+    if len(frame) >= 200 and realized_k > 0 and graph_stats.largest_component_ratio < 0.5:
+        symmetric_edges, symmetric_weights, symmetric_density = _build_symmetric_graph(
+            topk_indices, k=realized_k
+        )
+        symmetric_stats = _graph_stats(node_count=len(frame), edge_indices=symmetric_edges)
+        if symmetric_stats.largest_component_ratio > graph_stats.largest_component_ratio:
+            edge_indices = symmetric_edges
+            edge_weights = symmetric_weights
+            graph_density = symmetric_density
 
     if len(edge_indices) == 0:
         labels = np.arange(len(frame), dtype=int)
@@ -601,12 +612,7 @@ def _build_mutual_graph(
     import torch
 
     node_count = int(topk_indices.shape[0])
-    rank_matrix = torch.zeros(node_count, node_count)
-    rank_matrix.scatter_(
-        1,
-        topk_indices[:, :k],
-        torch.arange(1, k + 1, dtype=torch.float32).unsqueeze(0).expand(node_count, -1),
-    )
+    rank_matrix = _rank_matrix(topk_indices, k=k, node_count=node_count)
     mutual = (rank_matrix > 0) & (rank_matrix.T > 0)
     weight_matrix = torch.where(
         mutual,
@@ -621,6 +627,49 @@ def _build_mutual_graph(
     edge_weights = weight_matrix[edge_mask].tolist()
     density = (2.0 * len(edge_pairs)) / float(node_count * max(node_count - 1, 1))
     return edge_pairs, edge_weights, density
+
+
+def _build_symmetric_graph(
+    topk_indices: Any,
+    *,
+    k: int,
+) -> tuple[list[tuple[int, int]], list[float], float]:
+    import torch
+
+    node_count = int(topk_indices.shape[0])
+    rank_matrix = _rank_matrix(topk_indices, k=k, node_count=node_count)
+    left_rank = rank_matrix
+    right_rank = rank_matrix.T
+    left_present = left_rank > 0
+    right_present = right_rank > 0
+    connected = left_present | right_present
+    fallback_rank = torch.full_like(left_rank, float(k + 1))
+    combined_rank = torch.where(
+        left_present & right_present,
+        (left_rank * right_rank).sqrt(),
+        torch.where(left_present, torch.maximum(left_rank, fallback_rank), torch.maximum(right_rank, fallback_rank)),
+    )
+    weight_matrix = torch.where(connected, 1.0 / combined_rank, torch.zeros(node_count, node_count))
+    upper = torch.triu(torch.ones(node_count, node_count, dtype=torch.bool), diagonal=1)
+    edge_mask = connected & upper
+    if not edge_mask.any():
+        return [], [], 0.0
+    edge_pairs = [tuple(pair) for pair in edge_mask.nonzero(as_tuple=False).tolist()]
+    edge_weights = weight_matrix[edge_mask].tolist()
+    density = (2.0 * len(edge_pairs)) / float(node_count * max(node_count - 1, 1))
+    return edge_pairs, edge_weights, density
+
+
+def _rank_matrix(topk_indices: Any, *, k: int, node_count: int) -> Any:
+    import torch
+
+    rank_matrix = torch.zeros(node_count, node_count)
+    rank_matrix.scatter_(
+        1,
+        topk_indices[:, :k],
+        torch.arange(1, k + 1, dtype=torch.float32).unsqueeze(0).expand(node_count, -1),
+    )
+    return rank_matrix
 
 
 def _choose_adaptive_mutual_k(topk_indices: Any, *, node_count: int) -> int:
@@ -671,6 +720,10 @@ def _choose_adaptive_mutual_k(topk_indices: Any, *, node_count: int) -> int:
     return best_candidate
 
 
+def _candidate_mutual_k_limit(*, mutual_k: int, node_count: int) -> int:
+    return max(mutual_k, int(ceil(sqrt(float(max(node_count, 1))))))
+
+
 def _graph_stats(node_count: int, edge_indices: list[tuple[int, int]]) -> _GraphStats:
     edge_count = len(edge_indices)
     if node_count <= 1:
@@ -712,7 +765,9 @@ def _graph_stats(node_count: int, edge_indices: list[tuple[int, int]]) -> _Graph
 
 def _adaptive_resolution(*, node_count: int, density: float) -> float:
     density_factor = float(np.clip(density / 0.15 if density > 0 else 0.0, 0.5, 3.0))
-    size_factor = float(np.clip(20.0 / float(max(node_count, 1)), 0.5, 2.5))
+    # Keep smaller samples slightly more separable without making 20-item and
+    # 500-item inventories behave like different clustering regimes.
+    size_factor = float(np.clip(np.sqrt(100.0 / float(max(node_count, 1))), 0.8, 1.25))
     return float(np.clip(0.1 * density_factor * size_factor, 0.05, 0.5))
 
 
@@ -725,33 +780,36 @@ def _merge_tiny_communities(
 ) -> np.ndarray:
     if len(labels) == 0:
         return labels
-    threshold = max(10, ceil(len(labels) * tiny_fraction))
+    threshold = max(3, ceil(len(labels) * tiny_fraction))
     unique_labels, counts = np.unique(labels, return_counts=True)
-    tiny_labels = [
-        int(label)
-        for label, count in zip(unique_labels, counts, strict=True)
-        if count < threshold
-    ]
-    large_labels = [
-        int(label)
-        for label, count in zip(unique_labels, counts, strict=True)
-        if count >= threshold
-    ]
-    if not tiny_labels or not large_labels:
+    if len(unique_labels) <= 1:
         return labels
 
-    centroids = {
-        label: _community_centroid(vectors[labels == label])
-        for label in set(int(label) for label in unique_labels)
-    }
     merged = labels.copy()
-    for tiny_label in tiny_labels:
+    sizes = {int(label): int(count) for label, count in zip(unique_labels, counts, strict=True)}
+    centroids = {
+        int(label): _community_centroid(vectors[labels == label])
+        for label in unique_labels
+    }
+    active_labels = set(sizes)
+
+    while len(active_labels) > 1:
+        tiny_labels = sorted(label for label in active_labels if sizes[label] < threshold)
+        if not tiny_labels:
+            break
+        tiny_label = tiny_labels[0]
         tiny_centroid = centroids[tiny_label]
+        candidate_labels = [label for label in active_labels if label != tiny_label]
         best_label = max(
-            large_labels,
-            key=lambda label: _cosine_similarity(tiny_centroid, centroids[label]),
+            candidate_labels,
+            key=lambda label: (_cosine_similarity(tiny_centroid, centroids[label]), sizes[label]),
         )
         merged[merged == tiny_label] = best_label
+        sizes[best_label] += sizes[tiny_label]
+        del sizes[tiny_label]
+        active_labels.remove(tiny_label)
+        centroids[best_label] = _community_centroid(vectors[merged == best_label])
+        del centroids[tiny_label]
     return merged
 
 
