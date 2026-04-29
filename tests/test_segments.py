@@ -539,6 +539,70 @@ def test_event_rows_from_segments_compare_second_mode_against_intervening_segmen
     assert events[1]["comparison_end"] == pd.Timestamp("2020-01-07")
 
 
+def test_event_rows_split_assigned_and_overlap_scores() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 5,
+            "window_start": pd.to_datetime(
+                [
+                    "2020-01-01",
+                    "2020-01-02",
+                    "2020-01-03",
+                    "2020-01-04",
+                    "2020-01-05",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2020-01-04",
+                    "2020-01-05",
+                    "2020-01-06",
+                    "2020-01-07",
+                    "2020-01-08",
+                ]
+            ),
+            "comparison_start": pd.date_range("2019-12-01", periods=5, freq="D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=5, freq="D"),
+            "score": [0.02, 0.50, 0.40, 0.39, 0.04],
+            "weighted_score": [0.10, 0.95, 0.40, 0.39, 0.88],
+            "left_impurity": [0.1] * 5,
+            "right_impurity": [0.1] * 5,
+            "left_count": [10] * 5,
+            "right_count": [10] * 5,
+            "min_support": [10] * 5,
+            "scale": ["30D"] * 5,
+            "method": ["prototype32_adjacent"] * 5,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-01-03", 2, 0.10, False, 0.0, 0.0),
+            _segment_row(1, "2020-01-03", "2020-01-05", 2, 0.40, True, 0.2, 0.4),
+            _segment_row(2, "2020-01-05", "2020-01-06", 1, 0.04, False, 0.0, 0.0),
+        ]
+    )
+
+    events = _event_rows_from_segments(
+        "concept",
+        scores,
+        segments,
+        event_stat="max",
+        event_onset_ratio=None,
+        evidence_mode="peak-row",
+        multiscale=False,
+    )
+
+    assert len(events) == 1
+    event = events[0]
+    assert event["assigned_window_count"] == 2
+    assert event["overlap_window_count"] == 5
+    assert event["assigned_score_max"] == 0.4
+    assert event["overlap_score_max"] == 0.95
+    assert event["source_score_max"] == 0.95
+    assert event["window_start"] == pd.Timestamp("2020-01-02")
+    assert event["window_end"] == pd.Timestamp("2020-01-05")
+
+
 def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separate() -> None:
     events = [
         {
@@ -561,6 +625,10 @@ def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separa
             "min_support": 10,
             "score": 0.5,
             "weighted_score": 0.5,
+            "assigned_window_count": 2,
+            "overlap_window_count": 2,
+            "assigned_score_max": 0.5,
+            "overlap_score_max": 0.5,
             "source_window_count": 2,
             "source_score_max": 0.5,
             "source_score_median": 0.5,
@@ -590,6 +658,10 @@ def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separa
             "min_support": 10,
             "score": 0.45,
             "weighted_score": 0.45,
+            "assigned_window_count": 2,
+            "overlap_window_count": 2,
+            "assigned_score_max": 0.45,
+            "overlap_score_max": 0.45,
             "source_window_count": 2,
             "source_score_max": 0.45,
             "source_score_median": 0.45,
@@ -628,6 +700,10 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
             "min_support": 10,
             "score": 0.5,
             "weighted_score": 0.5,
+            "assigned_window_count": 2,
+            "overlap_window_count": 2,
+            "assigned_score_max": 0.5,
+            "overlap_score_max": 0.5,
             "source_window_count": 2,
             "source_score_max": 0.5,
             "source_score_median": 0.5,
@@ -657,6 +733,10 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
             "min_support": 10,
             "score": 0.45,
             "weighted_score": 0.45,
+            "assigned_window_count": 2,
+            "overlap_window_count": 2,
+            "assigned_score_max": 0.45,
+            "overlap_score_max": 0.45,
             "source_window_count": 2,
             "source_score_max": 0.45,
             "source_score_median": 0.45,
@@ -673,6 +753,10 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
     assert len(merged) == 1
     assert merged[0]["comparison_start"] == pd.Timestamp("2020-01-01")
     assert merged[0]["window_end"] == pd.Timestamp("2020-01-09")
+    assert merged[0]["assigned_window_count"] == 4
+    assert merged[0]["overlap_window_count"] == 4
+    assert merged[0]["assigned_score_max"] == 0.5
+    assert merged[0]["overlap_score_max"] == 0.5
     assert merged[0]["source_window_count"] == 4
 
 

@@ -288,6 +288,10 @@ def snippet_report_html(
         "comparison_anchor_start",
         "comparison_anchor_end",
         "evidence_mode",
+        "assigned_window_count",
+        "overlap_window_count",
+        "assigned_score_max",
+        "overlap_score_max",
         "source_window_count",
         "source_score_max",
         "source_score_median",
@@ -736,11 +740,40 @@ def _draw_timeline(
                     linestyle="--",
                 )
             axis.axvspan(
+                _as_timestamp(period.get("support_start", period["window_start"])),
+                _as_timestamp(period.get("support_end", period["window_end"])),
+                color="#2563eb",
+                alpha=0.07,
+                linewidth=0,
+            )
+            if _has_timestamp_value(period, "anchor_start"):
+                anchor_start = _as_timestamp(period["anchor_start"])
+                axis.axvline(
+                    anchor_start,
+                    color="#1d4ed8",
+                    linewidth=1.4,
+                    linestyle="-",
+                    alpha=0.95,
+                    zorder=24,
+                )
+            if _has_timestamp_value(period, "anchor_end"):
+                anchor_end = _as_timestamp(period["anchor_end"])
+                axis.axvline(
+                    anchor_end,
+                    color="#1d4ed8",
+                    linewidth=1.1,
+                    linestyle=":",
+                    alpha=0.8,
+                    zorder=24,
+                )
+            axis.axvspan(
                 _as_timestamp(period["window_start"]),
                 _as_timestamp(period["window_end"]),
-                color="#2563eb",
-                alpha=0.09,
-                linewidth=0,
+                facecolor="none",
+                edgecolor="#1d4ed8",
+                linewidth=1.2,
+                linestyle="-",
+                alpha=0.9,
             )
     supports = _timeline_support_values(frame)
     timeline_x = _timeline_x_values(frame)
@@ -1029,7 +1062,7 @@ def _period_anchor_note(period: pd.Series) -> str:
     evidence_start = _as_timestamp(period["evidence_start"])
     evidence_end = _as_timestamp(period["evidence_end"])
     parts = [
-        f"timeline anchors {_format_date(anchor_start)} to {_format_date(anchor_end)}",
+        f"assigned anchors {_format_date(anchor_start)} to {_format_date(anchor_end)}",
         f"evidence {_format_date(evidence_start)} to {_format_date(evidence_end)}",
     ]
     if _has_timestamp_value(period, "support_start") and _has_timestamp_value(
@@ -1041,6 +1074,10 @@ def _period_anchor_note(period: pd.Series) -> str:
         parts.append(
             f"support coverage {_format_date(support_start)} to {_format_date(support_end)}"
         )
+    if "assigned_score_max" in period.index and not pd.isna(period["assigned_score_max"]):
+        parts.append(f"assigned peak {_float_cell(period, 'assigned_score_max'):.3f}")
+    if "overlap_score_max" in period.index and not pd.isna(period["overlap_score_max"]):
+        parts.append(f"overlap peak {_float_cell(period, 'overlap_score_max'):.3f}")
     if "evidence_mode" in period.index and not pd.isna(period["evidence_mode"]):
         parts.append(f"mode {html.escape(str(period['evidence_mode']))}")
     return f'<p class="periodNote">{"; ".join(parts)}</p>'
@@ -1060,6 +1097,7 @@ def _period_score_column(periods: pd.DataFrame) -> str | None:
         EVENT_RANK_SCORE_COLUMN,
         "source_prominence_area",
         "source_score_prominence",
+        "overlap_score_max",
         "source_score_max",
         "drift_score",
         "score",
@@ -1109,7 +1147,7 @@ def _materialize_period_rank_scores(periods: pd.DataFrame) -> pd.DataFrame:
 
 
 def _period_average_score(periods: pd.DataFrame) -> pd.Series | None:
-    for column in ["source_score_mean", "source_score_max", "score"]:
+    for column in ["source_score_mean", "overlap_score_max", "source_score_max", "score"]:
         if column not in periods.columns:
             continue
         series = (

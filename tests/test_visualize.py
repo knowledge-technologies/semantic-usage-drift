@@ -662,6 +662,35 @@ def test_write_snippet_report_ignores_empty_anchor_fields(tmp_path: Path) -> Non
     assert "High-Drift Representative Snippets" in content
 
 
+def test_write_snippet_report_distinguishes_assignment_from_coverage(tmp_path: Path) -> None:
+    path = tmp_path / "snippets.csv"
+    output = tmp_path / "report.html"
+    rows = []
+    for row in snippet_frame().to_dict("records"):
+        rows.append(
+            {
+                **row,
+                "anchor_start": "2020-02-03",
+                "anchor_end": "2020-02-05",
+                "evidence_start": "2020-02-02",
+                "evidence_end": "2020-02-06",
+                "support_start": "2020-02-01",
+                "support_end": "2020-02-10",
+                "assigned_score_max": 0.42,
+                "overlap_score_max": 0.91,
+            }
+        )
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+    written = write_snippet_report(path, output, top_periods=1, top_snippets=1)
+
+    content = written.read_text(encoding="utf-8")
+    assert "assigned anchors 2020-02-03 to 2020-02-05" in content
+    assert "support coverage 2020-02-01 to 2020-02-10" in content
+    assert "assigned peak 0.420" in content
+    assert "overlap peak 0.910" in content
+
+
 def test_timeline_tick_label_formats_first_decades_and_years() -> None:
     first = cast(pd.Timestamp, pd.Timestamp("2014-08-28"))
 

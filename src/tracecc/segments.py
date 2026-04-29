@@ -43,6 +43,10 @@ SEGMENT_EVENT_EXTRA_COLUMNS = [
     "comparison_anchor_start",
     "comparison_anchor_end",
     "evidence_mode",
+    "assigned_window_count",
+    "overlap_window_count",
+    "assigned_score_max",
+    "overlap_score_max",
     "source_window_count",
     "source_score_max",
     "source_score_median",
@@ -751,18 +755,20 @@ def _event_rows_from_segments(
         anchor_end = _timestamp_cell(cast(object, current["segment_end"]))
         comparison_anchor_start = _timestamp_cell(cast(object, baseline["segment_start"]))
         comparison_anchor_end = anchor_start
+        support_start = _min_timestamp(event_rows, "window_start")
+        support_end = _max_timestamp(event_rows, "window_end")
+        overlap_rows = _overlap_event_rows(scores, support_start, support_end)
         evidence_start, evidence_end = _event_evidence_interval(
-            event_rows,
+            overlap_rows,
             current,
             anchor_start=anchor_start,
             anchor_end=anchor_end,
             mode=evidence_mode,
         )
-        support_start = _min_timestamp(event_rows, "window_start")
-        support_end = _max_timestamp(event_rows, "window_end")
         score_series = cast(pd.Series, event_rows["weighted_score"]).astype(float)
+        overlap_score_series = cast(pd.Series, overlap_rows["weighted_score"]).astype(float)
         semantic_current_signature, semantic_delta_signature = _event_semantic_signatures(
-            event_rows
+            overlap_rows
         )
         rows.append(
             {
@@ -771,9 +777,9 @@ def _event_rows_from_segments(
                 "window_end": evidence_end,
                 "comparison_start": comparison_anchor_start,
                 "comparison_end": comparison_anchor_end,
-                "score": _period_event_score(event_rows, current, event_stat=event_stat),
+                "score": _period_event_score(overlap_rows, current, event_stat=event_stat),
                 "weighted_score": float(
-                    cast(pd.Series, event_rows["weighted_score"]).astype(float).max()
+                    cast(pd.Series, overlap_rows["weighted_score"]).astype(float).max()
                 ),
                 "left_impurity": float(
                     cast(pd.Series, baseline_rows.get("right_impurity", pd.Series([0.0]))).astype(
@@ -801,10 +807,14 @@ def _event_rows_from_segments(
                 "comparison_anchor_start": comparison_anchor_start,
                 "comparison_anchor_end": comparison_anchor_end,
                 "evidence_mode": evidence_mode,
-                "source_window_count": len(event_rows),
-                "source_score_max": float(score_series.max()),
-                "source_score_median": float(score_series.median()),
-                "source_score_mean": float(score_series.mean()),
+                "assigned_window_count": len(event_rows),
+                "overlap_window_count": len(overlap_rows),
+                "assigned_score_max": float(score_series.max()),
+                "overlap_score_max": float(overlap_score_series.max()),
+                "source_window_count": len(overlap_rows),
+                "source_score_max": float(overlap_score_series.max()),
+                "source_score_median": float(overlap_score_series.median()),
+                "source_score_mean": float(overlap_score_series.mean()),
                 "source_score_prominence": _float_cell(
                     cast(object, current.get("score_prominence", np.nan))
                 ),
@@ -918,6 +928,20 @@ def _merge_semantic_event_pair(
         float(left["right_impurity"]),
         float(right["right_impurity"]),
     )
+    merged["assigned_window_count"] = int(left.get("assigned_window_count", left_windows)) + int(
+        right.get("assigned_window_count", right_windows)
+    )
+    merged["overlap_window_count"] = int(left.get("overlap_window_count", left_windows)) + int(
+        right.get("overlap_window_count", right_windows)
+    )
+    merged["assigned_score_max"] = max(
+        float(left.get("assigned_score_max", left.get("source_score_max", 0.0))),
+        float(right.get("assigned_score_max", right.get("source_score_max", 0.0))),
+    )
+    merged["overlap_score_max"] = max(
+        float(left.get("overlap_score_max", left.get("source_score_max", 0.0))),
+        float(right.get("overlap_score_max", right.get("source_score_max", 0.0))),
+    )
     merged["source_window_count"] = total_windows
     merged["source_score_max"] = max(
         float(left.get("source_score_max", 0.0)),
@@ -1017,13 +1041,6 @@ def _multiscale_event_rows_from_segments(
         anchor_end = _timestamp_cell(cast(object, end_segment["segment_end"]))
         comparison_anchor_start = _timestamp_cell(cast(object, baseline["segment_start"]))
         comparison_anchor_end = transition_start
-        evidence_start, evidence_end = _event_evidence_interval(
-            event_rows,
-            ordered_segments.iloc[alarm_indices[0]],
-            anchor_start=anchor_start,
-            anchor_end=anchor_end,
-            mode=evidence_mode,
-        )
         support_start = _timestamp_cell(
             cast(
                 object,
@@ -1031,7 +1048,16 @@ def _multiscale_event_rows_from_segments(
             )
         )
         support_end = _max_timestamp(event_rows, "window_end")
+        overlap_rows = _overlap_event_rows(scores, support_start, support_end)
+        evidence_start, evidence_end = _event_evidence_interval(
+            overlap_rows,
+            ordered_segments.iloc[alarm_indices[0]],
+            anchor_start=anchor_start,
+            anchor_end=anchor_end,
+            mode=evidence_mode,
+        )
         score_series = cast(pd.Series, event_rows["weighted_score"]).astype(float)
+        overlap_score_series = cast(pd.Series, overlap_rows["weighted_score"]).astype(float)
         alarm_segments = ordered_segments.iloc[alarm_indices]
         rows.append(
             {
@@ -1041,12 +1067,12 @@ def _multiscale_event_rows_from_segments(
                 "comparison_start": comparison_anchor_start,
                 "comparison_end": comparison_anchor_end,
                 "score": _period_event_score(
-                    event_rows,
+                    overlap_rows,
                     ordered_segments.iloc[alarm_indices[0]],
                     event_stat=event_stat,
                 ),
                 "weighted_score": float(
-                    cast(pd.Series, event_rows["weighted_score"]).astype(float).max()
+                    cast(pd.Series, overlap_rows["weighted_score"]).astype(float).max()
                 ),
                 "left_impurity": float(
                     cast(pd.Series, baseline_rows.get("right_impurity", pd.Series([0.0]))).astype(
@@ -1074,10 +1100,14 @@ def _multiscale_event_rows_from_segments(
                 "comparison_anchor_start": comparison_anchor_start,
                 "comparison_anchor_end": comparison_anchor_end,
                 "evidence_mode": evidence_mode,
-                "source_window_count": len(event_rows),
-                "source_score_max": float(score_series.max()),
-                "source_score_median": float(score_series.median()),
-                "source_score_mean": float(score_series.mean()),
+                "assigned_window_count": len(event_rows),
+                "overlap_window_count": len(overlap_rows),
+                "assigned_score_max": float(score_series.max()),
+                "overlap_score_max": float(overlap_score_series.max()),
+                "source_window_count": len(overlap_rows),
+                "source_score_max": float(overlap_score_series.max()),
+                "source_score_median": float(overlap_score_series.median()),
+                "source_score_mean": float(overlap_score_series.mean()),
                 "source_score_prominence": float(
                     cast(pd.Series, alarm_segments["score_prominence"]).astype(float).max()
                 ),
@@ -1295,6 +1325,19 @@ def _event_evidence_interval(
         start = _min_timestamp(alarm_rows, "window_start")
         return start, _next_anchor_end(rows, _max_timestamp(alarm_rows, "window_start"))
     raise ValueError(f"unsupported evidence mode: {mode}")
+
+
+def _overlap_event_rows(
+    scores: pd.DataFrame,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> pd.DataFrame:
+    starts = pd.to_datetime(cast(pd.Series, scores["window_start"]))
+    ends = pd.to_datetime(cast(pd.Series, scores["window_end"]))
+    overlapping = cast(pd.DataFrame, scores[(starts < end) & (ends > start)])
+    if not overlapping.empty:
+        return overlapping
+    return cast(pd.DataFrame, scores[(starts >= start) & (starts < end)])
 
 
 def _next_anchor_end(rows: pd.DataFrame, anchor_start: pd.Timestamp) -> pd.Timestamp:
