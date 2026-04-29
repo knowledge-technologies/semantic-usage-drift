@@ -41,10 +41,10 @@ VECTOR_DIM ?= 32
 PRECISION ?= float16
 SEED ?= 13
 
-WINDOW ?= 7D
+WINDOW ?= 30D,6M,2Y
 WINDOW_STEP ?= 1D
 MAX_WINDOW ?=
-MIN_SUPPORT ?= 10,20,30,40
+MIN_SUPPORT ?= 10
 comma := ,
 EVENT_SOURCE_MIN_SUPPORT ?= $(firstword $(subst $(comma), ,$(MIN_SUPPORT)))
 BASELINE ?= adjacent
@@ -75,7 +75,7 @@ HEATMAP_TOP ?= 40
 HEATMAP_MIN_SUPPORT ?= 0
 TIMELINE_CONCEPT ?= $(REPORT_CONCEPT)
 
-REPORT_ROOT ?= reports/social_services_prototype$(VECTOR_DIM)_support$(MIN_SUPPORT)
+REPORT_ROOT ?= reports/social_services_prototype$(VECTOR_DIM)_window$(WINDOW)_support$(MIN_SUPPORT)
 DRIFT_DIR ?= $(REPORT_ROOT)/drift
 EVENT_DIR ?= $(REPORT_ROOT)/events
 SNIPPET_DIR ?= $(REPORT_ROOT)/snippets
@@ -147,7 +147,7 @@ help:
 >   '' \
 >   'Common parameters:' \
 >   '  REPORT_CONCEPT=val TOP_PERIODS=20 PERIOD_SELECTION=auto TOP_SNIPPETS=5' \
->   '  WINDOW=7D WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=adjacent' \
+>   '  WINDOW=30D,6M,2Y WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=adjacent' \
 >   '  VECTOR_DIM=32 PRECISION=float16' \
 >   '' \
 >   'Put persistent local overrides in .config.mk.'

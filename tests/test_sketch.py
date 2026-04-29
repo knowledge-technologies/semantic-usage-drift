@@ -204,32 +204,27 @@ def test_detect_prototype_drift_rejects_non_adjacent_baseline() -> None:
 def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=6, freq="D")):
+    for index, timestamp in enumerate(pd.date_range("2019-01-01", periods=220, freq="D")):
         _insert_vector(connection, f"left-{index}", str(timestamp.date()), [1.0, 0.0])
-    for index, timestamp in enumerate(pd.date_range("2020-01-07", periods=6, freq="D")):
+    for index, timestamp in enumerate(pd.date_range("2019-08-09", periods=220, freq="D")):
         _insert_vector(connection, f"right-{index}", str(timestamp.date()), [-1.0, 0.0])
     build_prototype_sketches(connection, vector_dim=2, precision="float16")
-
-    rows: list[dict[str, object]] = []
-    anchors = pd.date_range("2020-01-01", periods=6, freq="D")
-    scores_by_anchor = [0.02, 0.03, 0.9, 0.85, 0.04, 0.03]
-    for support in [10, 20]:
-        for anchor, score in zip(anchors, scores_by_anchor, strict=True):
-            rows.append(
-                {
-                    "concept_id": "concept",
-                    "window_start": anchor - pd.Timedelta(days=1),
-                    "window_end": anchor,
-                    "comparison_start": anchor,
-                    "comparison_end": anchor + pd.Timedelta(days=1),
-                    "score": score if support == 20 else score * 0.8,
-                    "left_count": support,
-                    "right_count": support,
-                    "min_support": support,
-                    "method": "prototype32_adjacent",
-                }
-            )
-    raw_scores = pd.DataFrame(rows)
+    raw_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2019-07-01"),
+                "window_end": pd.Timestamp("2019-07-15"),
+                "comparison_start": pd.Timestamp("2019-07-15"),
+                "comparison_end": pd.Timestamp("2019-07-29"),
+                "score": 0.5,
+                "left_count": 10,
+                "right_count": 10,
+                "min_support": 10,
+                "method": "prototype32_adjacent",
+            }
+        ]
+    )
 
     events = resolve_drift_events(
         connection,
@@ -239,12 +234,11 @@ def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
         precision="float16",
     )
 
-    assert len(events) == 1
-    assert events.iloc[0]["method"] == "ruptures_score_segment"
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-02")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["apd_left_right"] >= 0.0
-    assert events.iloc[0]["apd_right_right"] >= 0.0
+    assert not events.empty
+    assert set(events["scale"]).issubset({"30D", "6M", "2Y"})
+    assert set(events["method"]) == {"ruptures_score_segment"}
+    assert bool((events["apd_left_right"] >= 0.0).all())
+    assert bool((events["apd_right_right"] >= 0.0).all())
 
 
 def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:

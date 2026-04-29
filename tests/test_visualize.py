@@ -279,8 +279,8 @@ def test_draw_timeline_highlights_selected_multiscale_period() -> None:
         for kwargs in axis.plot_kwargs
         if "label" in kwargs and "alpha" in kwargs
     }
-    assert alphas_by_label["mid 30D weighted"] > alphas_by_label["short 14D weighted"]
-    assert alphas_by_label["mid 30D raw"] > alphas_by_label["short 14D raw"]
+    assert alphas_by_label["short 30D weighted"] > alphas_by_label["14D weighted"]
+    assert alphas_by_label["short 30D raw"] > alphas_by_label["14D raw"]
 
 
 def test_load_snippets_reads_dates(tmp_path: Path) -> None:

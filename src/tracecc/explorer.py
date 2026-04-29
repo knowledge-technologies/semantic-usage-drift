@@ -204,9 +204,9 @@ def run_explorer(
             )
             if scales:
                 colors = {
-                    "14D": "#2563eb",
-                    "30D": "#f97316",
-                    "180D": "#10b981",
+                    "30D": "#2563eb",
+                    "6M": "#f97316",
+                    "2Y": "#10b981",
                 }
                 for scale in scales:
                     scale_frame = cast(

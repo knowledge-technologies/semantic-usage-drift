@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
+import re
 from typing import cast
 
 import duckdb
@@ -20,7 +21,8 @@ from tracecc.progress import progress_iter
 DEFAULT_VECTOR_DIM = 32
 DEFAULT_SEGMENT_KEY = "default"
 DEFAULT_PROTOTYPE_PRECISION = "float16"
-DEFAULT_MIN_SUPPORTS = (10, 20, 30, 40)
+DEFAULT_MIN_SUPPORT = 10
+DEFAULT_MULTISCALE_WINDOWS = ("30D", "6M", "2Y")
 
 _PrefixMap = dict[pd.Timestamp, tuple[int, np.ndarray]]
 _IntervalFn = Callable[
@@ -80,9 +82,13 @@ DRIFT_COLUMNS = [
     "comparison_start",
     "comparison_end",
     "score",
+    "weighted_score",
+    "left_impurity",
+    "right_impurity",
     "left_count",
     "right_count",
     "min_support",
+    "scale",
     "method",
 ]
 
@@ -113,11 +119,34 @@ SEMANTIC_MERGE_CURRENT_SIMILARITY = 0.97
 SEMANTIC_MERGE_STRONG_CURRENT_SIMILARITY = 0.985
 SEMANTIC_MERGE_DELTA_SIMILARITY = 0.95
 
+_WINDOW_SPEC_PATTERN = re.compile(r"^\s*(\d+)\s*([DMY])\s*$", re.IGNORECASE)
+_DAYS_PER_MONTH = 365.2425 / 12.0
+_DAYS_PER_YEAR = 365.2425
+
 
 def prototype_config_id(*, vector_dim: int, precision: str) -> int:
     """Return a stable 16-bit identifier for one prototype sketch configuration."""
     raw = f"prototype:{vector_dim}:{precision}".encode()
     return zlib.crc32(raw) & 0xFFFF
+
+
+def parse_window_spec(value: str) -> tuple[str, pd.Timedelta]:
+    """Parse a window specification like 30D, 6M, or 2Y."""
+    text = str(value).strip().upper()
+    match = _WINDOW_SPEC_PATTERN.match(text)
+    if match is None:
+        raise ValueError(f"invalid window specification: {value!r}")
+    amount = int(match.group(1))
+    unit = match.group(2)
+    if amount <= 0:
+        raise ValueError("window specification must be positive")
+    if unit == "D":
+        return text, pd.Timedelta(days=amount)
+    if unit == "M":
+        return text, pd.Timedelta(days=amount * _DAYS_PER_MONTH)
+    if unit == "Y":
+        return text, pd.Timedelta(days=amount * _DAYS_PER_YEAR)
+    raise ValueError(f"unsupported window specification: {value!r}")
 
 
 def l2_normalize_prefix(
@@ -331,7 +360,7 @@ def _resolve_detection_supports(
         label = current if current == baseline else 0
         return [(label, current, baseline)]
 
-    supports = list(DEFAULT_MIN_SUPPORTS if min_supports is None else min_supports)
+    supports = [DEFAULT_MIN_SUPPORT] if min_supports is None else list(min_supports)
     if not supports:
         raise ValueError("min_supports must not be empty")
     for support in supports:
@@ -344,17 +373,19 @@ def detect_prototype_drift(
     connection: duckdb.DuckDBPyConnection,
     *,
     window: str = "7D",
+    windows: Sequence[str] | None = None,
     vector_dim: int = DEFAULT_VECTOR_DIM,
     precision: str = DEFAULT_PROTOTYPE_PRECISION,
     out_dir: Path | None = None,
     baseline: str = "adjacent",
     show_progress: bool = False,
     segment_key: str = DEFAULT_SEGMENT_KEY,
-    min_supports: Sequence[int] | None = DEFAULT_MIN_SUPPORTS,
+    min_supports: Sequence[int] | None = None,
     min_current_count: int | None = None,
     min_baseline_count: int | None = None,
     window_step: str = "10D",
     max_window: str | None = None,
+    concept_ids: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """Score rolling windows from additive prototype prefix sketches."""
     baseline = _normalize_drift_baseline(baseline)
@@ -381,16 +412,27 @@ def detect_prototype_drift(
         return result
 
     prefix["atom_end"] = pd.to_datetime(prefix["atom_end"])
-    window_delta = cast(pd.Timedelta, pd.Timedelta(window))
+    windows = [window] if windows is None else list(windows)
+    if not windows:
+        raise ValueError("windows must not be empty")
+    window_deltas = [parse_window_spec(scale) for scale in windows]
     window_step_delta = cast(pd.Timedelta, pd.Timedelta(window_step))
     if window_step_delta <= pd.Timedelta(0):
         raise ValueError("window_step must be positive")
     max_window_delta = cast(pd.Timedelta | None, pd.Timedelta(max_window) if max_window else None)
-    if max_window_delta is not None and max_window_delta < window_delta:
-        raise ValueError("max_window must be greater than or equal to window")
+    for scale, window_delta in window_deltas:
+        if max_window_delta is not None and max_window_delta < window_delta:
+            raise ValueError(f"max_window must be greater than or equal to window {scale}")
 
     records: list[dict[str, object]] = []
-    concept_groups = list(prefix.groupby("concept_id"))
+    concept_frame = prefix
+    if concept_ids is not None:
+        concept_set = {str(value) for value in concept_ids}
+        concept_frame = cast(
+            pd.DataFrame,
+            prefix[prefix["concept_id"].astype(str).isin(concept_set)],
+        )
+    concept_groups = list(concept_frame.groupby("concept_id"))
     for concept_id, concept_rows in progress_iter(
         concept_groups,
         enabled=show_progress,
@@ -398,19 +440,21 @@ def detect_prototype_drift(
         desc="Detecting concepts",
         unit="concepts",
     ):
-        records.extend(
-            _detect_concept_prototype_drift(
-                str(concept_id),
-                concept_rows,
-                window_delta=window_delta,
-                baseline=baseline,
-                vector_dim=vector_dim,
-                show_progress=show_progress,
-                support_runs=support_runs,
-                window_step_delta=window_step_delta,
-                max_window_delta=max_window_delta,
+        for scale, window_delta in window_deltas:
+            records.extend(
+                _detect_concept_prototype_drift(
+                    str(concept_id),
+                    concept_rows,
+                    window_delta=window_delta,
+                    scale=scale,
+                    baseline=baseline,
+                    vector_dim=vector_dim,
+                    show_progress=show_progress,
+                    support_runs=support_runs,
+                    window_step_delta=window_step_delta,
+                    max_window_delta=max_window_delta,
+                )
             )
-        )
 
     result = pd.DataFrame.from_records(records, columns=DRIFT_COLUMNS)
     if not result.empty:
@@ -479,16 +523,55 @@ def resolve_drift_events(
         return result
 
     frame = scores.copy()
+    if "weighted_score" not in frame.columns:
+        frame["weighted_score"] = frame["score"]
+    if "left_impurity" not in frame.columns:
+        frame["left_impurity"] = 0.0
+    if "right_impurity" not in frame.columns:
+        frame["right_impurity"] = 0.0
     if "min_support" not in frame.columns:
         frame["min_support"] = 0
+    if "scale" not in frame.columns:
+        frame["scale"] = ""
     frame["min_support"] = frame["min_support"].fillna(0).astype(int)
     for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
         frame[column] = pd.to_datetime(frame[column])
     if normalized_resolver == "multiscale-ruptures":
         from tracecc.segments import segment_drift_timeline, write_segment_outputs
 
+        concept_ids = sorted(str(value) for value in frame["concept_id"].astype(str).unique())
+        multiscale_scores = detect_prototype_drift(
+            connection,
+            windows=DEFAULT_MULTISCALE_WINDOWS,
+            vector_dim=vector_dim,
+            precision=precision,
+            baseline="adjacent",
+            show_progress=show_progress,
+            segment_key=segment_key,
+            min_supports=[min_support],
+            window_step=window_step,
+            max_window=max_window,
+            concept_ids=concept_ids,
+        )
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            multiscale_scores.to_csv(out_dir / "multiscale_drift_scores.csv", index=False)
+            multiscale_scores.to_parquet(out_dir / "multiscale_drift_scores.parquet", index=False)
+        prefix_rows = _load_event_prefix_rows(
+            connection,
+            concept_ids=concept_ids,
+            segment_key=segment_key,
+            vector_dim=vector_dim,
+            precision=precision,
+        )
+        multiscale_scores = _attach_prototype_score_semantics(
+            multiscale_scores,
+            prefix_rows=prefix_rows,
+            vector_dim=vector_dim,
+        )
+
         segments, result = segment_drift_timeline(
-            frame,
+            multiscale_scores,
             model="l2",
             algorithm="pelt",
             penalty=None,
@@ -502,15 +585,6 @@ def resolve_drift_events(
             prominence_fraction=0.10,
         )
         if not result.empty:
-            prefix_rows = _load_event_prefix_rows(
-                connection,
-                concept_ids=sorted(
-                    str(value) for value in result["concept_id"].astype(str).unique()
-                ),
-                segment_key=segment_key,
-                vector_dim=vector_dim,
-                precision=precision,
-            )
             result = _merge_semantically_continuous_events(
                 result,
                 prefix_rows=prefix_rows,
@@ -985,7 +1059,11 @@ def _merge_semantically_continuous_events(
         return events
     prefix_groups = _prototype_prefix_groups(prefix_rows, vector_dim=vector_dim)
     merged_rows: list[pd.Series] = []
-    for concept_id, concept_events in events.groupby("concept_id", sort=True):
+    group_columns = ["concept_id"]
+    if "scale" in events.columns and cast(pd.Series, events["scale"]).notna().any():
+        group_columns.append("scale")
+    for group_key, concept_events in events.groupby(group_columns, sort=True):
+        concept_id = group_key[0] if isinstance(group_key, tuple) else group_key
         prefix_data = prefix_groups.get(str(concept_id))
         if prefix_data is None:
             merged_rows.extend(row for _, row in concept_events.iterrows())
@@ -1024,6 +1102,8 @@ def _merge_semantically_continuous_events(
             current = candidate
             current_signature = candidate_signature
         merged_rows.append(current)
+    if not merged_rows:
+        return pd.DataFrame(columns=events.columns)
     merged = pd.DataFrame(merged_rows).reset_index(drop=True)
     return cast(pd.DataFrame, merged.loc[:, events.columns])
 
@@ -1037,6 +1117,56 @@ def _prototype_prefix_groups(
         str(concept_id): _prototype_prefix_map(group, vector_dim=vector_dim)
         for concept_id, group in prefix_rows.groupby("concept_id")
     }
+
+
+def _attach_prototype_score_semantics(
+    scores: pd.DataFrame,
+    *,
+    prefix_rows: pd.DataFrame,
+    vector_dim: int,
+) -> pd.DataFrame:
+    if scores.empty or prefix_rows.empty:
+        return scores.copy()
+    prefix_groups = _prototype_prefix_groups(prefix_rows, vector_dim=vector_dim)
+    annotated = scores.copy()
+    current_vectors: list[np.ndarray] = []
+    delta_vectors: list[np.ndarray] = []
+    zero = np.zeros(vector_dim, dtype=np.float32)
+    for _, row in annotated.iterrows():
+        prefix_data = prefix_groups.get(str(row["concept_id"]))
+        if prefix_data is None:
+            current_vectors.append(zero.copy())
+            delta_vectors.append(zero.copy())
+            continue
+        left_n, left_sum = _prototype_interval_sketch(
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
+            start=cast(pd.Timestamp, row["comparison_start"]),
+            end=cast(pd.Timestamp, row["comparison_end"]),
+            vector_dim=vector_dim,
+        )
+        right_n, right_sum = _prototype_interval_sketch(
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
+            start=cast(pd.Timestamp, row["window_start"]),
+            end=cast(pd.Timestamp, row["window_end"]),
+            vector_dim=vector_dim,
+        )
+        left_mean, right_mean = _prototype_means(
+            left_sum,
+            right_sum,
+            left_n=left_n,
+            right_n=right_n,
+        )
+        if left_mean is None or right_mean is None:
+            current_vectors.append(zero.copy())
+            delta_vectors.append(zero.copy())
+            continue
+        current_vectors.append(np.asarray(right_mean, dtype=np.float32))
+        delta_vectors.append(np.asarray(right_mean - left_mean, dtype=np.float32))
+    annotated["_semantic_current_mean"] = current_vectors
+    annotated["_semantic_delta_mean"] = delta_vectors
+    return annotated
 
 
 def _event_semantic_signature(
@@ -1443,6 +1573,7 @@ def _detect_concept_prototype_drift(
     concept_rows: pd.DataFrame,
     *,
     window_delta: pd.Timedelta,
+    scale: str,
     baseline: str,
     vector_dim: int,
     show_progress: bool,
@@ -1461,7 +1592,7 @@ def _detect_concept_prototype_drift(
             iterator,
             enabled=show_progress,
             total=len(iterator),
-            desc=f"{concept_id} {baseline} prototype support {min_support} windows",
+            desc=f"{concept_id} {baseline} {scale} support {min_support} windows",
             unit="windows",
         ):
             comparison_supported = True
@@ -1517,6 +1648,12 @@ def _detect_concept_prototype_drift(
                 continue
             if right_n < min_current_count:
                 continue
+            score = prototype_score(
+                left_sum,
+                right_sum,
+                left_n=left_n,
+                right_n=right_n,
+            )
             records.append(
                 {
                     "concept_id": concept_id,
@@ -1524,19 +1661,33 @@ def _detect_concept_prototype_drift(
                     "window_end": window_end,
                     "comparison_start": comparison_start,
                     "comparison_end": comparison_end,
-                    "score": prototype_score(
-                        left_sum,
-                        right_sum,
-                        left_n=left_n,
-                        right_n=right_n,
-                    ),
+                    "score": score,
+                    "weighted_score": _effective_support_weight(left_n, right_n) * score,
+                    "left_impurity": _prototype_impurity(left_sum, left_n),
+                    "right_impurity": _prototype_impurity(right_sum, right_n),
                     "left_count": left_n,
                     "right_count": right_n,
                     "min_support": min_support,
+                    "scale": scale,
                     "method": method,
                 }
             )
     return records
+
+
+def _effective_support_weight(left_n: int, right_n: int) -> float:
+    total = left_n + right_n
+    if total <= 0:
+        return 0.0
+    return float((left_n * right_n) / total)
+
+
+def _prototype_impurity(vector_sum: np.ndarray, count: int) -> float:
+    if count <= 0:
+        return 0.0
+    mean_vector = np.asarray(vector_sum, dtype=np.float32) / float(count)
+    mean_norm_sq = float(np.dot(mean_vector, mean_vector))
+    return float(count) * max(0.0, 1.0 - mean_norm_sq)
 
 
 def _prototype_means(
@@ -2433,6 +2584,15 @@ def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFr
     frame["method"] = frame["method"].astype(str).astype(object)
     if "min_support" not in frame.columns:
         frame["min_support"] = 0
+    if "scale" not in frame.columns:
+        frame["scale"] = ""
+    frame["scale"] = frame["scale"].astype(str).astype(object)
+    if "weighted_score" not in frame.columns:
+        frame["weighted_score"] = frame["score"].astype(float)
+    if "left_impurity" not in frame.columns:
+        frame["left_impurity"] = 0.0
+    if "right_impurity" not in frame.columns:
+        frame["right_impurity"] = 0.0
     connection.register("_tracecc_drift_scores", frame)
     try:
         connection.execute(
@@ -2444,9 +2604,13 @@ def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFr
                 comparison_start,
                 comparison_end,
                 score,
+                weighted_score,
+                left_impurity,
+                right_impurity,
                 left_count,
                 right_count,
                 min_support,
+                scale,
                 method
             )
             SELECT
@@ -2456,9 +2620,13 @@ def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFr
                 comparison_start,
                 comparison_end,
                 score,
+                weighted_score,
+                left_impurity,
+                right_impurity,
                 left_count,
                 right_count,
                 min_support,
+                scale,
                 method
             FROM _tracecc_drift_scores
             """

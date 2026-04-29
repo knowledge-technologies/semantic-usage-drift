@@ -808,11 +808,15 @@ def _draw_multiscale_timeline(
     highlighted_scale: str | None = None,
 ) -> None:
     colors = {
-        "14D": "#2563eb",
-        "30D": "#f97316",
-        "180D": "#10b981",
+        "30D": "#2563eb",
+        "6M": "#f97316",
+        "2Y": "#10b981",
     }
-    scale_titles = {"14D": "short 14D", "30D": "mid 30D", "180D": "long 180D"}
+    scale_titles = {
+        "30D": "short 30D",
+        "6M": "mid 6M",
+        "2Y": "long 2Y",
+    }
     for scale, scale_frame in frame.groupby("scale", sort=False):
         ordered = cast(
             pd.DataFrame,
