@@ -5,6 +5,7 @@ import pandas as pd
 
 from tracecc.segments import (
     _default_penalty,
+    _WeightedImpurityCost,
     _mark_prominent_segments,
     _multiscale_concept_timeline,
     _multiscale_episode_ranges,
@@ -507,6 +508,25 @@ def test_default_penalty_for_custom_cost_uses_robust_feature_scale() -> None:
 
     assert penalty > 0.0
     assert penalty < naive_penalty
+
+
+def test_weighted_impurity_cost_ignores_auxiliary_raw_score_feature() -> None:
+    base = np.array(
+        [
+            [0.10, 0.01, 0.10, 0.10, 10.0, 12.0],
+            [0.12, 0.02, 0.10, 0.10, 20.0, 22.0],
+            [0.40, 0.03, 0.10, 0.10, 30.0, 32.0],
+            [0.38, 0.04, 0.10, 0.10, 40.0, 42.0],
+        ],
+        dtype=float,
+    )
+    altered = base.copy()
+    altered[:, 1] = [10.0, 20.0, 30.0, 40.0]
+
+    base_cost = _WeightedImpurityCost().fit(base).error(0, len(base))
+    altered_cost = _WeightedImpurityCost().fit(altered).error(0, len(altered))
+
+    assert base_cost == altered_cost
 
 
 def test_mark_prominent_segments_uses_area_for_sustained_hump() -> None:

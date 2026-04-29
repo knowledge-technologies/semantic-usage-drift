@@ -478,10 +478,6 @@ class _WeightedImpurityCost:
         self._prefix_y2 = np.concatenate(
             [[0.0], np.cumsum(reliability * weighted_score * weighted_score)]
         )
-        self._prefix_i = np.concatenate([[0.0], np.cumsum(reliability * impurity_density)])
-        self._prefix_i2 = np.concatenate(
-            [[0.0], np.cumsum(reliability * impurity_density * impurity_density)]
-        )
         return self
 
     def error(self, start: int, end: int) -> float:
@@ -490,11 +486,8 @@ class _WeightedImpurityCost:
             return 0.0
         score_sum = self._prefix_y[end] - self._prefix_y[start]
         score_sq_sum = self._prefix_y2[end] - self._prefix_y2[start]
-        impurity_sum = self._prefix_i[end] - self._prefix_i[start]
-        impurity_sq_sum = self._prefix_i2[end] - self._prefix_i2[start]
         score_cost = score_sq_sum - (score_sum * score_sum / weight)
-        impurity_cost = impurity_sq_sum - (impurity_sum * impurity_sum / weight)
-        return float(max(0.0, score_cost) + max(0.0, impurity_cost))
+        return float(max(0.0, score_cost))
 
 
 def _ruptures_breakpoints(
