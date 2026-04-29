@@ -143,7 +143,7 @@ def test_draw_timeline_draws_aggregate_and_context_lines_for_support_scales() ->
     assert axis.legend_called
 
 
-def test_timeline_x_values_use_adjacent_midpoint_anchor() -> None:
+def test_timeline_x_values_use_adjacent_breakpoint() -> None:
     frame = pd.DataFrame(
         [
             {
@@ -157,7 +157,7 @@ def test_timeline_x_values_use_adjacent_midpoint_anchor() -> None:
 
     anchors = _timeline_x_values(frame)
 
-    assert anchors.iloc[0] == pd.Timestamp("2021-07-16 12:00:00")
+    assert anchors.iloc[0] == pd.Timestamp("2021-07-01")
 
 
 def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
@@ -189,8 +189,8 @@ def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
 
     plotted_x = pd.Series(axis.plot_args[0][0])
     assert plotted_x.tolist() == [
-        pd.Timestamp("2020-02-15 12:00:00"),
-        pd.Timestamp("2020-02-24 12:00:00"),
+        pd.Timestamp("2020-01-01"),
+        pd.Timestamp("2020-01-10"),
     ]
 
 
@@ -698,7 +698,7 @@ def test_write_snippet_report_orders_target_sections_by_first_selected_period(
     assert content.index("<h2>early</h2>") < content.index("<h2>late</h2>")
 
 
-def test_write_snippet_report_ignores_empty_anchor_fields(tmp_path: Path) -> None:
+def test_write_snippet_report_ignores_empty_event_interval_fields(tmp_path: Path) -> None:
     path = tmp_path / "snippets.csv"
     output = tmp_path / "report.html"
     rows = []
@@ -706,8 +706,6 @@ def test_write_snippet_report_ignores_empty_anchor_fields(tmp_path: Path) -> Non
         rows.append(
             {
                 **row,
-                "anchor_start": pd.NaT,
-                "anchor_end": pd.NaT,
                 "evidence_start": pd.NaT,
                 "evidence_end": pd.NaT,
                 "support_start": pd.NaT,
@@ -719,7 +717,7 @@ def test_write_snippet_report_ignores_empty_anchor_fields(tmp_path: Path) -> Non
     written = write_snippet_report(path, output, top_periods=1, top_snippets=1)
 
     content = written.read_text(encoding="utf-8")
-    assert "timeline anchors" not in content
+    assert "event evidence" not in content
     assert "High-Drift Representative Snippets" in content
 
 
@@ -731,8 +729,6 @@ def test_write_snippet_report_distinguishes_assignment_from_coverage(tmp_path: P
         rows.append(
             {
                 **row,
-                "anchor_start": "2020-02-03",
-                "anchor_end": "2020-02-05",
                 "evidence_start": "2020-02-02",
                 "evidence_end": "2020-02-06",
                 "support_start": "2020-02-01",
@@ -746,7 +742,7 @@ def test_write_snippet_report_distinguishes_assignment_from_coverage(tmp_path: P
     written = write_snippet_report(path, output, top_periods=1, top_snippets=1)
 
     content = written.read_text(encoding="utf-8")
-    assert "assigned anchors 2020-02-03 to 2020-02-05" in content
+    assert "event evidence 2020-02-02 to 2020-02-06" in content
     assert "support coverage 2020-02-01 to 2020-02-10" in content
     assert "assigned peak 0.420" in content
     assert "overlap peak 0.910" in content

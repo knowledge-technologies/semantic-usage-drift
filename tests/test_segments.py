@@ -63,8 +63,9 @@ def test_segment_drift_timeline_can_expand_event_onset_into_ramp() -> None:
         scores, algorithm="binseg", n_bkps=2, min_size=2, event_onset_ratio=0.5
     )
 
-    assert events.iloc[0]["anchor_start"] == pd.Timestamp("2020-01-03")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
     assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02")
+    assert events.iloc[0]["support_start"] == pd.Timestamp("2020-01-03")
 
 
 def test_segment_drift_timeline_can_use_alarm_anchor_evidence() -> None:
@@ -87,7 +88,8 @@ def test_segment_drift_timeline_can_use_alarm_anchor_evidence() -> None:
     )
 
     assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-04")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-05")
+    assert events.iloc[0]["evidence_end"] == pd.Timestamp("2020-01-04")
     assert events.iloc[0]["support_end"] == pd.Timestamp("2020-01-14")
     assert events.iloc[0]["evidence_mode"] == "alarm-anchors"
 
@@ -209,18 +211,18 @@ def test_segment_drift_timeline_multiscale_requires_pelt() -> None:
         raise AssertionError("expected multiscale binseg to be rejected")
 
 
-def test_multiscale_concept_timeline_uses_adjacent_transition_anchor() -> None:
+def test_multiscale_concept_timeline_uses_current_interval_start() -> None:
     rows: list[dict[str, object]] = []
-    anchors = pd.date_range("2020-01-01", periods=3, freq="D")
+    boundaries = pd.date_range("2020-01-01", periods=3, freq="D")
     for support in [10, 20]:
-        for anchor, score in zip(anchors, [0.2, 0.5, 0.3], strict=True):
+        for boundary, score in zip(boundaries, [0.2, 0.5, 0.3], strict=True):
             rows.append(
                 {
                     "concept_id": "concept",
-                    "window_start": anchor - pd.Timedelta(days=2),
-                    "window_end": anchor,
-                    "comparison_start": anchor,
-                    "comparison_end": anchor + pd.Timedelta(days=3),
+                    "window_start": boundary - pd.Timedelta(days=2),
+                    "window_end": boundary,
+                    "comparison_start": boundary,
+                    "comparison_end": boundary + pd.Timedelta(days=3),
                     "score": score,
                     "left_count": support,
                     "right_count": support,
@@ -231,9 +233,9 @@ def test_multiscale_concept_timeline_uses_adjacent_transition_anchor() -> None:
     ordered, signal = _multiscale_concept_timeline(pd.DataFrame(rows))
 
     assert ordered["window_start"].tolist() == [
+        pd.Timestamp("2019-12-30"),
+        pd.Timestamp("2019-12-31"),
         pd.Timestamp("2020-01-01"),
-        pd.Timestamp("2020-01-02"),
-        pd.Timestamp("2020-01-03"),
     ]
     assert signal.shape == (3, 2)
 
@@ -425,7 +427,7 @@ def test_segment_drift_timeline_multiscale_builds_episode_from_adjacent_peaks() 
     assert set(events.columns).issuperset({"scale", "support_start", "support_end"})
 
 
-def test_segment_drift_timeline_multiscale_uses_anchor_time_for_event_boundary() -> None:
+def test_segment_drift_timeline_multiscale_uses_breakpoint_for_event_boundary() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 6,
@@ -490,7 +492,7 @@ def test_segment_drift_timeline_multiscale_uses_anchor_time_for_event_boundary()
     )
 
     assert len(events) == 1
-    assert events.iloc[0]["anchor_start"] == pd.Timestamp("2021-07-16 12:00:00")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2021-07-01")
 
 
 def test_event_rows_from_segments_compare_second_mode_against_intervening_segment() -> None:
@@ -599,8 +601,10 @@ def test_event_rows_split_assigned_and_overlap_scores() -> None:
     assert event["assigned_score_max"] == 0.4
     assert event["overlap_score_max"] == 0.95
     assert event["source_score_max"] == 0.95
-    assert event["window_start"] == pd.Timestamp("2020-01-02")
+    assert event["window_start"] == pd.Timestamp("2020-01-03")
     assert event["window_end"] == pd.Timestamp("2020-01-05")
+    assert event["evidence_start"] == pd.Timestamp("2020-01-02")
+    assert event["evidence_end"] == pd.Timestamp("2020-01-05")
 
 
 def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separate() -> None:
@@ -612,8 +616,6 @@ def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separa
             "window_end": pd.Timestamp("2020-01-05"),
             "comparison_start": pd.Timestamp("2020-01-01"),
             "comparison_end": pd.Timestamp("2020-01-03"),
-            "anchor_start": pd.Timestamp("2020-01-03"),
-            "anchor_end": pd.Timestamp("2020-01-05"),
             "evidence_start": pd.Timestamp("2020-01-03"),
             "evidence_end": pd.Timestamp("2020-01-05"),
             "support_start": pd.Timestamp("2020-01-01"),
@@ -645,8 +647,6 @@ def test_merge_semantically_similar_events_keeps_distinct_adjacent_events_separa
             "window_end": pd.Timestamp("2020-01-09"),
             "comparison_start": pd.Timestamp("2020-01-05"),
             "comparison_end": pd.Timestamp("2020-01-07"),
-            "anchor_start": pd.Timestamp("2020-01-07"),
-            "anchor_end": pd.Timestamp("2020-01-09"),
             "evidence_start": pd.Timestamp("2020-01-07"),
             "evidence_end": pd.Timestamp("2020-01-09"),
             "support_start": pd.Timestamp("2020-01-05"),
@@ -687,8 +687,6 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
             "window_end": pd.Timestamp("2020-01-05"),
             "comparison_start": pd.Timestamp("2020-01-01"),
             "comparison_end": pd.Timestamp("2020-01-03"),
-            "anchor_start": pd.Timestamp("2020-01-03"),
-            "anchor_end": pd.Timestamp("2020-01-05"),
             "evidence_start": pd.Timestamp("2020-01-03"),
             "evidence_end": pd.Timestamp("2020-01-05"),
             "support_start": pd.Timestamp("2020-01-01"),
@@ -720,8 +718,6 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
             "window_end": pd.Timestamp("2020-01-09"),
             "comparison_start": pd.Timestamp("2020-01-05"),
             "comparison_end": pd.Timestamp("2020-01-07"),
-            "anchor_start": pd.Timestamp("2020-01-07"),
-            "anchor_end": pd.Timestamp("2020-01-09"),
             "evidence_start": pd.Timestamp("2020-01-07"),
             "evidence_end": pd.Timestamp("2020-01-09"),
             "support_start": pd.Timestamp("2020-01-05"),

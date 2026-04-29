@@ -15,19 +15,17 @@ def load_scores(path: Path) -> pd.DataFrame:
     if "min_support" not in scores.columns:
         scores["min_support"] = 0
     scores["min_support"] = scores["min_support"].fillna(0).astype(int)
+    if "scale" in scores.columns:
+        scores["scale"] = scores["scale"].fillna("").astype(str)
     for column in [
         "window_start",
         "window_end",
         "comparison_start",
         "comparison_end",
-        "anchor_start",
-        "anchor_end",
         "evidence_start",
         "evidence_end",
         "support_start",
         "support_end",
-        "comparison_anchor_start",
-        "comparison_anchor_end",
     ]:
         if column in scores.columns:
             scores[column] = pd.to_datetime(scores[column])

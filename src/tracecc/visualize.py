@@ -279,14 +279,10 @@ def snippet_report_html(
         "scale",
         "drift_score",
         "score",
-        "anchor_start",
-        "anchor_end",
         "evidence_start",
         "evidence_end",
         "support_start",
         "support_end",
-        "comparison_anchor_start",
-        "comparison_anchor_end",
         "evidence_mode",
         "assigned_window_count",
         "overlap_window_count",
@@ -797,26 +793,6 @@ def _draw_timeline(
                 alpha=0.07,
                 linewidth=0,
             )
-            if _has_timestamp_value(period, "anchor_start"):
-                anchor_start = _as_timestamp(period["anchor_start"])
-                axis.axvline(
-                    anchor_start,
-                    color="#1d4ed8",
-                    linewidth=1.4,
-                    linestyle="-",
-                    alpha=0.95,
-                    zorder=24,
-                )
-            if _has_timestamp_value(period, "anchor_end"):
-                anchor_end = _as_timestamp(period["anchor_end"])
-                axis.axvline(
-                    anchor_end,
-                    color="#1d4ed8",
-                    linewidth=1.1,
-                    linestyle=":",
-                    alpha=0.8,
-                    zorder=24,
-                )
             axis.axvspan(
                 _as_timestamp(period["window_start"]),
                 _as_timestamp(period["window_end"]),
@@ -972,17 +948,7 @@ def _timeline_support_values(frame: pd.DataFrame) -> list[int]:
 def _timeline_x_values(frame: pd.DataFrame) -> pd.Series:
     if "_timeline_x" in frame.columns:
         return pd.to_datetime(cast(pd.Series, frame["_timeline_x"]))
-    window_start = pd.to_datetime(cast(pd.Series, frame["window_start"]))
-    if "method" not in frame.columns or "comparison_start" not in frame.columns:
-        return window_start
-    methods = cast(pd.Series, frame["method"]).astype(str)
-    adjacent = methods.str.endswith("_adjacent")
-    if "window_end" not in frame.columns:
-        return window_start
-    window_end = pd.to_datetime(cast(pd.Series, frame["window_end"]))
-    comparison_start = pd.to_datetime(cast(pd.Series, frame["comparison_start"]))
-    transition_midpoint = window_end + ((comparison_start - window_end) / 2)
-    return cast(pd.Series, window_start.mask(adjacent, transition_midpoint))
+    return pd.to_datetime(cast(pd.Series, frame["window_start"]))
 
 
 def _timeline_x_label(frame: pd.DataFrame) -> str:
@@ -1060,7 +1026,7 @@ def _snippet_period_card(
         expanded_current_start=expanded_current_start,
         expanded_current_end=expanded_current_end,
     )
-    period_note = _period_anchor_note(period)
+    period_note = _period_interval_note(period)
     score_html = (
         f'<div class="driftBadge">{_score_badge_label(score_column)} {drift_score:.3f}</div>'
         if score_column is not None
@@ -1102,20 +1068,12 @@ def _snippet_period_card(
     )
 
 
-def _period_anchor_note(period: pd.Series) -> str:
-    if "anchor_start" not in period.index or "evidence_start" not in period.index:
-        return ""
-    required = ["anchor_start", "anchor_end", "evidence_start", "evidence_end"]
-    if any(not _has_timestamp_value(period, column) for column in required):
-        return ""
-    anchor_start = _as_timestamp(period["anchor_start"])
-    anchor_end = _as_timestamp(period["anchor_end"])
-    evidence_start = _as_timestamp(period["evidence_start"])
-    evidence_end = _as_timestamp(period["evidence_end"])
-    parts = [
-        f"assigned anchors {_format_date(anchor_start)} to {_format_date(anchor_end)}",
-        f"evidence {_format_date(evidence_start)} to {_format_date(evidence_end)}",
-    ]
+def _period_interval_note(period: pd.Series) -> str:
+    parts: list[str] = []
+    if _has_timestamp_value(period, "evidence_start") and _has_timestamp_value(period, "evidence_end"):
+        evidence_start = _as_timestamp(period["evidence_start"])
+        evidence_end = _as_timestamp(period["evidence_end"])
+        parts.append(f"event evidence {_format_date(evidence_start)} to {_format_date(evidence_end)}")
     if _has_timestamp_value(period, "support_start") and _has_timestamp_value(
         period,
         "support_end",
@@ -1131,6 +1089,8 @@ def _period_anchor_note(period: pd.Series) -> str:
         parts.append(f"overlap peak {_float_cell(period, 'overlap_score_max'):.3f}")
     if "evidence_mode" in period.index and not pd.isna(period["evidence_mode"]):
         parts.append(f"mode {html.escape(str(period['evidence_mode']))}")
+    if not parts:
+        return ""
     return f'<p class="periodNote">{"; ".join(parts)}</p>'
 
 
