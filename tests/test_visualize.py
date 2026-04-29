@@ -584,6 +584,67 @@ def test_auto_period_selection_ranks_globally_with_concept_floor() -> None:
     assert selected["sparse"]["window_start"].tolist() == [pd.Timestamp("2020-03-01")]
 
 
+def test_selected_periods_are_chosen_independently_per_scale() -> None:
+    periods = pd.DataFrame(
+        [
+            {
+                "concept_id": "term",
+                "scale": "2Y",
+                "window_start": pd.Timestamp("2020-01-01"),
+                "window_end": pd.Timestamp("2022-01-01"),
+                "comparison_start": pd.Timestamp("2018-01-01"),
+                "comparison_end": pd.Timestamp("2020-01-01"),
+                "source_prominence_area": 12.0,
+                "source_score_max": 0.95,
+            },
+            {
+                "concept_id": "term",
+                "scale": "2Y",
+                "window_start": pd.Timestamp("2021-01-01"),
+                "window_end": pd.Timestamp("2023-01-01"),
+                "comparison_start": pd.Timestamp("2019-01-01"),
+                "comparison_end": pd.Timestamp("2021-01-01"),
+                "source_prominence_area": 11.0,
+                "source_score_max": 0.90,
+            },
+            {
+                "concept_id": "term",
+                "scale": "30D",
+                "window_start": pd.Timestamp("2021-06-01"),
+                "window_end": pd.Timestamp("2021-07-01"),
+                "comparison_start": pd.Timestamp("2021-05-01"),
+                "comparison_end": pd.Timestamp("2021-06-01"),
+                "source_prominence_area": 0.40,
+                "source_score_max": 0.45,
+            },
+            {
+                "concept_id": "term",
+                "scale": "30D",
+                "window_start": pd.Timestamp("2021-08-01"),
+                "window_end": pd.Timestamp("2021-09-01"),
+                "comparison_start": pd.Timestamp("2021-07-01"),
+                "comparison_end": pd.Timestamp("2021-08-01"),
+                "source_prominence_area": 0.30,
+                "source_score_max": 0.35,
+            },
+        ]
+    )
+
+    selected = selected_snippet_periods_by_concept(
+        periods,
+        top_periods=1,
+        score_column="source_prominence_area",
+        period_selection="top",
+    )
+
+    selected_rows = selected["term"]
+    assert selected_rows["scale"].tolist() == ["2Y", "30D"]
+    assert selected_rows["window_start"].tolist() == [
+        pd.Timestamp("2020-01-01"),
+        pd.Timestamp("2021-06-01"),
+    ]
+
+
 def test_auto_period_selection_keeps_small_floor_for_long_event_rankings() -> None:
     periods = pd.DataFrame(
         [

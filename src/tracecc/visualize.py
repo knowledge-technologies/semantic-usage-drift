@@ -418,18 +418,12 @@ def selected_snippet_periods_by_concept(
     concepts = sorted(str(value) for value in periods["concept_id"].unique())
     for concept in concepts:
         concept_periods = cast(pd.DataFrame, periods[periods["concept_id"] == concept])
-        if score_column is not None:
-            concept_periods = cast(
-                pd.DataFrame,
-                cast(Any, concept_periods).sort_values(score_column, ascending=False),
-            )
-        period_count = _selected_period_count(
+        selected[concept] = _select_periods_by_scale(
             concept_periods,
+            top_periods=top_periods,
             score_column=score_column,
-            max_periods=top_periods,
             period_selection=period_selection,
         )
-        selected[concept] = concept_periods.head(period_count).sort_values("window_start")
     return selected
 
 
@@ -441,6 +435,63 @@ def _selected_auto_periods_by_concept(
 ) -> dict[str, pd.DataFrame]:
     if periods.empty:
         return {}
+    selected: dict[str, pd.DataFrame] = {}
+    for concept in sorted(str(value) for value in periods["concept_id"].unique()):
+        concept_periods = cast(pd.DataFrame, periods[periods["concept_id"].astype(str).eq(concept)])
+        selected[concept] = _select_periods_by_scale(
+            concept_periods,
+            top_periods=top_periods,
+            score_column=score_column,
+            period_selection="auto",
+        )
+    return selected
+
+
+def _select_periods_by_scale(
+    periods: pd.DataFrame,
+    *,
+    top_periods: int,
+    score_column: str | None,
+    period_selection: str,
+) -> pd.DataFrame:
+    if periods.empty:
+        return periods
+    selected_groups: list[pd.DataFrame] = []
+    for _scale_key, scale_periods in _period_scale_groups(periods):
+        if period_selection == "auto":
+            selected_groups.append(
+                _auto_select_periods_for_group(
+                    scale_periods,
+                    top_periods=top_periods,
+                    score_column=score_column,
+                )
+            )
+            continue
+        ordered = scale_periods
+        if score_column is not None:
+            ordered = cast(
+                pd.DataFrame,
+                cast(Any, scale_periods).sort_values(score_column, ascending=False),
+            )
+        period_count = _selected_period_count(
+            ordered,
+            score_column=score_column,
+            max_periods=top_periods,
+            period_selection=period_selection,
+        )
+        selected_groups.append(ordered.head(period_count))
+    if not selected_groups:
+        return periods.iloc[0:0].copy()
+    combined = pd.concat(selected_groups, ignore_index=False)
+    return combined.sort_values(["window_start", "scale" if "scale" in combined.columns else "concept_id"])
+
+
+def _auto_select_periods_for_group(
+    periods: pd.DataFrame,
+    *,
+    top_periods: int,
+    score_column: str | None,
+) -> pd.DataFrame:
     ranked = periods.copy()
     ranked["_auto_salience"] = _auto_salience_scores(ranked, fallback_column=score_column)
     ranked = cast(
@@ -450,23 +501,23 @@ def _selected_auto_periods_by_concept(
             ascending=[False, True],
         ),
     )
-
     selected_indices = set(ranked.head(top_periods).index.tolist())
-    for concept in sorted(str(value) for value in ranked["concept_id"].unique()):
-        concept_periods = cast(pd.DataFrame, ranked[ranked["concept_id"].astype(str).eq(concept)])
-        if concept_periods.empty or selected_indices.intersection(concept_periods.index):
-            continue
-        selected_indices.add(int(concept_periods.index[0]))
+    if not selected_indices and not ranked.empty:
+        selected_indices.add(int(ranked.index[0]))
+    return ranked.loc[sorted(selected_indices)].drop(columns=["_auto_salience"])
 
-    selected: dict[str, pd.DataFrame] = {}
-    selected_rows = ranked.loc[sorted(selected_indices)].drop(columns=["_auto_salience"])
-    for concept in sorted(str(value) for value in selected_rows["concept_id"].unique()):
-        concept_rows = cast(
-            pd.DataFrame,
-            selected_rows[selected_rows["concept_id"].astype(str).eq(concept)],
-        )
-        selected[concept] = concept_rows.sort_values("window_start")
-    return selected
+
+def _period_scale_groups(periods: pd.DataFrame) -> list[tuple[str, pd.DataFrame]]:
+    if "scale" not in periods.columns:
+        return [("", periods)]
+    normalized = periods.assign(_scale_key=periods["scale"].fillna("").astype(str))
+    non_empty = bool(cast(pd.Series, normalized["_scale_key"]).str.len().any())
+    if not non_empty:
+        return [("", periods)]
+    groups: list[tuple[str, pd.DataFrame]] = []
+    for scale_key, scale_periods in normalized.groupby("_scale_key", sort=True):
+        groups.append((str(scale_key), cast(pd.DataFrame, scale_periods.drop(columns=["_scale_key"]))))
+    return groups
 
 
 def _auto_salience_scores(
