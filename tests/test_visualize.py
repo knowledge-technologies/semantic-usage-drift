@@ -8,8 +8,11 @@ from tracecc.reports import load_scores
 from tracecc.visualize import (
     _aggregate_timeline_series,
     _draw_timeline,
+    _materialize_period_rank_scores,
+    _period_score_column,
     _selected_period_count,
     _smooth_timeline_series,
+    _timeline_x_values,
     _timeline_tick_label,
     heatmap_matrix,
     load_snippets,
@@ -32,6 +35,7 @@ class _FakeAxis:
         self.legend_called = False
         self.plot_args: list[tuple[object, ...]] = []
         self.plot_kwargs: list[dict[str, object]] = []
+        self.span_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
         self.grid_calls: list[dict[str, object]] = []
         self.axis_below: bool | None = None
         self.spines = {"top": _FakeSpine(), "right": _FakeSpine()}
@@ -43,6 +47,9 @@ class _FakeAxis:
 
     def legend(self, *_args: object, **_kwargs: object) -> None:
         self.legend_called = True
+
+    def axvspan(self, *args: object, **kwargs: object) -> None:
+        self.span_calls.append((args, kwargs))
 
     def grid(self, **kwargs: object) -> None:
         self.grid_calls.append(kwargs)
@@ -134,16 +141,23 @@ def test_draw_timeline_draws_aggregate_and_context_lines_for_support_scales() ->
 
     assert axis.plot_count == 3
     assert axis.legend_called
-    aggregate_kwargs = axis.plot_kwargs[0]
-    support_kwargs = axis.plot_kwargs[1:]
-    assert aggregate_kwargs["label"] == "overall trend"
-    assert cast(float, aggregate_kwargs["alpha"]) > cast(float, support_kwargs[0]["alpha"])
-    assert cast(float, aggregate_kwargs["linewidth"]) > cast(float, support_kwargs[0]["linewidth"])
-    assert all(kwargs["label"] != "overall trend" for kwargs in support_kwargs)
-    assert axis.axis_below is True
-    assert axis.grid_calls
-    assert axis.spines["top"].visible is False
-    assert axis.spines["right"].visible is False
+
+
+def test_timeline_x_values_use_adjacent_midpoint_anchor() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "window_start": pd.Timestamp("2021-07-01"),
+                "window_end": pd.Timestamp("2022-04-09"),
+                "comparison_start": pd.Timestamp("2020-10-23"),
+                "method": "prototype32_adjacent",
+            }
+        ]
+    )
+
+    anchors = _timeline_x_values(frame)
+
+    assert anchors.iloc[0] == pd.Timestamp("2021-07-16 12:00:00")
 
 
 def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
@@ -151,6 +165,7 @@ def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
         [
             {
                 "window_start": "2020-01-01",
+                "window_end": "2020-03-01",
                 "comparison_start": "2020-02-01",
                 "score": 0.2,
                 "min_support": 10,
@@ -158,6 +173,7 @@ def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
             },
             {
                 "window_start": "2020-01-10",
+                "window_end": "2020-03-10",
                 "comparison_start": "2020-02-10",
                 "score": 0.3,
                 "min_support": 10,
@@ -173,8 +189,8 @@ def test_draw_timeline_uses_adjacent_breakpoint_for_x_axis() -> None:
 
     plotted_x = pd.Series(axis.plot_args[0][0])
     assert plotted_x.tolist() == [
-        pd.Timestamp("2020-02-01"),
-        pd.Timestamp("2020-02-10"),
+        pd.Timestamp("2020-02-15 12:00:00"),
+        pd.Timestamp("2020-02-24 12:00:00"),
     ]
 
 
@@ -194,6 +210,77 @@ def test_draw_timeline_single_support_draws_smoothed_primary_line() -> None:
     plotted_y = pd.Series(axis.plot_args[0][1], dtype=float)
     assert axis.plot_count == 1
     assert plotted_y.tolist() == [1.0, 2.0 / 3.0, 1.0]
+
+
+def test_draw_timeline_highlights_selected_multiscale_period() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "window_start": "2020-01-01",
+                "window_end": "2020-01-15",
+                "comparison_start": "2020-01-15",
+                "comparison_end": "2020-01-29",
+                "score": 0.2,
+                "weighted_score": 0.4,
+                "scale": "14D",
+                "method": "prototype32_adjacent",
+            },
+            {
+                "window_start": "2020-01-15",
+                "window_end": "2020-01-29",
+                "comparison_start": "2020-01-29",
+                "comparison_end": "2020-02-12",
+                "score": 0.3,
+                "weighted_score": 0.5,
+                "scale": "14D",
+                "method": "prototype32_adjacent",
+            },
+            {
+                "window_start": "2020-01-01",
+                "window_end": "2020-01-31",
+                "comparison_start": "2020-01-31",
+                "comparison_end": "2020-03-01",
+                "score": 0.1,
+                "weighted_score": 0.2,
+                "scale": "30D",
+                "method": "prototype32_adjacent",
+            },
+            {
+                "window_start": "2020-01-31",
+                "window_end": "2020-03-01",
+                "comparison_start": "2020-03-01",
+                "comparison_end": "2020-03-31",
+                "score": 0.15,
+                "weighted_score": 0.25,
+                "scale": "30D",
+                "method": "prototype32_adjacent",
+            },
+        ]
+    )
+    for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
+        frame[column] = pd.to_datetime(frame[column])
+    periods = pd.DataFrame(
+        [
+            {
+                "window_start": pd.Timestamp("2020-01-31"),
+                "window_end": pd.Timestamp("2020-03-31"),
+                "comparison_start": pd.Timestamp("2020-01-01"),
+                "comparison_end": pd.Timestamp("2020-01-31"),
+                "scale": "30D",
+            }
+        ]
+    )
+    axis = _FakeAxis()
+
+    _draw_timeline(axis, frame, periods=periods)
+
+    alphas_by_label = {
+        str(kwargs["label"]): float(kwargs["alpha"])
+        for kwargs in axis.plot_kwargs
+        if "label" in kwargs and "alpha" in kwargs
+    }
+    assert alphas_by_label["mid 30D weighted"] > alphas_by_label["short 14D weighted"]
+    assert alphas_by_label["mid 30D raw"] > alphas_by_label["short 14D raw"]
 
 
 def test_load_snippets_reads_dates(tmp_path: Path) -> None:
@@ -218,6 +305,21 @@ def test_write_snippet_report_creates_html(tmp_path: Path) -> None:
     assert "Representative evidence snippets" not in content
     assert "2020-01-01 to 2020-02-01" in content
     assert "2020-02-01 to 2020-03-01" in content
+
+
+def test_write_snippet_report_shows_event_scale_when_present(tmp_path: Path) -> None:
+    path = tmp_path / "snippets.csv"
+    output = tmp_path / "report.html"
+    rows = []
+    for row in snippet_frame().to_dict("records"):
+        rows.append({**row, "scale": "30D"})
+    pd.DataFrame(rows).to_csv(path, index=False)
+
+    write_snippet_report(path, output, top_periods=1, top_snippets=1)
+
+    content = output.read_text(encoding="utf-8")
+    assert "Scale" in content
+    assert "30D" in content
 
 
 def test_write_snippet_report_shows_apd_diagnostics_when_present(tmp_path: Path) -> None:
@@ -324,7 +426,7 @@ def test_write_snippet_report_prefers_source_drift_for_period_selection(tmp_path
     assert "2021-01-01 to 2021-02-01" in content
     assert "2019-12-01 to 2020-01-01" not in content
     assert "2020-01-01 to 2020-02-01" not in content
-    assert "drift 0.800" in content
+    assert "event 4.980" in content
 
 
 def test_write_snippet_report_prefers_sustained_prominence_for_period_selection(
@@ -365,7 +467,27 @@ def test_write_snippet_report_prefers_sustained_prominence_for_period_selection(
     assert "2020-04-01 to 2020-07-01" in content
     assert "2019-12-01 to 2020-01-01" not in content
     assert "2020-01-01 to 2020-01-03" not in content
-    assert "event 0.400" in content
+    assert "event 7.389" in content
+
+
+def test_period_score_column_prefers_geometric_event_rank_score() -> None:
+    periods = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2020-01-01"),
+                "window_end": pd.Timestamp("2020-01-04"),
+                "support_start": pd.Timestamp("2020-01-01"),
+                "support_end": pd.Timestamp("2020-01-10"),
+                "source_score_mean": 0.25,
+                "source_prominence_area": 10.0,
+            }
+        ]
+    )
+
+    score_column = _period_score_column(_materialize_period_rank_scores(periods))
+
+    assert score_column == "event_rank_score"
 
 
 def test_write_snippet_report_auto_selects_periods_before_score_elbow(

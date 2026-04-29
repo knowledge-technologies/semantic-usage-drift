@@ -18,6 +18,8 @@ from tracecc.inventory import (
 )
 from tracecc.reports import load_scores
 
+EVENT_RANK_SCORE_COLUMN = "event_rank_score"
+
 
 def load_snippets(path: Path) -> pd.DataFrame:
     """Load representative snippet rows."""
@@ -297,7 +299,7 @@ def snippet_report_html(
     ]
     period_columns.extend(column for column in optional_period_columns if column in frame.columns)
     period_frame = cast(pd.DataFrame, frame.loc[:, period_columns])
-    periods = period_frame.drop_duplicates()
+    periods = _materialize_period_rank_scores(period_frame.drop_duplicates())
     score_column = _period_score_column(periods)
     periods = cast(
         pd.DataFrame,
@@ -400,7 +402,7 @@ def selected_snippet_periods_by_concept(
     period_selection: str = "top",
 ) -> dict[str, pd.DataFrame]:
     """Select strongest snippet periods per concept and order each concept timeline by time."""
-    periods = periods.reset_index(drop=True)
+    periods = _materialize_period_rank_scores(periods).reset_index(drop=True)
     if period_selection == "auto":
         return _selected_auto_periods_by_concept(
             periods,
@@ -469,7 +471,7 @@ def _auto_salience_scores(
     fallback_column: str | None,
 ) -> pd.Series:
     columns = [
-        "source_prominence_area",
+        EVENT_RANK_SCORE_COLUMN,
         "source_score_max",
         "source_score_prominence",
     ]
@@ -571,7 +573,11 @@ def _auto_min_period_count(
     available: int,
     max_periods: int,
 ) -> int:
-    if score_column not in {"source_prominence_area", "source_score_prominence"}:
+    if score_column not in {
+        EVENT_RANK_SCORE_COLUMN,
+        "source_prominence_area",
+        "source_score_prominence",
+    }:
         return 1
     if available >= 8:
         return min(max_periods, 4)
@@ -696,8 +702,12 @@ def _draw_timeline(
     expanded_current_end: pd.Timestamp | None = None,
 ) -> None:
     _style_timeline_axis(axis)
+    highlighted_scale: str | None = None
     if periods is not None:
         for _, period in periods.iterrows():
+            if highlighted_scale is None and "scale" in period.index and pd.notna(period["scale"]):
+                scale_text = str(period["scale"]).strip()
+                highlighted_scale = scale_text or None
             if expanded_baseline_start is not None and expanded_baseline_end is not None:
                 axis.axvspan(
                     expanded_baseline_start,
@@ -735,7 +745,7 @@ def _draw_timeline(
     supports = _timeline_support_values(frame)
     timeline_x = _timeline_x_values(frame)
     if "scale" in frame.columns and cast(pd.Series, frame["scale"]).astype(str).str.len().any():
-        _draw_multiscale_timeline(axis, frame)
+        _draw_multiscale_timeline(axis, frame, highlighted_scale=highlighted_scale)
         return
     if len(supports) <= 1:
         smoothed = _smooth_timeline_series(cast(pd.Series, frame["score"]))
@@ -791,7 +801,12 @@ def _draw_timeline(
     axis.legend(title="Support context", loc="best", frameon=False)
 
 
-def _draw_multiscale_timeline(axis: Any, frame: pd.DataFrame) -> None:
+def _draw_multiscale_timeline(
+    axis: Any,
+    frame: pd.DataFrame,
+    *,
+    highlighted_scale: str | None = None,
+) -> None:
     colors = {
         "14D": "#2563eb",
         "30D": "#f97316",
@@ -805,25 +820,28 @@ def _draw_multiscale_timeline(axis: Any, frame: pd.DataFrame) -> None:
         )
         color = colors.get(str(scale), "#64748b")
         label_prefix = scale_titles.get(str(scale), str(scale))
+        is_highlighted = highlighted_scale is None or str(scale) == highlighted_scale
+        raw_alpha = 0.35 if is_highlighted else 0.16
+        weighted_alpha = 0.78 if is_highlighted else 0.24
         axis.plot(
             _timeline_x_values(ordered),
             _smooth_timeline_series(cast(pd.Series, ordered["score"])),
             linewidth=1.5,
-            alpha=0.35,
+            alpha=raw_alpha,
             color=color,
             linestyle="--",
             label=f"{label_prefix} raw",
-            zorder=10,
+            zorder=10 if is_highlighted else 8,
         )
         weighted = cast(pd.Series, ordered.get("weighted_score", ordered["score"]))
         axis.plot(
             _timeline_x_values(ordered),
             _smooth_timeline_series(weighted),
             linewidth=2.3,
-            alpha=0.78,
+            alpha=weighted_alpha,
             color=color,
             label=f"{label_prefix} weighted",
-            zorder=12,
+            zorder=12 if is_highlighted else 9,
         )
     axis.legend(title="Scale and signal", loc="best", frameon=False)
 
@@ -1035,6 +1053,7 @@ def _period_scale_badge(period: pd.Series) -> str:
 
 def _period_score_column(periods: pd.DataFrame) -> str | None:
     for column in [
+        EVENT_RANK_SCORE_COLUMN,
         "source_prominence_area",
         "source_score_prominence",
         "source_score_max",
@@ -1064,9 +1083,48 @@ def _period_stat_badges(period: pd.Series) -> str:
 
 
 def _score_badge_label(score_column: str | None) -> str:
-    if score_column in {"source_prominence_area", "source_score_prominence"}:
+    if score_column in {
+        EVENT_RANK_SCORE_COLUMN,
+        "source_prominence_area",
+        "source_score_prominence",
+    }:
         return "event"
     return "drift"
+
+
+def _materialize_period_rank_scores(periods: pd.DataFrame) -> pd.DataFrame:
+    frame = periods.copy()
+    if EVENT_RANK_SCORE_COLUMN in frame.columns:
+        return frame
+    mean_score = _period_average_score(frame)
+    duration_days = _period_duration_days(frame)
+    if mean_score is None or duration_days is None:
+        return frame
+    frame[EVENT_RANK_SCORE_COLUMN] = np.sqrt(mean_score * duration_days)
+    return frame
+
+
+def _period_average_score(periods: pd.DataFrame) -> pd.Series | None:
+    for column in ["source_score_mean", "source_score_max", "score"]:
+        if column not in periods.columns:
+            continue
+        series = (
+            cast(pd.Series, periods[column]).astype(float).replace([np.inf, -np.inf], np.nan)
+        )
+        if series.notna().any():
+            return series.clip(lower=0.0)
+    return None
+
+
+def _period_duration_days(periods: pd.DataFrame) -> pd.Series | None:
+    start_column = "support_start" if "support_start" in periods.columns else "window_start"
+    end_column = "support_end" if "support_end" in periods.columns else "window_end"
+    if start_column not in periods.columns or end_column not in periods.columns:
+        return None
+    starts = pd.to_datetime(cast(pd.Series, periods[start_column]), errors="coerce")
+    ends = pd.to_datetime(cast(pd.Series, periods[end_column]), errors="coerce")
+    durations = (ends - starts).dt.total_seconds() / 86400.0
+    return durations.clip(lower=1.0).fillna(1.0)
 
 
 def _as_timestamp(value: object) -> pd.Timestamp:
