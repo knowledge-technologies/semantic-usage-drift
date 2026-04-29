@@ -118,6 +118,66 @@ def test_concept_timeline_returns_daily_counts() -> None:
     ]
 
 
+def test_concept_multiscale_scores_returns_full_intervals_and_timeline_anchor() -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute(
+        """
+        INSERT INTO drift_scores (
+            concept_id,
+            window_start,
+            window_end,
+            comparison_start,
+            comparison_end,
+            score,
+            weighted_score,
+            left_impurity,
+            right_impurity,
+            left_count,
+            right_count,
+            min_support,
+            scale,
+            method
+        )
+        VALUES (
+            'sense',
+            '2020-01-01',
+            '2020-01-15',
+            '2020-01-15',
+            '2020-01-29',
+            0.2,
+            0.8,
+            0.0,
+            0.0,
+            12,
+            14,
+            10,
+            '14D',
+            'prototype32_adjacent'
+        )
+        """
+    )
+
+    scores = concept_multiscale_scores(connection, concept_id="sense")
+
+    assert list(scores.columns) == [
+        "concept_id",
+        "window_start",
+        "window_end",
+        "comparison_start",
+        "comparison_end",
+        "score",
+        "weighted_score",
+        "min_support",
+        "scale",
+        "method",
+        "timeline_x",
+    ]
+    assert scores.iloc[0]["window_end"] == pd.Timestamp("2020-01-15")
+    assert scores.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-29")
+    assert scores.iloc[0]["timeline_x"] == pd.Timestamp("2020-01-15")
+
+
 def test_search_terms_falls_back_to_occurrences_without_targets() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)

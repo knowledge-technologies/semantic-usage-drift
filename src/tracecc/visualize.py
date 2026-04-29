@@ -274,6 +274,7 @@ def snippet_report_html(
         "comparison_end",
     ]
     optional_period_columns = [
+        "scale",
         "drift_score",
         "score",
         "anchor_start",
@@ -733,6 +734,9 @@ def _draw_timeline(
             )
     supports = _timeline_support_values(frame)
     timeline_x = _timeline_x_values(frame)
+    if "scale" in frame.columns and cast(pd.Series, frame["scale"]).astype(str).str.len().any():
+        _draw_multiscale_timeline(axis, frame)
+        return
     if len(supports) <= 1:
         smoothed = _smooth_timeline_series(cast(pd.Series, frame["score"]))
         axis.plot(
@@ -742,7 +746,7 @@ def _draw_timeline(
             markersize=3.2,
             linewidth=2.4,
             color="#111827",
-            alpha=0.88,
+            alpha=0.78,
             zorder=12,
         )
         return
@@ -765,7 +769,7 @@ def _draw_timeline(
         aggregate_y,
         linewidth=2.8,
         color="#111827",
-        alpha=0.92,
+        alpha=0.82,
         label="overall trend",
         zorder=18,
     )
@@ -785,6 +789,43 @@ def _draw_timeline(
             zorder=10 + index,
         )
     axis.legend(title="Support context", loc="best", frameon=False)
+
+
+def _draw_multiscale_timeline(axis: Any, frame: pd.DataFrame) -> None:
+    colors = {
+        "14D": "#2563eb",
+        "30D": "#f97316",
+        "180D": "#10b981",
+    }
+    scale_titles = {"14D": "short 14D", "30D": "mid 30D", "180D": "long 180D"}
+    for scale, scale_frame in frame.groupby("scale", sort=False):
+        ordered = cast(
+            pd.DataFrame,
+            scale_frame.sort_values("_timeline_x" if "_timeline_x" in scale_frame.columns else "window_start"),
+        )
+        color = colors.get(str(scale), "#64748b")
+        label_prefix = scale_titles.get(str(scale), str(scale))
+        axis.plot(
+            _timeline_x_values(ordered),
+            _smooth_timeline_series(cast(pd.Series, ordered["score"])),
+            linewidth=1.5,
+            alpha=0.35,
+            color=color,
+            linestyle="--",
+            label=f"{label_prefix} raw",
+            zorder=10,
+        )
+        weighted = cast(pd.Series, ordered.get("weighted_score", ordered["score"]))
+        axis.plot(
+            _timeline_x_values(ordered),
+            _smooth_timeline_series(weighted),
+            linewidth=2.3,
+            alpha=0.78,
+            color=color,
+            label=f"{label_prefix} weighted",
+            zorder=12,
+        )
+    axis.legend(title="Scale and signal", loc="best", frameon=False)
 
 
 def _style_timeline_axis(axis: Any) -> None:
@@ -830,8 +871,12 @@ def _timeline_x_values(frame: pd.DataFrame) -> pd.Series:
         return window_start
     methods = cast(pd.Series, frame["method"]).astype(str)
     adjacent = methods.str.endswith("_adjacent")
+    if "window_end" not in frame.columns:
+        return window_start
+    window_end = pd.to_datetime(cast(pd.Series, frame["window_end"]))
     comparison_start = pd.to_datetime(cast(pd.Series, frame["comparison_start"]))
-    return cast(pd.Series, window_start.mask(adjacent, comparison_start))
+    transition_midpoint = window_end + ((comparison_start - window_end) / 2)
+    return cast(pd.Series, window_start.mask(adjacent, transition_midpoint))
 
 
 def _timeline_x_label(frame: pd.DataFrame) -> str:
@@ -916,6 +961,7 @@ def _snippet_period_card(
         else '<div class="driftBadge">evidence</div>'
     )
     stat_html = _period_stat_badges(period)
+    scale_html = _period_scale_badge(period)
     return "\n".join(
         [
             '<article class="period">',
@@ -932,6 +978,7 @@ def _snippet_period_card(
             "</div>",
             "</div>",
             '<div class="periodMetrics">',
+            scale_html,
             score_html,
             stat_html,
             "</div>",
@@ -975,6 +1022,15 @@ def _period_anchor_note(period: pd.Series) -> str:
     if "evidence_mode" in period.index and not pd.isna(period["evidence_mode"]):
         parts.append(f"mode {html.escape(str(period['evidence_mode']))}")
     return f'<p class="periodNote">{"; ".join(parts)}</p>'
+
+
+def _period_scale_badge(period: pd.Series) -> str:
+    if "scale" not in period.index or pd.isna(period["scale"]):
+        return ""
+    scale = str(period["scale"]).strip()
+    if not scale:
+        return ""
+    return f'<span class="periodStat"><strong>Scale</strong> {html.escape(scale)}</span>'
 
 
 def _period_score_column(periods: pd.DataFrame) -> str | None:

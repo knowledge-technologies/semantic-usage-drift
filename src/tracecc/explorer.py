@@ -199,56 +199,107 @@ def run_explorer(
             )
         )
         if not scores.empty:
-            support_values = sorted(int(value) for value in scores["min_support"].unique())
-            colors = [
-                "#111827",
-                "#3b82f6",
-                "#ef4444",
-                "#10b981",
-                "#8b5cf6",
-                "#f97316",
-                "#06b6d4",
-                "#ec4899",
-            ]
-            aggregate = (
-                scores.groupby("timeline_x", as_index=False)["score"]
-                .median()
-                .sort_values("timeline_x")
+            scales = sorted(
+                scale for scale in scores["scale"].fillna("").astype(str).unique() if scale
             )
-            fig.add_trace(
-                go.Scatter(
-                    x=aggregate["timeline_x"],
-                    y=smooth_series(cast(pd.Series, aggregate["score"])),
-                    mode="lines",
-                    name="overall drift",
-                    yaxis="y2",
-                    line={"color": colors[0], "width": 3},
-                    hovertemplate="%{x|%Y-%m-%d}<br>overall drift %{y:.4f}<extra></extra>",
-                )
-            )
-            for index, support in enumerate(support_values):
-                support_frame = cast(
-                    pd.DataFrame,
-                    scores[scores["min_support"].eq(support)].sort_values("timeline_x"),
+            if scales:
+                colors = {
+                    "14D": "#2563eb",
+                    "30D": "#f97316",
+                    "180D": "#10b981",
+                }
+                for scale in scales:
+                    scale_frame = cast(
+                        pd.DataFrame,
+                        scores[scores["scale"].astype(str).eq(scale)].sort_values("timeline_x"),
+                    )
+                    weighted = cast(pd.Series, scale_frame.get("weighted_score", scale_frame["score"]))
+                    fig.add_trace(
+                        go.Scatter(
+                            x=scale_frame["timeline_x"],
+                            y=smooth_series(weighted),
+                            mode="lines",
+                            name=f"{scale} weighted",
+                            yaxis="y2",
+                            line={"color": colors.get(scale, "#64748b"), "width": 2.4},
+                            opacity=0.78,
+                            hovertemplate=(
+                                "%{x|%Y-%m-%d}<br>"
+                                f"{scale} weighted drift %{{y:.4f}}<extra></extra>"
+                            ),
+                        )
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=scale_frame["timeline_x"],
+                            y=smooth_series(cast(pd.Series, scale_frame["score"])),
+                            mode="lines",
+                            name=f"{scale} raw",
+                            yaxis="y2",
+                            line={
+                                "color": colors.get(scale, "#64748b"),
+                                "width": 1.4,
+                                "dash": "dash",
+                            },
+                            opacity=0.4,
+                            hovertemplate=(
+                                "%{x|%Y-%m-%d}<br>"
+                                f"{scale} raw drift %{{y:.4f}}<extra></extra>"
+                            ),
+                        )
+                    )
+            else:
+                support_values = sorted(int(value) for value in scores["min_support"].unique())
+                colors = [
+                    "#111827",
+                    "#3b82f6",
+                    "#ef4444",
+                    "#10b981",
+                    "#8b5cf6",
+                    "#f97316",
+                    "#06b6d4",
+                    "#ec4899",
+                ]
+                aggregate = (
+                    scores.groupby("timeline_x", as_index=False)["score"]
+                    .median()
+                    .sort_values("timeline_x")
                 )
                 fig.add_trace(
                     go.Scatter(
-                        x=support_frame["timeline_x"],
-                        y=smooth_series(cast(pd.Series, support_frame["score"])),
+                        x=aggregate["timeline_x"],
+                        y=smooth_series(cast(pd.Series, aggregate["score"])),
                         mode="lines",
-                        name=f"support {support}",
+                        name="overall drift",
                         yaxis="y2",
-                        line={
-                            "color": colors[(index + 1) % len(colors)],
-                            "width": 1.8,
-                        },
-                        opacity=0.45,
-                        hovertemplate=(
-                            "%{x|%Y-%m-%d}<br>"
-                            f"support {support} drift %{{y:.4f}}<extra></extra>"
-                        ),
+                        line={"color": colors[0], "width": 3},
+                        opacity=0.82,
+                        hovertemplate="%{x|%Y-%m-%d}<br>overall drift %{y:.4f}<extra></extra>",
                     )
                 )
+                for index, support in enumerate(support_values):
+                    support_frame = cast(
+                        pd.DataFrame,
+                        scores[scores["min_support"].eq(support)].sort_values("timeline_x"),
+                    )
+                    fig.add_trace(
+                        go.Scatter(
+                            x=support_frame["timeline_x"],
+                            y=smooth_series(cast(pd.Series, support_frame["score"])),
+                            mode="lines",
+                            name=f"support {support}",
+                            yaxis="y2",
+                            line={
+                                "color": colors[(index + 1) % len(colors)],
+                                "width": 1.8,
+                            },
+                            opacity=0.45,
+                            hovertemplate=(
+                                "%{x|%Y-%m-%d}<br>"
+                                f"support {support} drift %{{y:.4f}}<extra></extra>"
+                            ),
+                        )
+                    )
         fig.update_layout(title=f"Occurrence timeline: {concept_id}")
         return fig
 

@@ -53,6 +53,7 @@ SEGMENT_EVENT_EXTRA_COLUMNS = [
 
 EPISODE_EXPAND_RATIO = 0.10
 EPISODE_BRIDGE_RATIO = 0.10
+CUSTOM_COST_PENALTY_MULTIPLIER = 0.4
 
 
 def segment_drift_timeline(
@@ -83,6 +84,10 @@ def segment_drift_timeline(
         raise ValueError("n_bkps must be non-negative")
     if algorithm not in {"pelt", "binseg"}:
         raise ValueError("algorithm must be 'pelt' or 'binseg'")
+    if multiscale and algorithm != "pelt":
+        raise ValueError("multiscale segmentation requires algorithm='pelt'")
+    if multiscale and n_bkps is not None:
+        raise ValueError("multiscale segmentation does not support fixed n_bkps")
     if event_stat not in {"max", "mean", "median"}:
         raise ValueError("event_stat must be 'max', 'mean', or 'median'")
     if event_onset_ratio is not None and event_onset_ratio < 0.0:
@@ -107,40 +112,71 @@ def segment_drift_timeline(
     event_rows: list[dict[str, object]] = []
     for concept_value, concept_scores in frame.groupby("concept_id", sort=True):
         if multiscale:
-            ordered, signal = _multiscale_concept_timeline(concept_scores)
+            for scale, scale_scores in _scale_timeline_frames(concept_scores).items():
+                if scale_scores.empty:
+                    continue
+                scale_signal = _multiscale_signal_features(scale_scores)
+                segments = _segment_concept_scores(
+                    scale_scores,
+                    model=model,
+                    algorithm=algorithm,
+                    penalty=penalty,
+                    n_bkps=n_bkps,
+                    min_size=min_size,
+                    jump=jump,
+                    smooth=smooth,
+                    signal=scale_signal,
+                    prominence_fraction=prominence_fraction,
+                    custom_cost=True,
+                )
+                if segments.empty:
+                    continue
+                segments["scale"] = scale
+                segment_frames.append(segments)
+                event_rows.extend(
+                    _event_rows_from_segments(
+                        str(concept_value),
+                        scale_scores,
+                        segments,
+                        event_stat=event_stat,
+                        event_onset_ratio=event_onset_ratio,
+                        evidence_mode=evidence_mode,
+                        multiscale=False,
+                    )
+                )
         else:
             ordered = concept_scores.sort_values(["window_start", "window_end"]).reset_index(
                 drop=True
             )
-            signal = None
-        if ordered.empty:
-            continue
-        segments = _segment_concept_scores(
-            ordered,
-            model=model,
-            algorithm=algorithm,
-            penalty=penalty,
-            n_bkps=n_bkps,
-            min_size=min_size,
-            jump=jump,
-            smooth=smooth,
-            signal=signal,
-            prominence_fraction=prominence_fraction,
-        )
-        if segments.empty:
-            continue
-        segment_frames.append(segments)
-        event_rows.extend(
-            _event_rows_from_segments(
-                str(concept_value),
+            if ordered.empty:
+                continue
+            segments = _segment_concept_scores(
                 ordered,
-                segments,
-                event_stat=event_stat,
-                event_onset_ratio=event_onset_ratio,
-                evidence_mode=evidence_mode,
-                multiscale=multiscale,
+                model=model,
+                algorithm=algorithm,
+                penalty=penalty,
+                n_bkps=n_bkps,
+                min_size=min_size,
+                jump=jump,
+                smooth=smooth,
+                signal=None,
+                prominence_fraction=prominence_fraction,
+                custom_cost=False,
             )
-        )
+            if segments.empty:
+                continue
+            segment_frames.append(segments)
+            event_rows.extend(
+                _event_rows_from_segments(
+                    str(concept_value),
+                    ordered,
+                    segments,
+                    event_stat=event_stat,
+                    event_onset_ratio=event_onset_ratio,
+                    evidence_mode=evidence_mode,
+                    multiscale=False,
+                )
+            )
 
     segment_result = (
         pd.concat(segment_frames, ignore_index=True)
@@ -169,9 +205,17 @@ def write_segment_outputs(
 
 
 def _normalize_scores(scores: pd.DataFrame) -> pd.DataFrame:
+    scores = scores.copy()
+    if "weighted_score" not in scores.columns:
+        scores["weighted_score"] = scores["score"]
+    if "left_impurity" not in scores.columns:
+        scores["left_impurity"] = 0.0
+    if "right_impurity" not in scores.columns:
+        scores["right_impurity"] = 0.0
     if "min_support" not in scores.columns:
-        scores = scores.copy()
         scores["min_support"] = 0
+    if "scale" not in scores.columns:
+        scores["scale"] = ""
     required = set(DRIFT_COLUMNS)
     missing = required.difference(scores.columns)
     if missing:
@@ -186,6 +230,10 @@ def _normalize_scores(scores: pd.DataFrame) -> pd.DataFrame:
     frame["left_count"] = frame["left_count"].astype(int)
     frame["right_count"] = frame["right_count"].astype(int)
     frame["min_support"] = frame["min_support"].fillna(0).astype(int)
+    frame["weighted_score"] = frame["weighted_score"].astype(float)
+    frame["left_impurity"] = frame["left_impurity"].astype(float)
+    frame["right_impurity"] = frame["right_impurity"].astype(float)
+    frame["scale"] = frame["scale"].fillna("").astype(str)
     return frame
 
 
@@ -201,16 +249,22 @@ def _segment_concept_scores(
     smooth: int,
     signal: np.ndarray | None = None,
     prominence_fraction: float,
+    custom_cost: bool,
 ) -> pd.DataFrame:
-    score_column = cast(pd.Series, scores["score"])
+    score_column = cast(pd.Series, scores["weighted_score"])
+    anchors = _score_anchor_values(scores)
+    prepared_signal = (
+        _signal(score_column, smooth=smooth) if signal is None else _smooth_signal(signal, smooth)
+    )
     breakpoints = _ruptures_breakpoints(
-        _signal(score_column, smooth=smooth) if signal is None else _smooth_signal(signal, smooth),
+        prepared_signal,
         model=model,
         algorithm=algorithm,
         penalty=penalty,
         n_bkps=n_bkps,
         min_size=min_size,
         jump=jump,
+        custom_cost=custom_cost,
     )
     bounds = _breakpoint_bounds(len(scores), breakpoints)
     rows: list[dict[str, object]] = []
@@ -219,16 +273,16 @@ def _segment_concept_scores(
         if segment_scores.empty:
             continue
         next_start = (
-            cast(pd.Timestamp, scores.iloc[end_index]["window_start"])
+            cast(pd.Timestamp, anchors.iloc[end_index])
             if end_index < len(scores)
             else cast(pd.Timestamp, segment_scores["window_end"].max())
         )
-        score_series = cast(pd.Series, segment_scores["score"])
+        score_series = cast(pd.Series, segment_scores["weighted_score"])
         rows.append(
             {
                 "concept_id": str(segment_scores.iloc[0]["concept_id"]),
                 "segment_id": segment_id,
-                "segment_start": cast(pd.Timestamp, segment_scores.iloc[0]["window_start"]),
+                "segment_start": cast(pd.Timestamp, anchors.iloc[start_index]),
                 "segment_end": next_start,
                 "row_start": start_index,
                 "row_end": end_index,
@@ -258,6 +312,12 @@ def _signal(scores: pd.Series, *, smooth: int) -> np.ndarray:
     return values.to_numpy(dtype=float).reshape(-1, 1)
 
 
+def _score_anchor_values(scores: pd.DataFrame) -> pd.Series:
+    if "_timeline_x" in scores.columns:
+        return pd.to_datetime(cast(pd.Series, scores["_timeline_x"]))
+    return pd.to_datetime(cast(pd.Series, scores["window_start"]))
+
+
 def _mark_prominent_segments(
     segments: pd.DataFrame,
     *,
@@ -283,13 +343,12 @@ def _mark_prominent_segments(
     prominences = [0.0] * len(result)
     prominence_areas = [0.0] * len(result)
     for index in range(1, len(result)):
-        previous_mean = float(means.iloc[index - 1])
         current_mean = float(means.iloc[index])
         neighbor_floor = reference
         prominence = current_mean - neighbor_floor
         prominences[index] = max(0.0, prominence)
         prominence_areas[index] = prominences[index] * max(1.0, float(time_days.iloc[index]))
-        contains_alarm[index] = current_mean > previous_mean and (
+        contains_alarm[index] = (
             prominence >= min_prominence or prominence_areas[index] >= min_prominence_area
         )
     result["threshold"] = min_prominence
@@ -322,7 +381,7 @@ def _multiscale_concept_timeline(scores: pd.DataFrame) -> tuple[pd.DataFrame, np
                 "window_end": cast(pd.Timestamp, anchor_rows["window_end"].max()),
                 "comparison_start": cast(pd.Timestamp, anchor_rows["comparison_start"].min()),
                 "comparison_end": cast(pd.Timestamp, anchor_rows["comparison_end"].max()),
-                "_onset_start": cast(pd.Timestamp, anchor_rows["_raw_window_start"].max()),
+                "_onset_start": cast(pd.Timestamp, peak["_multiscale_anchor"]),
                 "_support_start": cast(pd.Timestamp, anchor_rows["_raw_window_start"].min()),
                 "score": float(cast(pd.Series, anchor_rows["score"]).max()),
                 "left_count": int(cast(pd.Series, anchor_rows["left_count"]).max()),
@@ -340,6 +399,24 @@ def _multiscale_concept_timeline(scores: pd.DataFrame) -> tuple[pd.DataFrame, np
         if bool(missing.any()):
             signal[missing] = np.take(column_medians, np.where(missing)[1])
     return ordered, signal
+
+
+def _scale_timeline_frames(scores: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    frame = scores.copy()
+    frame["_timeline_x"] = _multiscale_anchor_values(frame)
+    if "scale" not in frame.columns or not cast(pd.Series, frame["scale"]).astype(str).str.len().any():
+        durations = pd.to_datetime(cast(pd.Series, frame["comparison_end"])) - pd.to_datetime(
+            cast(pd.Series, frame["comparison_start"])
+        )
+        frame["scale"] = durations.map(lambda value: f"{int(value / pd.Timedelta(days=1))}D")
+    result: dict[str, pd.DataFrame] = {}
+    for scale, scale_rows in frame.groupby("scale", sort=False):
+        ordered = cast(
+            pd.DataFrame,
+            scale_rows.sort_values("_timeline_x").reset_index(drop=True),
+        )
+        result[str(scale)] = ordered
+    return result
 
 
 def _multiscale_anchor_values(scores: pd.DataFrame) -> pd.Series:
@@ -364,6 +441,62 @@ def _smooth_signal(signal: np.ndarray, smooth: int) -> np.ndarray:
     )
 
 
+def _multiscale_signal_features(scores: pd.DataFrame) -> np.ndarray:
+    return np.column_stack(
+        [
+            cast(pd.Series, scores["weighted_score"]).astype(float).to_numpy(),
+            cast(pd.Series, scores["score"]).astype(float).to_numpy(),
+            cast(pd.Series, scores["left_impurity"]).astype(float).to_numpy(),
+            cast(pd.Series, scores["right_impurity"]).astype(float).to_numpy(),
+            cast(pd.Series, scores["left_count"]).astype(float).to_numpy(),
+            cast(pd.Series, scores["right_count"]).astype(float).to_numpy(),
+        ]
+    )
+
+
+class _WeightedImpurityCost:
+    model = "weighted_impurity"
+
+    def fit(self, signal: np.ndarray) -> "_WeightedImpurityCost":
+        self.signal = np.asarray(signal, dtype=float)
+        weighted_score = self.signal[:, 0]
+        left_impurity = self.signal[:, 2]
+        right_impurity = self.signal[:, 3]
+        left_count = np.maximum(self.signal[:, 4], 1.0)
+        right_count = np.maximum(self.signal[:, 5], 1.0)
+        effective_weight = np.maximum(
+            (left_count * right_count) / np.maximum(left_count + right_count, 1.0),
+            1e-8,
+        )
+        left_density = left_impurity / left_count
+        right_density = right_impurity / right_count
+        impurity_density = 0.5 * (left_density + right_density)
+        coherence = np.clip(1.0 - impurity_density, 1e-6, 1.0)
+        reliability = effective_weight * coherence
+        self._prefix_w = np.concatenate([[0.0], np.cumsum(reliability)])
+        self._prefix_y = np.concatenate([[0.0], np.cumsum(reliability * weighted_score)])
+        self._prefix_y2 = np.concatenate(
+            [[0.0], np.cumsum(reliability * weighted_score * weighted_score)]
+        )
+        self._prefix_i = np.concatenate([[0.0], np.cumsum(reliability * impurity_density)])
+        self._prefix_i2 = np.concatenate(
+            [[0.0], np.cumsum(reliability * impurity_density * impurity_density)]
+        )
+        return self
+
+    def error(self, start: int, end: int) -> float:
+        weight = self._prefix_w[end] - self._prefix_w[start]
+        if weight <= 0.0 or end - start <= 1:
+            return 0.0
+        score_sum = self._prefix_y[end] - self._prefix_y[start]
+        score_sq_sum = self._prefix_y2[end] - self._prefix_y2[start]
+        impurity_sum = self._prefix_i[end] - self._prefix_i[start]
+        impurity_sq_sum = self._prefix_i2[end] - self._prefix_i2[start]
+        score_cost = score_sq_sum - (score_sum * score_sum / weight)
+        impurity_cost = impurity_sq_sum - (impurity_sum * impurity_sum / weight)
+        return float(max(0.0, score_cost) + max(0.0, impurity_cost))
+
+
 def _ruptures_breakpoints(
     signal: np.ndarray,
     *,
@@ -373,6 +506,7 @@ def _ruptures_breakpoints(
     n_bkps: int | None,
     min_size: int,
     jump: int,
+    custom_cost: bool,
 ) -> list[int]:
     n_points = int(signal.shape[0])
     if n_points == 0:
@@ -382,22 +516,53 @@ def _ruptures_breakpoints(
 
     import ruptures as rpt
 
+    cost = _WeightedImpurityCost().fit(signal) if custom_cost else None
+
     if n_bkps is not None:
         max_bkps = max(0, (n_points // min_size) - 1)
         requested_bkps = min(n_bkps, max_bkps)
         if requested_bkps == 0:
             return [n_points]
-        estimator = rpt.Binseg(model=model, min_size=min_size, jump=jump).fit(signal)
+        estimator = (
+            rpt.Binseg(custom_cost=cost, min_size=min_size, jump=jump).fit(signal)
+            if cost is not None
+            else rpt.Binseg(model=model, min_size=min_size, jump=jump).fit(signal)
+        )
         return cast(list[int], estimator.predict(n_bkps=requested_bkps))
 
-    effective_penalty = _default_penalty(signal) if penalty is None else penalty
-    estimator = rpt.Pelt(model=model, min_size=min_size, jump=jump).fit(signal)
+    effective_penalty = (
+        _default_penalty(signal, custom_cost=custom_cost) if penalty is None else penalty
+    )
+    estimator = (
+        rpt.Pelt(custom_cost=cost, min_size=min_size, jump=jump).fit(signal)
+        if cost is not None
+        else rpt.Pelt(model=model, min_size=min_size, jump=jump).fit(signal)
+    )
     return estimator.predict(pen=effective_penalty)
 
 
-def _default_penalty(signal: np.ndarray) -> float:
-    variance = float(np.var(signal))
+def _default_penalty(signal: np.ndarray, *, custom_cost: bool = False) -> float:
+    array = np.asarray(signal, dtype=float)
+    if array.ndim == 1:
+        array = array.reshape(-1, 1)
     n_points = max(int(signal.shape[0]), 2)
+    if custom_cost and array.shape[1] > 1:
+        variances = np.var(array, axis=0)
+        stable = variances[np.isfinite(variances) & (variances > 1e-12)]
+        if stable.size == 0:
+            feature_scale = 1e-8
+        else:
+            # Use a geometric mean so high-variance count features cannot fully dominate
+            # the default penalty for the weighted multifeature cost.
+            feature_scale = float(np.exp(np.mean(np.log(np.maximum(stable, 1e-8)))))
+        return max(
+            1e-8,
+            np.log(n_points)
+            * max(feature_scale, 1e-8)
+            * n_points
+            * CUSTOM_COST_PENALTY_MULTIPLIER,
+        )
+    variance = float(np.var(array))
     return max(1e-8, np.log(n_points) * max(variance, 1e-8))
 
 
@@ -447,7 +612,8 @@ def _event_rows_from_segments(
         )
         baseline_rows = scores.iloc[int(baseline["row_start"]) : event_start_index]
         event_rows = scores.iloc[event_start_index : int(current["row_end"])]
-        anchor_start = _timestamp_cell(cast(object, scores.iloc[event_start_index]["window_start"]))
+        anchors = _score_anchor_values(scores)
+        anchor_start = cast(pd.Timestamp, anchors.iloc[event_start_index])
         anchor_end = _timestamp_cell(cast(object, current["segment_end"]))
         comparison_anchor_start = _timestamp_cell(cast(object, baseline["segment_start"]))
         comparison_anchor_end = anchor_start
@@ -460,7 +626,7 @@ def _event_rows_from_segments(
         )
         support_start = _min_timestamp(event_rows, "window_start")
         support_end = _max_timestamp(event_rows, "window_end")
-        score_series = cast(pd.Series, event_rows["score"]).astype(float)
+        score_series = cast(pd.Series, event_rows["weighted_score"]).astype(float)
         rows.append(
             {
                 "concept_id": concept_id,
@@ -469,9 +635,25 @@ def _event_rows_from_segments(
                 "comparison_start": comparison_anchor_start,
                 "comparison_end": comparison_anchor_end,
                 "score": _period_event_score(event_rows, current, event_stat=event_stat),
+                "weighted_score": float(
+                    cast(pd.Series, event_rows["weighted_score"]).astype(float).max()
+                ),
+                "left_impurity": float(
+                    cast(pd.Series, baseline_rows.get("right_impurity", pd.Series([0.0]))).astype(
+                        float
+                    ).max()
+                )
+                if not baseline_rows.empty
+                else float(cast(object, current.get("left_impurity", 0.0))),
+                "right_impurity": float(
+                    cast(pd.Series, event_rows.get("right_impurity", pd.Series([0.0]))).astype(
+                        float
+                    ).max()
+                ),
                 "left_count": _max_count(baseline_rows, fallback=int(baseline["right_count_max"])),
                 "right_count": _max_count(event_rows, fallback=int(current["right_count_max"])),
                 "min_support": _max_count(event_rows, fallback=0, column="min_support"),
+                "scale": str(event_rows.iloc[0].get("scale", "")),
                 "method": "ruptures_score_segment",
                 "anchor_start": anchor_start,
                 "anchor_end": anchor_end,
@@ -542,7 +724,7 @@ def _multiscale_event_rows_from_segments(
             )
         )
         support_end = _max_timestamp(event_rows, "window_end")
-        score_series = cast(pd.Series, event_rows["score"]).astype(float)
+        score_series = cast(pd.Series, event_rows["weighted_score"]).astype(float)
         alarm_segments = ordered_segments.iloc[alarm_indices]
         rows.append(
             {
@@ -556,9 +738,25 @@ def _multiscale_event_rows_from_segments(
                     ordered_segments.iloc[alarm_indices[0]],
                     event_stat=event_stat,
                 ),
+                "weighted_score": float(
+                    cast(pd.Series, event_rows["weighted_score"]).astype(float).max()
+                ),
+                "left_impurity": float(
+                    cast(pd.Series, baseline_rows.get("right_impurity", pd.Series([0.0]))).astype(
+                        float
+                    ).max()
+                )
+                if not baseline_rows.empty
+                else float(cast(object, start_segment.get("left_impurity", 0.0))),
+                "right_impurity": float(
+                    cast(pd.Series, event_rows.get("right_impurity", pd.Series([0.0]))).astype(
+                        float
+                    ).max()
+                ),
                 "left_count": _max_count(baseline_rows, fallback=int(baseline["right_count_max"])),
                 "right_count": _max_count(event_rows, fallback=int(end_segment["right_count_max"])),
                 "min_support": _max_count(event_rows, fallback=0, column="min_support"),
+                "scale": str(event_rows.iloc[0].get("scale", "")),
                 "method": "ruptures_score_segment",
                 "anchor_start": anchor_start,
                 "anchor_end": anchor_end,
@@ -831,7 +1029,7 @@ def _period_event_score(
 ) -> float:
     if rows.empty:
         return _segment_event_score(segment, event_stat=event_stat)
-    score_column = cast(pd.Series, rows["score"])
+    score_column = cast(pd.Series, rows["weighted_score"])
     if event_stat == "mean":
         return float(score_column.mean())
     if event_stat == "median":

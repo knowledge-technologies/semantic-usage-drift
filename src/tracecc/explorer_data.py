@@ -189,13 +189,17 @@ def concept_multiscale_scores(
         SELECT
             concept_id,
             window_start,
+            window_end,
             comparison_start,
+            comparison_end,
             score,
+            weighted_score,
             min_support,
+            scale,
             method
         FROM drift_scores
         WHERE concept_id = ?
-        ORDER BY window_start, min_support
+        ORDER BY window_start, scale, min_support
         """,
         [concept_id],
     ).fetchdf()
@@ -204,21 +208,31 @@ def concept_multiscale_scores(
             columns=[
                 "concept_id",
                 "window_start",
+                "window_end",
                 "comparison_start",
+                "comparison_end",
                 "score",
+                "weighted_score",
                 "min_support",
+                "scale",
                 "method",
             ]
         )
     frame["window_start"] = pd.to_datetime(frame["window_start"])
+    frame["window_end"] = pd.to_datetime(frame["window_end"])
     frame["comparison_start"] = pd.to_datetime(frame["comparison_start"])
+    frame["comparison_end"] = pd.to_datetime(frame["comparison_end"])
     frame["min_support"] = frame["min_support"].fillna(0).astype(int)
+    if "weighted_score" in frame.columns:
+        frame["weighted_score"] = frame["weighted_score"].astype(float)
+    if "scale" in frame.columns:
+        frame["scale"] = frame["scale"].fillna("").astype(str)
     methods = cast(pd.Series, frame["method"]).astype(str)
     frame["timeline_x"] = frame["window_start"].where(
         ~methods.str.endswith("_adjacent"),
         frame["comparison_start"],
     )
-    return frame.sort_values(["timeline_x", "min_support"]).reset_index(drop=True)
+    return frame.sort_values(["timeline_x", "scale", "min_support"]).reset_index(drop=True)
 
 
 def merge_intervals(raw_intervals: list[dict[str, object]] | None) -> list[SelectedInterval]:

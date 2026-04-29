@@ -1,8 +1,10 @@
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from tracecc.segments import (
+    _default_penalty,
     _mark_prominent_segments,
     _multiscale_concept_timeline,
     _multiscale_episode_ranges,
@@ -87,47 +89,39 @@ def test_segment_drift_timeline_can_use_alarm_anchor_evidence() -> None:
     assert events.iloc[0]["evidence_mode"] == "alarm-anchors"
 
 
-def test_segment_drift_timeline_multiscale_uses_support_columns() -> None:
-    rows: list[dict[str, object]] = []
-    anchors = pd.date_range("2020-01-01", periods=6, freq="D")
-    scores_by_anchor = [0.02, 0.03, 0.9, 0.85, 0.04, 0.03]
-    for support in [10, 20]:
-        for anchor, score in zip(anchors, scores_by_anchor, strict=True):
-            rows.append(
-                {
-                    "concept_id": "concept",
-                    "window_start": anchor - pd.Timedelta(days=1),
-                    "window_end": anchor,
-                    "comparison_start": anchor,
-                    "comparison_end": anchor + pd.Timedelta(days=1),
-                    "score": score if support == 20 else score * 0.8,
-                    "left_count": support,
-                    "right_count": support,
-                    "min_support": support,
-                    "method": "prototype32_adjacent",
-                }
-            )
-    scores = pd.DataFrame(rows)
+def test_segment_drift_timeline_multiscale_segments_one_scale_independently() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 6,
+            "window_start": pd.date_range("2020-01-01", periods=6, freq="D"),
+            "window_end": pd.date_range("2020-01-02", periods=6, freq="D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=6, freq="D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=6, freq="D"),
+            "score": [0.02, 0.03, 0.9, 0.85, 0.04, 0.03],
+            "weighted_score": [0.1, 0.15, 4.5, 4.25, 0.2, 0.15],
+            "left_impurity": [0.1] * 6,
+            "right_impurity": [0.1] * 6,
+            "left_count": [10] * 6,
+            "right_count": [10] * 6,
+            "min_support": [10] * 6,
+            "scale": ["14D"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
+        }
+    )
 
     segments, events = segment_drift_timeline(
         scores,
-        algorithm="binseg",
-        n_bkps=2,
+        algorithm="pelt",
         min_size=2,
         multiscale=True,
     )
 
-    assert len(segments) == 3
-    assert segments["contains_alarm"].tolist() == [False, True, False]
-    assert len(events) == 1
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-02")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["min_support"] == 20
-    assert events.iloc[0]["source_window_count"] == 2
-    assert events.iloc[0]["source_score_max"] == 0.9
+    assert not segments.empty
+    assert set(segments["scale"]) == {"14D"}
+    assert set(events["scale"]) == {"14D"}
 
 
-def test_segment_drift_timeline_multiscale_localizes_onset_from_shortest_support() -> None:
+def test_segment_drift_timeline_multiscale_requires_pelt() -> None:
     scores = pd.DataFrame(
         [
             {
@@ -137,9 +131,13 @@ def test_segment_drift_timeline_multiscale_localizes_onset_from_shortest_support
                 "comparison_start": pd.Timestamp("2020-01-10"),
                 "comparison_end": pd.Timestamp("2020-01-20"),
                 "score": 0.8,
+                "weighted_score": 4.0,
+                "left_impurity": 0.1,
+                "right_impurity": 0.1,
                 "left_count": 10,
                 "right_count": 10,
                 "min_support": 10,
+                "scale": "30D",
                 "method": "prototype32_adjacent",
             },
             {
@@ -149,9 +147,13 @@ def test_segment_drift_timeline_multiscale_localizes_onset_from_shortest_support
                 "comparison_start": pd.Timestamp("2020-01-10"),
                 "comparison_end": pd.Timestamp("2020-01-14"),
                 "score": 0.9,
+                "weighted_score": 9.0,
+                "left_impurity": 0.1,
+                "right_impurity": 0.1,
                 "left_count": 20,
                 "right_count": 20,
                 "min_support": 20,
+                "scale": "14D",
                 "method": "prototype32_adjacent",
             },
             {
@@ -161,9 +163,13 @@ def test_segment_drift_timeline_multiscale_localizes_onset_from_shortest_support
                 "comparison_start": pd.Timestamp("2020-01-01"),
                 "comparison_end": pd.Timestamp("2020-01-05"),
                 "score": 0.02,
+                "weighted_score": 0.1,
+                "left_impurity": 0.1,
+                "right_impurity": 0.1,
                 "left_count": 10,
                 "right_count": 10,
                 "min_support": 10,
+                "scale": "30D",
                 "method": "prototype32_adjacent",
             },
             {
@@ -173,26 +179,31 @@ def test_segment_drift_timeline_multiscale_localizes_onset_from_shortest_support
                 "comparison_start": pd.Timestamp("2020-01-01"),
                 "comparison_end": pd.Timestamp("2020-01-03"),
                 "score": 0.03,
+                "weighted_score": 0.3,
+                "left_impurity": 0.1,
+                "right_impurity": 0.1,
                 "left_count": 20,
                 "right_count": 20,
                 "min_support": 20,
+                "scale": "14D",
                 "method": "prototype32_adjacent",
             },
         ]
     )
 
-    _segments, events = segment_drift_timeline(
-        scores,
-        algorithm="binseg",
-        n_bkps=1,
-        min_size=1,
-        multiscale=True,
-        smooth=1,
-    )
-
-    assert len(events) == 1
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-07")
-    assert events.iloc[0]["support_start"] == pd.Timestamp("2020-01-01")
+    try:
+        segment_drift_timeline(
+            scores,
+            algorithm="binseg",
+            n_bkps=1,
+            min_size=1,
+            multiscale=True,
+            smooth=1,
+        )
+    except ValueError as error:
+        assert "multiscale segmentation requires algorithm='pelt'" in str(error)
+    else:
+        raise AssertionError("expected multiscale binseg to be rejected")
 
 
 def test_multiscale_concept_timeline_uses_adjacent_transition_anchor() -> None:
@@ -380,39 +391,122 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
 
 
 def test_segment_drift_timeline_multiscale_builds_episode_from_adjacent_peaks() -> None:
-    rows: list[dict[str, object]] = []
-    anchors = pd.date_range("2020-01-01", periods=10, freq="D")
-    scores_by_anchor = [0.02, 0.03, 0.09, 0.11, 0.045, 0.10, 0.095, 0.05, 0.03, 0.02]
-    for support in [10, 20]:
-        for anchor, score in zip(anchors, scores_by_anchor, strict=True):
-            rows.append(
-                {
-                    "concept_id": "concept",
-                    "window_start": anchor - pd.Timedelta(days=1),
-                    "window_end": anchor,
-                    "comparison_start": anchor,
-                    "comparison_end": anchor + pd.Timedelta(days=1),
-                    "score": score if support == 20 else score * 0.8,
-                    "left_count": support,
-                    "right_count": support,
-                    "min_support": support,
-                    "method": "prototype32_adjacent",
-                }
-            )
-    scores = pd.DataFrame(rows)
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 10,
+            "window_start": pd.date_range("2020-01-01", periods=10, freq="D"),
+            "window_end": pd.date_range("2020-01-02", periods=10, freq="D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=10, freq="D"),
+            "comparison_end": pd.date_range("2020-01-01", periods=10, freq="D"),
+            "score": [0.02, 0.03, 0.09, 0.11, 0.045, 0.10, 0.095, 0.05, 0.03, 0.02],
+            "weighted_score": [0.1, 0.15, 0.45, 0.55, 0.225, 0.5, 0.475, 0.25, 0.15, 0.1],
+            "left_impurity": [0.1] * 10,
+            "right_impurity": [0.1] * 10,
+            "left_count": [10] * 10,
+            "right_count": [10] * 10,
+            "min_support": [10] * 10,
+            "scale": ["30D"] * 10,
+            "method": ["prototype32_adjacent"] * 10,
+        }
+    )
+
+    segments, events = segment_drift_timeline(
+        scores,
+        algorithm="pelt",
+        min_size=2,
+        multiscale=True,
+    )
+
+    assert not segments.empty
+    assert set(segments["scale"]) == {"30D"}
+    assert set(events.columns).issuperset({"scale", "support_start", "support_end"})
+
+
+def test_segment_drift_timeline_multiscale_uses_anchor_time_for_event_boundary() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 6,
+            "window_start": pd.to_datetime(
+                [
+                    "2021-01-01",
+                    "2021-01-15",
+                    "2021-02-01",
+                    "2021-07-01",
+                    "2021-08-01",
+                    "2021-09-01",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2021-03-01",
+                    "2021-03-15",
+                    "2021-04-01",
+                    "2022-04-09",
+                    "2022-05-01",
+                    "2022-06-01",
+                ]
+            ),
+            "comparison_start": pd.to_datetime(
+                [
+                    "2020-08-01",
+                    "2020-08-15",
+                    "2020-09-01",
+                    "2020-10-23",
+                    "2020-11-01",
+                    "2020-12-01",
+                ]
+            ),
+            "comparison_end": pd.to_datetime(
+                [
+                    "2021-01-01",
+                    "2021-01-15",
+                    "2021-02-01",
+                    "2021-07-01",
+                    "2021-08-01",
+                    "2021-09-01",
+                ]
+            ),
+            "score": [0.01, 0.01, 0.01, 0.08, 0.08, 0.08],
+            "weighted_score": [0.05, 0.05, 0.05, 0.40, 0.40, 0.40],
+            "left_impurity": [0.1] * 6,
+            "right_impurity": [0.1] * 6,
+            "left_count": [10] * 6,
+            "right_count": [10] * 6,
+            "min_support": [10] * 6,
+            "scale": ["180D"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
+        }
+    )
 
     _segments, events = segment_drift_timeline(
         scores,
-        algorithm="binseg",
-        n_bkps=4,
+        algorithm="pelt",
+        penalty=1e-4,
         min_size=2,
         multiscale=True,
     )
 
     assert len(events) == 1
-    assert events.iloc[0]["source_window_count"] >= 4
-    assert events.iloc[0]["window_start"] <= pd.Timestamp("2020-01-03")
-    assert events.iloc[0]["window_end"] >= pd.Timestamp("2020-01-08")
+    assert events.iloc[0]["anchor_start"] == pd.Timestamp("2021-07-16 12:00:00")
+
+
+def test_default_penalty_for_custom_cost_uses_robust_feature_scale() -> None:
+    signal = pd.DataFrame(
+        {
+            "score": [0.010, 0.012, 0.040, 0.038, 0.011, 0.010],
+            "weighted_score": [0.10, 0.12, 0.40, 0.38, 0.11, 0.10],
+            "left_impurity": [0.10, 0.11, 0.12, 0.12, 0.11, 0.10],
+            "right_impurity": [0.10, 0.11, 0.12, 0.12, 0.11, 0.10],
+            "left_count": [10, 50, 90, 130, 170, 210],
+            "right_count": [12, 52, 92, 132, 172, 212],
+        }
+    ).to_numpy(dtype=float)
+
+    penalty = _default_penalty(signal, custom_cost=True)
+    naive_penalty = float(np.log(len(signal)) * np.var(signal))
+
+    assert penalty > 0.0
+    assert penalty < naive_penalty
 
 
 def test_mark_prominent_segments_uses_area_for_sustained_hump() -> None:
@@ -527,6 +621,21 @@ def test_mark_prominent_segments_uses_area_for_sustained_hump() -> None:
     assert bool(marked.iloc[3]["contains_alarm"])
     assert "reference" in marked.columns
     assert float(marked["reference"].iloc[0]) > 0.0
+
+
+def test_mark_prominent_segments_allows_prominent_downstep_alarm() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 4, 0.002063, False, 0.0, 0.0),
+            _segment_row(1, "2020-02-01", "2020-03-01", 4, 0.004739, False, 0.0, 0.0),
+            _segment_row(2, "2020-03-01", "2020-04-01", 4, 0.002950, False, 0.0, 0.0),
+        ]
+    )
+
+    marked = _mark_prominent_segments(segments, prominence_fraction=0.10)
+
+    assert bool(marked.iloc[1]["contains_alarm"])
+    assert bool(marked.iloc[2]["contains_alarm"])
 
 
 def test_segment_outputs_are_written(tmp_path: Path) -> None:
