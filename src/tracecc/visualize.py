@@ -1090,6 +1090,10 @@ def _snippet_period_card(
     )
     stat_html = _period_stat_badges(period)
     scale_html = _period_scale_badge(period)
+    display_baseline_start = expanded_baseline_start if expanded_baseline_start is not None else comparison_start
+    display_baseline_end = expanded_baseline_end if expanded_baseline_end is not None else comparison_end
+    display_current_start = expanded_current_start if expanded_current_start is not None else window_start
+    display_current_end = expanded_current_end if expanded_current_end is not None else window_end
     return "\n".join(
         [
             '<article class="period">',
@@ -1097,12 +1101,12 @@ def _snippet_period_card(
             '<div class="periodCompare">',
             '<div class="periodSide baselineSide">',
             "<span>baseline</span>",
-            f"<strong>{_format_date(comparison_start)} to {_format_date(comparison_end)}</strong>",
+            f"<strong>{_format_date(display_baseline_start)} to {_format_date(display_baseline_end)}</strong>",
             "</div>",
             '<div class="periodVs">vs</div>',
             '<div class="periodSide currentSide">',
             "<span>current</span>",
-            f"<strong>{_format_date(window_start)} to {_format_date(window_end)}</strong>",
+            f"<strong>{_format_date(display_current_start)} to {_format_date(display_current_end)}</strong>",
             "</div>",
             "</div>",
             '<div class="periodMetrics">',

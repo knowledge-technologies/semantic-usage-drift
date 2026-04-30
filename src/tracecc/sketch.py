@@ -57,6 +57,7 @@ _SupportEndFn = Callable[
 ]
 _ScoreFn = Callable[[np.ndarray, np.ndarray, int, int], float]
 _MetricFn = Callable[[np.ndarray, np.ndarray, int, int], Mapping[str, float]]
+_ContrastFn = Callable[[pd.Timestamp, pd.Timestamp], float]
 
 
 @dataclass(frozen=True)
@@ -596,6 +597,39 @@ def resolve_drift_events(
             prominence_fraction=0.10,
             include_candidates=True,
         )
+        if not prefix_rows.empty:
+            _prefix_groups = _prototype_prefix_groups(
+                prefix_rows, vector_dim=vector_dim,
+            )
+            _initial_delta = cast(pd.Timedelta, pd.Timedelta(window))
+            _support_step_delta = cast(pd.Timedelta, pd.Timedelta(window_step))
+            _max_delta = (
+                cast(pd.Timedelta | None, pd.Timedelta(max_window))
+                if max_window
+                else None
+            )
+            if not result.empty:
+                result = _refine_multiscale_event_borders(
+                    result,
+                    multiscale_scores=multiscale_scores,
+                    prefix_groups=_prefix_groups,
+                    vector_dim=vector_dim,
+                    event_min_support=effective_event_min_support,
+                    initial_delta=_initial_delta,
+                    support_step_delta=_support_step_delta,
+                    max_delta=_max_delta,
+                )
+            if not candidate_result.empty:
+                candidate_result = _refine_multiscale_event_borders(
+                    candidate_result,
+                    multiscale_scores=multiscale_scores,
+                    prefix_groups=_prefix_groups,
+                    vector_dim=vector_dim,
+                    event_min_support=effective_event_min_support,
+                    initial_delta=_initial_delta,
+                    support_step_delta=_support_step_delta,
+                    max_delta=_max_delta,
+                )
         if not result.empty:
             result = _merge_semantically_continuous_events(
                 result,
@@ -1746,6 +1780,269 @@ def _prototype_impurity(vector_sum: np.ndarray, count: int) -> float:
     mean_vector = np.asarray(vector_sum, dtype=np.float32) / float(count)
     mean_norm_sq = float(np.dot(mean_vector, mean_vector))
     return float(count) * max(0.0, 1.0 - mean_norm_sq)
+
+
+def _strongest_score_midpoint(
+    scores: pd.DataFrame,
+    concept_id: str,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> pd.Timestamp | None:
+    mask = (
+        scores["concept_id"].astype(str).eq(concept_id)
+        & (pd.to_datetime(scores["window_start"]) < end)
+        & (pd.to_datetime(scores["window_end"]) > start)
+    )
+    overlapping = cast(pd.DataFrame, scores.loc[mask])
+    if overlapping.empty:
+        return None
+    strongest_idx = cast(int, overlapping["weighted_score"].astype(float).idxmax())
+    strongest = overlapping.loc[strongest_idx]
+    ws = pd.Timestamp(strongest["window_start"])
+    we = pd.Timestamp(strongest["window_end"])
+    return ws + ((we - ws) / 2)
+
+
+def _find_lowest_impurity_subinterval(
+    prefix_data: _PrototypePrefixData,
+    original_start: pd.Timestamp,
+    original_end: pd.Timestamp,
+    anchor_mid: pd.Timestamp,
+    *,
+    vector_dim: int,
+    event_min_support: int,
+    max_shrink: pd.Timedelta | None = None,
+    contrast_fn: _ContrastFn | None = None,
+) -> tuple[pd.Timestamp, pd.Timestamp] | None:
+    dates = prefix_data.dates
+    shrink = max_shrink if max_shrink is not None else (original_end - original_start)
+    start_limit = original_start + shrink
+    end_limit = original_end - shrink
+    start_dates = [d for d in dates if original_start <= d <= start_limit and d < original_end]
+    end_dates = [d for d in dates if end_limit <= d <= original_end and d > original_start]
+    if not start_dates or not end_dates:
+        return None
+    best: tuple[float, float, int, int, pd.Timestamp, pd.Timestamp] | None = None
+    for s_date in start_dates:
+        for e_date in end_dates:
+            if e_date <= s_date:
+                continue
+            if not (s_date <= anchor_mid < e_date):
+                continue
+            n, vector_sum = _prototype_interval_sketch(
+                prefix_data.prefixes,
+                prefix_dates=dates,
+                start=s_date,
+                end=e_date,
+                vector_dim=vector_dim,
+            )
+            if n < event_min_support:
+                continue
+            impurity = _prototype_impurity(vector_sum, n)
+            normalized_impurity = impurity / n if n > 0 else float("inf")
+            contrast = contrast_fn(s_date, e_date) if contrast_fn is not None else float("-inf")
+            duration_ns = int((e_date - s_date).value)
+            center = s_date + ((e_date - s_date) / 2)
+            center_distance_ns = abs((center - anchor_mid).value)
+            candidate = (
+                normalized_impurity,
+                -float(contrast),
+                duration_ns,
+                center_distance_ns,
+                s_date,
+                e_date,
+            )
+            if best is None or candidate[:4] < best[:4]:
+                best = candidate
+    if best is None:
+        return None
+    return best[4], best[5]
+
+
+def _refine_multiscale_event_borders(
+    events: pd.DataFrame,
+    *,
+    multiscale_scores: pd.DataFrame,
+    prefix_groups: dict[str, _PrototypePrefixData],
+    vector_dim: int,
+    event_min_support: int,
+    initial_delta: pd.Timedelta,
+    support_step_delta: pd.Timedelta,
+    max_delta: pd.Timedelta | None,
+) -> pd.DataFrame:
+    if events.empty or not prefix_groups:
+        return events
+    refined = events.copy()
+    for iloc_idx in range(len(refined)):
+        row = refined.iloc[iloc_idx]
+        if pd.isna(row.get("comparison_start")) or pd.isna(row.get("comparison_end")):
+            continue
+        concept_id = str(row["concept_id"])
+        prefix_data = prefix_groups.get(concept_id)
+        if prefix_data is None:
+            continue
+        original_start = pd.Timestamp(row["window_start"])
+        original_end = pd.Timestamp(row["window_end"])
+        scale_value = row.get("scale")
+        max_shrink: pd.Timedelta | None = None
+        if pd.notna(scale_value) and str(scale_value).strip():
+            try:
+                _label, scale_delta = parse_window_spec(str(scale_value))
+                max_shrink = scale_delta / 2
+            except ValueError:
+                max_shrink = None
+        anchor_mid = _strongest_score_midpoint(
+            multiscale_scores, concept_id, original_start, original_end,
+        )
+        if anchor_mid is None:
+            continue
+        original_comparison_start = pd.Timestamp(row["comparison_start"])
+
+        def _candidate_contrast(start: pd.Timestamp, end: pd.Timestamp) -> float:
+            comparison_end = start
+            comparison_start, comparison_supported = _prototype_support_aware_start(
+                prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
+                prefix_counts=prefix_data.counts,
+                end=comparison_end,
+                initial_delta=initial_delta,
+                min_count=event_min_support,
+                step_delta=support_step_delta,
+                max_delta=max_delta,
+            )
+            if not comparison_supported:
+                orig_left_n, _ = _prototype_interval_sketch(
+                    prefix_data.prefixes,
+                    prefix_dates=prefix_data.dates,
+                    start=original_comparison_start,
+                    end=comparison_end,
+                    vector_dim=vector_dim,
+                )
+                if orig_left_n >= event_min_support:
+                    comparison_start = original_comparison_start
+                else:
+                    return float("-inf")
+            left_n, left_sum = _prototype_interval_sketch(
+                prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
+                start=comparison_start,
+                end=comparison_end,
+                vector_dim=vector_dim,
+            )
+            right_n, right_sum = _prototype_interval_sketch(
+                prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
+                start=start,
+                end=end,
+                vector_dim=vector_dim,
+            )
+            if left_n <= 0 or right_n <= 0:
+                return float("-inf")
+            return float(
+                prototype_score(
+                    left_sum,
+                    right_sum,
+                    left_n=left_n,
+                    right_n=right_n,
+                )
+            )
+
+        best = _find_lowest_impurity_subinterval(
+            prefix_data, original_start, original_end, anchor_mid,
+            vector_dim=vector_dim, event_min_support=event_min_support,
+            max_shrink=max_shrink,
+            contrast_fn=_candidate_contrast,
+        )
+        if best is None:
+            continue
+        refined_start, refined_end = best
+        comparison_end = refined_start
+        comparison_start, comparison_supported = _prototype_support_aware_start(
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
+            prefix_counts=prefix_data.counts,
+            end=comparison_end,
+            initial_delta=initial_delta,
+            min_count=event_min_support,
+            step_delta=support_step_delta,
+            max_delta=max_delta,
+        )
+        if not comparison_supported:
+            orig_left_n, _ = _prototype_interval_sketch(
+                prefix_data.prefixes,
+                prefix_dates=prefix_data.dates,
+                start=original_comparison_start,
+                end=comparison_end,
+                vector_dim=vector_dim,
+            )
+            if orig_left_n >= event_min_support:
+                comparison_start = original_comparison_start
+            else:
+                continue
+        left_n, left_sum = _prototype_interval_sketch(
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
+            start=comparison_start,
+            end=comparison_end,
+            vector_dim=vector_dim,
+        )
+        right_n, right_sum = _prototype_interval_sketch(
+            prefix_data.prefixes,
+            prefix_dates=prefix_data.dates,
+            start=refined_start,
+            end=refined_end,
+            vector_dim=vector_dim,
+        )
+        if left_n <= 0 or right_n <= 0:
+            continue
+        score = prototype_score(
+            left_sum, right_sum, left_n=left_n, right_n=right_n,
+        )
+        left_impurity = _prototype_impurity(left_sum, left_n)
+        right_impurity = _prototype_impurity(right_sum, right_n)
+        weighted_score = _effective_support_weight(left_n, right_n) * score
+        source_window_count = None
+        source_score_max = None
+        source_score_mean = None
+        source_score_median = None
+        concept_mask = multiscale_scores["concept_id"].astype(str).eq(concept_id)
+        concept_scores = cast(pd.DataFrame, multiscale_scores.loc[concept_mask])
+        overlapping = _scores_overlapping_period(
+            concept_scores, refined_start, refined_end,
+        )
+        if not overlapping.empty:
+            source_window_count = len(overlapping)
+            score_col = (
+                "weighted_score" if "weighted_score" in overlapping.columns else "score"
+            )
+            score_values = overlapping[score_col].astype(float)
+            source_score_max = float(score_values.max())
+            source_score_mean = float(score_values.mean())
+            source_score_median = float(score_values.median())
+        loc_idx = refined.index[iloc_idx]
+        refined.at[loc_idx, "window_start"] = refined_start
+        refined.at[loc_idx, "window_end"] = refined_end
+        if "event_start" in refined.columns:
+            refined.at[loc_idx, "event_start"] = refined_start
+        if "event_end" in refined.columns:
+            refined.at[loc_idx, "event_end"] = refined_end
+        refined.at[loc_idx, "comparison_start"] = comparison_start
+        refined.at[loc_idx, "comparison_end"] = comparison_end
+        refined.at[loc_idx, "score"] = score
+        refined.at[loc_idx, "weighted_score"] = weighted_score
+        refined.at[loc_idx, "left_impurity"] = left_impurity
+        refined.at[loc_idx, "right_impurity"] = right_impurity
+        refined.at[loc_idx, "left_count"] = left_n
+        refined.at[loc_idx, "right_count"] = right_n
+        if source_window_count is not None and "source_window_count" in refined.columns:
+            refined.at[loc_idx, "source_window_count"] = source_window_count
+        if source_score_max is not None and "source_score_max" in refined.columns:
+            refined.at[loc_idx, "source_score_max"] = source_score_max
+        if source_score_mean is not None and "source_score_mean" in refined.columns:
+            refined.at[loc_idx, "source_score_mean"] = source_score_mean
+        if source_score_median is not None and "source_score_median" in refined.columns:
+            refined.at[loc_idx, "source_score_median"] = source_score_median
+    return refined
 
 
 def _prototype_means(
