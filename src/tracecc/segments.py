@@ -54,6 +54,8 @@ EPISODE_EXPAND_RATIO = 0.10
 EPISODE_BRIDGE_RATIO = 0.10
 CUSTOM_COST_PENALTY_MULTIPLIER = 0.4
 SEMANTIC_COST_PENALTY_MULTIPLIER = 1.0
+SEMANTIC_COST_COHERENCE_POWER = 2.0
+SEMANTIC_SUPPORT_WEIGHT_POWER = 2.0
 SEMANTIC_EVENT_MERGE_MAX_GAP_DAYS = 60.0
 SEMANTIC_EVENT_MERGE_CURRENT_SIMILARITY = 0.97
 SEMANTIC_EVENT_MERGE_STRONG_CURRENT_SIMILARITY = 0.985
@@ -233,6 +235,7 @@ def _segment_concept_scores(
     )
     semantic_current_vectors = _semantic_vector_matrix(scores, column="_semantic_current_mean")
     semantic_delta_vectors = _semantic_vector_matrix(scores, column="_semantic_delta_mean")
+    raw_score_variance = float(np.var(cast(pd.Series, scores["weighted_score"]).astype(float)))
     breakpoints = _ruptures_breakpoints(
         prepared_signal,
         model=model,
@@ -244,6 +247,7 @@ def _segment_concept_scores(
         custom_cost=custom_cost,
         semantic_current_vectors=semantic_current_vectors,
         semantic_delta_vectors=semantic_delta_vectors,
+        raw_score_variance=raw_score_variance,
     )
     bounds = _breakpoint_bounds(len(scores), breakpoints)
     rows: list[dict[str, object]] = []
@@ -440,6 +444,13 @@ class _WeightedImpurityCost:
 
     def fit(self, signal: np.ndarray) -> "_WeightedImpurityCost":
         self.signal = np.asarray(signal, dtype=float)
+        self._semantic_support_weight = _semantic_support_weight(self.signal)
+        self._semantic_current_cost_weight = _semantic_coherence_weight(
+            self.semantic_current_vectors
+        )
+        self._semantic_delta_cost_weight = _semantic_coherence_weight(
+            self.semantic_delta_vectors
+        )
         weighted_score = self.signal[:, 0]
         left_impurity = self.signal[:, 1]
         right_impurity = self.signal[:, 2]
@@ -498,7 +509,14 @@ class _WeightedImpurityCost:
             end=end,
             weight=weight,
         )
-        return float(max(0.0, score_cost) + current_cost + delta_cost)
+        semantic_cost = (
+            self._semantic_support_weight
+            * (
+                self._semantic_current_cost_weight * current_cost
+                + self._semantic_delta_cost_weight * delta_cost
+            )
+        )
+        return float(max(0.0, score_cost) + semantic_cost)
 
 
 def _ruptures_breakpoints(
@@ -513,6 +531,7 @@ def _ruptures_breakpoints(
     custom_cost: bool,
     semantic_current_vectors: np.ndarray | None = None,
     semantic_delta_vectors: np.ndarray | None = None,
+    raw_score_variance: float | None = None,
 ) -> list[int]:
     n_points = int(signal.shape[0])
     if n_points == 0:
@@ -549,6 +568,7 @@ def _ruptures_breakpoints(
             custom_cost=custom_cost,
             semantic_current_vectors=semantic_current_vectors,
             semantic_delta_vectors=semantic_delta_vectors,
+            raw_score_variance=raw_score_variance,
         )
         if penalty is None
         else penalty
@@ -567,6 +587,7 @@ def _default_penalty(
     custom_cost: bool = False,
     semantic_current_vectors: np.ndarray | None = None,
     semantic_delta_vectors: np.ndarray | None = None,
+    raw_score_variance: float | None = None,
 ) -> float:
     array = np.asarray(signal, dtype=float)
     if array.ndim == 1:
@@ -575,12 +596,18 @@ def _default_penalty(
     if custom_cost and (
         semantic_current_vectors is not None or semantic_delta_vectors is not None
     ):
-        score_variance = float(np.var(array[:, 0]))
+        semantic_support = _semantic_support_weight(array)
+        normalized_score_variance = float(np.var(array[:, 0]))
+        score_variance = _effective_score_penalty_variance(
+            normalized_score_variance,
+            raw_score_variance=raw_score_variance,
+            semantic_support=semantic_support,
+        )
         semantic_variance = 0.0
         for vectors in (semantic_current_vectors, semantic_delta_vectors):
             if vectors is None:
                 continue
-            semantic_variance += float(np.sum(np.var(np.asarray(vectors, dtype=float), axis=0)))
+            semantic_variance += semantic_support * _semantic_penalty_variance(vectors)
         return max(
             1e-8,
             np.log(n_points)
@@ -606,6 +633,89 @@ def _default_penalty(
         )
     variance = float(np.var(array))
     return max(1e-8, np.log(n_points) * max(variance, 1e-8))
+
+
+def _effective_score_penalty_variance(
+    normalized_score_variance: float,
+    *,
+    raw_score_variance: float | None,
+    semantic_support: float,
+) -> float:
+    normalized = max(float(normalized_score_variance), 1e-8)
+    if raw_score_variance is None or not np.isfinite(raw_score_variance):
+        return normalized
+    raw = max(float(raw_score_variance), 1e-8)
+    if raw >= normalized:
+        return raw
+    return raw + semantic_support * (normalized - raw)
+
+
+def _semantic_penalty_variance(vectors: np.ndarray) -> float:
+    array = np.asarray(vectors, dtype=float)
+    if array.ndim != 2 or array.size == 0:
+        return 0.0
+    finite = array[np.all(np.isfinite(array), axis=1)]
+    if finite.size == 0:
+        return 0.0
+    variance = float(np.sum(np.var(finite, axis=0)))
+    return variance * _semantic_coherence_weight(finite)
+
+
+def _semantic_support_weight(signal: np.ndarray) -> float:
+    array = np.asarray(signal, dtype=float)
+    if array.ndim != 2 or array.shape[1] < 5 or len(array) == 0:
+        return 1.0
+    left = np.maximum(array[:, 3], 1.0)
+    right = np.maximum(array[:, 4], 1.0)
+    effective = (left * right) / np.maximum(left + right, 1.0)
+    effective = effective[np.isfinite(effective)]
+    if effective.size == 0:
+        return 1.0
+    floor = float(np.quantile(effective, 0.1))
+    median = float(np.median(effective))
+    if median <= floor:
+        return 0.0
+    margin = (median - floor) / max(floor, 1.0)
+    return float(np.clip(margin, 0.0, 1.0) ** SEMANTIC_SUPPORT_WEIGHT_POWER)
+
+
+def _semantic_coherence_weight(*vector_sets: np.ndarray | None) -> float:
+    coherences = [
+        coherence
+        for vectors in vector_sets
+        if (coherence := _semantic_adjacent_coherence(vectors)) is not None
+    ]
+    if not coherences:
+        return 0.0
+    coherence = float(np.mean(coherences))
+    return float(np.clip(coherence, 0.0, 1.0) ** SEMANTIC_COST_COHERENCE_POWER)
+
+
+def _semantic_adjacent_coherence(vectors: np.ndarray | None) -> float | None:
+    if vectors is None:
+        return None
+    array = np.asarray(vectors, dtype=float)
+    if array.ndim != 2 or len(array) < 2:
+        return None
+    left = array[:-1]
+    right = array[1:]
+    valid = np.all(np.isfinite(left), axis=1) & np.all(np.isfinite(right), axis=1)
+    if not bool(np.any(valid)):
+        return None
+    left = left[valid]
+    right = right[valid]
+    left_norm = np.linalg.norm(left, axis=1)
+    right_norm = np.linalg.norm(right, axis=1)
+    nonzero = (left_norm > 1e-12) & (right_norm > 1e-12)
+    if not bool(np.any(nonzero)):
+        return None
+    similarities = np.sum(left[nonzero] * right[nonzero], axis=1) / (
+        left_norm[nonzero] * right_norm[nonzero]
+    )
+    similarities = similarities[np.isfinite(similarities)]
+    if similarities.size == 0:
+        return None
+    return float(np.mean(np.clip(similarities, 0.0, 1.0)))
 
 
 def _semantic_vector_matrix(scores: pd.DataFrame, *, column: str) -> np.ndarray | None:
@@ -823,6 +933,7 @@ def _event_candidate_rows_from_episodes(
                 ),
                 "pelt_boundary_aligned_start": True,
                 "pelt_boundary_aligned_end": True,
+                "_episode_alarm_indices": tuple(sorted(alarm_indices)),
                 "_semantic_current_signature": semantic_current_signature,
                 "_semantic_delta_signature": semantic_delta_signature,
                 "_segment_start_index": start_index,
@@ -947,10 +1058,15 @@ def _should_merge_semantic_event_pair(
     right_delta = cast(np.ndarray | None, right.get("_semantic_delta_signature"))
     current_similarity = _cosine_similarity(left_current, right_current)
     delta_similarity = _cosine_similarity(left_delta, right_delta)
-    return current_similarity >= SEMANTIC_EVENT_MERGE_STRONG_CURRENT_SIMILARITY or (
+    similar = current_similarity >= SEMANTIC_EVENT_MERGE_STRONG_CURRENT_SIMILARITY or (
         current_similarity >= SEMANTIC_EVENT_MERGE_CURRENT_SIMILARITY
         and delta_similarity >= SEMANTIC_EVENT_MERGE_DELTA_SIMILARITY
     )
+    if not similar:
+        return False
+    if _events_temporally_overlap(left, right) and not _events_share_alarm_support(left, right):
+        return False
+    return True
 
 
 def _merge_semantic_event_pair(
@@ -1040,6 +1156,10 @@ def _merge_semantic_event_pair(
         merged["evidence_mode"] = str(
             left.get("evidence_mode", right.get("evidence_mode", "episode_primary_pelt_support"))
         )
+    left_alarm_indices = tuple(int(value) for value in cast(tuple[int, ...], left.get("_episode_alarm_indices", ())))
+    right_alarm_indices = tuple(int(value) for value in cast(tuple[int, ...], right.get("_episode_alarm_indices", ())))
+    if left_alarm_indices or right_alarm_indices:
+        merged["_episode_alarm_indices"] = tuple(sorted(set(left_alarm_indices).union(right_alarm_indices)))
     left_signature = cast(np.ndarray | None, left.get("_semantic_current_signature"))
     right_signature = cast(np.ndarray | None, right.get("_semantic_current_signature"))
     merged["_semantic_current_signature"] = _merge_signature_vectors(
@@ -1139,6 +1259,32 @@ def _temporal_overlap_ratio(
     return float(overlap / min(left_duration, right_duration))
 
 
+def _events_temporally_overlap(
+    left: dict[str, object],
+    right: dict[str, object],
+) -> bool:
+    left_start = _timestamp_cell(cast(object, left["window_start"]))
+    left_end = _timestamp_cell(cast(object, left["window_end"]))
+    right_start = _timestamp_cell(cast(object, right["window_start"]))
+    right_end = _timestamp_cell(cast(object, right["window_end"]))
+    return min(left_end, right_end) > max(left_start, right_start)
+
+
+def _events_share_alarm_support(
+    left: dict[str, object],
+    right: dict[str, object],
+) -> bool:
+    left_alarm_indices = {
+        int(value) for value in cast(tuple[int, ...], left.get("_episode_alarm_indices", ()))
+    }
+    right_alarm_indices = {
+        int(value) for value in cast(tuple[int, ...], right.get("_episode_alarm_indices", ()))
+    }
+    if not left_alarm_indices or not right_alarm_indices:
+        return True
+    return bool(left_alarm_indices.intersection(right_alarm_indices))
+
+
 def _merge_signature_vectors(
     left: np.ndarray | None,
     right: np.ndarray | None,
@@ -1183,7 +1329,7 @@ def _select_event_baseline(
     *,
     event: dict[str, object],
 ) -> tuple[pd.Timestamp, pd.Timestamp, pd.DataFrame] | None:
-    start_segment_index = int(event.get("_segment_start_index", -1))
+    start_segment_index = _baseline_anchor_segment_index(event)
     if start_segment_index <= 0 or start_segment_index >= len(segments):
         return None
     event_start = _timestamp_cell(cast(object, event["window_start"]))
@@ -1221,26 +1367,90 @@ def _select_event_baseline(
         event_duration * EVENT_BASELINE_MAX_EVENT_FRACTION,
     )
 
-    selected_start = max(baseline_start, comparison_end - max_duration)
+    primary = _baseline_rows_for_interval(
+        scores,
+        interval_start=baseline_start,
+        interval_end=comparison_end,
+        max_duration=max_duration,
+        event_min_support=event_min_support,
+    )
+    if primary is not None:
+        return primary
+
+    return _fallback_event_baseline(
+        scores,
+        segments,
+        start_segment_index=start_segment_index,
+        max_duration=max_duration,
+        min_duration=min_duration,
+        event_min_support=event_min_support,
+    )
+
+
+def _baseline_anchor_segment_index(event: dict[str, object]) -> int:
+    alarm_indices = tuple(int(value) for value in cast(tuple[int, ...], event.get("_episode_alarm_indices", ())))
+    if alarm_indices:
+        return min(alarm_indices)
+    return int(event.get("_segment_start_index", -1))
+
+
+def _baseline_rows_for_interval(
+    scores: pd.DataFrame,
+    *,
+    interval_start: pd.Timestamp,
+    interval_end: pd.Timestamp,
+    max_duration: pd.Timedelta,
+    event_min_support: int,
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.DataFrame] | None:
+    selected_start = max(interval_start, interval_end - max_duration)
     candidate_rows = _rows_overlapping_interval(
         scores,
         start=selected_start,
-        end=comparison_end,
+        end=interval_end,
     )
     if candidate_rows.empty:
         return None
-    if selected_start <= baseline_start:
+    if selected_start <= interval_start:
         selected_start = pd.to_datetime(cast(pd.Series, candidate_rows["window_start"])).min()
     baseline_rows = _rows_overlapping_interval(
         scores,
         start=selected_start,
-        end=comparison_end,
+        end=interval_end,
     )
     if baseline_rows.empty:
         return None
     if _max_count(baseline_rows, fallback=0) < event_min_support:
         return None
-    return selected_start, comparison_end, baseline_rows
+    return selected_start, interval_end, baseline_rows
+
+
+def _fallback_event_baseline(
+    scores: pd.DataFrame,
+    segments: pd.DataFrame,
+    *,
+    start_segment_index: int,
+    max_duration: pd.Timedelta,
+    min_duration: pd.Timedelta,
+    event_min_support: int,
+) -> tuple[pd.Timestamp, pd.Timestamp, pd.DataFrame] | None:
+    fallback_end = _timestamp_cell(cast(object, segments.iloc[start_segment_index]["segment_start"]))
+    prior_rows = _rows_strictly_before_interval(scores, end=fallback_end)
+    if prior_rows.empty:
+        return None
+    earliest_start = pd.to_datetime(cast(pd.Series, prior_rows["window_start"])).min()
+    selected_start = max(earliest_start, fallback_end - max_duration)
+    if fallback_end - selected_start < min_duration and earliest_start < fallback_end:
+        selected_start = earliest_start
+    baseline_rows = _rows_overlapping_interval(
+        prior_rows,
+        start=selected_start,
+        end=fallback_end,
+    )
+    if baseline_rows.empty:
+        return None
+    if _max_count(baseline_rows, fallback=0) < event_min_support:
+        return None
+    return selected_start, fallback_end, baseline_rows
 
 
 def _rows_overlapping_interval(rows: pd.DataFrame, *, start: pd.Timestamp, end: pd.Timestamp) -> pd.DataFrame:
@@ -1249,6 +1459,13 @@ def _rows_overlapping_interval(rows: pd.DataFrame, *, start: pd.Timestamp, end: 
     starts = pd.to_datetime(cast(pd.Series, rows["window_start"]))
     ends = pd.to_datetime(cast(pd.Series, rows["window_end"]))
     return cast(pd.DataFrame, rows[(starts < end) & (ends > start)])
+
+
+def _rows_strictly_before_interval(rows: pd.DataFrame, *, end: pd.Timestamp) -> pd.DataFrame:
+    if rows.empty:
+        return rows
+    row_ends = pd.to_datetime(cast(pd.Series, rows["window_end"]))
+    return cast(pd.DataFrame, rows[row_ends <= end])
 
 
 def _semantic_event_merge_gap_days(scale: str) -> float:
@@ -1296,6 +1513,8 @@ def _multiscale_episode_ranges(segments: pd.DataFrame) -> list[tuple[int, int, l
         start_index = seed_index
         end_index = seed_index
         alarm_members = {seed_index}
+        bridge_used_left = False
+        bridge_used_right = False
         while True:
             expanded = False
             left = _expand_episode_side(
@@ -1304,9 +1523,11 @@ def _multiscale_episode_ranges(segments: pd.DataFrame) -> list[tuple[int, int, l
                 end_index=end_index,
                 alarm_indices=alarm_members,
                 direction=-1,
+                bridge_used=bridge_used_left,
             )
             if left is not None:
-                start_index, end_index, alarm_members = left
+                start_index, end_index, alarm_members, bridge_added = left
+                bridge_used_left = bridge_used_left or bridge_added
                 expanded = True
             right = _expand_episode_side(
                 ordered,
@@ -1314,9 +1535,11 @@ def _multiscale_episode_ranges(segments: pd.DataFrame) -> list[tuple[int, int, l
                 end_index=end_index,
                 alarm_indices=alarm_members,
                 direction=1,
+                bridge_used=bridge_used_right,
             )
             if right is not None:
-                start_index, end_index, alarm_members = right
+                start_index, end_index, alarm_members, bridge_added = right
+                bridge_used_right = bridge_used_right or bridge_added
                 expanded = True
             if not expanded:
                 break
@@ -1360,7 +1583,8 @@ def _expand_episode_side(
     end_index: int,
     alarm_indices: set[int],
     direction: int,
-) -> tuple[int, int, set[int]] | None:
+    bridge_used: bool,
+) -> tuple[int, int, set[int], bool] | None:
     candidate = start_index - 1 if direction < 0 else end_index + 1
     if candidate < 0 or candidate >= len(segments):
         return None
@@ -1369,13 +1593,16 @@ def _expand_episode_side(
         start_index=min(start_index, candidate),
         end_index=max(end_index, candidate),
         alarm_indices=alarm_indices,
+        direction=direction,
     )
     if proposal is not None:
         _baseline_index, floor, _bridge_floor = proposal
         candidate_mean = _float_cell(cast(object, segments.iloc[candidate]["score_mean"]))
+        candidate_is_alarm = bool(segments.iloc[candidate]["contains_alarm"])
         if candidate_mean >= floor:
-            candidate_is_alarm = bool(segments.iloc[candidate]["contains_alarm"])
             if candidate_is_alarm and not _adjacent_to_alarm(candidate, alarm_indices):
+                return None
+            if not candidate_is_alarm and not _adjacent_to_alarm(candidate, alarm_indices):
                 return None
             updated = set(alarm_indices)
             if candidate_is_alarm:
@@ -1384,8 +1611,11 @@ def _expand_episode_side(
                 min(start_index, candidate),
                 max(end_index, candidate),
                 updated,
+                False,
             )
 
+    if bridge_used:
+        return None
     bridge = candidate - 1 if direction < 0 else candidate + 1
     if bridge < 0 or bridge >= len(segments):
         return None
@@ -1400,6 +1630,7 @@ def _expand_episode_side(
         start_index=proposed_start,
         end_index=proposed_end,
         alarm_indices=updated,
+        direction=direction,
     )
     if proposal is None:
         return None
@@ -1410,7 +1641,7 @@ def _expand_episode_side(
         candidate_mean >= bridge_floor
         and (bool(segments.iloc[bridge]["contains_alarm"]) or bridge_mean >= floor)
     ):
-        return (proposed_start, proposed_end, updated)
+        return (proposed_start, proposed_end, updated, True)
     return None
 
 
@@ -1424,16 +1655,18 @@ def _episode_thresholds(
     start_index: int,
     end_index: int,
     alarm_indices: set[int],
+    direction: int,
 ) -> tuple[int, float, float] | None:
     baseline_index = _episode_baseline_index(segments, start_index)
     if baseline_index is None or not alarm_indices:
         return None
     baseline_mean = _float_cell(cast(object, segments.iloc[baseline_index]["score_mean"]))
-    peak_mean = max(
-        _float_cell(cast(object, segments.iloc[index]["score_mean"]))
-        for index in alarm_indices
-        if start_index <= index <= end_index
+    frontier_alarm_index = (
+        min(alarm_indices)
+        if direction < 0
+        else max(alarm_indices)
     )
+    peak_mean = _float_cell(cast(object, segments.iloc[frontier_alarm_index]["score_mean"]))
     peak_lift = peak_mean - baseline_mean
     if peak_lift <= 0.0:
         return None

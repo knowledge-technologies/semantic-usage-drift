@@ -388,6 +388,86 @@ def test_multiscale_episode_ranges_keep_area_based_alarm_seed() -> None:
     assert episodes == [(1, 2, [2])]
 
 
+def test_multiscale_episode_ranges_do_not_chain_multiple_calm_segments() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 4, 0.10, False, 0.00, 0.00),
+            _segment_row(1, "2020-02-01", "2020-03-01", 4, 0.40, True, 0.05, 0.20),
+            _segment_row(2, "2020-03-01", "2020-04-01", 4, 0.26, False, 0.00, 0.00),
+            _segment_row(3, "2020-04-01", "2020-05-01", 4, 0.25, False, 0.00, 0.00),
+            _segment_row(4, "2020-05-01", "2020-06-01", 4, 1.71, True, 0.20, 0.80),
+            _segment_row(5, "2020-06-01", "2020-07-01", 4, 0.24, False, 0.00, 0.00),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 2, [1]), (4, 4, [4])]
+
+
+def test_multiscale_episode_ranges_use_frontier_peak_not_distant_extreme() -> None:
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 4, 0.10, False, 0.00, 0.00),
+            _segment_row(1, "2020-02-01", "2020-03-01", 4, 0.32, True, 0.04, 0.10),
+            _segment_row(2, "2020-03-01", "2020-04-01", 4, 0.13, False, 0.00, 0.00),
+            _segment_row(3, "2020-04-01", "2020-05-01", 4, 1.71, True, 0.20, 0.80),
+            _segment_row(4, "2020-05-01", "2020-06-01", 4, 0.20, False, 0.00, 0.00),
+        ]
+    )
+
+    episodes = _multiscale_episode_ranges(segments)
+
+    assert episodes == [(1, 2, [1]), (3, 3, [3])]
+
+
+def test_merge_semantically_similar_events_keeps_overlapping_shoulder_only_candidates_separate() -> None:
+    events = [
+        {
+            "concept_id": "concept",
+            "scale": "2Y",
+            "window_start": pd.Timestamp("2020-02-01"),
+            "window_end": pd.Timestamp("2020-04-01"),
+            "score": 0.26,
+            "weighted_score": 0.26,
+            "min_support": 10,
+            "right_count": 10,
+            "source_window_count": 2,
+            "source_score_max": 0.26,
+            "source_score_median": 0.19,
+            "source_score_mean": 0.19,
+            "source_score_prominence": 0.03,
+            "source_prominence_area": 0.10,
+            "_episode_alarm_indices": (1,),
+            "_semantic_current_signature": np.array([1.0, 0.0]),
+            "_semantic_delta_signature": np.array([1.0, 0.0]),
+        },
+        {
+            "concept_id": "concept",
+            "scale": "2Y",
+            "window_start": pd.Timestamp("2020-03-01"),
+            "window_end": pd.Timestamp("2020-05-01"),
+            "score": 0.25,
+            "weighted_score": 0.25,
+            "min_support": 10,
+            "right_count": 10,
+            "source_window_count": 2,
+            "source_score_max": 0.25,
+            "source_score_median": 0.185,
+            "source_score_mean": 0.185,
+            "source_score_prominence": 0.03,
+            "source_prominence_area": 0.10,
+            "_episode_alarm_indices": (3,),
+            "_semantic_current_signature": np.array([0.9999, 0.0001]),
+            "_semantic_delta_signature": np.array([0.9999, 0.0001]),
+        },
+    ]
+
+    merged = _merge_semantically_similar_events(events)
+
+    assert len(merged) == 2
+
+
 def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
     scores = pd.DataFrame(
         {
@@ -1076,6 +1156,161 @@ def test_finalize_event_rows_selects_baseline_after_semantic_merge() -> None:
     assert events[0]["window_end"] == pd.Timestamp("2020-08-01")
 
 
+def test_finalize_event_rows_uses_first_alarm_index_for_episode_baseline() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 6,
+            "window_start": pd.to_datetime(
+                [
+                    "2020-01-01",
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                    "2020-06-01",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                    "2020-06-01",
+                    "2020-07-01",
+                ]
+            ),
+            "comparison_start": pd.date_range("2019-01-01", periods=6, freq="MS"),
+            "comparison_end": pd.date_range("2019-02-01", periods=6, freq="MS"),
+            "score": [0.02, 0.50, 0.03, 0.55, 0.56, 0.02],
+            "weighted_score": [0.10, 0.50, 0.12, 0.55, 0.56, 0.10],
+            "left_impurity": [0.1] * 6,
+            "right_impurity": [0.1] * 6,
+            "left_count": [10] * 6,
+            "right_count": [10] * 6,
+            "min_support": [10] * 6,
+            "scale": ["2Y"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 1, 0.10, False, 0.0, 0.0),
+            _segment_row(1, "2020-02-01", "2020-03-01", 1, 0.50, True, 0.2, 5.0),
+            _segment_row(2, "2020-03-01", "2020-04-01", 1, 0.12, False, 0.0, 0.0),
+            _segment_row(3, "2020-04-01", "2020-06-01", 2, 0.56, True, 0.2, 10.0),
+            _segment_row(4, "2020-06-01", "2020-07-01", 1, 0.10, False, 0.0, 0.0),
+        ]
+    )
+
+    candidates = [
+        {
+            "concept_id": "concept",
+            "window_start": pd.Timestamp("2020-03-01"),
+            "window_end": pd.Timestamp("2020-06-01"),
+            "score": 0.56,
+            "weighted_score": 0.56,
+            "right_impurity": 0.1,
+            "right_count": 10,
+            "min_support": 10,
+            "scale": "2Y",
+            "method": "ruptures_episode",
+            "source_window_count": 3,
+            "source_score_max": 0.56,
+            "source_score_median": 0.55,
+            "source_score_mean": 0.41,
+            "source_score_prominence": 0.2,
+            "source_prominence_area": 10.0,
+            "_segment_start_index": 2,
+            "_segment_end_index": 3,
+            "_episode_alarm_indices": (3,),
+        }
+    ]
+
+    events = _finalize_event_rows_from_candidates(scores, segments, candidates)
+
+    assert len(events) == 1
+    assert events[0]["comparison_start"] == pd.Timestamp("2020-03-01")
+    assert events[0]["comparison_end"] == pd.Timestamp("2020-04-01")
+
+
+def test_finalize_event_rows_falls_back_to_pre_event_rows_when_calm_prefix_missing() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 6,
+            "window_start": pd.to_datetime(
+                [
+                    "2020-01-01",
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                    "2020-06-01",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                    "2020-06-01",
+                    "2020-07-01",
+                ]
+            ),
+            "comparison_start": pd.date_range("2019-01-01", periods=6, freq="MS"),
+            "comparison_end": pd.date_range("2019-02-01", periods=6, freq="MS"),
+            "score": [0.02, 0.50, 0.02, 0.03, 0.55, 0.56],
+            "weighted_score": [0.10, 0.50, 0.10, 0.12, 0.55, 0.56],
+            "left_impurity": [0.1] * 6,
+            "right_impurity": [0.1] * 6,
+            "left_count": [10] * 6,
+            "right_count": [10] * 6,
+            "min_support": [10] * 6,
+            "scale": ["2Y"] * 6,
+            "method": ["prototype32_adjacent"] * 6,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-02-01", 1, 0.10, False, 0.0, 0.0),
+            _segment_row(1, "2020-02-01", "2020-03-01", 1, 0.50, True, 0.2, 5.0),
+            _segment_row(2, "2020-03-01", "2020-05-01", 2, 0.11, False, 0.0, 0.0),
+            _segment_row(3, "2020-05-01", "2020-07-01", 2, 0.56, True, 0.2, 10.0),
+        ]
+    )
+
+    candidates = [
+        {
+            "concept_id": "concept",
+            "window_start": pd.Timestamp("2020-05-01"),
+            "window_end": pd.Timestamp("2020-07-01"),
+            "score": 0.56,
+            "weighted_score": 0.56,
+            "right_impurity": 0.1,
+            "right_count": 10,
+            "min_support": 10,
+            "scale": "2Y",
+            "method": "ruptures_episode",
+            "source_window_count": 2,
+            "source_score_max": 0.56,
+            "source_score_median": 0.555,
+            "source_score_mean": 0.555,
+            "source_score_prominence": 0.2,
+            "source_prominence_area": 10.0,
+            "_segment_start_index": 3,
+            "_segment_end_index": 3,
+            "_episode_alarm_indices": (3,),
+        }
+    ]
+
+    events = _finalize_event_rows_from_candidates(scores, segments, candidates)
+
+    assert len(events) == 1
+    assert events[0]["comparison_end"] == pd.Timestamp("2020-05-01")
+    assert events[0]["comparison_start"] <= pd.Timestamp("2020-03-01")
+
+
 def test_effective_smooth_for_scale_reduces_short_scale_smoothing() -> None:
     assert _effective_smooth_for_scale("30D", 3) == 1
     assert _effective_smooth_for_scale("180D", 3) == 2
@@ -1132,6 +1367,47 @@ def test_default_penalty_with_semantic_vectors_uses_custom_cost_scale() -> None:
     assert penalty < 100.0
 
 
+def test_default_penalty_downweights_noisy_semantic_variance() -> None:
+    n_points = 366
+    score = np.full(n_points, 0.10, dtype=float)
+    score[60:70] = 0.50
+    left = np.full(n_points, 28.0, dtype=float)
+    right = np.full(n_points, 25.0, dtype=float)
+    left[: n_points // 8] = 10.0
+    right[: n_points // 8] = 12.0
+    signal = np.column_stack(
+        [
+            score,
+            np.full(n_points, 0.10, dtype=float),
+            np.full(n_points, 0.10, dtype=float),
+            left,
+            right,
+        ]
+    )
+    noisy_semantic = np.zeros((n_points, 2), dtype=float)
+    noisy_semantic[np.arange(n_points), np.arange(n_points) % 2] = 1.0
+    coherent_semantic = np.zeros((n_points, 2), dtype=float)
+    coherent_semantic[: n_points // 2, 0] = 1.0
+    coherent_semantic[n_points // 2 :, 1] = 1.0
+
+    score_only_penalty = float(np.log(n_points) * n_points * np.var(signal[:, 0]))
+    noisy_penalty = _default_penalty(
+        signal,
+        custom_cost=True,
+        semantic_current_vectors=noisy_semantic,
+        semantic_delta_vectors=noisy_semantic,
+    )
+    coherent_penalty = _default_penalty(
+        signal,
+        custom_cost=True,
+        semantic_current_vectors=coherent_semantic,
+        semantic_delta_vectors=coherent_semantic,
+    )
+
+    assert noisy_penalty < score_only_penalty * 1.05
+    assert coherent_penalty > noisy_penalty * 10.0
+
+
 def test_weighted_impurity_cost_tracks_weighted_score_feature() -> None:
     base = np.array(
         [
@@ -1167,12 +1443,14 @@ def test_weighted_impurity_cost_tracks_weighted_score_feature() -> None:
 
 
 def test_weighted_impurity_cost_adds_prefix_computable_semantic_scatter() -> None:
+    left = np.array([10.0, 12.0, 28.0, 28.0], dtype=float)
+    right = np.array([12.0, 14.0, 25.0, 25.0], dtype=float)
     signal = np.array(
         [
-            [0.20, 0.10, 0.10, 10.0, 12.0],
-            [0.20, 0.10, 0.10, 10.0, 12.0],
-            [0.20, 0.10, 0.10, 10.0, 12.0],
-            [0.20, 0.10, 0.10, 10.0, 12.0],
+            [0.20, 0.10, 0.10, left[0], right[0]],
+            [0.20, 0.10, 0.10, left[1], right[1]],
+            [0.20, 0.10, 0.10, left[2], right[2]],
+            [0.20, 0.10, 0.10, left[3], right[3]],
         ],
         dtype=float,
     )
@@ -1195,6 +1473,146 @@ def test_weighted_impurity_cost_adds_prefix_computable_semantic_scatter() -> Non
 
     assert unsplit > 0.0
     assert split < unsplit
+
+
+def test_weighted_impurity_cost_downweights_point_to_point_semantic_noise() -> None:
+    signal = np.array(
+        [
+            [0.20, 0.10, 0.10, 10.0, 12.0],
+            [0.20, 0.10, 0.10, 11.0, 12.0],
+            [0.20, 0.10, 0.10, 28.0, 25.0],
+            [0.20, 0.10, 0.10, 28.0, 25.0],
+            [0.20, 0.10, 0.10, 28.0, 25.0],
+            [0.20, 0.10, 0.10, 28.0, 25.0],
+        ],
+        dtype=float,
+    )
+    noisy_semantic = np.array(
+        [
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+        ],
+        dtype=float,
+    )
+    coherent_semantic = np.array(
+        [
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 1.0],
+        ],
+        dtype=float,
+    )
+
+    noisy_cost = _WeightedImpurityCost(
+        semantic_current_vectors=noisy_semantic,
+        semantic_delta_vectors=noisy_semantic,
+    ).fit(signal)
+    coherent_cost = _WeightedImpurityCost(
+        semantic_current_vectors=coherent_semantic,
+        semantic_delta_vectors=coherent_semantic,
+    ).fit(signal)
+
+    assert noisy_cost.error(0, len(signal)) < coherent_cost.error(0, len(signal))
+    assert (
+        coherent_cost.error(0, 3) + coherent_cost.error(3, len(signal))
+        < coherent_cost.error(0, len(signal))
+    )
+
+
+def test_default_penalty_downweights_semantics_at_minimum_support() -> None:
+    n_points = 366
+    semantic = np.zeros((n_points, 2), dtype=float)
+    semantic[: n_points // 2, 0] = 1.0
+    semantic[n_points // 2 :, 1] = 1.0
+    low_left = np.where(np.arange(n_points) % 3 == 0, 10.0, 11.0)
+    low_right = np.where(np.arange(n_points) % 4 == 0, 10.0, 11.0)
+    low_support_signal = np.column_stack(
+        [
+            np.full(n_points, 0.10, dtype=float),
+            np.full(n_points, 0.10, dtype=float),
+            np.full(n_points, 0.10, dtype=float),
+            low_left,
+            low_right,
+        ]
+    )
+    high_support_signal = low_support_signal.copy()
+    high_support_signal[n_points // 4 :, 3] = 28.0
+    high_support_signal[n_points // 4 :, 4] = 25.0
+
+    low_penalty = _default_penalty(
+        low_support_signal,
+        custom_cost=True,
+        semantic_current_vectors=semantic,
+        semantic_delta_vectors=semantic,
+    )
+    high_penalty = _default_penalty(
+        high_support_signal,
+        custom_cost=True,
+        semantic_current_vectors=semantic,
+        semantic_delta_vectors=semantic,
+    )
+
+    assert high_penalty > low_penalty * 10.0
+
+
+def test_default_penalty_interpolates_score_scale_by_support() -> None:
+    n_points = 366
+    semantic = np.zeros((n_points, 2), dtype=float)
+    semantic[: n_points // 2, 0] = 1.0
+    semantic[n_points // 2 :, 1] = 1.0
+    low_left = np.where(np.arange(n_points) % 3 == 0, 10.0, 11.0)
+    low_right = np.where(np.arange(n_points) % 4 == 0, 10.0, 11.0)
+    high_left = low_left.copy()
+    high_right = low_right.copy()
+    high_left[n_points // 4 :] = 28.0
+    high_right[n_points // 4 :] = 25.0
+    low_signal = np.column_stack(
+        [
+            np.full(n_points, 4.0, dtype=float),
+            np.full(n_points, 0.10, dtype=float),
+            np.full(n_points, 0.10, dtype=float),
+            low_left,
+            low_right,
+        ]
+    )
+    high_signal = np.column_stack(
+        [
+            np.full(n_points, 4.0, dtype=float),
+            np.full(n_points, 0.10, dtype=float),
+            np.full(n_points, 0.10, dtype=float),
+            high_left,
+            high_right,
+        ]
+    )
+    low_signal[60:70, 0] = 8.0
+    high_signal[60:70, 0] = 8.0
+    raw_score_variance = 0.008
+
+    low_penalty = _default_penalty(
+        low_signal,
+        custom_cost=True,
+        semantic_current_vectors=semantic,
+        semantic_delta_vectors=semantic,
+        raw_score_variance=raw_score_variance,
+    )
+    high_penalty = _default_penalty(
+        high_signal,
+        custom_cost=True,
+        semantic_current_vectors=semantic,
+        semantic_delta_vectors=semantic,
+        raw_score_variance=raw_score_variance,
+    )
+    raw_scale_penalty = float(np.log(n_points) * n_points * raw_score_variance)
+
+    assert low_penalty < raw_scale_penalty * 1.5
+    assert high_penalty > low_penalty * 10.0
 
 
 def test_mark_prominent_segments_uses_area_for_sustained_hump() -> None:
