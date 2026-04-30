@@ -2,8 +2,9 @@
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
+import pandas as pd
 import typer
 
 from tracecc.clean import clean_corpus_file
@@ -650,11 +651,52 @@ def heatmap(
     ] = 0,
 ) -> None:
     """Render a concept-by-time drift heatmap."""
-    from tracecc.visualize import write_heatmap
+    import re
 
-    output_path = output or scores.with_name("drift_heatmap.png")
-    written = write_heatmap(scores, output_path, top=top, min_support=min_support)
-    typer.echo(f"Wrote {written}")
+    from tracecc.sketch import load_scores, parse_window_spec
+    from tracecc.visualize import write_heatmap, write_heatmap_from_scores
+
+    frame = load_scores(scores)
+    if "scale" not in frame.columns:
+        output_path = output or scores.with_name("drift_heatmap.png")
+        written = write_heatmap(scores, output_path, top=top, min_support=min_support)
+        typer.echo(f"Wrote {written}")
+        return
+
+    scale_values = cast(pd.Series, frame["scale"]).fillna("").astype(str)
+    non_empty = cast(pd.Series, scale_values[scale_values.str.len() > 0])
+    unique_scales = sorted(set(non_empty.tolist()))
+    if len(unique_scales) <= 1:
+        output_path = output or scores.with_name("drift_heatmap.png")
+        written = write_heatmap(scores, output_path, top=top, min_support=min_support)
+        typer.echo(f"Wrote {written}")
+        return
+
+    def _scale_sort_key(scale: str) -> tuple[float, str]:
+        try:
+            _label, delta = parse_window_spec(scale)
+            return (delta.total_seconds(), scale)
+        except ValueError:
+            return (float("inf"), scale)
+
+    def _slugify(text: str) -> str:
+        slug = re.sub(r"[^0-9A-Za-z]+", "_", text).strip("_")
+        return slug or "scale"
+
+    base_output = output or scores.with_name("drift_heatmap.png")
+    for scale in sorted(unique_scales, key=_scale_sort_key):
+        scale_rows = cast(pd.DataFrame, frame[scale_values == scale])
+        scale_output = base_output.with_name(
+            f"{base_output.stem}_{_slugify(scale)}{base_output.suffix}"
+        )
+        written = write_heatmap_from_scores(
+            scale_rows,
+            scale_output,
+            top=top,
+            min_support=min_support,
+            title=f"Concept Drift Scores ({scale})",
+        )
+        typer.echo(f"Wrote {written}")
 
 
 @app.command()

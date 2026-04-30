@@ -96,10 +96,28 @@ def write_heatmap(
     title: str = "Concept Drift Scores",
 ) -> Path:
     """Write a drift heatmap PNG and return its path."""
+    scores = load_scores(input_path)
+    return write_heatmap_from_scores(
+        scores,
+        output_path,
+        top=top,
+        min_support=min_support,
+        title=title,
+    )
+
+
+def write_heatmap_from_scores(
+    scores: pd.DataFrame,
+    output_path: Path,
+    *,
+    top: int = 40,
+    min_support: int = 0,
+    title: str = "Concept Drift Scores",
+) -> Path:
+    """Write a drift heatmap PNG from an in-memory score frame."""
     _configure_matplotlib_cache()
     import matplotlib.pyplot as plt
 
-    scores = load_scores(input_path)
     matrix = heatmap_matrix(scores, top=top, min_support=min_support)
     if matrix.empty:
         raise ValueError("no scores remain after applying heatmap filters")
@@ -337,10 +355,15 @@ def snippet_report_html(
         sections.append(
             "\n".join(
                 [
-                    '<section class="target">',
-                    f"<h2>{html.escape(concept)}</h2>",
+                    '<details class="target">',
+                    (
+                        "<summary>"
+                        f"<h2>{html.escape(concept)}</h2>"
+                        f'<span class="targetSummaryMeta">{len(concept_periods)} periods</span>'
+                        "</summary>"
+                    ),
                     *period_cards,
-                    "</section>",
+                    "</details>",
                 ]
             )
         )
@@ -1489,12 +1512,50 @@ h1 {
 }
 
 .target {
-  margin: 0 0 34px;
+  margin: 0 0 18px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(31, 35, 40, 0.06);
 }
 
-h2 {
-  margin: 0 0 14px;
+.target > summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  cursor: pointer;
+}
+
+.target > summary::-webkit-details-marker {
+  display: none;
+}
+
+.target > summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.target[open] > summary::before {
+  content: "▾";
+}
+
+.target > summary h2 {
+  margin: 0;
   font-size: 25px;
+}
+
+.targetSummaryMeta {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.target .period:first-of-type {
+  margin-top: 0;
 }
 
 .period {
