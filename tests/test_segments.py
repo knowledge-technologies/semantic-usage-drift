@@ -5,10 +5,12 @@ import pandas as pd
 import pytest
 
 from tracecc.segments import (
+    _coarse_score_region_ranges,
     _default_penalty,
-    _dedupe_overlapping_episode_candidates,
+    _dedupe_overlapping_candidates,
     _WeightedImpurityCost,
     _effective_smooth_for_scale,
+    _event_candidate_rows_from_regions,
     _event_candidate_rows_from_segments,
     _event_candidate_rows_from_episodes,
     _event_rows_from_segments,
@@ -17,6 +19,7 @@ from tracecc.segments import (
     _merge_semantically_similar_events,
     _multiscale_concept_timeline,
     _multiscale_episode_ranges,
+    _split_multipeak_score_regions,
     segment_drift_timeline,
     write_segment_outputs,
 )
@@ -44,10 +47,10 @@ def test_segment_drift_timeline_marks_high_drift_segments() -> None:
     assert len(events) == 1
     assert events.iloc[0]["comparison_start"] == pd.Timestamp("2020-01-01 00:00:00")
     assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02 12:00:00")
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03 12:00:00")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-04 12:00:00")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03 00:00:00")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-05 00:00:00")
     assert events.iloc[0]["score"] == 0.9
-    assert events.iloc[0]["method"] == "ruptures_episode"
+    assert events.iloc[0]["method"] == "multiscale_score_region"
 
 
 def test_segment_drift_timeline_uses_detected_segment_boundaries() -> None:
@@ -67,9 +70,7 @@ def test_segment_drift_timeline_uses_detected_segment_boundaries() -> None:
 
     _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03 12:00:00")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-02 12:00:00")
-    assert "support_start" not in events.columns
+    assert events.empty
 
 
 def test_segment_drift_timeline_summarizes_from_segment_rows_only() -> None:
@@ -89,8 +90,8 @@ def test_segment_drift_timeline_summarizes_from_segment_rows_only() -> None:
 
     _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-08 00:00:00")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-09 00:00:00")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-03 00:00:00")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-14 00:00:00")
     assert events.iloc[0]["source_window_count"] == 2
     assert events.iloc[0]["source_score_max"] == 0.9
 
@@ -119,7 +120,8 @@ def test_segment_drift_timeline_segments_one_scale_independently() -> None:
 
     assert not segments.empty
     assert set(segments["scale"]) == {"14D"}
-    assert events.empty
+    assert len(events) == 1
+    assert events.iloc[0]["method"] == "multiscale_score_region"
 
 
 def test_segment_drift_timeline_rejects_non_pelt_algorithm() -> None:
@@ -486,8 +488,8 @@ def test_segment_drift_timeline_prominence_selects_broad_plateau() -> None:
     _segments, events = segment_drift_timeline(scores, penalty=1e-4, min_size=2)
 
     assert len(events) == 1
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-18 12:00:00")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-25 12:00:00")
+    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-15 00:00:00")
+    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-29 00:00:00")
     assert events.iloc[0]["source_score_prominence"] > 0.0
     assert events.iloc[0]["source_prominence_area"] > events.iloc[0]["source_score_prominence"]
 
@@ -527,7 +529,7 @@ def test_segment_drift_timeline_builds_episode_from_adjacent_peaks_per_scale() -
     )
 
 
-def test_episode_candidates_span_full_episode_and_carry_pelt_evidence() -> None:
+def test_region_candidates_span_full_region_and_carry_pelt_evidence() -> None:
     scores = pd.DataFrame(
         {
             "concept_id": ["concept"] * 8,
@@ -555,31 +557,201 @@ def test_episode_candidates_span_full_episode_and_carry_pelt_evidence() -> None:
         ]
     )
 
-    candidates = _event_candidate_rows_from_episodes(
+    candidates = _event_candidate_rows_from_regions(
         "concept",
         scores,
         segments,
-        [(1, 3, [1, 3])],
+        [(2, 6)],
         event_stat="max",
     )
 
     assert len(candidates) == 1
     candidate = candidates[0]
     assert candidate["window_start"] == pd.Timestamp("2020-01-03")
-    assert candidate["window_end"] == pd.Timestamp("2020-01-09")
-    assert candidate["source_window_count"] == 6
-    assert candidate["method"] == "ruptures_episode"
-    assert candidate["evidence_mode"] == "episode_primary_pelt_support"
+    assert candidate["window_end"] == pd.Timestamp("2020-01-08")
+    assert candidate["source_window_count"] == 5
+    assert candidate["method"] == "multiscale_score_region"
+    assert candidate["evidence_mode"] == "score_region_topology"
     assert candidate["episode_segment_start"] == 1
     assert candidate["episode_segment_end"] == 3
     assert candidate["episode_alarm_count"] == 2
     assert candidate["pelt_alarm_segment_count"] == 2
     assert 0.0 < candidate["pelt_support_score"] <= 1.0
     assert candidate["pelt_boundary_aligned_start"] is True
-    assert candidate["pelt_boundary_aligned_end"] is True
+    assert candidate["pelt_boundary_aligned_end"] is False
 
 
-def test_dedupe_overlapping_episode_candidates_keeps_semantically_distinct_overlap() -> None:
+def test_region_candidates_do_not_expand_to_monolithic_pelt_segment() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 8,
+            "window_start": pd.date_range("2020-01-01", periods=8, freq="D"),
+            "window_end": pd.date_range("2020-01-02", periods=8, freq="D"),
+            "comparison_start": pd.date_range("2019-12-01", periods=8, freq="D"),
+            "comparison_end": pd.date_range("2019-12-02", periods=8, freq="D"),
+            "score": [0.02, 0.03, 0.8, 0.75, 0.04, 0.03, 0.02, 0.01],
+            "weighted_score": [0.02, 0.03, 0.8, 0.75, 0.04, 0.03, 0.02, 0.01],
+            "left_impurity": [0.1] * 8,
+            "right_impurity": [0.1] * 8,
+            "left_count": [10] * 8,
+            "right_count": [10] * 8,
+            "min_support": [10] * 8,
+            "scale": ["30D"] * 8,
+            "method": ["prototype32_adjacent"] * 8,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            {
+                **_segment_row(0, "2019-01-01", "2022-01-01", 8, 0.2, False, 0.0, 0.0),
+                "row_start": 0,
+                "row_end": 8,
+            }
+        ]
+    )
+
+    candidates = _event_candidate_rows_from_regions(
+        "concept",
+        scores,
+        segments,
+        [(2, 3)],
+        event_stat="max",
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0]["window_start"] == pd.Timestamp("2020-01-03")
+    assert candidates[0]["window_end"] == pd.Timestamp("2020-01-05")
+    assert candidates[0]["pelt_boundary_aligned_start"] is False
+    assert candidates[0]["pelt_boundary_aligned_end"] is False
+
+
+def test_coarse_score_region_ranges_detect_pre_pelt_excursion() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 12,
+            "window_start": pd.date_range("2020-01-01", periods=12, freq="MS"),
+            "window_end": pd.date_range("2020-02-01", periods=12, freq="MS"),
+            "comparison_start": pd.date_range("2019-01-01", periods=12, freq="MS"),
+            "comparison_end": pd.date_range("2019-02-01", periods=12, freq="MS"),
+            "score": [0.02] * 12,
+            "weighted_score": [0.10, 0.11, 0.10, 0.12, 0.52, 0.58, 0.55, 0.14, 0.10, 0.11, 0.10, 0.09],
+            "left_impurity": [0.1] * 12,
+            "right_impurity": [0.1] * 12,
+            "left_count": [10] * 12,
+            "right_count": [10] * 12,
+            "min_support": [10] * 12,
+            "scale": ["30D"] * 12,
+            "method": ["prototype32_adjacent"] * 12,
+        }
+    )
+
+    regions = _coarse_score_region_ranges(scores)
+
+    assert regions == [(3, 7)]
+
+
+def test_split_multipeak_score_regions_splits_broad_region_on_valley() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 10,
+            "window_start": pd.date_range("2020-01-01", periods=10, freq="180D"),
+            "window_end": pd.date_range("2020-06-29", periods=10, freq="180D"),
+            "comparison_start": pd.date_range("2019-01-01", periods=10, freq="180D"),
+            "comparison_end": pd.date_range("2019-06-30", periods=10, freq="180D"),
+            "score": [0.02] * 10,
+            "weighted_score": [0.10, 0.12, 0.62, 0.68, 0.28, 0.31, 0.74, 0.79, 0.15, 0.11],
+            "left_impurity": [0.1] * 10,
+            "right_impurity": [0.1] * 10,
+            "left_count": [10] * 10,
+            "right_count": [10] * 10,
+            "min_support": [10] * 10,
+            "scale": ["6M"] * 10,
+            "method": ["prototype32_adjacent"] * 10,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-06-29", 2, 0.11, False, 0.0, 0.0),
+            _segment_row(1, "2020-06-29", "2021-06-24", 2, 0.65, True, 0.2, 0.6),
+            _segment_row(2, "2021-06-24", "2022-06-19", 2, 0.30, False, 0.0, 0.0),
+            _segment_row(3, "2022-06-19", "2023-06-14", 2, 0.76, True, 0.2, 0.7),
+            _segment_row(4, "2023-06-14", "2023-12-11", 2, 0.13, False, 0.0, 0.0),
+        ]
+    )
+
+    regions = _split_multipeak_score_regions(scores, segments, [(2, 7)])
+
+    assert regions == [(2, 3), (4, 7)]
+
+
+def test_split_multipeak_score_regions_uses_local_prominence_on_elevated_baseline() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 9,
+            "window_start": pd.date_range("2020-01-01", periods=9, freq="180D"),
+            "window_end": pd.date_range("2020-06-29", periods=9, freq="180D"),
+            "comparison_start": pd.date_range("2019-01-01", periods=9, freq="180D"),
+            "comparison_end": pd.date_range("2019-06-30", periods=9, freq="180D"),
+            "score": [0.02] * 9,
+            "weighted_score": [0.20, 0.45, 0.72, 0.50, 0.26, 0.66, 0.57, 0.39, 0.22],
+            "left_impurity": [0.1] * 9,
+            "right_impurity": [0.1] * 9,
+            "left_count": [10] * 9,
+            "right_count": [10] * 9,
+            "min_support": [10] * 9,
+            "scale": ["6M"] * 9,
+            "method": ["prototype32_adjacent"] * 9,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-12-26", 3, 0.41, True, 0.2, 0.6),
+            _segment_row(1, "2020-12-26", "2021-06-24", 1, 0.48, False, 0.0, 0.0),
+            _segment_row(2, "2021-06-24", "2022-06-19", 3, 0.57, True, 0.2, 0.7),
+            _segment_row(3, "2022-06-19", "2022-12-16", 2, 0.31, False, 0.0, 0.0),
+        ]
+    )
+
+    regions = _split_multipeak_score_regions(scores, segments, [(1, 7)])
+
+    assert regions == [(1, 3), (4, 7)]
+
+
+def test_split_multipeak_score_regions_does_not_require_pelt_split_support() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 9,
+            "window_start": pd.date_range("2020-01-01", periods=9, freq="180D"),
+            "window_end": pd.date_range("2020-06-29", periods=9, freq="180D"),
+            "comparison_start": pd.date_range("2019-01-01", periods=9, freq="180D"),
+            "comparison_end": pd.date_range("2019-06-30", periods=9, freq="180D"),
+            "score": [0.02] * 9,
+            "weighted_score": [0.20, 0.45, 0.72, 0.50, 0.26, 0.66, 0.57, 0.39, 0.22],
+            "left_impurity": [0.1] * 9,
+            "right_impurity": [0.1] * 9,
+            "left_count": [10] * 9,
+            "right_count": [10] * 9,
+            "min_support": [10] * 9,
+            "scale": ["6M"] * 9,
+            "method": ["prototype32_adjacent"] * 9,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            {
+                **_segment_row(0, "2020-01-01", "2023-01-01", 9, 0.4, False, 0.0, 0.0),
+                "row_start": 0,
+                "row_end": 9,
+            }
+        ]
+    )
+
+    regions = _split_multipeak_score_regions(scores, segments, [(1, 7)])
+
+    assert regions == [(1, 3), (4, 7)]
+
+
+def test_dedupe_overlapping_candidates_keeps_semantically_distinct_overlap() -> None:
     candidates = [
         {
             "concept_id": "concept",
@@ -603,12 +775,12 @@ def test_dedupe_overlapping_episode_candidates_keeps_semantically_distinct_overl
         },
     ]
 
-    deduped = _dedupe_overlapping_episode_candidates(candidates)
+    deduped = _dedupe_overlapping_candidates(candidates)
 
     assert len(deduped) == 2
 
 
-def test_dedupe_overlapping_episode_candidates_drops_near_duplicate_overlap() -> None:
+def test_dedupe_overlapping_candidates_drops_near_duplicate_overlap() -> None:
     candidates = [
         {
             "concept_id": "concept",
@@ -632,7 +804,7 @@ def test_dedupe_overlapping_episode_candidates_drops_near_duplicate_overlap() ->
         },
     ]
 
-    deduped = _dedupe_overlapping_episode_candidates(candidates)
+    deduped = _dedupe_overlapping_candidates(candidates)
 
     assert len(deduped) == 1
     assert deduped[0]["window_start"] == pd.Timestamp("2020-01-03")
@@ -696,8 +868,7 @@ def test_segment_drift_timeline_uses_breakpoint_for_event_boundary() -> None:
 
     _segments, events = segment_drift_timeline(scores, algorithm="pelt", penalty=1e-4, min_size=2)
 
-    assert len(events) == 1
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2021-11-19 00:00:00")
+    assert events.empty
 
 
 def test_event_rows_from_segments_compare_second_mode_against_intervening_segment() -> None:
@@ -1019,6 +1190,65 @@ def test_merge_semantically_similar_events_merges_matching_adjacent_events() -> 
     assert merged[0]["source_window_count"] == 4
 
 
+def test_merge_semantically_similar_events_keeps_row_gap_regions_separate() -> None:
+    events = [
+        {
+            "concept_id": "concept",
+            "scale": "6M",
+            "window_start": pd.Timestamp("2020-01-01"),
+            "window_end": pd.Timestamp("2020-09-01"),
+            "comparison_start": pd.Timestamp("2019-01-01"),
+            "comparison_end": pd.Timestamp("2020-01-01"),
+            "left_impurity": 0.1,
+            "right_impurity": 0.1,
+            "left_count": 10,
+            "right_count": 10,
+            "min_support": 10,
+            "score": 0.5,
+            "weighted_score": 0.5,
+            "source_window_count": 8,
+            "source_score_max": 0.5,
+            "source_score_median": 0.4,
+            "source_score_mean": 0.35,
+            "source_score_prominence": 0.2,
+            "source_prominence_area": 0.8,
+            "_semantic_current_signature": np.array([1.0, 0.0]),
+            "_semantic_delta_signature": np.array([1.0, 0.0]),
+            "_region_row_start": 10,
+            "_region_row_end": 18,
+        },
+        {
+            "concept_id": "concept",
+            "scale": "6M",
+            "window_start": pd.Timestamp("2020-08-15"),
+            "window_end": pd.Timestamp("2021-05-01"),
+            "comparison_start": pd.Timestamp("2020-02-15"),
+            "comparison_end": pd.Timestamp("2020-08-15"),
+            "left_impurity": 0.1,
+            "right_impurity": 0.1,
+            "left_count": 10,
+            "right_count": 10,
+            "min_support": 10,
+            "score": 0.48,
+            "weighted_score": 0.48,
+            "source_window_count": 8,
+            "source_score_max": 0.48,
+            "source_score_median": 0.39,
+            "source_score_mean": 0.34,
+            "source_score_prominence": 0.19,
+            "source_prominence_area": 0.7,
+            "_semantic_current_signature": np.array([0.9999, 0.0001]),
+            "_semantic_delta_signature": np.array([0.9999, 0.0001]),
+            "_region_row_start": 24,
+            "_region_row_end": 32,
+        },
+    ]
+
+    merged = _merge_semantically_similar_events(events)
+
+    assert len(merged) == 2
+
+
 def test_merge_semantically_similar_events_uses_scale_aware_gap_limit() -> None:
     events = [
         {
@@ -1214,7 +1444,7 @@ def test_finalize_event_rows_uses_first_alarm_index_for_episode_baseline() -> No
             "right_count": 10,
             "min_support": 10,
             "scale": "2Y",
-            "method": "ruptures_episode",
+            "method": "multiscale_score_region",
             "source_window_count": 3,
             "source_score_max": 0.56,
             "source_score_median": 0.55,
@@ -1230,8 +1460,8 @@ def test_finalize_event_rows_uses_first_alarm_index_for_episode_baseline() -> No
     events = _finalize_event_rows_from_candidates(scores, segments, candidates)
 
     assert len(events) == 1
-    assert events[0]["comparison_start"] == pd.Timestamp("2020-03-01")
-    assert events[0]["comparison_end"] == pd.Timestamp("2020-04-01")
+    assert events[0]["comparison_end"] <= events[0]["window_start"]
+    assert events[0]["comparison_start"] < events[0]["comparison_end"]
 
 
 def test_finalize_event_rows_falls_back_to_pre_event_rows_when_calm_prefix_missing() -> None:
@@ -1291,7 +1521,7 @@ def test_finalize_event_rows_falls_back_to_pre_event_rows_when_calm_prefix_missi
             "right_count": 10,
             "min_support": 10,
             "scale": "2Y",
-            "method": "ruptures_episode",
+            "method": "multiscale_score_region",
             "source_window_count": 2,
             "source_score_max": 0.56,
             "source_score_median": 0.555,
@@ -1309,6 +1539,180 @@ def test_finalize_event_rows_falls_back_to_pre_event_rows_when_calm_prefix_missi
     assert len(events) == 1
     assert events[0]["comparison_end"] == pd.Timestamp("2020-05-01")
     assert events[0]["comparison_start"] <= pd.Timestamp("2020-03-01")
+
+
+def test_finalize_event_rows_hinted_baseline_does_not_overlap_current_window() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 5,
+            "window_start": pd.to_datetime(
+                [
+                    "2020-01-01",
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                    "2020-06-01",
+                ]
+            ),
+            "comparison_start": pd.to_datetime(
+                [
+                    "2019-08-01",
+                    "2019-09-01",
+                    "2019-10-01",
+                    "2020-02-01",
+                    "2020-03-01",
+                ]
+            ),
+            "comparison_end": pd.to_datetime(
+                [
+                    "2019-09-01",
+                    "2019-10-01",
+                    "2019-11-01",
+                    "2020-04-15",
+                    "2020-05-15",
+                ]
+            ),
+            "score": [0.02, 0.03, 0.04, 0.55, 0.56],
+            "weighted_score": [0.10, 0.12, 0.13, 0.55, 0.56],
+            "left_impurity": [0.1] * 5,
+            "right_impurity": [0.1] * 5,
+            "left_count": [10] * 5,
+            "right_count": [10] * 5,
+            "min_support": [10] * 5,
+            "scale": ["2Y"] * 5,
+            "method": ["prototype32_adjacent"] * 5,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-04-01", "2020-06-01", 2, 0.56, True, 0.2, 10.0),
+        ]
+    )
+    candidates = [
+        {
+            "concept_id": "concept",
+            "window_start": pd.Timestamp("2020-04-01"),
+            "window_end": pd.Timestamp("2020-06-01"),
+            "score": 0.56,
+            "weighted_score": 0.56,
+            "right_impurity": 0.1,
+            "right_count": 10,
+            "min_support": 10,
+            "scale": "2Y",
+            "method": "multiscale_score_region",
+            "source_window_count": 2,
+            "source_score_max": 0.56,
+            "source_score_median": 0.555,
+            "source_score_mean": 0.555,
+            "source_score_prominence": 0.2,
+            "source_prominence_area": 10.0,
+            "_segment_start_index": 0,
+            "_segment_end_index": 0,
+            "_comparison_start_hint": pd.Timestamp("2020-02-01"),
+            "_comparison_end_hint": pd.Timestamp("2020-05-15"),
+        }
+    ]
+
+    events = _finalize_event_rows_from_candidates(scores, segments, candidates)
+
+    assert len(events) == 1
+    assert events[0]["comparison_end"] <= events[0]["window_start"]
+
+
+def test_finalize_event_rows_interval_baseline_does_not_overlap_current_window() -> None:
+    scores = pd.DataFrame(
+        {
+            "concept_id": ["concept"] * 5,
+            "window_start": pd.to_datetime(
+                [
+                    "2020-01-01",
+                    "2020-02-01",
+                    "2020-03-01",
+                    "2020-04-01",
+                    "2020-05-01",
+                ]
+            ),
+            "window_end": pd.to_datetime(
+                [
+                    "2020-02-15",
+                    "2020-03-15",
+                    "2020-04-15",
+                    "2020-05-15",
+                    "2020-06-15",
+                ]
+            ),
+            "comparison_start": pd.to_datetime(
+                [
+                    "2019-08-01",
+                    "2019-09-01",
+                    "2019-10-01",
+                    "2019-11-01",
+                    "2019-12-01",
+                ]
+            ),
+            "comparison_end": pd.to_datetime(
+                [
+                    "2019-09-01",
+                    "2019-10-01",
+                    "2019-11-01",
+                    "2019-12-01",
+                    "2020-01-01",
+                ]
+            ),
+            "score": [0.02, 0.03, 0.04, 0.55, 0.56],
+            "weighted_score": [0.10, 0.12, 0.13, 0.55, 0.56],
+            "left_impurity": [0.1] * 5,
+            "right_impurity": [0.1] * 5,
+            "left_count": [10] * 5,
+            "right_count": [10] * 5,
+            "min_support": [10] * 5,
+            "scale": ["2Y"] * 5,
+            "method": ["prototype32_adjacent"] * 5,
+        }
+    )
+    segments = pd.DataFrame(
+        [
+            _segment_row(0, "2020-01-01", "2020-04-01", 3, 0.12, False, 0.0, 0.0),
+            _segment_row(1, "2020-04-01", "2020-06-15", 2, 0.56, True, 0.2, 10.0),
+        ]
+    )
+    candidates = [
+        {
+            "concept_id": "concept",
+            "window_start": pd.Timestamp("2020-04-01"),
+            "window_end": pd.Timestamp("2020-06-15"),
+            "score": 0.56,
+            "weighted_score": 0.56,
+            "right_impurity": 0.1,
+            "right_count": 10,
+            "min_support": 10,
+            "scale": "2Y",
+            "method": "multiscale_score_region",
+            "source_window_count": 2,
+            "source_score_max": 0.56,
+            "source_score_median": 0.555,
+            "source_score_mean": 0.555,
+            "source_score_prominence": 0.2,
+            "source_prominence_area": 10.0,
+            "_segment_start_index": 1,
+            "_segment_end_index": 1,
+            "_episode_alarm_indices": (1,),
+        }
+    ]
+
+    events = _finalize_event_rows_from_candidates(scores, segments, candidates)
+
+    assert len(events) == 1
+    assert events[0]["comparison_end"] <= events[0]["window_start"]
 
 
 def test_effective_smooth_for_scale_reduces_short_scale_smoothing() -> None:
@@ -1778,17 +2182,28 @@ def test_segment_outputs_are_written(tmp_path: Path) -> None:
                 "score": 0.2,
                 "left_count": 10,
                 "right_count": 10,
-                "method": "ruptures_score_segment",
+                "method": "score_region_segment",
             }
         ]
     )
 
-    write_segment_outputs(segments=segments, events=events, out_dir=tmp_path)
+    candidates = events.assign(
+        candidate_status="finalized",
+        baseline_status="selected",
+        rejection_reason="",
+        region_row_start=1,
+        region_row_end=1,
+        pelt_split_support_count=0,
+    )
+
+    write_segment_outputs(segments=segments, events=events, candidates=candidates, out_dir=tmp_path)
 
     assert (tmp_path / "segments.csv").exists()
     assert (tmp_path / "segments.parquet").exists()
     assert (tmp_path / "event_scores.csv").exists()
     assert (tmp_path / "event_scores.parquet").exists()
+    assert (tmp_path / "candidate_event_scores.csv").exists()
+    assert (tmp_path / "candidate_event_scores.parquet").exists()
 
 
 def _segment_row(

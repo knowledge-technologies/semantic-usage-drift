@@ -479,7 +479,7 @@ def events(
         float | None,
         typer.Option(
             "--ruptures-penalty",
-            help="PELT penalty for multiscale-ruptures. Defaults to a variance-based heuristic.",
+            help="Deprecated compatibility option; ignored by multiscale-ruptures.",
         ),
     ] = None,
     vector_dim: Annotated[
@@ -546,7 +546,7 @@ def segment_events(
     ] = "l2",
     penalty: Annotated[
         float | None,
-        typer.Option("--penalty", help="PELT penalty. Defaults to a variance-based heuristic."),
+        typer.Option("--penalty", help="Deprecated compatibility option; ignored."),
     ] = None,
     min_size: Annotated[
         int,
@@ -565,11 +565,11 @@ def segment_events(
         typer.Option("--event-stat", help="Segment score used in event_scores: max, mean, median."),
     ] = "max",
 ) -> None:
-    """Segment drift timelines into contiguous regimes with ruptures."""
+    """Segment drift timelines into score-region diagnostic regimes."""
     from tracecc.reports import load_scores
     from tracecc.segments import segment_drift_timeline, write_segment_outputs
 
-    segments, event_rows = segment_drift_timeline(
+    segments, event_rows, candidate_rows = segment_drift_timeline(
         load_scores(scores),
         concept_id=concept_id,
         model=model,
@@ -580,8 +580,9 @@ def segment_events(
         jump=jump,
         smooth=smooth,
         event_stat=event_stat,
+        include_candidates=True,
     )
-    write_segment_outputs(segments=segments, events=event_rows, out_dir=out)
+    write_segment_outputs(segments=segments, events=event_rows, candidates=candidate_rows, out_dir=out)
     typer.echo(f"Wrote {len(segments)} segments and {len(event_rows)} event rows to {out}")
 
 

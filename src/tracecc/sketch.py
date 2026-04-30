@@ -121,6 +121,7 @@ EVENT_COLUMNS = [
     "pelt_support_score",
     "pelt_boundary_aligned_start",
     "pelt_boundary_aligned_end",
+    "topology_support_score",
     "apd_left_right",
     "apd_right_right",
 ]
@@ -582,17 +583,18 @@ def resolve_drift_events(
             vector_dim=vector_dim,
         )
 
-        segments, result = segment_drift_timeline(
+        segments, result, candidate_result = segment_drift_timeline(
             multiscale_scores,
             model="l2",
             algorithm="pelt",
-            penalty=ruptures_penalty,
+            penalty=None,
             n_bkps=None,
             min_size=2,
             jump=1,
             smooth=3,
             event_stat="max",
             prominence_fraction=0.10,
+            include_candidates=True,
         )
         if not result.empty:
             result = _merge_semantically_continuous_events(
@@ -609,7 +611,12 @@ def resolve_drift_events(
                 prefix_rows=prefix_rows,
             )
         if out_dir is not None:
-            write_segment_outputs(segments=segments, events=result, out_dir=out_dir)
+            write_segment_outputs(
+                segments=segments,
+                events=result,
+                candidates=candidate_result,
+                out_dir=out_dir,
+            )
         return result
     if normalized_resolver == "prototype-segments":
         result = _resolve_prototype_segment_events(
@@ -962,18 +969,59 @@ def _prototype_segment_breakpoints(signal: np.ndarray) -> list[int]:
     if n_points < 4:
         return [n_points]
 
-    import ruptures as rpt
-
     min_size = 2
-    penalty = _prototype_default_penalty(signal)
-    estimator = rpt.Pelt(model="l2", min_size=min_size, jump=1).fit(signal)
-    return cast(list[int], estimator.predict(pen=penalty))
+    max_splits = max(1, min(8, n_points // max(min_size * 3, 1)))
+    threshold = _prototype_split_gain_threshold(signal)
+    intervals = [(0, n_points)]
+    for _index in range(max_splits):
+        best: tuple[float, int, int] | None = None
+        for interval_index, (start, end) in enumerate(intervals):
+            if end - start < min_size * 2:
+                continue
+            parent = _prototype_scatter(signal, start, end)
+            for split in range(start + min_size, end - min_size + 1):
+                gain = (
+                    parent
+                    - _prototype_scatter(signal, start, split)
+                    - _prototype_scatter(signal, split, end)
+                )
+                normalized_gain = gain / max(1, end - start)
+                if best is None or normalized_gain > best[0]:
+                    best = (normalized_gain, interval_index, split)
+        if best is None or best[0] <= threshold:
+            break
+        _gain, interval_index, split = best
+        start, end = intervals.pop(interval_index)
+        intervals.insert(interval_index, (split, end))
+        intervals.insert(interval_index, (start, split))
+    return [end for _start, end in intervals]
 
 
 def _prototype_default_penalty(signal: np.ndarray) -> float:
     n_points = max(int(signal.shape[0]), 2)
     variance = float(np.mean(np.var(signal, axis=0)))
     return max(1e-8, np.log(n_points) * max(variance, 1e-8))
+
+
+def _prototype_scatter(signal: np.ndarray, start: int, end: int) -> float:
+    values = signal[start:end]
+    if len(values) <= 1:
+        return 0.0
+    center = np.mean(values, axis=0)
+    return float(np.sum((values - center) ** 2))
+
+
+def _prototype_split_gain_threshold(signal: np.ndarray) -> float:
+    deltas = (
+        np.linalg.norm(np.diff(signal, axis=0), axis=1)
+        if len(signal) > 1
+        else np.array([])
+    )
+    if deltas.size == 0:
+        return 0.0
+    median = float(np.median(deltas))
+    mad = float(np.median(np.abs(deltas - median)))
+    return max(1e-8, median + (2.0 * mad))
 
 
 def _breakpoint_bounds(n_points: int, breakpoints: list[int]) -> list[tuple[int, int]]:
@@ -1859,6 +1907,7 @@ def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
         "pelt_support_score": np.nan,
         "pelt_boundary_aligned_start": np.nan,
         "pelt_boundary_aligned_end": np.nan,
+        "topology_support_score": np.nan,
     }
     for column, default in defaults.items():
         if column not in frame.columns:
@@ -1905,6 +1954,7 @@ def _dedupe_resolved_events(events: pd.DataFrame) -> pd.DataFrame:
             pelt_support_score=("pelt_support_score", "max"),
             pelt_boundary_aligned_start=("pelt_boundary_aligned_start", "first"),
             pelt_boundary_aligned_end=("pelt_boundary_aligned_end", "first"),
+            topology_support_score=("topology_support_score", "max"),
             apd_left_right=("apd_left_right", "max"),
             apd_right_right=("apd_right_right", "max"),
         )

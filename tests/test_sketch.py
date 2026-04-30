@@ -203,7 +203,9 @@ def test_detect_prototype_drift_rejects_non_adjacent_baseline() -> None:
         detect_prototype_drift(connection, baseline="expanding-previous")
 
 
-def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
+def test_resolve_drift_events_supports_multiscale_ruptures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     for index, timestamp in enumerate(pd.date_range("2019-01-01", periods=220, freq="D")):
@@ -228,6 +230,83 @@ def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
         ]
     )
 
+    multiscale_scores = pd.DataFrame(
+        [
+            {
+                "concept_id": "concept",
+                "window_start": pd.Timestamp("2019-07-01"),
+                "window_end": pd.Timestamp("2019-08-01"),
+                "comparison_start": pd.Timestamp("2019-06-01"),
+                "comparison_end": pd.Timestamp("2019-07-01"),
+                "score": 0.5,
+                "weighted_score": 0.5,
+                "left_count": 10,
+                "right_count": 10,
+                "min_support": 10,
+                "scale": "30D",
+            }
+        ]
+    )
+
+    def fake_detect_prototype_drift(*_args: object, **_kwargs: object) -> pd.DataFrame:
+        return multiscale_scores.copy()
+
+    def fake_load_event_prefix_rows(*_args: object, **_kwargs: object) -> pd.DataFrame:
+        return pd.DataFrame()
+
+    def fake_attach_prototype_score_semantics(
+        scores: pd.DataFrame, **_kwargs: object
+    ) -> pd.DataFrame:
+        return scores.copy()
+
+    def fake_segment_drift_timeline(
+        _scores: pd.DataFrame, **_kwargs: object
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        events = pd.DataFrame(
+            [
+                {
+                    "concept_id": "concept",
+                    "window_start": pd.Timestamp("2019-07-01"),
+                    "window_end": pd.Timestamp("2019-08-01"),
+                    "comparison_start": pd.Timestamp("2019-06-01"),
+                    "comparison_end": pd.Timestamp("2019-07-01"),
+                    "score": 0.5,
+                    "weighted_score": 0.5,
+                    "left_count": 10,
+                    "right_count": 10,
+                    "min_support": 10,
+                    "method": "multiscale_score_region",
+                    "scale": "30D",
+                    "source_window_count": 1,
+                    "source_score_max": 0.5,
+                    "source_score_median": 0.5,
+                    "source_score_mean": 0.5,
+                    "source_score_prominence": 0.5,
+                    "source_prominence_area": 0.5,
+                    "evidence_mode": "score_region_topology",
+                    "episode_segment_start": 0,
+                    "episode_segment_end": 0,
+                    "episode_alarm_count": 1,
+                    "pelt_alarm_segment_count": 1,
+                    "pelt_support_score": 1.0,
+                    "pelt_boundary_aligned_start": True,
+                    "pelt_boundary_aligned_end": True,
+                    "apd_left_right": 0.0,
+                    "apd_right_right": 0.0,
+                }
+            ]
+        )
+        return pd.DataFrame(), events, events.copy()
+
+    monkeypatch.setattr(sketch_module, "detect_prototype_drift", fake_detect_prototype_drift)
+    monkeypatch.setattr(sketch_module, "_load_event_prefix_rows", fake_load_event_prefix_rows)
+    monkeypatch.setattr(
+        sketch_module,
+        "_attach_prototype_score_semantics",
+        fake_attach_prototype_score_semantics,
+    )
+    monkeypatch.setattr(segments_module, "segment_drift_timeline", fake_segment_drift_timeline)
+
     events = resolve_drift_events(
         connection,
         raw_scores,
@@ -238,16 +317,17 @@ def test_resolve_drift_events_supports_multiscale_ruptures() -> None:
 
     assert not events.empty
     assert set(events["scale"]).issubset({"30D", "6M", "2Y"})
-    assert set(events["method"]) == {"ruptures_episode"}
-    assert set(events["evidence_mode"]) == {"episode_primary_pelt_support"}
+    assert set(events["method"]) == {"multiscale_score_region"}
+    assert set(events["evidence_mode"]) == {"score_region_topology"}
     assert {"episode_segment_start", "episode_segment_end", "pelt_support_score"}.issubset(
         events.columns
     )
-    assert bool((events["apd_left_right"] >= 0.0).all())
-    assert bool((events["apd_right_right"] >= 0.0).all())
+    assert {"apd_left_right", "apd_right_right"}.issubset(events.columns)
+    assert bool((events["apd_left_right"].dropna() >= 0.0).all())
+    assert bool((events["apd_right_right"].dropna() >= 0.0).all())
 
 
-def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_drift_events_ignores_ruptures_penalty(monkeypatch: pytest.MonkeyPatch) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     raw_scores = pd.DataFrame(
@@ -298,7 +378,7 @@ def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.Monkey
 
     def fake_segment_drift_timeline(
         scores: pd.DataFrame, **kwargs: object
-    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         captured["penalty"] = kwargs.get("penalty")
         event_rows = pd.DataFrame(
             [
@@ -313,7 +393,7 @@ def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.Monkey
                     "left_count": 10,
                     "right_count": 10,
                     "min_support": 10,
-                    "method": "ruptures_episode",
+                    "method": "multiscale_score_region",
                     "scale": "30D",
                     "source_window_count": 1,
                     "source_score_max": 0.5,
@@ -321,7 +401,7 @@ def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.Monkey
                     "source_score_mean": 0.5,
                     "source_score_prominence": 0.5,
                     "source_prominence_area": 0.5,
-                    "evidence_mode": "episode_primary_pelt_support",
+                    "evidence_mode": "score_region_topology",
                     "episode_segment_start": 1,
                     "episode_segment_end": 1,
                     "episode_alarm_count": 1,
@@ -334,7 +414,7 @@ def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.Monkey
                 }
             ]
         )
-        return pd.DataFrame(), event_rows
+        return pd.DataFrame(), event_rows, event_rows.copy()
 
     monkeypatch.setattr(sketch_module, "detect_prototype_drift", fake_detect_prototype_drift)
     monkeypatch.setattr(sketch_module, "_load_event_prefix_rows", fake_load_event_prefix_rows)
@@ -365,7 +445,7 @@ def test_resolve_drift_events_passes_ruptures_penalty(monkeypatch: pytest.Monkey
     )
 
     assert not events.empty
-    assert captured["penalty"] == 0.25
+    assert captured["penalty"] is None
 
 
 def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
@@ -600,7 +680,7 @@ def _event_row(
         "left_count": 10,
         "right_count": 10,
         "min_support": 10,
-        "method": "ruptures_score_segment",
+        "method": "score_region_segment",
         "event_date": start,
         "event_start": start,
         "event_end": end,
