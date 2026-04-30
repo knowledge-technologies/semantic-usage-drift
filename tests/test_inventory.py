@@ -17,6 +17,7 @@ from tracecc.inventory import (
     _graph_stats,
     _merge_tiny_communities,
     _render_example,
+    _topk_similarity_percentiles,
     build_sense_inventory,
 )
 from tracecc.visualize import write_snippet_report
@@ -199,10 +200,15 @@ def test_choose_adaptive_mutual_k_avoids_complete_graph_at_twenty_nodes() -> Non
     vectors = np.vstack(frame["vector"].to_numpy())
     similarity = torch.from_numpy(vectors.astype(float)) @ torch.from_numpy(vectors.astype(float)).T
     similarity.fill_diagonal_(float("-inf"))
-    _values, topk_indices = similarity.topk(19, dim=1)
+    topk_values, topk_indices = similarity.topk(19, dim=1)
+    topk_percentiles = _topk_similarity_percentiles(similarity, topk_values)
 
-    realized_k = _choose_adaptive_mutual_k(topk_indices, node_count=20)
-    edge_indices, _edge_weights, density = _build_mutual_graph(topk_indices, k=realized_k)
+    realized_k = _choose_adaptive_mutual_k(topk_indices, topk_percentiles, node_count=20)
+    edge_indices, _edge_weights, density = _build_mutual_graph(
+        topk_indices,
+        topk_percentiles,
+        k=realized_k,
+    )
 
     assert realized_k < 19
     assert density < 0.3

@@ -555,13 +555,20 @@ def _cluster_occurrences(
             resolution=0.05,
         )
 
-    _topk_values, topk_indices = similarity.topk(max_k, dim=1)
-    realized_k = _choose_adaptive_mutual_k(topk_indices, node_count=len(frame))
-    edge_indices, edge_weights, graph_density = _build_mutual_graph(topk_indices, k=realized_k)
+    topk_values, topk_indices = similarity.topk(max_k, dim=1)
+    topk_percentiles = _topk_similarity_percentiles(similarity, topk_values)
+    realized_k = _choose_adaptive_mutual_k(topk_indices, topk_percentiles, node_count=len(frame))
+    edge_indices, edge_weights, graph_density = _build_mutual_graph(
+        topk_indices,
+        topk_percentiles,
+        k=realized_k,
+    )
     graph_stats = _graph_stats(node_count=len(frame), edge_indices=edge_indices)
     if len(frame) >= 200 and realized_k > 0 and graph_stats.largest_component_ratio < 0.5:
         symmetric_edges, symmetric_weights, symmetric_density = _build_symmetric_graph(
-            topk_indices, k=realized_k
+            topk_indices,
+            topk_percentiles,
+            k=realized_k,
         )
         symmetric_stats = _graph_stats(node_count=len(frame), edge_indices=symmetric_edges)
         if symmetric_stats.largest_component_ratio > graph_stats.largest_component_ratio:
@@ -606,6 +613,7 @@ def _cluster_occurrences(
 
 def _build_mutual_graph(
     topk_indices: Any,
+    topk_percentiles: Any,
     *,
     k: int,
 ) -> tuple[list[tuple[int, int]], list[float], float]:
@@ -613,10 +621,16 @@ def _build_mutual_graph(
 
     node_count = int(topk_indices.shape[0])
     rank_matrix = _rank_matrix(topk_indices, k=k, node_count=node_count)
+    percentile_matrix = _percentile_matrix(
+        topk_indices,
+        topk_percentiles,
+        k=k,
+        node_count=node_count,
+    )
     mutual = (rank_matrix > 0) & (rank_matrix.T > 0)
     weight_matrix = torch.where(
         mutual,
-        1.0 / (rank_matrix * rank_matrix.T).sqrt(),
+        (percentile_matrix * percentile_matrix.T).sqrt(),
         torch.zeros(node_count, node_count),
     )
     upper = torch.triu(torch.ones(node_count, node_count, dtype=torch.bool), diagonal=1)
@@ -631,6 +645,7 @@ def _build_mutual_graph(
 
 def _build_symmetric_graph(
     topk_indices: Any,
+    topk_percentiles: Any,
     *,
     k: int,
 ) -> tuple[list[tuple[int, int]], list[float], float]:
@@ -638,18 +653,25 @@ def _build_symmetric_graph(
 
     node_count = int(topk_indices.shape[0])
     rank_matrix = _rank_matrix(topk_indices, k=k, node_count=node_count)
+    percentile_matrix = _percentile_matrix(
+        topk_indices,
+        topk_percentiles,
+        k=k,
+        node_count=node_count,
+    )
     left_rank = rank_matrix
     right_rank = rank_matrix.T
     left_present = left_rank > 0
     right_present = right_rank > 0
     connected = left_present | right_present
-    fallback_rank = torch.full_like(left_rank, float(k + 1))
-    combined_rank = torch.where(
+    left_percentile = percentile_matrix
+    right_percentile = percentile_matrix.T
+    combined_percentile = torch.where(
         left_present & right_present,
-        (left_rank * right_rank).sqrt(),
-        torch.where(left_present, torch.maximum(left_rank, fallback_rank), torch.maximum(right_rank, fallback_rank)),
+        (left_percentile * right_percentile).sqrt(),
+        torch.where(left_present, left_percentile, right_percentile),
     )
-    weight_matrix = torch.where(connected, 1.0 / combined_rank, torch.zeros(node_count, node_count))
+    weight_matrix = torch.where(connected, combined_percentile, torch.zeros(node_count, node_count))
     upper = torch.triu(torch.ones(node_count, node_count, dtype=torch.bool), diagonal=1)
     edge_mask = connected & upper
     if not edge_mask.any():
@@ -672,7 +694,42 @@ def _rank_matrix(topk_indices: Any, *, k: int, node_count: int) -> Any:
     return rank_matrix
 
 
-def _choose_adaptive_mutual_k(topk_indices: Any, *, node_count: int) -> int:
+def _percentile_matrix(
+    topk_indices: Any,
+    topk_percentiles: Any,
+    *,
+    k: int,
+    node_count: int,
+) -> Any:
+    import torch
+
+    percentile_matrix = torch.zeros(node_count, node_count)
+    percentile_matrix.scatter_(
+        1,
+        topk_indices[:, :k],
+        topk_percentiles[:, :k],
+    )
+    return percentile_matrix
+
+
+def _topk_similarity_percentiles(similarity: Any, topk_values: Any) -> Any:
+    import torch
+
+    flat = similarity.reshape(-1)
+    finite = flat[torch.isfinite(flat)]
+    if finite.numel() == 0:
+        return torch.zeros_like(topk_values)
+    sorted_values = torch.sort(finite).values
+    percentile_ranks = torch.searchsorted(
+        sorted_values,
+        topk_values.reshape(-1),
+        right=True,
+    ).to(torch.float32)
+    percentiles = percentile_ranks / float(sorted_values.numel())
+    return percentiles.reshape(topk_values.shape)
+
+
+def _choose_adaptive_mutual_k(topk_indices: Any, topk_percentiles: Any, *, node_count: int) -> int:
     max_k = int(topk_indices.shape[1])
     if max_k <= 0:
         return 0
@@ -682,7 +739,11 @@ def _choose_adaptive_mutual_k(topk_indices: Any, *, node_count: int) -> int:
     candidates_with_density_cap: list[tuple[int, _GraphStats]] = []
     candidates_with_large_component: list[tuple[int, _GraphStats]] = []
     for candidate_k in range(1, max_k + 1):
-        edge_indices, _weights, _density = _build_mutual_graph(topk_indices, k=candidate_k)
+        edge_indices, _weights, _density = _build_mutual_graph(
+            topk_indices,
+            topk_percentiles,
+            k=candidate_k,
+        )
         stats = _graph_stats(node_count=node_count, edge_indices=edge_indices)
         min_average_degree = max(2.0, float(np.log2(node_count)))
         if stats.density <= 0.25:
