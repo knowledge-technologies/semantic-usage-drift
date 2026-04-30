@@ -327,14 +327,20 @@ def snippet_report_html(
         score_column=score_column,
         period_selection=period_selection,
     )
+    unsorted_concepts = sorted(selected_periods_by_concept)
+    timeline_frames = _timeline_frames(timeline_scores, unsorted_concepts)
+    shift_scores = _concept_shift_scores(
+        selected_periods_by_concept,
+        timeline_frames=timeline_frames,
+    )
     concept_order = sorted(
         selected_periods_by_concept,
         key=lambda concept: (
+            -float(shift_scores.get(concept, 0.0)),
             _as_timestamp(selected_periods_by_concept[concept]["window_start"].min()),
             concept,
         ),
     )
-    timeline_frames = _timeline_frames(timeline_scores, concept_order)
     for concept in concept_order:
         concept_periods = selected_periods_by_concept[concept]
         period_cards = []
@@ -715,6 +721,80 @@ def _timeline_frames(
         ).assign(_timeline_x=lambda frame: _timeline_x_values(frame)).sort_values("_timeline_x")
         for concept in concept_order
     }
+
+
+def _concept_shift_scores(
+    selected_periods_by_concept: dict[str, pd.DataFrame],
+    *,
+    timeline_frames: dict[str, pd.DataFrame],
+) -> dict[str, float]:
+    scores: dict[str, float] = {}
+    for concept, periods in selected_periods_by_concept.items():
+        source = timeline_frames.get(concept)
+        frame = source if source is not None and not source.empty else periods
+        scores[concept] = _word_self_normalized_shift(frame)
+    return scores
+
+
+def _word_self_normalized_shift(frame: pd.DataFrame, *, threshold: float = 1.5) -> float:
+    if frame.empty:
+        return 0.0
+    if "score" not in frame.columns:
+        return 0.0
+    clean = frame.copy()
+    if "scale" not in clean.columns:
+        clean["scale"] = ""
+    clean["score"] = pd.to_numeric(clean["score"], errors="coerce")
+    clean = cast(pd.DataFrame, clean[clean["score"].notna()])
+    if clean.empty:
+        return 0.0
+    shifts: list[float] = []
+    for _scale_key, scale_rows in _period_scale_groups(clean):
+        scale_shift = _scale_self_normalized_shift(scale_rows, threshold=threshold)
+        shifts.append(scale_shift)
+    return max(shifts, default=0.0)
+
+
+def _scale_self_normalized_shift(scale_rows: pd.DataFrame, *, threshold: float) -> float:
+    if scale_rows.empty:
+        return 0.0
+    scores = cast(pd.Series, pd.to_numeric(scale_rows["score"], errors="coerce")).dropna()
+    if scores.empty:
+        return 0.0
+    center = float(scores.median())
+    spread = _robust_scale(scores)
+    if spread <= 0.0:
+        return 0.0
+    z_excess = np.maximum(0.0, ((scores.to_numpy(dtype=float) - center) / spread) - threshold)
+    if not np.any(z_excess > 0.0):
+        return 0.0
+    durations = _event_duration_days(scale_rows).to_numpy(dtype=float)
+    if len(durations) != len(z_excess):
+        durations = np.ones_like(z_excess, dtype=float)
+    return float(np.average(z_excess, weights=durations))
+
+
+def _robust_scale(scores: pd.Series) -> float:
+    centered = scores - float(scores.median())
+    mad = float(np.median(np.abs(centered.to_numpy(dtype=float))))
+    if mad > 0.0:
+        return 1.4826 * mad
+    q1 = float(scores.quantile(0.25))
+    q3 = float(scores.quantile(0.75))
+    iqr = q3 - q1
+    if iqr > 0.0:
+        return iqr / 1.349
+    std = float(scores.std(ddof=0))
+    return std if std > 0.0 else 0.0
+
+
+def _event_duration_days(frame: pd.DataFrame) -> pd.Series:
+    if "window_start" not in frame.columns or "window_end" not in frame.columns:
+        return pd.Series(np.ones(len(frame), dtype=float), index=frame.index)
+    starts = pd.to_datetime(cast(pd.Series, frame["window_start"]), errors="coerce")
+    ends = pd.to_datetime(cast(pd.Series, frame["window_end"]), errors="coerce")
+    durations = (ends - starts).dt.total_seconds() / 86400.0
+    return cast(pd.Series, durations.clip(lower=1.0).fillna(1.0))
 
 
 def _period_timeline_html(

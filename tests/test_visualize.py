@@ -716,10 +716,11 @@ def test_auto_period_selection_keeps_small_floor_for_long_event_rankings() -> No
     assert count == 4
 
 
-def test_write_snippet_report_orders_target_sections_by_first_selected_period(
+def test_write_snippet_report_orders_target_sections_by_self_normalized_shift(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "snippets.csv"
+    timeline_path = tmp_path / "timeline_scores.csv"
     output = tmp_path / "report.html"
     rows = [
         {
@@ -736,11 +737,62 @@ def test_write_snippet_report_orders_target_sections_by_first_selected_period(
         },
     ]
     pd.DataFrame(rows).to_csv(path, index=False)
+    timeline_rows = [
+        {
+            "concept_id": "early",
+            "window_start": "2010-01-01",
+            "window_end": "2010-02-01",
+            "score": 0.08,
+            "scale": "30D",
+        },
+        {
+            "concept_id": "early",
+            "window_start": "2010-02-01",
+            "window_end": "2010-03-01",
+            "score": 0.10,
+            "scale": "30D",
+        },
+        {
+            "concept_id": "early",
+            "window_start": "2010-03-01",
+            "window_end": "2010-04-01",
+            "score": 0.12,
+            "scale": "30D",
+        },
+        {
+            "concept_id": "late",
+            "window_start": "2020-01-01",
+            "window_end": "2020-02-01",
+            "score": 0.08,
+            "scale": "30D",
+        },
+        {
+            "concept_id": "late",
+            "window_start": "2020-02-01",
+            "window_end": "2020-03-01",
+            "score": 0.10,
+            "scale": "30D",
+        },
+        {
+            "concept_id": "late",
+            "window_start": "2020-03-01",
+            "window_end": "2020-04-01",
+            "score": 0.80,
+            "scale": "30D",
+        },
+    ]
+    pd.DataFrame(timeline_rows).to_csv(timeline_path, index=False)
 
-    write_snippet_report(path, output, top_periods=1, top_snippets=1)
+    write_snippet_report(
+        path,
+        output,
+        top_periods=1,
+        top_snippets=1,
+        timeline_scores=timeline_path,
+    )
 
     content = output.read_text(encoding="utf-8")
-    assert content.index("<h2>early</h2>") < content.index("<h2>late</h2>")
+    assert content.index("<h2>late</h2>") < content.index("<h2>early</h2>")
 
 
 def test_write_snippet_report_ignores_empty_event_interval_fields(tmp_path: Path) -> None:
