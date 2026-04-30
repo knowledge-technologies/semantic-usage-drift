@@ -402,13 +402,6 @@ def events(
     ],
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     out: Annotated[Path, typer.Option("--out", help="Event output directory.")],
-    resolver: Annotated[
-        str,
-        typer.Option(
-            "--resolver",
-            help="Event resolver (only multiscale-ruptures is supported).",
-        ),
-    ] = "multiscale-ruptures",
     merge_days: Annotated[
         str,
         typer.Option("--merge-days", help="Merge candidate windows with nearby midpoints."),
@@ -476,13 +469,6 @@ def events(
             help="Emit events without a credible end as open-ended.",
         ),
     ] = True,
-    ruptures_penalty: Annotated[
-        float | None,
-        typer.Option(
-            "--ruptures-penalty",
-            help="Deprecated compatibility option; ignored by multiscale-ruptures.",
-        ),
-    ] = None,
     vector_dim: Annotated[
         int,
         typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
@@ -505,7 +491,6 @@ def events(
         event_rows = resolve_drift_events(
             connection,
             load_scores(scores),
-            resolver=resolver,
             merge_days=merge_days,
             min_overlap=min_overlap,
             search_step=search_step,
@@ -519,7 +504,6 @@ def events(
             boundary_lookback=boundary_lookback,
             boundary_lookahead=boundary_lookahead,
             open_ended=open_ended,
-            ruptures_penalty=ruptures_penalty,
             vector_dim=vector_dim,
             precision=precision,
             out_dir=out,

@@ -315,7 +315,6 @@ def test_resolve_drift_events_supports_multiscale_ruptures(
     events = resolve_drift_events(
         connection,
         raw_scores,
-        resolver="multiscale-ruptures",
         vector_dim=2,
         precision="float16",
     )
@@ -332,7 +331,7 @@ def test_resolve_drift_events_supports_multiscale_ruptures(
     assert bool((events["apd_right_right"].dropna() >= 0.0).all())
 
 
-def test_resolve_drift_events_ignores_ruptures_penalty(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_drift_events_runs_multiscale_segmentation(monkeypatch: pytest.MonkeyPatch) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     raw_scores = pd.DataFrame(
@@ -368,8 +367,6 @@ def test_resolve_drift_events_ignores_ruptures_penalty(monkeypatch: pytest.Monke
             }
         ]
     )
-    captured: dict[str, float | None] = {"penalty": None}
-
     def fake_detect_prototype_drift(*_args: object, **_kwargs: object) -> pd.DataFrame:
         return multiscale_scores.copy()
 
@@ -384,7 +381,6 @@ def test_resolve_drift_events_ignores_ruptures_penalty(monkeypatch: pytest.Monke
     def fake_segment_drift_timeline(
         scores: pd.DataFrame, **kwargs: object
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-        captured["penalty"] = kwargs.get("penalty")
         event_rows = pd.DataFrame(
             [
                 {
@@ -443,61 +439,11 @@ def test_resolve_drift_events_ignores_ruptures_penalty(monkeypatch: pytest.Monke
     events = resolve_drift_events(
         connection,
         raw_scores,
-        resolver="multiscale-ruptures",
-        ruptures_penalty=0.25,
         vector_dim=2,
         precision="float16",
     )
 
     assert not events.empty
-    assert captured["penalty"] is None
-
-
-def test_resolve_drift_events_rejects_non_multiscale_resolvers() -> None:
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=4, freq="D")):
-        _insert_vector(connection, f"left-{index}", str(timestamp.date()), [1.0, 0.0])
-    for index, timestamp in enumerate(pd.date_range("2020-01-05", periods=4, freq="D")):
-        _insert_vector(connection, f"right-{index}", str(timestamp.date()), [-1.0, 0.0])
-    build_prototype_sketches(connection, vector_dim=2, precision="float16")
-    raw_scores = pd.DataFrame(
-        [
-            {
-                "concept_id": "concept",
-                "window_start": "2020-01-01",
-                "window_end": "2020-01-03",
-                "comparison_start": "2019-12-01",
-                "comparison_end": "2020-01-01",
-                "score": 0.1,
-                "left_count": 2,
-                "right_count": 2,
-                "method": "prototype2_expanding_previous",
-            },
-            {
-                "concept_id": "concept",
-                "window_start": "2020-01-05",
-                "window_end": "2020-01-07",
-                "comparison_start": "2020-01-01",
-                "comparison_end": "2020-01-05",
-                "score": 0.9,
-                "left_count": 4,
-                "right_count": 2,
-                "method": "prototype2_expanding_previous",
-            },
-        ]
-    )
-
-    with pytest.raises(ValueError, match="resolver must be 'multiscale-ruptures'"):
-        resolve_drift_events(
-            connection,
-            raw_scores,
-            resolver="prototype-segments",
-            min_support=1,
-            event_min_support=1,
-            vector_dim=2,
-            precision="float16",
-        )
 
 
 def test_merge_semantically_continuous_events_merges_matching_bursts() -> None:

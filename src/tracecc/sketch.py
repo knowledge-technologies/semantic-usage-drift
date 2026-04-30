@@ -484,7 +484,6 @@ def resolve_drift_events(
     connection: duckdb.DuckDBPyConnection,
     scores: pd.DataFrame,
     *,
-    resolver: str = "multiscale-ruptures",
     merge_days: str = "90D",
     min_overlap: float = 0.25,
     search_step: str = "1D",
@@ -498,7 +497,6 @@ def resolve_drift_events(
     boundary_lookback: str | None = None,
     boundary_lookahead: str | None = None,
     open_ended: bool = True,
-    ruptures_penalty: float | None = None,
     vector_dim: int = DEFAULT_VECTOR_DIM,
     precision: str = DEFAULT_PROTOTYPE_PRECISION,
     segment_key: str = DEFAULT_SEGMENT_KEY,
@@ -520,9 +518,6 @@ def resolve_drift_events(
         raise ValueError("event_min_support must be non-negative")
     if boundary_mad_multiplier < 0:
         raise ValueError("boundary_mad_multiplier must be non-negative")
-    normalized_resolver = resolver.lower()
-    if normalized_resolver != "multiscale-ruptures":
-        raise ValueError("resolver must be 'multiscale-ruptures'")
     _validate_prototype_params(vector_dim=vector_dim, precision=precision)
     event_ops = _prototype_event_ops(vector_dim=vector_dim)
     if scores.empty:
