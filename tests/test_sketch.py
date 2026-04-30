@@ -453,7 +453,7 @@ def test_resolve_drift_events_ignores_ruptures_penalty(monkeypatch: pytest.Monke
     assert captured["penalty"] is None
 
 
-def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
+def test_resolve_drift_events_rejects_non_multiscale_resolvers() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     for index, timestamp in enumerate(pd.date_range("2020-01-01", periods=4, freq="D")):
@@ -488,24 +488,16 @@ def test_resolve_drift_events_defaults_to_prototype_vector_segments() -> None:
         ]
     )
 
-    events = resolve_drift_events(
-        connection,
-        raw_scores,
-        min_support=1,
-        event_min_support=1,
-        vector_dim=2,
-        precision="float16",
-    )
-
-    assert len(events) == 1
-    assert events.iloc[0]["method"] == "prototype_vector_segment"
-    assert events.iloc[0]["comparison_start"] == pd.Timestamp("2020-01-01")
-    assert events.iloc[0]["comparison_end"] == pd.Timestamp("2020-01-05")
-    assert events.iloc[0]["window_start"] == pd.Timestamp("2020-01-05")
-    assert events.iloc[0]["window_end"] == pd.Timestamp("2020-01-09")
-    assert events.iloc[0]["score"] > 1.0
-    assert events.iloc[0]["apd_left_right"] > 1.0
-    assert events.iloc[0]["apd_right_right"] == 0.0
+    with pytest.raises(ValueError, match="resolver must be 'multiscale-ruptures'"):
+        resolve_drift_events(
+            connection,
+            raw_scores,
+            resolver="prototype-segments",
+            min_support=1,
+            event_min_support=1,
+            vector_dim=2,
+            precision="float16",
+        )
 
 
 def test_merge_semantically_continuous_events_merges_matching_bursts() -> None:

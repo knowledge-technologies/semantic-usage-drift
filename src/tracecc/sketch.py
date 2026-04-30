@@ -484,7 +484,7 @@ def resolve_drift_events(
     connection: duckdb.DuckDBPyConnection,
     scores: pd.DataFrame,
     *,
-    resolver: str = "prototype-segments",
+    resolver: str = "multiscale-ruptures",
     merge_days: str = "90D",
     min_overlap: float = 0.25,
     search_step: str = "1D",
@@ -521,14 +521,8 @@ def resolve_drift_events(
     if boundary_mad_multiplier < 0:
         raise ValueError("boundary_mad_multiplier must be non-negative")
     normalized_resolver = resolver.lower()
-    if normalized_resolver not in {
-        "prototype-segments",
-        "alarm-boundary",
-        "multiscale-ruptures",
-    }:
-        raise ValueError(
-            "resolver must be 'prototype-segments', 'alarm-boundary', or 'multiscale-ruptures'"
-        )
+    if normalized_resolver != "multiscale-ruptures":
+        raise ValueError("resolver must be 'multiscale-ruptures'")
     _validate_prototype_params(vector_dim=vector_dim, precision=precision)
     event_ops = _prototype_event_ops(vector_dim=vector_dim)
     if scores.empty:
@@ -550,217 +544,106 @@ def resolve_drift_events(
     frame["min_support"] = frame["min_support"].fillna(0).astype(int)
     for column in ["window_start", "window_end", "comparison_start", "comparison_end"]:
         frame[column] = pd.to_datetime(frame[column])
-    if normalized_resolver == "multiscale-ruptures":
-        from tracecc.segments import segment_drift_timeline, write_segment_outputs
+    from tracecc.segments import segment_drift_timeline, write_segment_outputs
 
-        concept_ids = sorted(str(value) for value in frame["concept_id"].astype(str).unique())
-        multiscale_scores = detect_prototype_drift(
-            connection,
-            windows=DEFAULT_MULTISCALE_WINDOWS,
-            vector_dim=vector_dim,
-            precision=precision,
-            baseline="adjacent",
-            show_progress=show_progress,
-            segment_key=segment_key,
-            min_supports=[min_support],
-            window_step=window_step,
-            max_window=max_window,
-            concept_ids=concept_ids,
-        )
-        if out_dir is not None:
-            out_dir.mkdir(parents=True, exist_ok=True)
-            multiscale_scores.to_csv(out_dir / "multiscale_drift_scores.csv", index=False)
-            multiscale_scores.to_parquet(out_dir / "multiscale_drift_scores.parquet", index=False)
-        prefix_rows = _load_event_prefix_rows(
-            connection,
-            concept_ids=concept_ids,
-            segment_key=segment_key,
-            vector_dim=vector_dim,
-            precision=precision,
-        )
-        multiscale_scores = _attach_prototype_score_semantics(
-            multiscale_scores,
-            prefix_rows=prefix_rows,
-            vector_dim=vector_dim,
-        )
-
-        segments, result, candidate_result = segment_drift_timeline(
-            multiscale_scores,
-            model="l2",
-            algorithm="pelt",
-            penalty=None,
-            n_bkps=None,
-            min_size=2,
-            jump=1,
-            smooth=3,
-            event_stat="max",
-            prominence_fraction=0.10,
-            include_candidates=True,
-        )
-        if not prefix_rows.empty:
-            _prefix_groups = _prototype_prefix_groups(
-                prefix_rows, vector_dim=vector_dim,
-            )
-            _initial_delta = cast(pd.Timedelta, pd.Timedelta(window))
-            _support_step_delta = cast(pd.Timedelta, pd.Timedelta(window_step))
-            _max_delta = (
-                cast(pd.Timedelta | None, pd.Timedelta(max_window))
-                if max_window
-                else None
-            )
-            if not result.empty:
-                result = _refine_multiscale_event_borders(
-                    result,
-                    multiscale_scores=multiscale_scores,
-                    prefix_groups=_prefix_groups,
-                    vector_dim=vector_dim,
-                    event_min_support=effective_event_min_support,
-                    initial_delta=_initial_delta,
-                    support_step_delta=_support_step_delta,
-                    max_delta=_max_delta,
-                )
-            if not candidate_result.empty:
-                candidate_result = _refine_multiscale_event_borders(
-                    candidate_result,
-                    multiscale_scores=multiscale_scores,
-                    prefix_groups=_prefix_groups,
-                    vector_dim=vector_dim,
-                    event_min_support=effective_event_min_support,
-                    initial_delta=_initial_delta,
-                    support_step_delta=_support_step_delta,
-                    max_delta=_max_delta,
-                )
-        if not result.empty:
-            result = _merge_semantically_continuous_events(
-                result,
-                prefix_rows=prefix_rows,
-                vector_dim=vector_dim,
-            )
-            result = _annotate_prototype_event_metrics(
-                connection,
-                result,
-                vector_dim=vector_dim,
-                precision=precision,
-                segment_key=segment_key,
-                prefix_rows=prefix_rows,
-            )
-        if out_dir is not None:
-            write_segment_outputs(
-                segments=segments,
-                events=result,
-                candidates=candidate_result,
-                out_dir=out_dir,
-            )
-        return result
-    if normalized_resolver == "prototype-segments":
-        result = _resolve_prototype_segment_events(
-            connection,
-            frame,
-            min_overlap=min_overlap,
-            min_support=event_min_support if event_min_support is not None else min_support,
-            vector_dim=vector_dim,
-            precision=precision,
-            segment_key=segment_key,
-            show_progress=show_progress,
-        )
-        _write_event_outputs(result, out_dir)
-        return result
-
-    candidates = cast(
-        pd.DataFrame,
-        frame[
-            cast(pd.Series, frame["left_count"]).ge(min_support)
-            & cast(pd.Series, frame["right_count"]).ge(min_support)
-        ],
-    ).copy()
-    if candidates.empty:
-        result = pd.DataFrame(columns=EVENT_COLUMNS)
-        _write_event_outputs(result, out_dir)
-        return result
-
-    concept_ids = sorted(str(value) for value in candidates["concept_id"].unique())
-    prefix = _load_event_prefix_rows(
+    concept_ids = sorted(str(value) for value in frame["concept_id"].astype(str).unique())
+    multiscale_scores = detect_prototype_drift(
+        connection,
+        windows=DEFAULT_MULTISCALE_WINDOWS,
+        vector_dim=vector_dim,
+        precision=precision,
+        baseline="adjacent",
+        show_progress=show_progress,
+        segment_key=segment_key,
+        min_supports=[min_support],
+        window_step=window_step,
+        max_window=max_window,
+        concept_ids=concept_ids,
+    )
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        multiscale_scores.to_csv(out_dir / "multiscale_drift_scores.csv", index=False)
+        multiscale_scores.to_parquet(out_dir / "multiscale_drift_scores.parquet", index=False)
+    prefix_rows = _load_event_prefix_rows(
         connection,
         concept_ids=concept_ids,
         segment_key=segment_key,
         vector_dim=vector_dim,
         precision=precision,
     )
-    if prefix.empty:
-        result = pd.DataFrame(columns=EVENT_COLUMNS)
-        _write_event_outputs(result, out_dir)
-        return result
-    prefix["atom_end"] = pd.to_datetime(prefix["atom_end"])
-
-    merge_delta = cast(pd.Timedelta, pd.Timedelta(merge_days))
-    search_step_delta = cast(pd.Timedelta, pd.Timedelta(search_step))
-    if merge_delta < pd.Timedelta(0):
-        raise ValueError("merge_days must be non-negative")
-    if search_step_delta <= pd.Timedelta(0):
-        raise ValueError("search_step must be positive")
-    initial_delta = cast(pd.Timedelta, pd.Timedelta(window))
-    support_step_delta = cast(pd.Timedelta, pd.Timedelta(window_step))
-    max_delta = cast(pd.Timedelta | None, pd.Timedelta(max_window) if max_window else None)
-    lookback_delta = cast(
-        pd.Timedelta | None,
-        pd.Timedelta(boundary_lookback) if boundary_lookback else None,
+    multiscale_scores = _attach_prototype_score_semantics(
+        multiscale_scores,
+        prefix_rows=prefix_rows,
+        vector_dim=vector_dim,
     )
-    lookahead_delta = cast(
-        pd.Timedelta | None,
-        pd.Timedelta(boundary_lookahead) if boundary_lookahead else None,
-    )
-    if support_step_delta <= pd.Timedelta(0):
-        raise ValueError("window_step must be positive")
-    if max_delta is not None and max_delta < initial_delta:
-        raise ValueError("max_window must be greater than or equal to window")
-    if lookback_delta is not None and lookback_delta < pd.Timedelta(0):
-        raise ValueError("boundary_lookback must be non-negative")
-    if lookahead_delta is not None and lookahead_delta < pd.Timedelta(0):
-        raise ValueError("boundary_lookahead must be non-negative")
 
-    records: list[dict[str, object]] = []
-    concept_groups = list(candidates.groupby("concept_id"))
-    prefix_groups = {str(concept): rows for concept, rows in prefix.groupby("concept_id")}
-    for concept_id, concept_candidates in progress_iter(
-        concept_groups,
-        enabled=show_progress,
-        total=len(concept_groups),
-        desc="Resolving events",
-        unit="concepts",
-    ):
-        concept_key = str(concept_id)
-        concept_prefix = prefix_groups.get(concept_key)
-        if concept_prefix is None:
-            continue
-        prefix_data = _prototype_prefix_map(concept_prefix, vector_dim=vector_dim)
-        records.extend(
-            _resolve_concept_events(
-                concept_key,
-                concept_candidates,
-                prefixes=prefix_data.prefixes,
-                prefix_dates=prefix_data.dates,
-                prefix_counts=prefix_data.counts,
-                merge_delta=merge_delta,
-                min_overlap=min_overlap,
-                search_step_delta=search_step_delta,
-                initial_delta=initial_delta,
-                support_step_delta=support_step_delta,
-                max_delta=max_delta,
-                boundary_min_support=effective_boundary_min_support,
-                event_min_support=effective_event_min_support,
-                boundary_mad_multiplier=boundary_mad_multiplier,
-                lookback_delta=lookback_delta,
-                lookahead_delta=lookahead_delta,
-                open_ended=open_ended,
-                ops=event_ops,
-            )
+    segments, result, candidate_result = segment_drift_timeline(
+        multiscale_scores,
+        model="l2",
+        algorithm="pelt",
+        penalty=None,
+        n_bkps=None,
+        min_size=2,
+        jump=1,
+        smooth=3,
+        event_stat="max",
+        prominence_fraction=0.10,
+        include_candidates=True,
+    )
+    if not prefix_rows.empty:
+        _prefix_groups = _prototype_prefix_groups(
+            prefix_rows, vector_dim=vector_dim,
         )
-
-    result = pd.DataFrame.from_records(records, columns=EVENT_COLUMNS)
+        _initial_delta = cast(pd.Timedelta, pd.Timedelta(window))
+        _support_step_delta = cast(pd.Timedelta, pd.Timedelta(window_step))
+        _max_delta = (
+            cast(pd.Timedelta | None, pd.Timedelta(max_window))
+            if max_window
+            else None
+        )
+        if not result.empty:
+            result = _refine_multiscale_event_borders(
+                result,
+                multiscale_scores=multiscale_scores,
+                prefix_groups=_prefix_groups,
+                vector_dim=vector_dim,
+                event_min_support=effective_event_min_support,
+                initial_delta=_initial_delta,
+                support_step_delta=_support_step_delta,
+                max_delta=_max_delta,
+            )
+        if not candidate_result.empty:
+            candidate_result = _refine_multiscale_event_borders(
+                candidate_result,
+                multiscale_scores=multiscale_scores,
+                prefix_groups=_prefix_groups,
+                vector_dim=vector_dim,
+                event_min_support=effective_event_min_support,
+                initial_delta=_initial_delta,
+                support_step_delta=_support_step_delta,
+                max_delta=_max_delta,
+            )
     if not result.empty:
-        result = _dedupe_resolved_events(result)
-        result = result.sort_values(["concept_id", "event_date"]).reset_index(drop=True)
-    _write_event_outputs(result, out_dir)
+        result = _merge_semantically_continuous_events(
+            result,
+            prefix_rows=prefix_rows,
+            vector_dim=vector_dim,
+        )
+        result = _annotate_prototype_event_metrics(
+            connection,
+            result,
+            vector_dim=vector_dim,
+            precision=precision,
+            segment_key=segment_key,
+            prefix_rows=prefix_rows,
+        )
+    if out_dir is not None:
+        write_segment_outputs(
+            segments=segments,
+            events=result,
+            candidates=candidate_result,
+            out_dir=out_dir,
+        )
     return result
 
 

@@ -406,9 +406,9 @@ def events(
         str,
         typer.Option(
             "--resolver",
-            help="Event resolver: prototype-segments, alarm-boundary, or multiscale-ruptures.",
+            help="Event resolver (only multiscale-ruptures is supported).",
         ),
-    ] = "prototype-segments",
+    ] = "multiscale-ruptures",
     merge_days: Annotated[
         str,
         typer.Option("--merge-days", help="Merge candidate windows with nearby midpoints."),
