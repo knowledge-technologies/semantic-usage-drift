@@ -402,18 +402,6 @@ def events(
     ],
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     out: Annotated[Path, typer.Option("--out", help="Event output directory.")],
-    merge_days: Annotated[
-        str,
-        typer.Option("--merge-days", help="Merge candidate windows with nearby midpoints."),
-    ] = "90D",
-    min_overlap: Annotated[
-        float,
-        typer.Option("--min-overlap", help="Merge candidate windows with this overlap ratio."),
-    ] = 0.25,
-    search_step: Annotated[
-        str,
-        typer.Option("--search-step", help="Candidate split step inside each event cluster."),
-    ] = "1D",
     window: Annotated[
         str,
         typer.Option("--window", help="Initial left/right support window around split."),
@@ -433,13 +421,6 @@ def events(
             help="Reference occurrence support used by the source drift timeline.",
         ),
     ] = 10,
-    boundary_min_support: Annotated[
-        int,
-        typer.Option(
-            "--boundary-min-support",
-            help="Minimum local occurrence support for boundary localization.",
-        ),
-    ] = 1,
     event_min_support: Annotated[
         int,
         typer.Option(
@@ -447,28 +428,6 @@ def events(
             help="Minimum occurrence support required in the final resolved event.",
         ),
     ] = 1,
-    boundary_mad_multiplier: Annotated[
-        float,
-        typer.Option(
-            "--boundary-mad-multiplier",
-            help="MAD multiplier for credible event boundaries.",
-        ),
-    ] = 3.0,
-    boundary_lookback: Annotated[
-        str | None,
-        typer.Option("--boundary-lookback", help="Maximum lookback for event starts."),
-    ] = None,
-    boundary_lookahead: Annotated[
-        str | None,
-        typer.Option("--boundary-lookahead", help="Maximum lookahead for event ends."),
-    ] = None,
-    open_ended: Annotated[
-        bool,
-        typer.Option(
-            "--open-ended/--no-open-ended",
-            help="Emit events without a credible end as open-ended.",
-        ),
-    ] = True,
     vector_dim: Annotated[
         int,
         typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
@@ -491,19 +450,11 @@ def events(
         event_rows = resolve_drift_events(
             connection,
             load_scores(scores),
-            merge_days=merge_days,
-            min_overlap=min_overlap,
-            search_step=search_step,
             window=window,
             window_step=window_step,
             max_window=max_window,
             min_support=min_support,
-            boundary_min_support=boundary_min_support,
             event_min_support=event_min_support,
-            boundary_mad_multiplier=boundary_mad_multiplier,
-            boundary_lookback=boundary_lookback,
-            boundary_lookahead=boundary_lookahead,
-            open_ended=open_ended,
             vector_dim=vector_dim,
             precision=precision,
             out_dir=out,
