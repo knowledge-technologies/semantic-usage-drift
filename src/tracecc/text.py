@@ -8,6 +8,43 @@ from dataclasses import dataclass
 WORD_PATTERN = re.compile(r"\S+")
 ARTIFACT_CHARS = frozenset("^_#|■®")
 MAX_REPEATED_CHAR_PATTERN = re.compile(r"(.)\1{5,}")
+CAMEL_ALNUM_PATTERN = re.compile(r"(?=.*[A-Z])(?=.*[a-z])(?=.*[0-9A-Za-z])^[0-9A-Za-z]+$")
+SUSPICIOUS_TOKEN_LENGTH = 20
+EDGE_PUNCTUATION = "\"'\u201c\u201d\u2018\u2019\u201e\u201f\u201a\u201b()[]{}"
+EDGE_WORD_PUNCTUATION = EDGE_PUNCTUATION + ".,;:!?"
+WORD_INTERNAL_PUNCTUATION = "-_'\u2019"
+LEXICAL_INTERNAL_PUNCTUATION = "-'\u2019"
+CLEANUP_TRANSLATION = str.maketrans(
+    {
+        "\u00a0": " ",
+        "\u202f": " ",
+        "\u2007": " ",
+        "\ufeff": " ",
+        "\u2028": " ",
+        "\u2029": " ",
+        "\u3000": " ",
+        "\u00ad": "",
+    }
+)
+SOUTH_SLAVIC_HTML_ENTITIES = {
+    "&ccaron;": "č",
+    "&Ccaron;": "Č",
+    "&cacute;": "ć",
+    "&Cacute;": "Ć",
+    "&scaron;": "š",
+    "&Scaron;": "Š",
+    "&zcaron;": "ž",
+    "&Zcaron;": "Ž",
+    "&dstrok;": "đ",
+    "&Dstrok;": "Đ",
+}
+HTML_ENTITY_REPLACEMENTS = {
+    **SOUTH_SLAVIC_HTML_ENTITIES,
+    **{
+        f"&amp;{entity[1:]}": replacement
+        for entity, replacement in SOUTH_SLAVIC_HTML_ENTITIES.items()
+    },
+}
 
 
 @dataclass(frozen=True)
@@ -31,6 +68,19 @@ def normalize_for_match(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
 
 
+def normalize_for_cleanup(text: str) -> str:
+    """Normalize scraped/OCR text before cleanup and indexing."""
+    normalized = unicodedata.normalize("NFKC", text).translate(CLEANUP_TRANSLATION)
+    for entity, replacement in sorted(
+        HTML_ENTITY_REPLACEMENTS.items(),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    ):
+        normalized = normalized.replace(entity, replacement)
+    normalized = re.sub(r"(?<=[^\W\d_]),(?=[^\W\d_])", ", ", normalized)
+    return re.sub(r"[ \t]{2,}", " ", normalized).strip()
+
+
 def symbol_ratio(text: str) -> float:
     """Return the share of non-alphanumeric, non-whitespace characters."""
     if not text:
@@ -45,6 +95,90 @@ def artifact_char_ratio(text: str) -> float:
         return 0.0
     artifacts = sum(1 for character in text if character in ARTIFACT_CHARS)
     return artifacts / len(text)
+
+
+def is_word_with_trailing_ellipsis(token: str) -> bool:
+    """Return whether a token is a normal word followed by an ellipsis."""
+    stripped = token.strip()
+    without_dots = stripped.rstrip(".")
+    if len(stripped) - len(without_dots) < 3:
+        return False
+    core = without_dots.strip(EDGE_PUNCTUATION)
+    if not core or not any(character.isalpha() for character in core):
+        return False
+    return all(
+        character.isalnum() or character in WORD_INTERNAL_PUNCTUATION
+        for character in core
+    )
+
+
+def is_lexical_word_token(token: str) -> bool:
+    """Return whether a token looks like a real word, including hyphenated words."""
+    stripped = token.strip(EDGE_WORD_PUNCTUATION)
+    if not stripped or not any(character.isalpha() for character in stripped):
+        return False
+    return all(
+        character.isalpha() or character in LEXICAL_INTERNAL_PUNCTUATION
+        for character in stripped
+    )
+
+
+def is_stable_text_token(token: str) -> bool:
+    """Return whether a token can anchor the start of normal text."""
+    stripped = token.strip(EDGE_WORD_PUNCTUATION)
+    segments = [segment for segment in re.split(r"[-'\u2019]", stripped) if segment]
+    return (
+        len(stripped) >= 4
+        and all(len(segment) >= 2 for segment in segments)
+        and is_lexical_word_token(stripped)
+        and symbol_ratio(stripped) <= 0.15
+    )
+
+
+def is_prefix_junk_token(token: str) -> bool:
+    """Return whether a token contributes to a noisy OCR preamble."""
+    stripped = token.strip()
+    if not stripped:
+        return False
+    if is_suspicious_ocr_token(stripped):
+        return True
+    if len(stripped) <= 2:
+        return True
+    if symbol_ratio(stripped) >= 0.25:
+        return True
+    return len(stripped) <= 3 and alpha_ratio(stripped) > 0.0
+
+
+def leading_ocr_noise_range(
+    text: str,
+    *,
+    stable_run_tokens: int = 3,
+    min_prefix_chars: int = 120,
+    min_prefix_tokens: int = 20,
+    min_junk_ratio: float = 0.65,
+) -> tuple[int, int] | None:
+    """Return a leading OCR-artifact range before the first stable text run."""
+    tokens = list(WORD_PATTERN.finditer(text))
+    if len(tokens) < min_prefix_tokens + stable_run_tokens:
+        return None
+
+    for index in range(0, len(tokens) - stable_run_tokens + 1):
+        candidate = tokens[index : index + stable_run_tokens]
+        if not all(is_stable_text_token(token.group()) for token in candidate):
+            continue
+
+        prefix = tokens[:index]
+        if len(prefix) < min_prefix_tokens:
+            continue
+        prefix_end = tokens[index].start()
+        if prefix_end < min_prefix_chars:
+            continue
+
+        junk_tokens = sum(1 for token in prefix if is_prefix_junk_token(token.group()))
+        if junk_tokens / len(prefix) >= min_junk_ratio:
+            return (0, prefix_end)
+
+    return None
 
 
 def alpha_ratio(text: str) -> float:
@@ -63,6 +197,8 @@ def is_ocr_noise_token(token: str) -> bool:
         return True
     if artifact_char_ratio(token) >= 0.2:
         return True
+    if is_word_with_trailing_ellipsis(token):
+        return False
     if len(token) >= 8 and symbol_ratio(token) >= 0.3:
         return True
     return len(token) >= 12 and alpha_ratio(token) < 0.45
@@ -77,6 +213,65 @@ def is_suspicious_ocr_token(token: str) -> bool:
     return len(token) >= 2 and symbol_ratio(token) >= 0.5
 
 
+def uppercase_ratio(text: str) -> float:
+    """Return the share of uppercase letters among alphabetic characters."""
+    letters = [character for character in text if character.isalpha()]
+    if not letters:
+        return 0.0
+    uppercase = sum(1 for character in letters if character.isupper())
+    return uppercase / len(letters)
+
+
+def digit_ratio(text: str) -> float:
+    """Return the share of digit characters."""
+    if not text:
+        return 0.0
+    digits = sum(1 for character in text if character.isdigit())
+    return digits / len(text)
+
+
+def is_second_pass_ocr_token(token: str) -> bool:
+    """Return whether one leftover OCR token should be deleted in a moderate pass."""
+    stripped = token.strip()
+    if len(stripped) < 8:
+        return False
+    if len(stripped) >= SUSPICIOUS_TOKEN_LENGTH and not is_lexical_word_token(stripped):
+        return True
+    if is_ocr_noise_token(stripped):
+        return True
+    if len(stripped) >= 10 and CAMEL_ALNUM_PATTERN.match(stripped):
+        upper_ratio = uppercase_ratio(stripped)
+        if upper_ratio >= 0.55 and (digit_ratio(stripped) > 0.0 or len(stripped) >= 14):
+            return True
+    return len(stripped) >= 12 and symbol_ratio(stripped) >= 0.2
+
+
+def second_pass_ocr_noise_ranges(text: str) -> list[tuple[int, int]]:
+    """Return moderate second-pass OCR ranges without deleting whole articles."""
+    return merge_ranges(
+        [
+            token.span()
+            for token in WORD_PATTERN.finditer(text)
+            if is_second_pass_ocr_token(token.group())
+        ]
+    )
+
+
+def delete_second_pass_ocr_noise(text: str) -> str:
+    """Delete moderate second-pass OCR artifact spans."""
+    ranges = second_pass_ocr_noise_ranges(text)
+    if not ranges:
+        return text
+
+    parts: list[str] = []
+    cursor = 0
+    for start, end in ranges:
+        parts.append(text[cursor:start])
+        cursor = end
+    parts.append(text[cursor:])
+    return re.sub(r"[ \t]{2,}", " ", "".join(parts))
+
+
 def ocr_noise_ranges(
     text: str,
     *,
@@ -89,6 +284,10 @@ def ocr_noise_ranges(
         return []
 
     masked_ranges: list[tuple[int, int]] = []
+    leading_range = leading_ocr_noise_range(text)
+    if leading_range is not None:
+        masked_ranges.append(leading_range)
+
     for token in tokens:
         if is_ocr_noise_token(token.group()):
             masked_ranges.append(token.span())
