@@ -15,13 +15,31 @@ endif
 PYTHON ?= python
 TRACECC ?= PYTHONPATH=src $(PYTHON) -m tracecc.cli
 APPTAINER ?= apptainer
+TMUX ?= tmux
 RSYNC ?= rsync -4
 SSH ?= ssh -4
 RSYNC_REMOTE_FLAGS ?= -avzP --update
 TRACECC_SOURCES := $(wildcard src/tracecc/*.py)
+PREPROCESS_SOURCES := $(TRACECC_SOURCES) $(wildcard scripts/*.py)
+ML_INDEX_SOURCES := \
+	scripts/run_multilingual_keyword_prefix.py \
+	src/tracecc/db.py \
+	src/tracecc/multilingual_keyword_prefix.py \
+	src/tracecc/pipeline_state.py \
+	src/tracecc/target_rules.py \
+	src/tracecc/text.py
+ML_EMBED_SOURCES := \
+	scripts/run_multilingual_keyword_prefix.py \
+	src/tracecc/embeddings.py \
+	src/tracecc/prefix_pipeline.py \
+	src/tracecc/pipeline_state.py \
+	src/tracecc/text.py
 
 CONTAINER_DEF ?= container.def
 CONTAINER_SIF ?= out/container.sif
+PREPROCESS_CONTAINER_DEF ?= preprocess.container.def
+PREPROCESS_CONTAINER_SIF ?= out/trace-preprocess.sif
+APPTAINER_BUILD_FLAGS ?= --force --fakeroot
 GPU_FLAGS ?= --nv
 
 DB_PATH ?= data/social_services.duckdb
@@ -89,7 +107,26 @@ TIMELINE_STAMP := $(STATE_DIR)/timeline.stamp
 DIR := $(notdir $(CURDIR))
 REMOTE_HOST ?= gpu-server.invalid
 REMOTE_DIR ?= $(DIR)
-REMOTE_CUDA_VISIBLE_DEVICES ?= 3
+REMOTE_SESSION ?= trace-ml-keywords
+REMOTE_LOG ?= out/trace-ml-keywords.log
+REMOTE_CUDA_VISIBLE_DEVICES ?= 0
+ML_INPUTS := $(wildcard data/ml-kw-match-*.csv)
+ML_CLEANED ?= data/ml-kw-match.duckdb-fast.cleaned.parquet
+ML_DB ?= data/ml_keyword_prefix.duckdb
+ML_TARGETS ?= data/ml_kw_targets.txt
+ML_MODEL ?= model/focus-v3-pyramid-06-08-s16-nopsl
+ML_EMBEDDING_RUN_ID ?= xlmr-large-ml-keywords-v1
+ML_BATCH_SIZE ?= 2048
+ML_CONTEXT_RADIUS ?= 64
+ML_CLEAN_THREADS ?= 32
+ML_INDEX_WORKERS ?= 32
+ML_EMBEDDING_DTYPE ?= bfloat16
+ML_EMBEDDING_DEVICES ?= 0
+ML_REPORT_DIR ?= reports/ml_keyword_prefix
+ML_WINDOWS ?= 3M,1Y,5Y
+ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
+ML_EMBED_STAMP := $(STATE_DIR)/ml-embed.stamp
+ML_REPORT_STAMP := $(STATE_DIR)/ml-report.stamp
 
 RSYNC_EXCLUDES := \
 	--exclude=.git \
@@ -109,6 +146,29 @@ RSYNC_EXCLUDES := \
 	--exclude=slovene-demo/ \
 	--exclude=scripts/
 
+ML_RSYNC_EXCLUDES := \
+	--exclude=.git \
+	--exclude=.venv \
+	--exclude=__pycache__/ \
+	--exclude=.pytest_cache/ \
+	--exclude=.ruff_cache/ \
+	--exclude=.pyrefly/ \
+	--exclude=dist/ \
+	--exclude=build/ \
+	--exclude=*.egg-info/ \
+	--exclude=*.duckdb \
+	--exclude=*.duckdb.wal \
+	--exclude=*.csv \
+	--exclude=*.parquet \
+	--exclude=*.log \
+	--exclude=reports/ \
+	--exclude=out/ \
+	--exclude=model/ \
+	--include=data/ \
+	--include=data/ml_kw_targets.txt \
+	--exclude=data/** \
+	--exclude=slovene-demo/
+
 MAX_WINDOW_ARG := $(if $(MAX_WINDOW),--max-window $(MAX_WINDOW),)
 EVENT_MAX_WINDOW_ARG := $(if $(EVENT_MAX_WINDOW),--max-window $(EVENT_MAX_WINDOW),)
 LOCAL_FILES_ONLY_ARG := $(if $(filter 1 true yes,$(LOCAL_FILES_ONLY)),--local-files-only,)
@@ -121,12 +181,22 @@ else
 TIMELINE_TARGET := timeline
 endif
 
-default: reports
+default: run-remote-preprocess
 .PHONY: default
 
 help:
 > @printf '%s\n' \
 >   'Main targets:' \
+>   '  make                sync code to remote, build preprocessing container, start tmux run' \
+>   '  make run-remote-preprocess' \
+>   '                      same as default' \
+>   '  make remote-preprocess' \
+>   '                      remote-side target: build container and start tmux' \
+>   '  make ml-cleaned     clean multilingual shards into one Parquet file' \
+>   '  make ml-index       ingest and index existing cleaned Parquet into DuckDB' \
+>   '  make ml-embed       embed existing indexed DuckDB occurrences' \
+>   '  make ml-run         ingest, index, embed, rank, heatmap, report from cleaned Parquet' \
+>   '  make ml-report-only regenerate report from existing DuckDB without prefix/embedding' \
 >   '  make pipeline       ingest, targets, embed, sketch, detect' \
 >   '  make reports        full pipeline plus events, snippets, val HTML report, heatmap' \
 >   '  make timeline TIMELINE_CONCEPT=val' \
@@ -235,8 +305,27 @@ $(STATE_DIR)/timeline.params: Makefile | $(STATE_DIR)
 > TIMELINE_CONCEPT=$(TIMELINE_CONCEPT)
 > TIMELINE_PNG=$(TIMELINE_PNG))
 
+$(STATE_DIR)/ml-index.params: Makefile | $(STATE_DIR)
+> $(call write_param_file,ML_CLEANED=$(ML_CLEANED)
+> ML_DB=$(ML_DB)
+> ML_TARGETS=$(ML_TARGETS)
+> ML_INDEX_WORKERS=$(ML_INDEX_WORKERS)
+> ML_CONTEXT_RADIUS=$(ML_CONTEXT_RADIUS))
+
+$(STATE_DIR)/ml-embed.params: Makefile | $(STATE_DIR)
+> $(call write_param_file,ML_DB=$(ML_DB)
+> ML_MODEL=$(ML_MODEL)
+> ML_EMBEDDING_RUN_ID=$(ML_EMBEDDING_RUN_ID)
+> ML_BATCH_SIZE=$(ML_BATCH_SIZE)
+> ML_CONTEXT_RADIUS=$(ML_CONTEXT_RADIUS)
+> ML_EMBEDDING_DTYPE=$(ML_EMBEDDING_DTYPE)
+> ML_EMBEDDING_DEVICES=$(ML_EMBEDDING_DEVICES))
+
 $(CONTAINER_SIF): $(CONTAINER_DEF) pyproject.toml README.md | out
-> $(APPTAINER) build --force --fakeroot $(CONTAINER_SIF) $(CONTAINER_DEF)
+> $(APPTAINER) build $(APPTAINER_BUILD_FLAGS) $(CONTAINER_SIF) $(CONTAINER_DEF)
+
+$(PREPROCESS_CONTAINER_SIF): $(PREPROCESS_CONTAINER_DEF) pyproject.toml README.md | out
+> $(APPTAINER) build $(APPTAINER_BUILD_FLAGS) $(PREPROCESS_CONTAINER_SIF) $(PREPROCESS_CONTAINER_DEF)
 
 out:
 > mkdir -p $@
@@ -307,6 +396,14 @@ sync-to-remote:
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(RSYNC_EXCLUDES) ./ $(REMOTE_HOST):$(REMOTE_DIR)/
 .PHONY: sync-to-remote
 
+prepare-remote-dir:
+> $(SSH) $(REMOTE_HOST) "mkdir -p $(REMOTE_DIR)"
+.PHONY: prepare-remote-dir
+
+sync-preprocess-to-remote: prepare-remote-dir
+> $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(ML_RSYNC_EXCLUDES) ./ $(REMOTE_HOST):$(REMOTE_DIR)/
+.PHONY: sync-preprocess-to-remote
+
 sync-back-db:
 > mkdir -p $(dir $(DB_PATH)) reports
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(REMOTE_HOST):$(REMOTE_DIR)/$(DB_PATH) ./$(DB_PATH)
@@ -337,6 +434,105 @@ run-remote: sync-to-remote
 > $(SSH) $(REMOTE_HOST) "cd $(REMOTE_DIR) && make remote-reports REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES)"
 > $(MAKE) sync-back
 .PHONY: run-remote
+
+remote-preprocess: $(PREPROCESS_CONTAINER_SIF)
+> mkdir -p out reports
+> test -e data/ml-kw-match-00.csv || { echo "Missing remote data/ml-kw-match-00.csv"; exit 1; }
+> test -e data/ml-kw-match-75.csv || { echo "Missing remote data/ml-kw-match-75.csv"; exit 1; }
+> test -d $(ML_MODEL) || { echo "Missing remote $(ML_MODEL)"; exit 1; }
+> if $(TMUX) has-session -t $(REMOTE_SESSION) 2>/dev/null; then \
+>   echo "tmux session already exists: $(REMOTE_SESSION)"; \
+>   echo "Attach with: $(TMUX) attach -t $(REMOTE_SESSION)"; \
+>   echo "Log: $(REMOTE_LOG)"; \
+>   exit 1; \
+> fi
+> $(TMUX) new-session -d -s $(REMOTE_SESSION) "cd '$(CURDIR)' && CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) --bind '$(CURDIR)':/work $(PREPROCESS_CONTAINER_SIF) make ml-run > '$(REMOTE_LOG)' 2>&1"
+> echo "Started tmux session: $(REMOTE_SESSION)"
+> echo "Attach with: $(TMUX) attach -t $(REMOTE_SESSION)"
+> echo "Log: $(REMOTE_LOG)"
+.PHONY: remote-preprocess
+
+$(ML_CLEANED): $(ML_INPUTS) scripts/clean_ml_duckdb_fast.py | data
+> test -n "$(ML_INPUTS)" || { echo "No data/ml-kw-match-*.csv inputs found"; exit 1; }
+> python scripts/clean_ml_duckdb_fast.py \
+>   --input $(ML_INPUTS) \
+>   --output $(ML_CLEANED) \
+>   --threads $(ML_CLEAN_THREADS)
+
+data:
+> mkdir -p $@
+
+ml-cleaned: $(ML_CLEANED)
+.PHONY: ml-cleaned
+
+$(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params | $(STATE_DIR)
+> python scripts/run_multilingual_keyword_prefix.py \
+>   --input $(ML_CLEANED) \
+>   --cleaned-output $(ML_CLEANED) \
+>   --keep-cleaned \
+>   --db $(ML_DB) \
+>   --targets $(ML_TARGETS) \
+>   --model $(ML_MODEL) \
+>   --embedding-run-id $(ML_EMBEDDING_RUN_ID) \
+>   --batch-size $(ML_BATCH_SIZE) \
+>   --index-workers $(ML_INDEX_WORKERS) \
+>   --embedding-dtype $(ML_EMBEDDING_DTYPE) \
+>   --no-embedding \
+>   --context-radius $(ML_CONTEXT_RADIUS)
+> touch $@
+
+ml-index: $(ML_INDEX_STAMP)
+.PHONY: ml-index
+
+$(ML_EMBED_STAMP): $(ML_INDEX_STAMP) $(ML_DB) $(ML_EMBED_SOURCES) $(STATE_DIR)/ml-embed.params | $(STATE_DIR)
+> python scripts/run_multilingual_keyword_prefix.py \
+>   --input $(ML_CLEANED) \
+>   --cleaned-output $(ML_CLEANED) \
+>   --keep-cleaned \
+>   --db $(ML_DB) \
+>   --targets $(ML_TARGETS) \
+>   --model $(ML_MODEL) \
+>   --embedding-run-id $(ML_EMBEDDING_RUN_ID) \
+>   --batch-size $(ML_BATCH_SIZE) \
+>   --embedding-devices $(ML_EMBEDDING_DEVICES) \
+>   --embedding-dtype $(ML_EMBEDDING_DTYPE) \
+>   --embedding-only \
+>   --context-radius $(ML_CONTEXT_RADIUS)
+> touch $@
+
+ml-embed: $(ML_EMBED_STAMP)
+.PHONY: ml-embed
+
+ml-prefix: $(ML_EMBED_STAMP)
+.PHONY: ml-prefix
+
+$(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(ML_DB) | $(STATE_DIR)
+> python -m tracecc.cli prefix-report \
+>   --db $(ML_DB) \
+>   --out $(ML_REPORT_DIR) \
+>   --windows $(ML_WINDOWS) \
+>   --min-support 1 \
+>   --heatmap-min-support 1
+> touch $@
+
+ml-report: $(ML_REPORT_STAMP)
+.PHONY: ml-report
+
+ml-report-only:
+> python -m tracecc.cli prefix-report \
+>   --db $(ML_DB) \
+>   --out $(ML_REPORT_DIR) \
+>   --windows $(ML_WINDOWS) \
+>   --min-support 1 \
+>   --heatmap-min-support 1
+.PHONY: ml-report-only
+
+ml-run: ml-report
+.PHONY: ml-run
+
+run-remote-preprocess: sync-preprocess-to-remote
+> $(SSH) $(REMOTE_HOST) "cd $(REMOTE_DIR) && make remote-preprocess REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES)"
+.PHONY: run-remote-preprocess
 
 shell: $(CONTAINER_SIF)
 > $(APPTAINER) shell $(GPU_FLAGS) $(CONTAINER_SIF)
