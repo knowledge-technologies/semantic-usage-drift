@@ -27,6 +27,13 @@ ml_script = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(ml_script)
 
+CLEAN_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts/clean_ml_duckdb_fast.py"
+CLEAN_SPEC = importlib.util.spec_from_file_location("clean_ml_duckdb_fast", CLEAN_SCRIPT_PATH)
+assert CLEAN_SPEC is not None
+ml_clean_script = importlib.util.module_from_spec(CLEAN_SPEC)
+assert CLEAN_SPEC.loader is not None
+CLEAN_SPEC.loader.exec_module(ml_clean_script)
+
 
 class PrefixFakeEmbedder:
     def encode(
@@ -84,89 +91,56 @@ def test_default_target_file_maps_representative_variants() -> None:
     assert latin_nato and latin_nato[0].case_sensitive
 
 
-def test_default_cleaned_paths() -> None:
-    inputs = [Path("data/ml-kw-match-00.csv"), Path("data/ml-kw-match-01.csv")]
-
-    assert ml_script.default_cleaned_paths(inputs, Path("data/cleaned")) == [
-        Path("data/cleaned/ml-kw-match-00.cleaned.csv"),
-        Path("data/cleaned/ml-kw-match-01.cleaned.csv"),
+def test_default_multilingual_input_is_combined_cleaned_parquet() -> None:
+    assert ml_script.default_input_paths() == [
+        Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")
     ]
 
 
-def test_clean_multilingual_shards_uses_combined_cleaner(
+def test_duckdb_cleanup_drops_rows_when_published_created_gap_exceeds_six_months(
     tmp_path: Path,
-    monkeypatch,
 ) -> None:
     source = tmp_path / "ml-kw-match-00.csv"
-    output = tmp_path / "cleaned/ml-kw-match-00.cleaned.csv"
+    output = tmp_path / "ml-kw-match.cleaned.parquet"
     _keyword_frame(
         [
             {
-                "uuid": "d1",
+                "uuid": "kept-exact",
                 "published": "2020-01-01T00:00:00.000Z",
                 "categories": "['zda']",
                 "title": "Title",
                 "body": "Body",
-            }
-        ]
-    ).to_csv(source, index=False)
-    calls: list[tuple[Path, Path, Any]] = []
-
-    def fake_clean(
-        input_path: Path,
-        output_path: Path,
-        **kwargs: Any,
-    ) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-        calls.append((input_path, output_path, kwargs))
-        pd.read_csv(input_path).to_csv(output_path, index=False)
-        return ((0, 0, 0), (0, 0, 0))
-
-    monkeypatch.setattr(ml_script, "clean_corpus_file_with_second_pass", fake_clean)
-
-    cleaned = ml_script.clean_multilingual_shards([source], [output])
-
-    assert cleaned == [output]
-    assert output.exists()
-    assert len(calls) == 1
-    assert calls[0][2]["main_text_col"] == "body"
-    assert calls[0][2]["second_pass_text_cols"] == ["title", "body"]
-
-
-def test_clean_multilingual_shards_keep_cleaned_skips_existing(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    source = tmp_path / "ml-kw-match-00.csv"
-    output = tmp_path / "cleaned/ml-kw-match-00.cleaned.csv"
-    source.write_text("uuid,body,title\n", encoding="utf-8")
-    output.parent.mkdir(parents=True)
-    output.write_text("already clean", encoding="utf-8")
-
-    def fail_clean(*_args: Any, **_kwargs: Any) -> tuple[int, int, int]:
-        raise AssertionError("cleaner should not run")
-
-    monkeypatch.setattr(ml_script, "clean_corpus_file_with_second_pass", fail_clean)
-
-    assert ml_script.clean_multilingual_shards([source], [output], keep_cleaned=True) == [output]
-
-
-def test_documents_from_multilingual_frame_falls_back_to_created_timestamp() -> None:
-    frame = _keyword_frame(
-        [
+                "created": "2020-07-01T00:00:00.000Z",
+            },
             {
-                "uuid": "d1",
-                "created": "2024-05-22T05:17:33.877Z",
-                "published": None,
+                "uuid": "kept-missing",
+                "published": "",
                 "categories": "['volkswagen']",
                 "title": "Volkswagen",
                 "body": "Body",
-            }
+                "created": "2024-05-22T05:17:33.877Z",
+            },
+            {
+                "uuid": "dropped",
+                "published": "2020-01-01T00:00:00.000Z",
+                "categories": "['nato']",
+                "title": "NATO",
+                "body": "Body",
+                "created": "2020-07-02T00:00:00.000Z",
+            },
         ]
-    )
+    ).to_csv(source, index=False)
+    connection = duckdb.connect(":memory:")
+    try:
+        ml_clean_script.load_all_shards(connection, [source])
+        ml_clean_script.clean_loaded_shards(connection)
+        assert ml_clean_script.export_cleaned(connection, output) == 2
+    finally:
+        connection.close()
 
-    documents = ml_core.documents_from_multilingual_frame(frame, source_file=Path("fixture.csv"))
+    rows = pd.read_parquet(output)
 
-    assert str(documents.loc[0, "timestamp"]) == "2024-05-22 05:17:33.877000+00:00"
+    assert sorted(rows["uuid"]) == ["kept-exact", "kept-missing"]
 
 
 def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path: Path) -> None:
@@ -202,6 +176,36 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
         "Delo",
         "['volkswagen']",
     )
+
+
+def test_duckdb_native_ingestion_filters_large_published_created_gap(tmp_path: Path) -> None:
+    shard = tmp_path / "ml-kw-match.cleaned.csv"
+    _keyword_frame(
+        [
+            {
+                "uuid": "kept",
+                "published": "2020-01-01T00:00:00.000Z",
+                "created": "2020-07-01T00:00:00.000Z",
+                "categories": "['zda']",
+                "title": "ZDA",
+                "body": "Body",
+            },
+            {
+                "uuid": "dropped",
+                "published": "2020-01-01T00:00:00.000Z",
+                "created": "2020-07-02T00:00:00.000Z",
+                "categories": "['nato']",
+                "title": "NATO",
+                "body": "Body",
+            },
+        ]
+    ).to_csv(shard, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+
+    assert ml_core.ingest_multilingual_csv_native(connection, shard) == 1
+
+    assert connection.execute("SELECT document_id FROM documents").fetchall() == [("kept",)]
 
 
 def test_duckdb_native_ingestion_accepts_parquet(tmp_path: Path) -> None:
@@ -248,18 +252,7 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
     ).to_csv(shard, index=False)
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    documents = ml_core.documents_from_multilingual_frame(pd.read_csv(shard), source_file=shard)
-    connection.register("_docs", documents)
-    try:
-        connection.execute(
-            """
-            INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
-            SELECT document_id, timestamp, text, metadata::JSON, source_file
-            FROM _docs
-            """
-        )
-    finally:
-        connection.unregister("_docs")
+    ml_core.ingest_multilingual_csv_native(connection, shard)
 
     count = ml_core.run_multilingual_keyword_prefix(
         connection,
@@ -596,10 +589,7 @@ def test_script_no_embedding_indexes_without_prefix_rows(
         [
             "run_multilingual_keyword_prefix.py",
             "--input",
-            str(raw),
-            "--cleaned-output",
             str(cleaned),
-            "--keep-cleaned",
             "--targets",
             str(targets),
             "--db",

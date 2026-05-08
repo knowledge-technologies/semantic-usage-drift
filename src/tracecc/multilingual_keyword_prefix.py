@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import duckdb
-import pandas as pd
 
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.pipeline_state import record_step_state
@@ -72,46 +70,6 @@ def file_config(paths: Sequence[Path]) -> list[dict[str, Any]]:
         }
         for path in paths
     ]
-
-
-def documents_from_multilingual_frame(frame: pd.DataFrame, *, source_file: Path) -> pd.DataFrame:
-    """Validate and normalize one multilingual keyword-match frame."""
-    missing = [column for column in DOCUMENT_COLS if column not in frame.columns]
-    if missing:
-        raise ValueError(f"Missing required columns: {', '.join(missing)}")
-
-    title = frame["title"].fillna("").astype(str)
-    body = frame["body"].fillna("").astype(str)
-    metadata_frame = (
-        frame.loc[:, METADATA_COLS].astype(object).where(pd.notna(frame[METADATA_COLS]), None)
-    )
-    published_timestamp = pd.to_datetime(frame["published"], utc=False, errors="coerce")
-    created_timestamp = pd.to_datetime(frame["created"], utc=False, errors="coerce")
-    timestamp = published_timestamp.fillna(created_timestamp)
-    documents = pd.DataFrame(
-        {
-            "document_id": frame["uuid"].astype(str).astype(object),
-            "timestamp": timestamp,
-            "text": (title + "\n\n" + body).astype(object),
-            "metadata": pd.Series(
-                [
-                    json.dumps(record, default=str, ensure_ascii=False)
-                    for record in metadata_frame.to_dict("records")
-                ],
-                dtype=object,
-            ),
-            "source_file": pd.Series([str(source_file)] * len(frame), dtype=object),
-        }
-    )
-    if documents["timestamp"].isna().any():
-        bad = frame.loc[documents["timestamp"].isna(), ["uuid", "published", "created"]].head(5)
-        raise ValueError(
-            f"{source_file}: published/created contain unparseable timestamps; "
-            f"examples: {bad.to_dict('records')}"
-        )
-    if documents["document_id"].duplicated().any():
-        raise ValueError("uuid contains duplicate document ids")
-    return cast(pd.DataFrame, documents)
 
 
 def ingest_multilingual_csv_native(
@@ -184,6 +142,17 @@ def ingest_multilingual_csv_native(
             )::JSON AS metadata,
             {source_file_sql} AS source_file
         FROM {source}
+        WHERE NOT (
+            TRY_CAST(NULLIF(published, '') AS TIMESTAMP) IS NOT NULL
+            AND TRY_CAST(NULLIF(created, '') AS TIMESTAMP) IS NOT NULL
+            AND GREATEST(
+                TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
+                TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
+            ) > LEAST(
+                TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
+                TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
+            ) + INTERVAL 6 MONTH
+        )
         {conflict_clause}
         """
     )

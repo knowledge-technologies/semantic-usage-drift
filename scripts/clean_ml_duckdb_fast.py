@@ -56,6 +56,19 @@ LEADING_BODY_TRIM_REGEX = (
     rf"^[\s\S]*?({STABLE_WORD}[[:space:]]+"
     rf"{STABLE_WORD}[[:space:]]+{STABLE_WORD})"
 )
+PUBLISHED_CREATED_GAP_FILTER_SQL = """
+NOT (
+    TRY_CAST(NULLIF(published, '') AS TIMESTAMP) IS NOT NULL
+    AND TRY_CAST(NULLIF(created, '') AS TIMESTAMP) IS NOT NULL
+    AND GREATEST(
+        TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
+        TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
+    ) > LEAST(
+        TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
+        TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
+    ) + INTERVAL 6 MONTH
+)
+"""
 
 
 def default_input_paths() -> list[Path]:
@@ -194,6 +207,7 @@ def clean_loaded_shards(connection: duckdb.DuckDBPyConnection) -> None:
             include_internal=True,
             clean_text=True,
         )
+        + f" WHERE {PUBLISHED_CREATED_GAP_FILTER_SQL}"
     )
 
 

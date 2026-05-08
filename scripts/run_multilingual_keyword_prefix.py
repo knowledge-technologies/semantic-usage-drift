@@ -9,7 +9,6 @@ from pathlib import Path
 import duckdb
 
 import tracecc.multilingual_keyword_prefix as ml_keyword_prefix
-from tracecc.clean import clean_corpus_file_with_second_pass
 from tracecc.db import ensure_schema
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.pipeline_state import record_step_state, step_state_status
@@ -22,70 +21,15 @@ from tracecc.progress import progress_iter
 from tracecc.target_rules import load_target_rules, materialize_target_rule_occurrences
 
 DEFAULT_TARGETS = Path("data/ml_kw_targets.txt")
-DEFAULT_CLEANED_DIR = Path("data/cleaned")
+DEFAULT_INPUT = Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")
 DEFAULT_DB = Path("data/ml_keyword_prefix.duckdb")
 DEFAULT_MODEL = Path("model/focus-v3-pyramid-06-08-s16-nopsl")
 DEFAULT_RUN_ID = "xlmr-large-ml-keywords-v1"
 
 
 def default_input_paths() -> list[Path]:
-    """Return sorted multilingual keyword-match CSV shards."""
-    return sorted(Path("data").glob("ml-kw-match-*.csv"))
-
-
-def default_cleaned_paths(inputs: Sequence[Path], cleaned_dir: Path) -> list[Path]:
-    """Return default cleaned shard paths for input CSV shards."""
-    return [cleaned_dir / f"{path.stem}.cleaned{path.suffix}" for path in inputs]
-
-
-def clean_multilingual_shards(
-    inputs: Sequence[Path],
-    outputs: Sequence[Path],
-    *,
-    keep_cleaned: bool = False,
-    show_progress: bool = False,
-) -> list[Path]:
-    """Clean raw shards with the main body pass and second title/body pass."""
-    if len(inputs) != len(outputs):
-        raise ValueError("inputs and outputs must have the same length")
-    cleaned_paths: list[Path] = []
-    for input_path, output_path in progress_iter(
-        zip(inputs, outputs, strict=True),
-        enabled=True,
-        total=len(inputs),
-        desc="Cleaning shards",
-        unit="shard",
-    ):
-        if keep_cleaned and output_path.exists():
-            cleaned_paths.append(output_path)
-            continue
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        clean_corpus_file_with_second_pass(
-            input_path,
-            output_path,
-            main_text_col="body",
-            second_pass_text_cols=["title", "body"],
-            show_progress=show_progress,
-        )
-        cleaned_paths.append(output_path)
-    return cleaned_paths
-
-
-def should_skip_cleaning(
-    inputs: Sequence[Path],
-    outputs: Sequence[Path],
-    *,
-    keep_cleaned: bool,
-) -> bool:
-    """Return whether cleaning is already represented by existing output paths."""
-    return (
-        keep_cleaned
-        and len(inputs) == len(outputs)
-        and all(
-            input_path == output_path and output_path.exists()
-            for input_path, output_path in zip(inputs, outputs, strict=True)
-        )
-    )
+    """Return the default cleaned multilingual keyword-match input."""
+    return [DEFAULT_INPUT]
 
 
 def ingest_multilingual_keyword_shards(
@@ -108,8 +52,6 @@ def ingest_multilingual_keyword_shards(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, nargs="*", default=None)
-    parser.add_argument("--cleaned-output", type=Path, nargs="*", default=None)
-    parser.add_argument("--cleaned-dir", type=Path, default=DEFAULT_CLEANED_DIR)
     parser.add_argument("--targets", type=Path, default=DEFAULT_TARGETS)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
@@ -133,10 +75,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--check-config", action="store_true")
     parser.add_argument("--keep-db", action="store_true")
-    parser.add_argument("--keep-cleaned", action="store_true")
     parser.add_argument("--no-embedding", action="store_true")
     parser.add_argument("--embedding-only", action="store_true")
-    parser.add_argument("--show-clean-progress", action="store_true")
     return parser.parse_args()
 
 
@@ -150,19 +90,12 @@ def main() -> None:
     inputs = sorted(args.input) if args.input is not None else default_input_paths()
     if not inputs:
         raise ValueError("No input shards found")
-    cleaned_outputs = (
-        list(args.cleaned_output)
-        if args.cleaned_output is not None
-        else default_cleaned_paths(inputs, args.cleaned_dir)
-    )
-    if len(cleaned_outputs) != len(inputs):
-        raise ValueError("--cleaned-output must have one path per --input shard")
 
     rule_set = load_target_rules(args.targets)
     index_config = ml_keyword_prefix.word_index_config(
         inputs=inputs,
-        cleaned_outputs=cleaned_outputs,
-        keep_cleaned=args.keep_cleaned,
+        cleaned_outputs=inputs,
+        keep_cleaned=True,
         rule_set=rule_set,
     )
     embedding_config = {
@@ -242,15 +175,7 @@ def main() -> None:
             connection.close()
         return
 
-    if should_skip_cleaning(inputs, cleaned_outputs, keep_cleaned=args.keep_cleaned):
-        cleaned_paths = cleaned_outputs
-    else:
-        cleaned_paths = clean_multilingual_shards(
-            inputs,
-            cleaned_outputs,
-            keep_cleaned=args.keep_cleaned,
-            show_progress=args.show_clean_progress,
-        )
+    cleaned_paths = inputs
 
     if args.db.exists() and not args.keep_db:
         args.db.unlink()
