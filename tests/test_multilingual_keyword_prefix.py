@@ -363,6 +363,76 @@ def test_inventory_snippet_fallback_does_not_fabricate_shifted_term() -> None:
     assert _TERM_MARKER not in snippet
 
 
+def test_prefix_delta_inventory_balances_side_samples() -> None:
+    from tracecc.cli import _prefix_delta_inventory_html
+
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'global_warming')")
+    rows = []
+    prefix_rows = []
+    cumulative = np.zeros(2, dtype=float)
+    for index, day in enumerate(pd.date_range("2020-01-01", periods=6, freq="D"), start=1):
+        document_id = f"d{index}"
+        text = f"Dokument omenja globalno segrevanje {index}."
+        start = text.index("globalno")
+        end = start + len("globalno segrevanje")
+        rows.append((document_id, day, text, "{}", "test", f"o{index}", start, end))
+        vector = np.asarray([1.0, 0.0] if index % 2 else [0.0, 1.0], dtype=float)
+        cumulative = cumulative + vector
+        prefix_rows.append(("run", 1, day.date(), index, cumulative.tolist()))
+    connection.executemany(
+        """
+        INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
+        VALUES (?, ?, ?, ?::JSON, ?)
+        """,
+        [
+            (document_id, day, text, metadata, source_file)
+            for document_id, day, text, metadata, source_file, *_rest in rows
+        ],
+    )
+    connection.executemany(
+        """
+        INSERT INTO word_occurrences (
+            occurrence_id, lemma_id, document_id, char_start, char_end, timestamp
+        )
+        VALUES (?, 1, ?, ?, ?, ?)
+        """,
+        [
+            (occurrence_id, document_id, start, end, day)
+            for document_id, day, _text, _metadata, _source_file, occurrence_id, start, end in rows
+        ],
+    )
+    connection.executemany(
+        """
+        INSERT INTO lemma_day_prefix (embedding_run_id, lemma_id, day, cum_n, cum_vector_sum)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        prefix_rows,
+    )
+
+    html = _prefix_delta_inventory_html(
+        connection,
+        pd.Series(
+            {
+                "concept_id": "global_warming",
+                "lemma_id": 1,
+                "comparison_start": pd.Timestamp("2020-01-01"),
+                "comparison_end": pd.Timestamp("2020-01-05"),
+                "window_start": pd.Timestamp("2020-01-05"),
+                "window_end": pd.Timestamp("2020-01-07"),
+            }
+        ),
+        embedding_run_id="run",
+        context_words=4,
+        inventory_sample=10,
+        inventory_seed=13,
+    )
+
+    assert "Baseline side: 2 sampled nodes from 4 available" in html
+    assert "Current side: 2 sampled nodes from 2 available" in html
+
+
 def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: Path) -> None:
     raw = tmp_path / "ml-kw-match-00.csv"
     raw.write_text("a\n1\n", encoding="utf-8")

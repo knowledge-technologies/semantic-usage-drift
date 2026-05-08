@@ -623,6 +623,7 @@ def _prefix_delta_inventory_html(
         SenseInventory,
         SideMetadata,
         _cluster_occurrences,
+        _rebalance_sampled_sides,
         _summarize_joint_communities,
         render_sense_inventory_html,
     )
@@ -632,29 +633,84 @@ def _prefix_delta_inventory_html(
         lemma_id = _lemma_id_for_concept(connection, str(period["concept_id"]))
     if lemma_id is None:
         return ""
-    baseline = _prefix_delta_units(
+    baseline_start = pd.Timestamp(period["comparison_start"])
+    baseline_end = pd.Timestamp(period["comparison_end"])
+    current_start = pd.Timestamp(period["window_start"])
+    current_end = pd.Timestamp(period["window_end"])
+    baseline_available = _prefix_delta_unit_count(
         connection,
         embedding_run_id=embedding_run_id,
         lemma_id=int(lemma_id),
-        start=pd.Timestamp(period["comparison_start"]),
-        end=pd.Timestamp(period["comparison_end"]),
-        side="baseline",
-        context_words=context_words,
-        limit=inventory_sample,
-        seed=inventory_seed,
+        start=baseline_start,
+        end=baseline_end,
     )
+    current_available = _prefix_delta_unit_count(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=int(lemma_id),
+        start=current_start,
+        end=current_end,
+    )
+    if baseline_available == 0 or current_available == 0:
+        return ""
+    current_limit = min(max(1, inventory_sample), current_available)
     current = _prefix_delta_units(
         connection,
         embedding_run_id=embedding_run_id,
         lemma_id=int(lemma_id),
-        start=pd.Timestamp(period["window_start"]),
-        end=pd.Timestamp(period["window_end"]),
+        start=current_start,
+        end=current_end,
         side="current",
         context_words=context_words,
-        limit=inventory_sample,
+        limit=current_limit,
         seed=inventory_seed + 1,
     )
-    if baseline.empty and current.empty:
+    if current.empty:
+        return ""
+    baseline_limit = min(len(current), baseline_available)
+    baseline = _prefix_delta_units(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=int(lemma_id),
+        start=baseline_start,
+        end=baseline_end,
+        side="baseline",
+        context_words=context_words,
+        limit=baseline_limit,
+        seed=inventory_seed,
+    )
+    if baseline.empty or current.empty:
+        return ""
+    baseline_meta = SideMetadata(
+        side="baseline",
+        original_start=baseline_start,
+        original_end=baseline_end,
+        expanded_start=baseline_start,
+        expanded_end=baseline_end,
+        original_nodes=baseline_available,
+        expanded_nodes=baseline_available,
+        target_nodes=baseline_limit,
+        sampled_nodes=len(baseline),
+    )
+    current_meta = SideMetadata(
+        side="current",
+        original_start=current_start,
+        original_end=current_end,
+        expanded_start=current_start,
+        expanded_end=current_end,
+        original_nodes=current_available,
+        expanded_nodes=current_available,
+        target_nodes=current_limit,
+        sampled_nodes=len(current),
+    )
+    baseline, baseline_meta, current, current_meta = _rebalance_sampled_sides(
+        baseline_sampled=baseline,
+        baseline_meta=baseline_meta,
+        current_sampled=current,
+        current_meta=current_meta,
+        seed=inventory_seed,
+    )
+    if baseline.empty or current.empty or baseline_meta is None or current_meta is None:
         return ""
     joint = pd.concat([baseline, current], ignore_index=True)
     cluster = _cluster_occurrences(joint, mutual_k=20, tiny_fraction=0.02, seed=13)
@@ -662,28 +718,8 @@ def _prefix_delta_inventory_html(
     current_total = int((joint["side"] == "current").sum())
     inventory = SenseInventory(
         concept_id=str(period["concept_id"]),
-        baseline=SideMetadata(
-            side="baseline",
-            original_start=pd.Timestamp(period["comparison_start"]),
-            original_end=pd.Timestamp(period["comparison_end"]),
-            expanded_start=pd.Timestamp(period["comparison_start"]),
-            expanded_end=pd.Timestamp(period["comparison_end"]),
-            original_nodes=baseline_total,
-            expanded_nodes=baseline_total,
-            target_nodes=baseline_total,
-            sampled_nodes=baseline_total,
-        ),
-        current=SideMetadata(
-            side="current",
-            original_start=pd.Timestamp(period["window_start"]),
-            original_end=pd.Timestamp(period["window_end"]),
-            expanded_start=pd.Timestamp(period["window_start"]),
-            expanded_end=pd.Timestamp(period["window_end"]),
-            original_nodes=current_total,
-            expanded_nodes=current_total,
-            target_nodes=current_total,
-            sampled_nodes=current_total,
-        ),
+        baseline=baseline_meta,
+        current=current_meta,
         communities=_summarize_joint_communities(
             joint,
             np.asarray(cluster.labels),
@@ -699,6 +735,34 @@ def _prefix_delta_inventory_html(
         tiny_fraction=0.02,
     )
     return render_sense_inventory_html(inventory)
+
+
+def _prefix_delta_unit_count(
+    connection: object,
+    *,
+    embedding_run_id: str,
+    lemma_id: int,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+) -> int:
+    """Return available prefix-delta units for one interval."""
+    start_day = pd.Timestamp(start).normalize()
+    end_day = pd.Timestamp(end).normalize()
+    if end_day <= start_day:
+        end_day = start_day + pd.Timedelta(days=1)
+    return int(
+        connection.execute(  # type: ignore[attr-defined]
+            """
+            SELECT COUNT(*)
+            FROM lemma_day_prefix
+            WHERE embedding_run_id = ?
+              AND lemma_id = ?
+              AND day >= ?
+              AND day < ?
+            """,
+            [embedding_run_id, lemma_id, start_day, end_day],
+        ).fetchone()[0]
+    )
 
 
 def _prefix_delta_units(
@@ -720,18 +784,12 @@ def _prefix_delta_units(
     end_day = pd.Timestamp(end).normalize()
     if end_day <= start_day:
         end_day = start_day + pd.Timedelta(days=1)
-    window_count = int(
-        connection.execute(  # type: ignore[attr-defined]
-            """
-            SELECT COUNT(*)
-            FROM lemma_day_prefix
-            WHERE embedding_run_id = ?
-              AND lemma_id = ?
-              AND day >= ?
-              AND day < ?
-            """,
-            [embedding_run_id, lemma_id, start_day, end_day],
-        ).fetchone()[0]
+    window_count = _prefix_delta_unit_count(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=lemma_id,
+        start=start_day,
+        end=end_day,
     )
     if window_count == 0:
         return pd.DataFrame(
