@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import re
 import zlib
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-import re
 from typing import cast
 
 import duckdb
@@ -1846,7 +1846,7 @@ def _step_aligned_end_at_or_after(
 
 
 def _store_drift_scores(connection: duckdb.DuckDBPyConnection, scores: pd.DataFrame) -> None:
-    connection.execute("DELETE FROM drift_scores")
+    connection.execute("DELETE FROM drift_scores WHERE analysis_run_id IS NULL")
     if scores.empty:
         return
     frame = scores.copy()

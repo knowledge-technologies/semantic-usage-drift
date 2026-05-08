@@ -1,0 +1,1248 @@
+"""Prefix-only semantic shift pipeline for large all-word corpora."""
+
+from __future__ import annotations
+
+import hashlib
+import multiprocessing as mp
+import queue
+import re
+import traceback
+import uuid
+from bisect import bisect_left
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Protocol, cast
+
+import duckdb
+import numpy as np
+import pandas as pd
+
+from tracecc.embeddings import OccurrenceContext, l2_normalize
+from tracecc.progress import progress_iter
+from tracecc.sketch import parse_window_spec
+from tracecc.text import (
+    TextSpan,
+    context_slice,
+    context_window,
+    normalize_for_match,
+)
+
+WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
+DEFAULT_PREFIX_DIM = 32
+
+
+class PrefixEmbedder(Protocol):
+    """Embed occurrence contexts without requiring a concrete model class."""
+
+    def encode(
+        self,
+        contexts: Sequence[OccurrenceContext],
+    ) -> tuple[list[list[float]], list[str | None]]: ...
+
+
+@dataclass(frozen=True)
+class WindowAggregate:
+    """Count and vector sum reconstructed from prefix rows."""
+
+    n: int
+    vector_sum: np.ndarray
+
+    @property
+    def mean(self) -> np.ndarray:
+        if self.n == 0:
+            return self.vector_sum.copy()
+        return self.vector_sum / float(self.n)
+
+
+def simple_lemma(token: str) -> str:
+    """Return a stable, lightweight lemma surrogate for all-word indexing."""
+    return normalize_for_match(token).strip()
+
+
+def normalize_term_rule(rule: str) -> str:
+    """Normalize a single allow/block rule with the matching normalizer."""
+    return normalize_for_match(rule).strip()
+
+
+@lru_cache(maxsize=1)
+def slovene_lemmatizer() -> object:
+    """Load the Slovene lemmatizer lazily."""
+    from lemmagen3 import Lemmatizer
+
+    return Lemmatizer("sl")
+
+
+def slovene_lemma(token: str) -> str:
+    """Return a Slovene lemma for an alphabetic token."""
+    normalized = token.casefold()
+    if not normalized.isalpha():
+        return ""
+    lemmatizer = slovene_lemmatizer()
+    return str(lemmatizer.lemmatize(normalized)).strip()
+
+
+def iter_word_spans(
+    text: str,
+    *,
+    language: str | None = None,
+) -> Iterable[tuple[str, TextSpan]]:
+    """Yield normalized word tokens and source character spans."""
+    for match in WORD_TOKEN_PATTERN.finditer(text):
+        lemma = slovene_lemma(match.group()) if language == "sl" else simple_lemma(match.group())
+        if not lemma:
+            continue
+        yield lemma, TextSpan(match.start(), match.end())
+
+
+def word_occurrence_id(*, document_id: str, lemma_id: int, span: TextSpan) -> str:
+    """Build a stable id for one indexed word occurrence."""
+    raw = f"{document_id}\0{lemma_id}\0{span.start}\0{span.end}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+
+def index_word_occurrences(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    chunk_size: int = 1000,
+    language: str | None = None,
+) -> int:
+    """Tokenize documents and write one context-free row per word occurrence."""
+    from tracecc.target_rules import materialize_target_rule_occurrences, rules_from_lines
+
+    return materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["+*:lemma"]),
+        language=language,
+        chunk_size=chunk_size,
+    )
+
+
+def index_mwe_occurrences(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    terms: Sequence[str],
+    chunk_size: int = 1000,
+) -> int:
+    """Materialize exact multiword expression occurrences as phrase lemmas."""
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+
+    normalized_terms = sorted(
+        {
+            normalize_for_match(term).strip()
+            for term in terms
+            if len(normalize_for_match(term).strip().split()) > 1
+        }
+    )
+    if not normalized_terms:
+        return 0
+    from tracecc.target_rules import materialize_target_rule_occurrences, rules_from_lines
+
+    return materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines([f"+{term}:concept:{term}" for term in normalized_terms]),
+        chunk_size=chunk_size,
+    )
+
+
+def embed_word_occurrences_to_prefix(
+    connection: duckdb.DuckDBPyConnection,
+    embedder: PrefixEmbedder,
+    *,
+    embedding_run_id: str | None = None,
+    model_name: str,
+    dimension: int = DEFAULT_PREFIX_DIM,
+    context_tokens: int = 64,
+    batch_size: int = 256,
+    show_progress: bool = False,
+) -> int:
+    """Embed word occurrences in batches, rebuild one prefix run, and discard vectors."""
+    if dimension <= 0:
+        raise ValueError("dimension must be positive")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    _ = model_name
+    run_id = embedding_run_id or str(uuid.uuid4())
+    connection.execute("DELETE FROM lemma_day_prefix WHERE embedding_run_id = ?", [run_id])
+    total_occurrences = int(
+        connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
+    )
+    if total_occurrences == 0:
+        return 0
+    total_batches = (total_occurrences + batch_size - 1) // batch_size
+
+    embedded_count = 0
+    all_daily_sums: dict[tuple[int, pd.Timestamp], np.ndarray] = {}
+    all_daily_counts: dict[tuple[int, pd.Timestamp], int] = {}
+    cursor = connection.execute(
+        """
+        SELECT
+            o.occurrence_id,
+            o.document_id,
+            o.lemma_id,
+            o.timestamp,
+            d.text,
+            o.char_start,
+            o.char_end
+        FROM word_occurrences o
+        JOIN documents d USING (document_id)
+        ORDER BY o.occurrence_id
+        """
+    )
+    for batch_index in progress_iter(
+        range(total_batches),
+        enabled=show_progress,
+        total=total_batches,
+        desc="Embedding prefix batches",
+        unit="batch",
+    ):
+        _ = batch_index
+        rows = cursor.fetchmany(batch_size)
+        if not rows:
+            break
+        batch = _word_contexts_from_rows(
+            rows,
+            context_tokens=context_tokens,
+        )
+        vectors, failures = embedder.encode(batch)
+        for context, vector, failure in zip(batch, vectors, failures, strict=True):
+            if failure is not None:
+                continue
+            prefix = _normalized_prefix(vector, dimension=dimension)
+            day = pd.Timestamp(context.timestamp).normalize()
+            lemma_id = int(context.concept_id)
+            key = (lemma_id, day)
+            all_daily_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
+            all_daily_sums[key] += prefix
+            all_daily_counts[key] = all_daily_counts.get(key, 0) + 1
+            embedded_count += 1
+
+    if all_daily_sums:
+        _merge_batch_prefix(
+            connection,
+            embedding_run_id=run_id,
+            daily_sums=all_daily_sums,
+            daily_counts=all_daily_counts,
+            dimension=dimension,
+        )
+    return embedded_count
+
+
+def embed_word_occurrences_to_prefix_multi_gpu(
+    db_path: str,
+    *,
+    model_name: str,
+    devices: Sequence[str],
+    embedding_run_id: str | None = None,
+    dtype: str = "float32",
+    dimension: int = DEFAULT_PREFIX_DIM,
+    context_tokens: int = 64,
+    batch_size: int = 256,
+    show_progress: bool = False,
+) -> int:
+    """Embed word occurrences across multiple CUDA devices and merge prefix atoms."""
+    if dimension <= 0:
+        raise ValueError("dimension must be positive")
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+    normalized_devices = [device.strip() for device in devices if device.strip()]
+    if not normalized_devices:
+        raise ValueError("devices must not be empty")
+
+    run_id = embedding_run_id or str(uuid.uuid4())
+    connection = duckdb.connect(db_path)
+    try:
+        connection.execute("DELETE FROM lemma_day_prefix WHERE embedding_run_id = ?", [run_id])
+        total_occurrences = int(
+            connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
+        )
+    finally:
+        connection.close()
+    if total_occurrences == 0:
+        return 0
+
+    context = mp.get_context("spawn")
+    progress_queue: mp.Queue = context.Queue()
+    result_queue: mp.Queue = context.Queue()
+    processes = [
+        context.Process(
+            target=_embed_word_occurrence_gpu_worker,
+            kwargs={
+                "db_path": db_path,
+                "model_name": model_name,
+                "device": _cuda_device_name(device),
+                "dtype": dtype,
+                "dimension": dimension,
+                "context_tokens": context_tokens,
+                "batch_size": batch_size,
+                "worker_index": worker_index,
+                "worker_count": len(normalized_devices),
+                "progress_queue": progress_queue,
+                "result_queue": result_queue,
+            },
+        )
+        for worker_index, device in enumerate(normalized_devices)
+    ]
+    for process in processes:
+        process.start()
+
+    completed = 0
+    embedded_count = 0
+    all_daily_sums: dict[tuple[int, pd.Timestamp], np.ndarray] = {}
+    all_daily_counts: dict[tuple[int, pd.Timestamp], int] = {}
+    progress = progress_iter(
+        range(total_occurrences),
+        enabled=show_progress,
+        total=total_occurrences,
+        desc=f"Embedding prefix occurrences ({len(processes)} GPUs)",
+        unit="occurrence",
+    )
+    progress_iterator = iter(progress)
+    try:
+        while completed < len(processes):
+            try:
+                message = result_queue.get(timeout=0.2)
+            except queue.Empty as error:
+                _drain_embedding_progress(progress_queue, progress_iterator)
+                if any(process.exitcode not in (None, 0) for process in processes):
+                    failed = [process.exitcode for process in processes if process.exitcode]
+                    raise RuntimeError(
+                        f"Embedding worker exited unexpectedly: {failed}"
+                    ) from error
+                continue
+
+            _drain_embedding_progress(progress_queue, progress_iterator)
+            kind = message[0]
+            if kind == "error":
+                _kind, worker_index, formatted_traceback = message
+                raise RuntimeError(
+                    f"Embedding worker {worker_index} failed:\n{formatted_traceback}"
+                )
+            if kind != "done":
+                raise RuntimeError(f"Unknown embedding worker message: {kind}")
+            _kind, _worker_index, worker_embedded, daily_sums, daily_counts = message
+            embedded_count += int(worker_embedded)
+            _merge_daily_aggregates(
+                all_daily_sums,
+                all_daily_counts,
+                daily_sums,
+                daily_counts,
+                dimension=dimension,
+            )
+            completed += 1
+        _drain_embedding_progress(progress_queue, progress_iterator)
+    finally:
+        for process in processes:
+            process.join(timeout=1)
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+
+    connection = duckdb.connect(db_path)
+    try:
+        if all_daily_sums:
+            _merge_batch_prefix(
+                connection,
+                embedding_run_id=run_id,
+                daily_sums=all_daily_sums,
+                daily_counts=all_daily_counts,
+                dimension=dimension,
+            )
+    finally:
+        connection.close()
+    return embedded_count
+
+
+def reconstruct_window(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    embedding_run_id: str,
+    lemma_id: int,
+    start: pd.Timestamp | str,
+    end: pd.Timestamp | str,
+    dimension: int = DEFAULT_PREFIX_DIM,
+) -> WindowAggregate:
+    """Reconstruct a half-open day window from cumulative prefix rows."""
+    rows = _prefix_rows_for_lemma(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=lemma_id,
+    )
+    return _window_from_prefix_rows(
+        rows,
+        start=pd.Timestamp(start),
+        end=pd.Timestamp(end),
+        dimension=dimension,
+    )
+
+
+def create_analysis_run(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    embedding_run_id: str,
+    window_size: str,
+    window_step: str,
+    baseline: str = "adjacent",
+    min_support: int = 1,
+    scale: str | None = None,
+    analysis_run_id: str | None = None,
+) -> str:
+    """Persist an analysis run keyed by all drift parameters."""
+    if baseline != "adjacent":
+        raise ValueError("baseline must be 'adjacent'")
+    if min_support < 0:
+        raise ValueError("min_support must be non-negative")
+    run_id = analysis_run_id or str(uuid.uuid4())
+    scale_value = scale or window_size
+    connection.execute(
+        """
+        INSERT INTO analysis_runs (
+            analysis_run_id,
+            embedding_run_id,
+            window_size,
+            window_step,
+            baseline,
+            min_support,
+            scale
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (analysis_run_id) DO UPDATE SET
+            embedding_run_id = excluded.embedding_run_id,
+            window_size = excluded.window_size,
+            window_step = excluded.window_step,
+            baseline = excluded.baseline,
+            min_support = excluded.min_support,
+            scale = excluded.scale
+        """,
+        [run_id, embedding_run_id, window_size, window_step, baseline, min_support, scale_value],
+    )
+    return run_id
+
+
+def compute_prefix_drift(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    analysis_run_id: str,
+    dimension: int = DEFAULT_PREFIX_DIM,
+) -> pd.DataFrame:
+    """Compute adjacent-window drift from lemma-day prefix rows and store AUC."""
+    run = connection.execute(
+        """
+        SELECT embedding_run_id, window_size, window_step, baseline, min_support, scale
+        FROM analysis_runs
+        WHERE analysis_run_id = ?
+        """,
+        [analysis_run_id],
+    ).fetchone()
+    if run is None:
+        raise ValueError(f"unknown analysis_run_id: {analysis_run_id}")
+    embedding_run_id, window_size, window_step, baseline, min_support, scale = run
+    if str(baseline) != "adjacent":
+        raise ValueError("baseline must be 'adjacent'")
+
+    _label, window_delta = parse_window_spec(str(window_size))
+    _step_label, step_delta = parse_window_spec(str(window_step))
+    if step_delta <= pd.Timedelta(0):
+        raise ValueError("window_step must be positive")
+
+    prefix = connection.execute(
+        """
+        SELECT lemma_id, day, cum_n, cum_vector_sum
+        FROM lemma_day_prefix
+        WHERE embedding_run_id = ?
+        ORDER BY lemma_id, day
+        """,
+        [embedding_run_id],
+    ).fetchdf()
+    connection.execute("DELETE FROM drift_scores WHERE analysis_run_id = ?", [analysis_run_id])
+    connection.execute(
+        "DELETE FROM semantic_shift_auc WHERE analysis_run_id = ?",
+        [analysis_run_id],
+    )
+    if prefix.empty:
+        return pd.DataFrame(columns=_prefix_drift_columns())
+
+    records: list[dict[str, object]] = []
+    for lemma_id, group in prefix.groupby("lemma_id"):
+        group = cast(pd.DataFrame, group.sort_values("day"))
+        min_day = pd.Timestamp(group["day"].iloc[0]).normalize()
+        max_day = pd.Timestamp(group["day"].iloc[-1]).normalize()
+        current_start = min_day + window_delta
+        while current_start <= max_day:
+            comparison_start = current_start - window_delta
+            comparison_end = current_start
+            window_start = current_start
+            window_end = current_start + window_delta
+            left = _window_from_prefix_rows(
+                group,
+                start=comparison_start,
+                end=comparison_end,
+                dimension=dimension,
+            )
+            right = _window_from_prefix_rows(
+                group,
+                start=window_start,
+                end=window_end,
+                dimension=dimension,
+            )
+            if left.n >= int(min_support) and right.n >= int(min_support):
+                score = _mean_squared_distance(left, right)
+                records.append(
+                    {
+                        "analysis_run_id": analysis_run_id,
+                        "lemma_id": int(lemma_id),
+                        "concept_id": str(int(lemma_id)),
+                        "window_start": window_start,
+                        "window_end": window_end,
+                        "comparison_start": comparison_start,
+                        "comparison_end": comparison_end,
+                        "score": score,
+                        "weighted_score": score,
+                        "left_impurity": 0.0,
+                        "right_impurity": 0.0,
+                        "left_count": left.n,
+                        "right_count": right.n,
+                        "min_support": int(min_support),
+                        "scale": str(scale),
+                        "method": f"prefix{dimension}_adjacent",
+                    }
+                )
+            current_start += step_delta
+
+    result = pd.DataFrame.from_records(records, columns=_prefix_drift_columns())
+    _store_prefix_drift_scores(connection, result)
+    auc = compute_semantic_shift_auc(result, analysis_run_id=analysis_run_id)
+    _store_semantic_shift_auc(connection, auc)
+    return result
+
+
+def compute_semantic_shift_auc(
+    scores: pd.DataFrame,
+    *,
+    analysis_run_id: str,
+) -> pd.DataFrame:
+    """Compute per-lemma score AUC scoped to one analysis run."""
+    if scores.empty:
+        return pd.DataFrame(
+            columns=["analysis_run_id", "lemma_id", "auc", "max_score", "support"]
+        )
+    rows: list[dict[str, object]] = []
+    for lemma_id, group in scores.groupby("lemma_id"):
+        ordered = cast(pd.DataFrame, group.sort_values("window_start"))
+        values = ordered["score"].astype(float).to_numpy()
+        if len(values) <= 1:
+            auc = float(values.sum())
+        else:
+            x = np.arange(len(values), dtype=float)
+            auc = float(np.trapezoid(values, x))
+        rows.append(
+            {
+                "analysis_run_id": analysis_run_id,
+                "lemma_id": int(lemma_id),
+                "auc": auc,
+                "max_score": float(values.max()),
+                "support": int(
+                    ordered[["left_count", "right_count"]].astype(int).to_numpy().sum()
+                ),
+            }
+        )
+    return pd.DataFrame.from_records(
+        rows,
+        columns=["analysis_run_id", "lemma_id", "auc", "max_score", "support"],
+    )
+
+
+def top_shifted_lemmas(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    analysis_run_id: str,
+    top: int = 30,
+) -> pd.DataFrame:
+    """Return top AUC lemmas for exactly one analysis run."""
+    if top <= 0:
+        raise ValueError("top must be positive")
+    return connection.execute(
+        """
+        SELECT a.analysis_run_id, a.lemma_id, l.lemma, a.auc, a.max_score, a.support
+        FROM semantic_shift_auc a
+        JOIN lemmas l USING (lemma_id)
+        WHERE a.analysis_run_id = ?
+        ORDER BY a.auc DESC, a.max_score DESC, a.lemma_id
+        LIMIT ?
+        """,
+        [analysis_run_id, top],
+    ).fetchdf()
+
+
+def heatmap_scores_for_analysis(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    analysis_run_id: str,
+    top: int = 30,
+) -> pd.DataFrame:
+    """Load heatmap-ready drift rows for the top lemmas in one analysis run."""
+    top_rows = top_shifted_lemmas(connection, analysis_run_id=analysis_run_id, top=top)
+    if top_rows.empty:
+        return pd.DataFrame(columns=[*_prefix_drift_columns(), "lemma"])
+    lemma_ids = [int(value) for value in top_rows["lemma_id"].tolist()]
+    return connection.execute(
+        """
+        SELECT d.*, l.lemma
+        FROM drift_scores d
+        JOIN lemmas l ON l.lemma_id = d.lemma_id
+        WHERE d.analysis_run_id = ?
+          AND d.lemma_id IN (SELECT UNNEST(?))
+        ORDER BY d.lemma_id, d.window_start
+        """,
+        [analysis_run_id, lemma_ids],
+    ).fetchdf()
+
+
+def export_prefix_auc_frame(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    embedding_run_id: str,
+    windows: Sequence[str],
+    dimension: int = DEFAULT_PREFIX_DIM,
+    min_support: int = 1,
+) -> pd.DataFrame:
+    """Compute/store drift for each window and return one wide AUC row per lemma."""
+    frames: list[pd.DataFrame] = []
+    for window in windows:
+        window_label, _window_delta = parse_window_spec(window)
+        analysis_run_id = f"{embedding_run_id}-{window_label}-adjacent"
+        create_analysis_run(
+            connection,
+            embedding_run_id=embedding_run_id,
+            window_size=window_label,
+            window_step=window_label,
+            min_support=min_support,
+            analysis_run_id=analysis_run_id,
+        )
+        compute_prefix_drift(
+            connection,
+            analysis_run_id=analysis_run_id,
+            dimension=dimension,
+        )
+        auc = connection.execute(
+            """
+            SELECT
+                l.lemma_id,
+                l.lemma,
+                a.auc,
+                a.max_score,
+                a.support
+            FROM semantic_shift_auc a
+            JOIN lemmas l USING (lemma_id)
+            WHERE a.analysis_run_id = ?
+            ORDER BY l.lemma
+            """,
+            [analysis_run_id],
+        ).fetchdf()
+        if auc.empty:
+            continue
+        frames.append(
+            auc.rename(
+                columns={
+                    "auc": f"auc_{window_label}",
+                    "max_score": f"max_score_{window_label}",
+                    "support": f"support_{window_label}",
+                }
+            )
+        )
+
+    if not frames:
+        return pd.DataFrame(columns=["lemma_id", "lemma"])
+
+    result = frames[0]
+    for frame in frames[1:]:
+        result = result.merge(frame, on=["lemma_id", "lemma"], how="outer")
+    return result.sort_values(["lemma"]).reset_index(drop=True)
+
+
+def sample_occurrence_contexts(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    lemma_id: int,
+    start: pd.Timestamp | str,
+    end: pd.Timestamp | str,
+    limit: int = 20,
+    context_words: int = 8,
+) -> pd.DataFrame:
+    """Sample contexts by slicing documents; no stored context_text is required."""
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+    rows = connection.execute(
+        """
+        SELECT
+            o.occurrence_id,
+            o.lemma_id,
+            l.lemma,
+            o.document_id,
+            o.timestamp,
+            o.char_start,
+            o.char_end,
+            d.text
+        FROM word_occurrences o
+        JOIN lemmas l USING (lemma_id)
+        JOIN documents d USING (document_id)
+        WHERE o.lemma_id = ?
+          AND o.timestamp >= ?
+          AND o.timestamp < ?
+        ORDER BY o.timestamp, o.occurrence_id
+        LIMIT ?
+        """,
+        [lemma_id, pd.Timestamp(start), pd.Timestamp(end), limit],
+    ).fetchdf()
+    if rows.empty:
+        return pd.DataFrame(
+            columns=[
+                "occurrence_id",
+                "lemma_id",
+                "lemma",
+                "document_id",
+                "timestamp",
+                "char_start",
+                "char_end",
+                "snippet",
+            ]
+        )
+    snippets = [
+        context_window(
+            str(row["text"]),
+            TextSpan(int(row["char_start"]), int(row["char_end"])),
+            token_radius=context_words,
+        )
+        for _index, row in rows.iterrows()
+    ]
+    result = rows.drop(columns=["text"]).copy()
+    result["snippet"] = snippets
+    return cast(pd.DataFrame, result)
+
+
+def _ensure_lemmas(connection: duckdb.DuckDBPyConnection, lemmas: Sequence[str]) -> dict[str, int]:
+    if not lemmas:
+        return {}
+    existing = connection.execute(
+        "SELECT lemma_id, lemma FROM lemmas WHERE lemma IN (SELECT UNNEST(?))",
+        [list(lemmas)],
+    ).fetchall()
+    mapping = {str(lemma): int(lemma_id) for lemma_id, lemma in existing}
+    missing = [lemma for lemma in lemmas if lemma not in mapping]
+    if missing:
+        max_id = connection.execute("SELECT COALESCE(MAX(lemma_id), 0) FROM lemmas").fetchone()[0]
+        records = [
+            {"lemma_id": int(max_id) + index + 1, "lemma": lemma}
+            for index, lemma in enumerate(missing)
+        ]
+        frame = pd.DataFrame.from_records(records)
+        frame["lemma"] = frame["lemma"].astype(str).astype(object)
+        connection.register("_tracecc_lemmas", frame)
+        try:
+            connection.execute(
+                """
+                INSERT INTO lemmas (lemma_id, lemma)
+                SELECT lemma_id, lemma FROM _tracecc_lemmas
+                ON CONFLICT (lemma) DO NOTHING
+                """
+            )
+        finally:
+            connection.unregister("_tracecc_lemmas")
+        existing = connection.execute(
+            "SELECT lemma_id, lemma FROM lemmas WHERE lemma IN (SELECT UNNEST(?))",
+            [list(lemmas)],
+        ).fetchall()
+        mapping = {str(lemma): int(lemma_id) for lemma_id, lemma in existing}
+    return mapping
+
+
+def _upsert_word_occurrences(
+    connection: duckdb.DuckDBPyConnection,
+    records: list[dict[str, object]],
+) -> int:
+    frame = pd.DataFrame.from_records(records)
+    for column in ["occurrence_id", "document_id"]:
+        frame[column] = frame[column].astype(str).astype(object)
+    connection.register("_tracecc_word_occurrences", frame)
+    try:
+        connection.execute(
+            """
+            INSERT INTO word_occurrences (
+                occurrence_id,
+                lemma_id,
+                document_id,
+                char_start,
+                char_end,
+                timestamp
+            )
+            SELECT
+                occurrence_id,
+                lemma_id,
+                document_id,
+                char_start,
+                char_end,
+                timestamp
+            FROM _tracecc_word_occurrences
+            ON CONFLICT (occurrence_id) DO UPDATE SET
+                lemma_id = excluded.lemma_id,
+                document_id = excluded.document_id,
+                char_start = excluded.char_start,
+                char_end = excluded.char_end,
+                timestamp = excluded.timestamp
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_word_occurrences")
+    return len(records)
+
+
+def _load_word_contexts(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    context_tokens: int,
+    batch_size: int,
+    offset: int,
+) -> list[OccurrenceContext]:
+    rows = connection.execute(
+        """
+        SELECT
+            o.occurrence_id,
+            o.document_id,
+            o.lemma_id,
+            o.timestamp,
+            d.text,
+            o.char_start,
+            o.char_end
+        FROM word_occurrences o
+        JOIN documents d USING (document_id)
+        ORDER BY o.occurrence_id
+        LIMIT ?
+        OFFSET ?
+        """,
+        [batch_size, offset],
+    ).fetchall()
+    contexts: list[OccurrenceContext] = []
+    for occurrence_id, document_id, lemma_id, timestamp, text, char_start, char_end in rows:
+        span = TextSpan(int(char_start), int(char_end))
+        sliced = context_slice(str(text), span, token_radius=context_tokens)
+        contexts.append(
+            OccurrenceContext(
+                occurrence_id=str(occurrence_id),
+                document_id=str(document_id),
+                concept_id=str(int(lemma_id)),
+                timestamp=timestamp,
+                text=sliced.text,
+                target_span=sliced.target_span,
+            )
+        )
+    return contexts
+
+
+def _word_contexts_from_rows(
+    rows: Sequence[tuple[object, object, object, object, object, object, object]],
+    *,
+    context_tokens: int,
+) -> list[OccurrenceContext]:
+    contexts: list[OccurrenceContext] = []
+    for occurrence_id, document_id, lemma_id, timestamp, text, char_start, char_end in rows:
+        span = TextSpan(int(char_start), int(char_end))
+        sliced = context_slice(str(text), span, token_radius=context_tokens)
+        contexts.append(
+            OccurrenceContext(
+                occurrence_id=str(occurrence_id),
+                document_id=str(document_id),
+                concept_id=str(int(lemma_id)),
+                timestamp=timestamp,
+                text=sliced.text,
+                target_span=sliced.target_span,
+            )
+        )
+    return contexts
+
+
+def _cuda_device_name(device: str) -> str:
+    if device.startswith("cuda") or device == "cpu":
+        return device
+    return f"cuda:{device}"
+
+
+def _drain_embedding_progress(
+    progress_queue: mp.Queue,
+    progress_iterator: Iterable[object],
+) -> None:
+    while True:
+        try:
+            increment = int(progress_queue.get_nowait())
+        except queue.Empty:
+            return
+        for _ in range(increment):
+            next(progress_iterator, None)
+
+
+def _embed_word_occurrence_gpu_worker(
+    *,
+    db_path: str,
+    model_name: str,
+    device: str,
+    dtype: str,
+    dimension: int,
+    context_tokens: int,
+    batch_size: int,
+    worker_index: int,
+    worker_count: int,
+    progress_queue: mp.Queue,
+    result_queue: mp.Queue,
+) -> None:
+    try:
+        from tracecc.embeddings import TransformerSpanEmbedder
+
+        connection = duckdb.connect(db_path, read_only=True)
+        try:
+            embedder = TransformerSpanEmbedder(
+                model_name,
+                device=device,
+                local_files_only=True,
+                dtype=dtype,
+            )
+            cursor = connection.execute(
+                """
+                SELECT
+                    o.occurrence_id,
+                    o.document_id,
+                    o.lemma_id,
+                    o.timestamp,
+                    d.text,
+                    o.char_start,
+                    o.char_end
+                FROM word_occurrences o
+                JOIN documents d USING (document_id)
+                WHERE hash(o.occurrence_id) % ? = ?
+                """,
+                [worker_count, worker_index],
+            )
+            embedded_count = 0
+            daily_sums: dict[tuple[int, pd.Timestamp], np.ndarray] = {}
+            daily_counts: dict[tuple[int, pd.Timestamp], int] = {}
+            while True:
+                rows = cursor.fetchmany(batch_size)
+                if not rows:
+                    break
+                batch = _word_contexts_from_rows(rows, context_tokens=context_tokens)
+                vectors, failures = embedder.encode(batch)
+                for context, vector, failure in zip(batch, vectors, failures, strict=True):
+                    if failure is not None:
+                        continue
+                    prefix = _normalized_prefix(vector, dimension=dimension)
+                    day = pd.Timestamp(context.timestamp).normalize()
+                    lemma_id = int(context.concept_id)
+                    key = (lemma_id, day)
+                    daily_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
+                    daily_sums[key] += prefix
+                    daily_counts[key] = daily_counts.get(key, 0) + 1
+                    embedded_count += 1
+                progress_queue.put(len(rows))
+            result_queue.put(("done", worker_index, embedded_count, daily_sums, daily_counts))
+        finally:
+            connection.close()
+    except Exception:
+        result_queue.put(("error", worker_index, traceback.format_exc()))
+
+
+def _merge_daily_aggregates(
+    target_sums: dict[tuple[int, pd.Timestamp], np.ndarray],
+    target_counts: dict[tuple[int, pd.Timestamp], int],
+    source_sums: dict[tuple[int, pd.Timestamp], np.ndarray],
+    source_counts: dict[tuple[int, pd.Timestamp], int],
+    *,
+    dimension: int,
+) -> None:
+    for key, vector_sum in source_sums.items():
+        target_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
+        target_sums[key] += vector_sum.astype(np.float32)
+        target_counts[key] = target_counts.get(key, 0) + int(source_counts[key])
+
+
+def _normalized_prefix(vector: Iterable[float], *, dimension: int) -> np.ndarray:
+    array = np.asarray(list(vector), dtype=float)
+    if len(array) < dimension:
+        raise ValueError(f"vector has dimension {len(array)}, expected at least {dimension}")
+    return l2_normalize(array[:dimension]).astype(np.float32)
+
+
+def _merge_batch_prefix(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    embedding_run_id: str,
+    daily_sums: dict[tuple[int, pd.Timestamp], np.ndarray],
+    daily_counts: dict[tuple[int, pd.Timestamp], int],
+    dimension: int,
+) -> None:
+    affected = sorted({lemma_id for lemma_id, _day in daily_sums})
+    for lemma_id in affected:
+        atoms = _prefix_atoms_for_lemma(
+            connection,
+            embedding_run_id=embedding_run_id,
+            lemma_id=lemma_id,
+            dimension=dimension,
+        )
+        for (batch_lemma_id, day), vector_sum in daily_sums.items():
+            if batch_lemma_id != lemma_id:
+                continue
+            key = pd.Timestamp(day).normalize()
+            count, existing_sum = atoms.get(
+                key,
+                (0, np.zeros(dimension, dtype=np.float32)),
+            )
+            atoms[key] = (
+                count + daily_counts[(batch_lemma_id, day)],
+                existing_sum + vector_sum.astype(np.float32),
+            )
+        _replace_prefix_for_lemma(
+            connection,
+            embedding_run_id=embedding_run_id,
+            lemma_id=lemma_id,
+            atoms=atoms,
+        )
+
+
+def _prefix_atoms_for_lemma(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    embedding_run_id: str,
+    lemma_id: int,
+    dimension: int,
+) -> dict[pd.Timestamp, tuple[int, np.ndarray]]:
+    rows = _prefix_rows_for_lemma(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=lemma_id,
+    )
+    atoms: dict[pd.Timestamp, tuple[int, np.ndarray]] = {}
+    previous_n = 0
+    previous_sum = np.zeros(dimension, dtype=np.float32)
+    for row in rows.itertuples(index=False):
+        day = pd.Timestamp(row.day).normalize()
+        current_n = int(row.cum_n)
+        current_sum = np.asarray(row.cum_vector_sum, dtype=np.float32)
+        atoms[day] = (current_n - previous_n, current_sum - previous_sum)
+        previous_n = current_n
+        previous_sum = current_sum
+    return atoms
+
+
+def _replace_prefix_for_lemma(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    embedding_run_id: str,
+    lemma_id: int,
+    atoms: dict[pd.Timestamp, tuple[int, np.ndarray]],
+) -> None:
+    connection.execute(
+        "DELETE FROM lemma_day_prefix WHERE embedding_run_id = ? AND lemma_id = ?",
+        [embedding_run_id, lemma_id],
+    )
+    if not atoms:
+        return
+    records: list[dict[str, object]] = []
+    cum_n = 0
+    cum_sum: np.ndarray | None = None
+    for day in sorted(atoms):
+        n, vector_sum = atoms[day]
+        cum_n += int(n)
+        cum_sum = vector_sum.astype(np.float32) if cum_sum is None else cum_sum + vector_sum
+        records.append(
+            {
+                "embedding_run_id": embedding_run_id,
+                "lemma_id": lemma_id,
+                "day": day.date(),
+                "cum_n": cum_n,
+                "cum_vector_sum": cum_sum.astype(float).tolist(),
+            }
+        )
+    frame = pd.DataFrame.from_records(records)
+    frame["embedding_run_id"] = frame["embedding_run_id"].astype(str).astype(object)
+    connection.register("_tracecc_lemma_day_prefix", frame)
+    try:
+        connection.execute(
+            """
+            INSERT INTO lemma_day_prefix (
+                embedding_run_id,
+                lemma_id,
+                day,
+                cum_n,
+                cum_vector_sum
+            )
+            SELECT embedding_run_id, lemma_id, day, cum_n, cum_vector_sum
+            FROM _tracecc_lemma_day_prefix
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_lemma_day_prefix")
+
+
+def _prefix_rows_for_lemma(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    embedding_run_id: str,
+    lemma_id: int,
+) -> pd.DataFrame:
+    rows = connection.execute(
+        """
+        SELECT day, cum_n, cum_vector_sum
+        FROM lemma_day_prefix
+        WHERE embedding_run_id = ? AND lemma_id = ?
+        ORDER BY day
+        """,
+        [embedding_run_id, lemma_id],
+    ).fetchdf()
+    if not rows.empty:
+        rows["day"] = pd.to_datetime(rows["day"])
+    return rows
+
+
+def _window_from_prefix_rows(
+    rows: pd.DataFrame,
+    *,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    dimension: int,
+) -> WindowAggregate:
+    if rows.empty or end <= start:
+        return WindowAggregate(0, np.zeros(dimension, dtype=np.float32))
+    ordered = cast(pd.DataFrame, rows.sort_values("day"))
+    dates = [pd.Timestamp(value).normalize() for value in ordered["day"]]
+    end_prefix = _prefix_at(ordered, dates, pd.Timestamp(end).normalize(), dimension=dimension)
+    start_prefix = _prefix_at(ordered, dates, pd.Timestamp(start).normalize(), dimension=dimension)
+    return WindowAggregate(
+        int(end_prefix[0] - start_prefix[0]),
+        (end_prefix[1] - start_prefix[1]).astype(np.float32),
+    )
+
+
+def _prefix_at(
+    rows: pd.DataFrame,
+    dates: list[pd.Timestamp],
+    exclusive_day: pd.Timestamp,
+    *,
+    dimension: int,
+) -> tuple[int, np.ndarray]:
+    index = bisect_left(dates, exclusive_day) - 1
+    if index < 0:
+        return 0, np.zeros(dimension, dtype=np.float32)
+    row = rows.iloc[index]
+    return int(row["cum_n"]), np.asarray(row["cum_vector_sum"], dtype=np.float32)
+
+
+def _mean_squared_distance(left: WindowAggregate, right: WindowAggregate) -> float:
+    if left.n == 0 or right.n == 0:
+        return 0.0
+    delta = right.mean - left.mean
+    return float(np.dot(delta, delta))
+
+
+def _prefix_drift_columns() -> list[str]:
+    return [
+        "analysis_run_id",
+        "lemma_id",
+        "concept_id",
+        "window_start",
+        "window_end",
+        "comparison_start",
+        "comparison_end",
+        "score",
+        "weighted_score",
+        "left_impurity",
+        "right_impurity",
+        "left_count",
+        "right_count",
+        "min_support",
+        "scale",
+        "method",
+    ]
+
+
+def _store_prefix_drift_scores(
+    connection: duckdb.DuckDBPyConnection,
+    scores: pd.DataFrame,
+) -> None:
+    if scores.empty:
+        return
+    frame = scores.copy()
+    for column in ["analysis_run_id", "concept_id", "scale", "method"]:
+        frame[column] = frame[column].astype(str).astype(object)
+    connection.register("_tracecc_prefix_drift_scores", frame)
+    try:
+        connection.execute(
+            """
+            INSERT INTO drift_scores (
+                analysis_run_id,
+                lemma_id,
+                concept_id,
+                window_start,
+                window_end,
+                comparison_start,
+                comparison_end,
+                score,
+                weighted_score,
+                left_impurity,
+                right_impurity,
+                left_count,
+                right_count,
+                min_support,
+                scale,
+                method
+            )
+            SELECT
+                analysis_run_id,
+                lemma_id,
+                concept_id,
+                window_start,
+                window_end,
+                comparison_start,
+                comparison_end,
+                score,
+                weighted_score,
+                left_impurity,
+                right_impurity,
+                left_count,
+                right_count,
+                min_support,
+                scale,
+                method
+            FROM _tracecc_prefix_drift_scores
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_prefix_drift_scores")
+
+
+def _store_semantic_shift_auc(
+    connection: duckdb.DuckDBPyConnection,
+    auc: pd.DataFrame,
+) -> None:
+    if auc.empty:
+        return
+    auc = auc.copy()
+    auc["analysis_run_id"] = auc["analysis_run_id"].astype(str).astype(object)
+    connection.register("_tracecc_semantic_shift_auc", auc)
+    try:
+        connection.execute(
+            """
+            INSERT INTO semantic_shift_auc (
+                analysis_run_id,
+                lemma_id,
+                auc,
+                max_score,
+                support
+            )
+            SELECT analysis_run_id, lemma_id, auc, max_score, support
+            FROM _tracecc_semantic_shift_auc
+            ON CONFLICT (analysis_run_id, lemma_id) DO UPDATE SET
+                auc = excluded.auc,
+                max_score = excluded.max_score,
+                support = excluded.support
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_semantic_shift_auc")

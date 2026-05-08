@@ -28,25 +28,21 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     )
     connection.execute(
         """
-        CREATE TABLE IF NOT EXISTS targets (
-            concept_id TEXT NOT NULL,
-            term TEXT NOT NULL,
-            normalized_term TEXT NOT NULL,
-            loaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (concept_id, term)
+        CREATE TABLE IF NOT EXISTS lemmas (
+            lemma_id BIGINT PRIMARY KEY,
+            lemma TEXT NOT NULL UNIQUE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """
     )
     connection.execute(
         """
-        CREATE TABLE IF NOT EXISTS occurrences (
+        CREATE TABLE IF NOT EXISTS word_occurrences (
             occurrence_id TEXT PRIMARY KEY,
+            lemma_id BIGINT NOT NULL,
             document_id TEXT NOT NULL,
-            concept_id TEXT NOT NULL,
-            term TEXT NOT NULL,
             char_start INTEGER NOT NULL,
             char_end INTEGER NOT NULL,
-            context_text TEXT NOT NULL,
             timestamp TIMESTAMP NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
@@ -54,29 +50,17 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     )
     connection.execute(
         """
-        CREATE TABLE IF NOT EXISTS vectors (
-            occurrence_id TEXT PRIMARY KEY,
-            concept_id TEXT NOT NULL,
-            document_id TEXT NOT NULL,
-            timestamp TIMESTAMP NOT NULL,
-            model_name TEXT NOT NULL,
-            dimension INTEGER NOT NULL,
-            vector DOUBLE[] NOT NULL,
-            embedded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        CREATE TABLE IF NOT EXISTS lemma_day_prefix (
+            embedding_run_id TEXT NOT NULL,
+            lemma_id BIGINT NOT NULL,
+            day DATE NOT NULL,
+            cum_n UBIGINT NOT NULL,
+            cum_vector_sum FLOAT[] NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (embedding_run_id, lemma_id, day)
         )
         """
     )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS embedding_failures (
-            occurrence_id TEXT PRIMARY KEY,
-            reason TEXT NOT NULL,
-            model_name TEXT NOT NULL,
-            failed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    ensure_prototype_schema(connection, vector_dim=32)
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS drift_scores (
@@ -99,6 +83,43 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         """
     )
     connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS analysis_runs (
+            analysis_run_id TEXT PRIMARY KEY,
+            embedding_run_id TEXT NOT NULL,
+            window_size TEXT NOT NULL,
+            window_step TEXT NOT NULL,
+            baseline TEXT NOT NULL,
+            min_support INTEGER NOT NULL,
+            scale TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS semantic_shift_auc (
+            analysis_run_id TEXT NOT NULL,
+            lemma_id BIGINT NOT NULL,
+            auc DOUBLE NOT NULL,
+            max_score DOUBLE NOT NULL,
+            support INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (analysis_run_id, lemma_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS pipeline_step_state (
+            step_name TEXT PRIMARY KEY,
+            config_hash TEXT NOT NULL,
+            config_json JSON NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    connection.execute(
         "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS min_support INTEGER DEFAULT 0"
     )
     connection.execute(
@@ -111,6 +132,8 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS right_impurity DOUBLE"
     )
     connection.execute("ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS scale TEXT DEFAULT ''")
+    connection.execute("ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS analysis_run_id TEXT")
+    connection.execute("ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS lemma_id BIGINT")
 
 
 def ensure_prototype_schema(connection: duckdb.DuckDBPyConnection, *, vector_dim: int) -> None:

@@ -1,0 +1,240 @@
+from pathlib import Path
+
+import duckdb
+import pandas as pd
+import pytest
+
+from tracecc.db import ensure_schema
+from tracecc.ingest import ingest_corpus
+from tracecc.target_rules import (
+    TargetRuleError,
+    load_target_rules,
+    materialize_target_rule_occurrences,
+    resolve_text_occurrences,
+    rules_from_lines,
+)
+
+
+def test_target_rules_parse_includes_and_specifiers(tmp_path: Path) -> None:
+    variants = tmp_path / "usa.txt"
+    variants.write_text("USA\nU.S.A.\nUnited States\n", encoding="utf-8")
+    stopwords = tmp_path / "stopwords.txt"
+    stopwords.write_text("biti\nimeti\n", encoding="utf-8")
+    targets = tmp_path / "targets.txt"
+    targets.write_text(
+        "\n".join(
+            [
+                "-*",
+                "+*:lemma",
+                "-@stopwords.txt:lemma",
+                "+@usa.txt:concept:zda",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    rule_set = load_target_rules(targets)
+
+    assert [rule.action for rule in rule_set.rules] == [
+        "deny",
+        "allow",
+        "deny",
+        "deny",
+        "allow",
+        "allow",
+        "allow",
+    ]
+    assert rule_set.rules[-1].concept_id == "zda"
+    assert str(variants.resolve()) in rule_set.file_hashes
+
+
+def test_target_rules_reject_invalid_shorthand_and_include_cycles(tmp_path: Path) -> None:
+    shorthand = tmp_path / "bad.txt"
+    shorthand.write_text("-Val 202:val\n", encoding="utf-8")
+    with pytest.raises(TargetRuleError, match="unknown specifier"):
+        load_target_rules(shorthand)
+
+    a = tmp_path / "a.txt"
+    b = tmp_path / "b.txt"
+    a.write_text("+@b.txt:lemma\n", encoding="utf-8")
+    b.write_text("@a.txt\n", encoding="utf-8")
+    with pytest.raises(TargetRuleError, match="nested includes"):
+        load_target_rules(a)
+
+
+def test_resolver_last_matching_rule_wins_and_scoped_deny() -> None:
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+*:lemma",
+            "-Val 202:concept:val",
+            "+U.S.A.:concept:zda",
+        ]
+    )
+
+    occurrences = resolve_text_occurrences(
+        "Val 202 je projekt. U.S.A. ostane.",
+        rule_set,
+        language="sl",
+    )
+
+    assert ("val", "Val") not in {
+        (occurrence.concept_id, occurrence.matched_term)
+        for occurrence in occurrences
+    }
+    assert ("zda", "U.S.A.") in {
+        (occurrence.concept_id, occurrence.matched_term)
+        for occurrence in occurrences
+    }
+
+
+def test_materialize_target_rules_groups_by_concept(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2"],
+            "text": ["U.S.A. and ZDA", "Valovi brez Val 202"],
+            "timestamp": ["2020-01-01", "2020-01-02"],
+        }
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+U.S.A.:concept:zda",
+            "+ZDA:concept:zda",
+            "+val:lemma",
+            "-Val 202:concept:val",
+        ]
+    )
+
+    count = materialize_target_rule_occurrences(connection, rule_set, language="sl")
+
+    rows = connection.execute(
+        """
+        SELECT l.lemma, count(*)
+        FROM word_occurrences o
+        JOIN lemmas l USING (lemma_id)
+        GROUP BY l.lemma
+        ORDER BY l.lemma
+        """
+    ).fetchall()
+    assert count == 3
+    assert rows == [("val", 1), ("zda", 2)]
+
+
+def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    text = (
+        "ZDA met U.S.A. and United States. "
+        "NATO met северноатлантски савез. "
+        "globalno segrevanje affects Volkswagen and Тесла."
+    )
+    pd.DataFrame(
+        {
+            "document_id": ["d1"],
+            "text": [text],
+            "timestamp": ["2020-01-01T12:34:56"],
+        }
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+zda:concept:zda",
+            "+u.s.a.:concept:zda",
+            "+united states:concept:zda",
+            "+nato:concept:nato",
+            "+северноатлантски савез:concept:nato",
+            "+globalno segrevanje:concept:global_warming",
+            "+volkswagen:concept:volkswagen",
+            "+тесла:concept:tesla",
+        ]
+    )
+
+    expected = [
+        (occurrence.concept_id, occurrence.span.start, occurrence.span.end)
+        for occurrence in resolve_text_occurrences(text, rule_set)
+    ]
+    count = materialize_target_rule_occurrences(connection, rule_set, chunk_size=1, index_workers=2)
+
+    rows = connection.execute(
+        """
+        SELECT
+            l.lemma,
+            o.document_id,
+            o.char_start,
+            o.char_end,
+            o.timestamp,
+            d.text[o.char_start + 1:o.char_end] AS matched_text
+        FROM word_occurrences o
+        JOIN lemmas l USING (lemma_id)
+        JOIN documents d USING (document_id)
+        ORDER BY o.char_start, o.char_end, l.lemma
+        """
+    ).fetchall()
+    actual = [(row[0], row[2], row[3]) for row in rows]
+
+    assert count == len(expected) == 8
+    assert actual == expected
+    assert rows == [
+        ("zda", "d1", 0, 3, pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(), "ZDA"),
+        ("zda", "d1", 8, 14, pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(), "U.S.A."),
+        (
+            "zda",
+            "d1",
+            19,
+            32,
+            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            "United States",
+        ),
+        ("nato", "d1", 34, 38, pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(), "NATO"),
+        (
+            "nato",
+            "d1",
+            43,
+            65,
+            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            "северноатлантски савез",
+        ),
+        (
+            "global_warming",
+            "d1",
+            67,
+            86,
+            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            "globalno segrevanje",
+        ),
+        (
+            "volkswagen",
+            "d1",
+            95,
+            105,
+            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            "Volkswagen",
+        ),
+        (
+            "tesla",
+            "d1",
+            110,
+            115,
+            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            "Тесла",
+        ),
+    ]

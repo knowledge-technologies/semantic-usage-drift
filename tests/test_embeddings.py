@@ -1,22 +1,14 @@
-from pathlib import Path
-
-import duckdb
 import numpy as np
-import pandas as pd
 
-from tracecc.db import ensure_schema
 from tracecc.embeddings import (
     OccurrenceContext,
     TransformerSpanEmbedder,
     centered_token_slice,
-    embed_occurrences_with_embedder,
     get_word_token_mapping,
     l2_normalize,
     starts_at_word_boundary,
     word_aligned_slice_start,
 )
-from tracecc.ingest import ingest_corpus
-from tracecc.targets import load_targets, materialize_occurrences
 from tracecc.text import TextSpan
 
 
@@ -178,43 +170,3 @@ def test_transformer_span_embedder_passes_max_length() -> None:
     assert failures == [None]
     assert np.allclose(vectors[0], [0.6, 0.8])
 
-
-def test_embed_occurrences_with_fake_embedder(tmp_path: Path) -> None:
-    corpus = tmp_path / "corpus.csv"
-    targets = tmp_path / "targets.csv"
-    pd.DataFrame(
-        {
-            "document_id": ["d1"],
-            "text": ["Climate change is discussed."],
-            "timestamp": ["2020-01-01"],
-        }
-    ).to_csv(corpus, index=False)
-    pd.DataFrame({"concept_id": ["climate"], "term": ["climate change"]}).to_csv(
-        targets,
-        index=False,
-    )
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    ingest_corpus(
-        connection,
-        corpus,
-        id_col="document_id",
-        text_col="text",
-        timestamp_col="timestamp",
-    )
-    load_targets(connection, targets)
-    materialize_occurrences(connection)
-
-    count = embed_occurrences_with_embedder(
-        connection,
-        FakeEmbedder(),  # type: ignore[arg-type]
-        model_name="fake",
-        context_tokens=8,
-        batch_size=2,
-    )
-
-    assert count == 1
-    stored = connection.execute("SELECT dimension, vector FROM vectors").fetchone()
-    assert stored is not None
-    assert stored[0] == 3
-    assert np.isclose(np.linalg.norm(stored[1]), 1.0)

@@ -204,16 +204,23 @@ class TransformerSpanEmbedder:
         device: str | None = None,
         local_files_only: bool = False,
         max_length: int = DEFAULT_MAX_LENGTH,
+        dtype: str = "float32",
     ) -> None:
         self.model_name = model_name
         self.max_length = max_length
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.dtype = dtype
+        self.torch_dtype = _torch_dtype(dtype)
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_name,
             use_fast=True,
             local_files_only=local_files_only,
         )
-        self.model = AutoModel.from_pretrained(model_name, local_files_only=local_files_only)
+        self.model = AutoModel.from_pretrained(
+            model_name,
+            local_files_only=local_files_only,
+            torch_dtype=self.torch_dtype,
+        )
         self.model.to(self.device)
         self.model.eval()
 
@@ -268,15 +275,33 @@ class TransformerSpanEmbedder:
                 device=self.device,
             )
 
-        with torch.no_grad():
-            output = self.model(**model_inputs)
-        hidden_states = output.last_hidden_state.detach().cpu().numpy()
+        with torch.inference_mode():
+            if self.device == "cuda" and self.torch_dtype is not None:
+                with torch.autocast(device_type="cuda", dtype=self.torch_dtype):
+                    output = self.model(**model_inputs)
+            else:
+                output = self.model(**model_inputs)
+        hidden = output.last_hidden_state
+        if hasattr(hidden, "float"):
+            hidden_states = hidden.float().cpu().numpy()
+        else:
+            hidden_states = hidden.detach().cpu().numpy()
 
         for row_index, token_slice in enumerate(token_slices):
             context_index = context_indexes[row_index]
             pooled = hidden_states[row_index, token_slice.target_token_ids, :].mean(axis=0)
             vectors[context_index] = l2_normalize(pooled).tolist()
         return vectors, failures
+
+
+def _torch_dtype(dtype: str) -> torch.dtype | None:
+    if dtype == "float32":
+        return None
+    if dtype == "float16":
+        return torch.float16
+    if dtype == "bfloat16":
+        return torch.bfloat16
+    raise ValueError("dtype must be float32, float16, or bfloat16")
 
 
 def occurrence_contexts(
