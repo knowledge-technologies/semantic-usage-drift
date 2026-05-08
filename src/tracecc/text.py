@@ -68,6 +68,28 @@ def normalize_for_match(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
 
 
+def normalize_for_match_with_offsets(text: str) -> tuple[str, list[int]]:
+    """Normalize text and map each normalized character back to a source offset."""
+    normalized_parts: list[str] = []
+    source_offsets: list[int] = []
+    for source_offset, char in enumerate(text):
+        normalized = normalize_for_match(char)
+        normalized_parts.append(normalized)
+        source_offsets.extend([source_offset] * len(normalized))
+    return "".join(normalized_parts), source_offsets
+
+
+def normalized_span_to_source_span(
+    source_offsets: list[int],
+    start: int,
+    end: int,
+) -> TextSpan:
+    """Convert a normalized-text span to a source-text span."""
+    if start < 0 or end <= start or end > len(source_offsets):
+        raise ValueError("normalized span is outside the source offset map")
+    return TextSpan(source_offsets[start], source_offsets[end - 1] + 1)
+
+
 def normalize_for_cleanup(text: str) -> str:
     """Normalize scraped/OCR text before cleanup and indexing."""
     normalized = unicodedata.normalize("NFKC", text).translate(CLEANUP_TRANSLATION)
@@ -387,10 +409,10 @@ def build_term_pattern(term: str) -> re.Pattern[str]:
 
 def iter_term_spans(text: str, term: str) -> Iterator[TextSpan]:
     """Yield source character spans for exact normalized target matches."""
-    normalized_text = normalize_for_match(text)
+    normalized_text, source_offsets = normalize_for_match_with_offsets(text)
     pattern = build_term_pattern(term)
     for match in pattern.finditer(normalized_text):
-        yield TextSpan(match.start(), match.end())
+        yield normalized_span_to_source_span(source_offsets, match.start(), match.end())
 
 
 def context_window(text: str, span: TextSpan, *, token_radius: int = 64) -> str:

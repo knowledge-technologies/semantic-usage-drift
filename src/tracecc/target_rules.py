@@ -16,7 +16,12 @@ from tqdm.auto import tqdm
 
 from tracecc.prefix_pipeline import _ensure_lemmas, _upsert_word_occurrences, word_occurrence_id
 from tracecc.progress import progress_iter
-from tracecc.text import TextSpan, normalize_for_match
+from tracecc.text import (
+    TextSpan,
+    normalize_for_match,
+    normalize_for_match_with_offsets,
+    normalized_span_to_source_span,
+)
 
 WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
 _WORKER_CONCEPT_REGEXES: dict[str, re.Pattern[str]] = {}
@@ -457,7 +462,7 @@ def _fast_surface_records_for_chunk(
     records: list[dict[str, object]] = []
     for document_id_value, timestamp, text_value, categories_value in chunk:
         document_id = str(document_id_value)
-        normalized_text = normalize_for_match(str(text_value))
+        normalized_text, source_offsets = normalize_for_match_with_offsets(str(text_value))
         seen_spans: set[tuple[str, int, int]] = set()
         for concept_id in _concepts_for_categories(
             categories_value,
@@ -465,12 +470,12 @@ def _fast_surface_records_for_chunk(
         ):
             regex = concept_regexes[concept_id]
             for match in regex.finditer(normalized_text):
-                key = (concept_id, match.start(), match.end())
+                span = normalized_span_to_source_span(source_offsets, match.start(), match.end())
+                key = (concept_id, span.start, span.end)
                 if key in seen_spans:
                     continue
                 seen_spans.add(key)
                 lemma_id = concept_ids[concept_id]
-                span = TextSpan(match.start(), match.end())
                 records.append(
                     {
                         "occurrence_id": word_occurrence_id(
@@ -722,5 +727,8 @@ def _iter_phrase_spans(text: str, normalized_term: str) -> Iterable[TextSpan]:
         + r"\s+".join(escaped_parts)
         + r"(?!\w)"
     )
-    normalized_text = normalize_for_match(text)
-    return [TextSpan(match.start(), match.end()) for match in pattern.finditer(normalized_text)]
+    normalized_text, source_offsets = normalize_for_match_with_offsets(text)
+    return [
+        normalized_span_to_source_span(source_offsets, match.start(), match.end())
+        for match in pattern.finditer(normalized_text)
+    ]

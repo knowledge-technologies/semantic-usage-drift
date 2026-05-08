@@ -15,6 +15,14 @@ def test_iter_term_spans_matches_casefolded_phrase() -> None:
     assert spans == [TextSpan(0, 16), TextSpan(21, 35)]
 
 
+def test_iter_term_spans_returns_source_offsets_after_casefold_expansion() -> None:
+    text = "Straße before climate change."
+    spans = list(iter_term_spans(text, "climate change"))
+
+    assert spans == [TextSpan(14, 28)]
+    assert text[spans[0].start : spans[0].end] == "climate change"
+
+
 def test_context_window_returns_token_radius() -> None:
     text = "zero one two target three four five"
 

@@ -576,7 +576,7 @@ def _prefix_event_snippets(
                         "occurrence_id": context["occurrence_id"],
                         "document_id": context["document_id"],
                         "timestamp": context["timestamp"],
-                        "term": context["lemma"],
+                        "term": context.get("matched_text", context["lemma"]),
                         "snippet": context["snippet"],
                         "contribution_score": event.get("score", 0.0),
                         "rank": rank,
@@ -867,6 +867,7 @@ def _prefix_delta_context_examples(
                 SELECT
                     CAST(o.timestamp AS DATE) AS day,
                     l.lemma,
+                    substring(d.text, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
                     d.text,
                     o.char_start,
                     o.char_end,
@@ -881,7 +882,7 @@ def _prefix_delta_context_examples(
                   ON CAST(o.timestamp AS DATE) = CAST(w.day AS DATE)
                 WHERE o.lemma_id = ?
             )
-            SELECT day, lemma, text, char_start, char_end
+            SELECT day, lemma, matched_text, text, char_start, char_end
             FROM ranked
             WHERE rn = 1
             ORDER BY day
@@ -892,14 +893,19 @@ def _prefix_delta_context_examples(
         connection.unregister("_tracecc_prefix_delta_days")  # type: ignore[attr-defined]
 
     examples: dict[pd.Timestamp, dict[str, str]] = {}
-    for day_value, lemma, text, char_start, char_end in rows:
+    for day_value, lemma, matched_text, text, char_start, char_end in rows:
         day = pd.Timestamp(day_value).normalize()
         snippet = context_window(
             str(text),
             TextSpan(int(char_start), int(char_end)),
             token_radius=context_words,
         )
-        examples[day] = {"lemma": str(lemma), "snippet": snippet}
+        term = (
+            str(matched_text)
+            if matched_text is not None and str(matched_text)
+            else str(lemma)
+        )
+        examples[day] = {"lemma": term, "snippet": snippet}
     return examples
 
 

@@ -13,8 +13,12 @@ import tracecc.multilingual_keyword_prefix as ml_core
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.pipeline_state import load_step_state, stable_config_hash
-from tracecc.prefix_pipeline import DEFAULT_PREFIX_DIM
-from tracecc.target_rules import load_target_rules, rules_from_lines
+from tracecc.prefix_pipeline import DEFAULT_PREFIX_DIM, sample_occurrence_contexts
+from tracecc.target_rules import (
+    load_target_rules,
+    materialize_target_rule_occurrences,
+    rules_from_lines,
+)
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts/run_multilingual_keyword_prefix.py"
 SPEC = importlib.util.spec_from_file_location("run_multilingual_keyword_prefix", SCRIPT_PATH)
@@ -283,6 +287,80 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
     ).fetchall()
     assert indexed == 7
     assert rows == [("global_warming", 2), ("zda", 5)]
+
+
+def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None:
+    from tracecc.cli import _prefix_delta_units
+
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute(
+        """
+        INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
+        VALUES (
+            'd1',
+            '2020-01-01',
+            'Straße omenja globalno segrevanje v Evropi.',
+            '{"categories":["global_warming"]}'::JSON,
+            'test'
+        )
+        """
+    )
+    materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+globalno segrevanje:concept:global_warming"]),
+    )
+    lemma_id = int(
+        connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'global_warming'").fetchone()[
+            0
+        ]
+    )
+
+    contexts = sample_occurrence_contexts(
+        connection,
+        lemma_id=lemma_id,
+        start=pd.Timestamp("2020-01-01"),
+        end=pd.Timestamp("2020-01-02"),
+        limit=1,
+        context_words=4,
+    )
+    assert contexts.iloc[0]["lemma"] == "global_warming"
+    assert contexts.iloc[0]["matched_text"] == "globalno segrevanje"
+    assert "globalno segrevanje" in contexts.iloc[0]["snippet"]
+
+    connection.execute(
+        """
+        INSERT INTO lemma_day_prefix (embedding_run_id, lemma_id, day, cum_n, cum_vector_sum)
+        VALUES ('run', ?, '2020-01-01', 1, [1.0, 0.0])
+        """,
+        [lemma_id],
+    )
+    units = _prefix_delta_units(
+        connection,
+        embedding_run_id="run",
+        lemma_id=lemma_id,
+        start=pd.Timestamp("2020-01-01"),
+        end=pd.Timestamp("2020-01-02"),
+        side="current",
+        context_words=4,
+        limit=1,
+        seed=13,
+    )
+    assert units.iloc[0]["term"] == "globalno segrevanje"
+    assert "globalno segrevanje" in units.iloc[0]["context_text"]
+    assert "global_warming" not in units.iloc[0]["context_text"]
+
+
+def test_inventory_snippet_fallback_does_not_fabricate_shifted_term() -> None:
+    from tracecc.inventory import _TERM_MARKER, _centered_snippet
+
+    snippet = _centered_snippet(
+        "Razprava omenja globalno segrevanje v Evropi.",
+        "obalno segrevanje v",
+    )
+
+    assert "globalno segrevanje" in snippet
+    assert _TERM_MARKER not in snippet
 
 
 def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: Path) -> None:

@@ -88,6 +88,18 @@ def test_resolver_last_matching_rule_wins_and_scoped_deny() -> None:
     }
 
 
+def test_phrase_rule_spans_remain_source_offsets_after_normalization_expansion() -> None:
+    rule_set = rules_from_lines(["-*", "+globalno segrevanje:concept:global_warming"])
+    text = "Straße omenja globalno segrevanje še enkrat."
+
+    occurrences = resolve_text_occurrences(text, rule_set)
+
+    assert len(occurrences) == 1
+    occurrence = occurrences[0]
+    assert occurrence.concept_id == "global_warming"
+    assert text[occurrence.span.start : occurrence.span.end] == "globalno segrevanje"
+
+
 def test_materialize_target_rules_groups_by_concept(tmp_path: Path) -> None:
     corpus = tmp_path / "corpus.csv"
     pd.DataFrame(

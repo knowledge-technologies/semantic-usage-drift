@@ -967,7 +967,9 @@ def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:
     context_text = " ".join(context_text.split())
     match = re.search(rf"\b{re.escape(term)}\b", context_text, flags=re.IGNORECASE)
     if match is None:
-        return _TERM_MARKER + html_escape(term) + _TERM_MARKER
+        if len(context_text) <= width:
+            return html_escape(context_text)
+        return html_escape(context_text[:width].rstrip() + "...")
     pos = match.start()
     end = match.end()
     matched_term = context_text[pos:end]
