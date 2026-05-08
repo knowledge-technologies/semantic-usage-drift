@@ -10,14 +10,10 @@ import typer
 from tracecc.clean import clean_corpus_file
 from tracecc.db import connect
 from tracecc.ingest import ingest_corpus
-from tracecc.progress import StageProgress
 from tracecc.sketch import (
     DEFAULT_MIN_SUPPORT,
     DEFAULT_MULTISCALE_WINDOWS,
-    DEFAULT_PROTOTYPE_PRECISION,
-    DEFAULT_VECTOR_DIM,
 )
-from tracecc.targets import load_targets, materialize_occurrences
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_MAX_LENGTH = 128
@@ -184,288 +180,6 @@ def ingest(
 
 
 @app.command()
-def targets(
-    target_file: Annotated[Path, typer.Argument(help="CSV or Parquet target file.")],
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    context_tokens: Annotated[
-        int,
-        typer.Option("--context-tokens", help="Token radius to store around each occurrence."),
-    ] = 64,
-    progress: Annotated[
-        bool,
-        typer.Option("--progress/--no-progress", help="Show occurrence matching progress bars."),
-    ] = True,
-) -> None:
-    """Load targets and materialize exact occurrences."""
-    connection = connect(db)
-    try:
-        target_count = load_targets(connection, target_file)
-        occurrence_count = materialize_occurrences(
-            connection,
-            context_tokens=context_tokens,
-            show_progress=progress,
-        )
-    finally:
-        connection.close()
-    typer.echo(f"Loaded {target_count} targets")
-    typer.echo(f"Materialized {occurrence_count} occurrences")
-
-
-@app.command()
-def embed(
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    model: Annotated[str, typer.Option("--model", help="Hugging Face model name.")] = DEFAULT_MODEL,
-    context_tokens: Annotated[
-        int,
-        typer.Option("--context-tokens", help="Token radius to embed around each occurrence."),
-    ] = 64,
-    batch_size: Annotated[int, typer.Option("--batch-size", help="Embedding batch size.")] = 16,
-    device: Annotated[str | None, typer.Option("--device", help="Torch device override.")] = None,
-    local_files_only: Annotated[
-        bool,
-        typer.Option("--local-files-only", help="Only use locally cached Hugging Face files."),
-    ] = False,
-    max_length: Annotated[
-        int,
-        typer.Option("--max-length", help="Maximum tokenizer sequence length."),
-    ] = DEFAULT_MAX_LENGTH,
-    progress: Annotated[
-        bool,
-        typer.Option("--progress/--no-progress", help="Show progress bars."),
-    ] = True,
-) -> None:
-    """Embed target spans using a transformer final hidden layer."""
-    from tracecc.embeddings import embed_occurrences
-
-    connection = connect(db)
-    try:
-        count = embed_occurrences(
-            connection,
-            model_name=model,
-            context_tokens=context_tokens,
-            batch_size=batch_size,
-            device=device,
-            local_files_only=local_files_only,
-            max_length=max_length,
-            show_progress=progress,
-        )
-    finally:
-        connection.close()
-    typer.echo(f"Embedded {count} occurrences")
-
-
-@app.command()
-def sketch(
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    vector_dim: Annotated[
-        int,
-        typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_VECTOR_DIM,
-    precision: Annotated[
-        str,
-        typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
-    ] = DEFAULT_PROTOTYPE_PRECISION,
-    progress: Annotated[
-        bool,
-        typer.Option("--progress/--no-progress", help="Show sketch progress bars."),
-    ] = True,
-) -> None:
-    """Build per-day sketches from vectors."""
-    from tracecc.sketch import build_prototype_sketches
-
-    connection = connect(db)
-    try:
-        count = build_prototype_sketches(
-            connection,
-            vector_dim=vector_dim,
-            precision=precision,
-            show_progress=progress,
-        )
-    finally:
-        connection.close()
-    typer.echo(f"Stored {count} prototype sketch rows")
-
-
-@app.command()
-def detect(
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    window: Annotated[
-        str,
-        typer.Option(
-            "--window",
-            help="One or more rolling comparison windows, comma-separated. Defaults to 14D,30D,180D.",
-        ),
-    ] = ",".join(DEFAULT_MULTISCALE_WINDOWS),
-    min_support: Annotated[
-        list[str] | None,
-        typer.Option(
-            "--min-support",
-            help="Occurrence support threshold. Defaults to a single support-aware threshold.",
-        ),
-    ] = None,
-    min_current_count: Annotated[
-        int | None,
-        typer.Option(
-            "--min-current-count",
-            help="Grow the current window until it reaches this occurrence count.",
-        ),
-    ] = None,
-    min_baseline_count: Annotated[
-        int | None,
-        typer.Option(
-            "--min-baseline-count",
-            help="Skip scores until the baseline sketch reaches this occurrence count.",
-        ),
-    ] = None,
-    window_step: Annotated[
-        str,
-        typer.Option("--window-step", help="Increment for support-aware window growth."),
-    ] = "10D",
-    max_window: Annotated[
-        str | None,
-        typer.Option("--max-window", help="Maximum support-aware current window size."),
-    ] = None,
-    out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
-    vector_dim: Annotated[
-        int,
-        typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_VECTOR_DIM,
-    precision: Annotated[
-        str,
-        typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
-    ] = DEFAULT_PROTOTYPE_PRECISION,
-    baseline: Annotated[
-        str,
-        typer.Option(
-            "--baseline",
-            help="Drift baseline. Only 'adjacent' is supported.",
-        ),
-    ] = "adjacent",
-    progress: Annotated[
-        bool,
-        typer.Option("--progress/--no-progress", help="Show detection progress bars."),
-    ] = True,
-) -> None:
-    """Detect drift by comparing rolling windows to a temporal baseline."""
-    from tracecc.sketch import detect_prototype_drift
-
-    support_runs = resolve_support_thresholds(
-        min_support=min_support,
-        min_current_count=min_current_count,
-        min_baseline_count=min_baseline_count,
-    )
-    windows = _parse_window_values(window)
-    connection = connect(db)
-    try:
-        if len(support_runs) == 1 and (
-            min_current_count is not None or min_baseline_count is not None
-        ):
-            _support, current_support, baseline_support = support_runs[0]
-            scores = detect_prototype_drift(
-                connection,
-                window=window,
-                windows=windows,
-                vector_dim=vector_dim,
-                precision=precision,
-                out_dir=out,
-                baseline=baseline,
-                show_progress=progress,
-                min_current_count=current_support,
-                min_baseline_count=baseline_support,
-                window_step=window_step,
-                max_window=max_window,
-            )
-        else:
-            scores = detect_prototype_drift(
-                connection,
-                window=windows[0],
-                windows=windows,
-                vector_dim=vector_dim,
-                precision=precision,
-                out_dir=out,
-                baseline=baseline,
-                show_progress=progress,
-                min_supports=[support for support, _current, _baseline in support_runs],
-                window_step=window_step,
-                max_window=max_window,
-            )
-    finally:
-        connection.close()
-    typer.echo(f"Wrote {len(scores)} drift scores to {out}")
-
-
-@app.command()
-def events(
-    scores: Annotated[
-        Path,
-        typer.Argument(help="Raw drift score CSV or Parquet file."),
-    ],
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    out: Annotated[Path, typer.Option("--out", help="Event output directory.")],
-    window: Annotated[
-        str,
-        typer.Option("--window", help="Initial left/right support window around split."),
-    ] = "7D",
-    window_step: Annotated[
-        str,
-        typer.Option("--window-step", help="Support-aware window growth step."),
-    ] = "7D",
-    max_window: Annotated[
-        str | None,
-        typer.Option("--max-window", help="Maximum support-aware side window size."),
-    ] = None,
-    min_support: Annotated[
-        int,
-        typer.Option(
-            "--min-support",
-            help="Reference occurrence support used by the source drift timeline.",
-        ),
-    ] = 10,
-    event_min_support: Annotated[
-        int,
-        typer.Option(
-            "--event-min-support",
-            help="Minimum occurrence support required in the final resolved event.",
-        ),
-    ] = 1,
-    vector_dim: Annotated[
-        int,
-        typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_VECTOR_DIM,
-    precision: Annotated[
-        str,
-        typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
-    ] = DEFAULT_PROTOTYPE_PRECISION,
-    progress: Annotated[
-        bool,
-        typer.Option("--progress/--no-progress", help="Show event resolution progress."),
-    ] = True,
-) -> None:
-    """Resolve overlapping high-drift windows into localized events."""
-    from tracecc.reports import load_scores
-    from tracecc.sketch import resolve_drift_events
-
-    connection = connect(db)
-    try:
-        event_rows = resolve_drift_events(
-            connection,
-            load_scores(scores),
-            window=window,
-            window_step=window_step,
-            max_window=max_window,
-            min_support=min_support,
-            event_min_support=event_min_support,
-            vector_dim=vector_dim,
-            precision=precision,
-            out_dir=out,
-            show_progress=progress,
-        )
-    finally:
-        connection.close()
-    typer.echo(f"Wrote {len(event_rows)} resolved events to {out}")
-
-
-@app.command()
 def segment_events(
     scores: Annotated[
         Path,
@@ -518,55 +232,13 @@ def segment_events(
         event_stat=event_stat,
         include_candidates=True,
     )
-    write_segment_outputs(segments=segments, events=event_rows, candidates=candidate_rows, out_dir=out)
+    write_segment_outputs(
+        segments=segments,
+        events=event_rows,
+        candidates=candidate_rows,
+        out_dir=out,
+    )
     typer.echo(f"Wrote {len(segments)} segments and {len(event_rows)} event rows to {out}")
-
-
-@app.command()
-def snippets(
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    periods: Annotated[
-        Path,
-        typer.Option("--periods", help="Event score CSV or Parquet file."),
-    ],
-    out: Annotated[Path, typer.Option("--out", help="Snippet output directory.")],
-    top: Annotated[int, typer.Option("--top", help="Snippets to keep per period.")] = 5,
-    context_words: Annotated[
-        int,
-        typer.Option("--context-words", help="Words to show on each side of the target."),
-    ] = 3,
-    vector_dim: Annotated[
-        int,
-        typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_VECTOR_DIM,
-    precision: Annotated[
-        str,
-        typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
-    ] = DEFAULT_PROTOTYPE_PRECISION,
-    progress: Annotated[
-        bool,
-        typer.Option("--progress/--no-progress", help="Show snippet extraction progress."),
-    ] = True,
-) -> None:
-    """Extract representative target-centered snippets for event periods."""
-    from tracecc.reports import load_scores
-    from tracecc.snippets import extract_evidence_snippets, write_snippet_outputs
-
-    connection = connect(db)
-    try:
-        snippet_rows = extract_evidence_snippets(
-            connection,
-            load_scores(periods),
-            top=top,
-            context_words=context_words,
-            vector_dim=vector_dim,
-            precision=precision,
-            show_progress=progress,
-        )
-    finally:
-        connection.close()
-    write_snippet_outputs(snippet_rows, out)
-    typer.echo(f"Wrote {len(snippet_rows)} snippets to {out}")
 
 
 @app.command()
@@ -718,204 +390,189 @@ def snippet_report(
 
 
 @app.command()
-def explorer(
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
-    host: Annotated[str, typer.Option("--host", help="Bind host.")] = "127.0.0.1",
-    port: Annotated[int, typer.Option("--port", help="Bind port.")] = 8050,
-    debug: Annotated[
-        bool,
-        typer.Option("--debug/--no-debug", help="Enable Dash debug mode."),
-    ] = False,
-) -> None:
-    """Launch the interactive sense explorer for manual period comparison."""
-    from tracecc.explorer import run_explorer
-
-    run_explorer(db, host=host, port=port, debug=debug)
-
-
-@app.command()
-def run(
-    corpus: Annotated[Path, typer.Argument(help="CSV or Parquet corpus file.")],
-    target_file: Annotated[Path, typer.Argument(help="CSV or Parquet target file.")],
-    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")] = Path("trace.duckdb"),
-    id_col: Annotated[str, typer.Option("--id-col", help="Document id column.")] = "document_id",
-    text_col: Annotated[str, typer.Option("--text-col", help="Document text column.")] = "text",
-    timestamp_col: Annotated[
+def prefix_report(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB prefix database path.")],
+    out: Annotated[Path, typer.Option("--out", help="Output report directory.")],
+    windows: Annotated[
         str,
-        typer.Option("--timestamp-col", help="Timestamp column."),
-    ] = "timestamp",
-    metadata_cols: Annotated[
-        str | None,
-        typer.Option("--metadata-cols", help="Comma-separated metadata columns to preserve."),
-    ] = None,
-    model: Annotated[str, typer.Option("--model", help="Hugging Face model name.")] = DEFAULT_MODEL,
-    context_tokens: Annotated[
+        typer.Option("--windows", help="Comma-separated adjacent drift windows."),
+    ] = "3M,1Y,5Y",
+    prefix_dim: Annotated[
         int,
-        typer.Option("--context-tokens", help="Token radius for matching and embeddings."),
-    ] = 64,
-    batch_size: Annotated[int, typer.Option("--batch-size", help="Embedding batch size.")] = 16,
-    device: Annotated[str | None, typer.Option("--device", help="Torch device override.")] = None,
-    local_files_only: Annotated[
-        bool,
-        typer.Option("--local-files-only", help="Only use locally cached Hugging Face files."),
-    ] = False,
-    max_length: Annotated[
-        int,
-        typer.Option("--max-length", help="Maximum tokenizer sequence length."),
-    ] = DEFAULT_MAX_LENGTH,
-    vector_dim: Annotated[
-        int,
-        typer.Option("--vector-dim", help="Embedding prefix dimensions used for sketching."),
-    ] = DEFAULT_VECTOR_DIM,
-    precision: Annotated[
-        str,
-        typer.Option("--precision", help="Prototype precision: float16, bfloat16, or float32."),
-    ] = DEFAULT_PROTOTYPE_PRECISION,
-    window: Annotated[
-        str,
-        typer.Option(
-            "--window",
-            help="One or more rolling comparison windows, comma-separated. Defaults to 14D,30D,180D.",
-        ),
-    ] = ",".join(DEFAULT_MULTISCALE_WINDOWS),
+        typer.Option("--prefix-dim", help="Prefix vector dimension."),
+    ] = 32,
     min_support: Annotated[
-        list[str] | None,
-        typer.Option(
-            "--min-support",
-            help="Occurrence support threshold. Defaults to a single support-aware threshold.",
-        ),
-    ] = None,
-    min_current_count: Annotated[
-        int | None,
-        typer.Option(
-            "--min-current-count",
-            help="Grow the current window until it reaches this occurrence count.",
-        ),
-    ] = None,
-    min_baseline_count: Annotated[
-        int | None,
-        typer.Option(
-            "--min-baseline-count",
-            help="Skip scores until the baseline sketch reaches this occurrence count.",
-        ),
-    ] = None,
-    window_step: Annotated[
-        str,
-        typer.Option("--window-step", help="Increment for support-aware window growth."),
-    ] = "10D",
-    max_window: Annotated[
-        str | None,
-        typer.Option("--max-window", help="Maximum support-aware current window size."),
-    ] = None,
-    baseline: Annotated[
-        str,
-        typer.Option(
-            "--baseline",
-            help="Drift baseline. Only 'adjacent' is supported.",
-        ),
-    ] = "adjacent",
-    out: Annotated[Path, typer.Option("--out", help="Report output directory.")] = Path("reports"),
-    progress: Annotated[
-        bool,
-        typer.Option("--progress/--no-progress", help="Show stage and embedding progress bars."),
-    ] = True,
+        int,
+        typer.Option("--min-support", help="Minimum support per compared window."),
+    ] = 1,
+    heatmap_top: Annotated[
+        int,
+        typer.Option("--heatmap-top", help="Number of concepts to show in heatmaps."),
+    ] = 30,
+    heatmap_min_support: Annotated[
+        int,
+        typer.Option("--heatmap-min-support", help="Minimum heatmap median support."),
+    ] = 1,
 ) -> None:
-    """Run the phase-one batch pipeline from corpus files to drift reports."""
-    from tracecc.embeddings import embed_occurrences
-    from tracecc.sketch import build_prototype_sketches, detect_prototype_drift
+    """Export prefix AUC rankings, heatmaps, and a compact HTML report."""
+    import html
 
-    selected_metadata = (
-        [column.strip() for column in metadata_cols.split(",") if column.strip()]
-        if metadata_cols
-        else None
+    from tracecc.prefix_pipeline import (
+        export_prefix_auc_frame,
+        heatmap_scores_for_analysis,
+        parse_window_spec,
     )
-    support_runs = resolve_support_thresholds(
-        min_support=min_support,
-        min_current_count=min_current_count,
-        min_baseline_count=min_baseline_count,
-    )
-    windows = _parse_window_values(window)
+    from tracecc.visualize import write_heatmap_from_scores
+
+    parsed_windows = _parse_window_values(windows)
+    out.mkdir(parents=True, exist_ok=True)
     connection = connect(db)
-    stage_progress = StageProgress(enabled=progress, total=6, desc="Pipeline")
     try:
-        document_count = ingest_corpus(
+        embedding_run_id = _single_embedding_run_id(connection)
+        auc = export_prefix_auc_frame(
             connection,
-            corpus,
-            id_col=id_col,
-            text_col=text_col,
-            timestamp_col=timestamp_col,
-            metadata_cols=selected_metadata,
+            embedding_run_id=embedding_run_id,
+            windows=parsed_windows,
+            dimension=prefix_dim,
+            min_support=min_support,
         )
-        stage_progress.update()
-        target_count = load_targets(connection, target_file)
-        stage_progress.update()
-        occurrence_count = materialize_occurrences(
-            connection,
-            context_tokens=context_tokens,
-            show_progress=progress,
-        )
-        stage_progress.update()
-        vector_count = embed_occurrences(
-            connection,
-            model_name=model,
-            context_tokens=context_tokens,
-            batch_size=batch_size,
-            device=device,
-            local_files_only=local_files_only,
-            max_length=max_length,
-            show_progress=progress,
-        )
-        stage_progress.update()
-        sketch_count = build_prototype_sketches(
-            connection,
-            vector_dim=vector_dim,
-            precision=precision,
-            show_progress=progress,
-        )
-        stage_progress.update()
-        if len(support_runs) == 1 and (
-            min_current_count is not None or min_baseline_count is not None
-        ):
-            _support, current_support, baseline_support = support_runs[0]
-            scores = detect_prototype_drift(
+        ranking = _prefix_auc_ranking(auc)
+        auc_path = out / "auc_by_window.csv"
+        ranking_path = out / "auc_ranking.csv"
+        auc.to_csv(auc_path, index=False)
+        ranking.to_csv(ranking_path, index=False)
+        typer.echo(f"Wrote {auc_path}")
+        typer.echo(f"Wrote {ranking_path}")
+
+        heatmaps: list[Path] = []
+        for window in parsed_windows:
+            window_label, _delta = parse_window_spec(window)
+            analysis_run_id = f"{embedding_run_id}-{window_label}-adjacent"
+            scores = heatmap_scores_for_analysis(
                 connection,
-                window=windows[0],
-                windows=windows,
-                vector_dim=vector_dim,
-                precision=precision,
-                out_dir=out,
-                baseline=baseline,
-                show_progress=progress,
-                min_current_count=current_support,
-                min_baseline_count=baseline_support,
-                window_step=window_step,
-                max_window=max_window,
+                analysis_run_id=analysis_run_id,
+                top=heatmap_top,
             )
-        else:
-            scores = detect_prototype_drift(
-                connection,
-                window=windows[0],
-                windows=windows,
-                vector_dim=vector_dim,
-                precision=precision,
-                out_dir=out,
-                baseline=baseline,
-                show_progress=progress,
-                min_supports=[support for support, _current, _baseline in support_runs],
-                window_step=window_step,
-                max_window=max_window,
+            if scores.empty:
+                typer.echo(f"No heatmap scores for {analysis_run_id}")
+                continue
+            scores = scores.copy()
+            scores["concept_id"] = scores["lemma"].astype(str)
+            scores_path = out / f"drift_scores_{window_label}.csv"
+            scores.to_csv(scores_path, index=False)
+            heatmap_path = out / f"drift_heatmap_{window_label}.png"
+            write_heatmap_from_scores(
+                scores,
+                heatmap_path,
+                top=heatmap_top,
+                min_support=heatmap_min_support,
+                title=f"Prefix Drift ({window_label})",
             )
-        stage_progress.update()
+            heatmaps.append(heatmap_path)
+            typer.echo(f"Wrote {scores_path}")
+            typer.echo(f"Wrote {heatmap_path}")
     finally:
-        stage_progress.close()
         connection.close()
 
-    typer.echo(f"Ingested {document_count} documents")
-    typer.echo(f"Loaded {target_count} targets")
-    typer.echo(f"Materialized {occurrence_count} occurrences")
-    typer.echo(f"Embedded {vector_count} occurrences")
-    typer.echo(f"Stored {sketch_count} sketch rows")
-    typer.echo(f"Wrote {len(scores)} drift scores to {out}")
+    report_path = out / "report.html"
+    _write_prefix_report_html(
+        report_path,
+        ranking=ranking,
+        heatmaps=heatmaps,
+        html_module=html,
+    )
+    typer.echo(f"Wrote {report_path}")
+
+
+def _single_embedding_run_id(connection: object) -> str:
+    """Return the only embedding run id in a prefix DB."""
+    rows = connection.execute(  # type: ignore[attr-defined]
+        """
+        SELECT DISTINCT embedding_run_id
+        FROM lemma_day_prefix
+        ORDER BY embedding_run_id
+        """
+    ).fetchall()
+    if not rows:
+        raise typer.BadParameter("DB contains no lemma_day_prefix embedding run")
+    if len(rows) > 1:
+        run_ids = ", ".join(str(row[0]) for row in rows)
+        raise typer.BadParameter(f"DB contains multiple embedding runs: {run_ids}")
+    return str(rows[0][0])
+
+
+def _prefix_auc_ranking(auc: pd.DataFrame) -> pd.DataFrame:
+    """Return AUC rows sorted by total AUC across exported windows."""
+    if auc.empty:
+        return auc
+    result = auc.copy()
+    auc_columns = [column for column in result.columns if column.startswith("auc_")]
+    max_columns = [column for column in result.columns if column.startswith("max_score_")]
+    support_columns = [column for column in result.columns if column.startswith("support_")]
+    result["auc_total"] = result[auc_columns].fillna(0.0).sum(axis=1)
+    result["max_score_overall"] = result[max_columns].fillna(0.0).max(axis=1)
+    result["support_total"] = result[support_columns].fillna(0).sum(axis=1).astype(int)
+    return result.sort_values(
+        ["auc_total", "max_score_overall", "lemma"],
+        ascending=[False, False, True],
+    ).reset_index(drop=True)
+
+
+def _write_prefix_report_html(
+    output: Path,
+    *,
+    ranking: pd.DataFrame,
+    heatmaps: list[Path],
+    html_module: object,
+) -> None:
+    """Write a compact HTML report for prefix AUC rankings and heatmaps."""
+    escape = html_module.escape  # type: ignore[attr-defined]
+    columns = [
+        column
+        for column in ranking.columns
+        if column == "lemma" or column.startswith(("auc_", "max_score_", "support_"))
+    ]
+    header = "".join(f"<th>{escape(column)}</th>" for column in columns)
+    rows = []
+    for row in ranking.loc[:, columns].itertuples(index=False, name=None):
+        cells = []
+        for value in row:
+            text = f"{value:.6g}" if isinstance(value, float) else str(value)
+            cells.append(f"<td>{escape(text)}</td>")
+        rows.append("<tr>" + "".join(cells) + "</tr>")
+    heatmap_html = "\n".join(
+        f'<section><h2>{escape(path.stem)}</h2>'
+        f'<img src="{escape(path.name)}" alt="{escape(path.stem)}"></section>'
+        for path in heatmaps
+    )
+    output.write_text(
+        f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Prefix Drift Report</title>
+  <style>
+    body {{ font-family: sans-serif; margin: 2rem; color: #202124; }}
+    table {{ border-collapse: collapse; margin: 1rem 0 2rem; }}
+    th, td {{ border: 1px solid #d0d7de; padding: 0.35rem 0.55rem; text-align: right; }}
+    th:first-child, td:first-child {{ text-align: left; }}
+    th {{ background: #f6f8fa; }}
+    img {{ max-width: 100%; height: auto; border: 1px solid #d0d7de; }}
+  </style>
+</head>
+<body>
+  <h1>Prefix Drift Report</h1>
+  <h2>AUC Ranking</h2>
+  <table>
+    <thead><tr>{header}</tr></thead>
+    <tbody>{''.join(rows)}</tbody>
+  </table>
+  {heatmap_html}
+</body>
+</html>
+""",
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

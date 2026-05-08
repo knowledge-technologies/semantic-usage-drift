@@ -31,18 +31,12 @@ def test_snippet_report_help() -> None:
     assert "Render a presentation-friendly representative snippet HTML report" in result.stdout
 
 
-def test_explorer_help() -> None:
-    result = CliRunner().invoke(app, ["explorer", "--help"])
+def test_prefix_report_help_has_no_embedding_run_option() -> None:
+    result = CliRunner().invoke(app, ["prefix-report", "--help"])
 
     assert result.exit_code == 0
-    assert "Launch the interactive sense explorer" in result.stdout
-
-
-def test_events_help() -> None:
-    result = CliRunner().invoke(app, ["events", "--help"])
-
-    assert result.exit_code == 0
-    assert "Resolve overlapping high-drift windows" in result.stdout
+    assert "Export prefix AUC rankings" in result.stdout
+    assert "--embedding-run-id" not in result.stdout
 
 
 def test_min_support_sets_both_thresholds() -> None:
