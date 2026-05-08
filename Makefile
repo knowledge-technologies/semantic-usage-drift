@@ -123,6 +123,7 @@ ML_INDEX_WORKERS ?= 32
 ML_EMBEDDING_DTYPE ?= bfloat16
 ML_EMBEDDING_DEVICES ?= 0
 ML_REPORT_DIR ?= reports/ml_keyword_prefix
+ML_SNIPPET_REPORT_DIR ?= $(ML_REPORT_DIR)/snippet_report
 ML_WINDOWS ?= 3M,1Y,5Y
 ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
 ML_EMBED_STAMP := $(STATE_DIR)/ml-embed.stamp
@@ -181,15 +182,16 @@ else
 TIMELINE_TARGET := timeline
 endif
 
-default: run-remote-preprocess
+default: report-only
 .PHONY: default
 
 help:
 > @printf '%s\n' \
 >   'Main targets:' \
->   '  make                sync code to remote, build preprocessing container, start tmux run' \
+>   '  make                regenerate the last Make-created tracecc HTML report' \
+>   '  make report-only    same as default; uses .make/snippet-report.params only' \
 >   '  make run-remote-preprocess' \
->   '                      same as default' \
+>   '                      sync code to remote, build preprocessing container, start tmux run' \
 >   '  make remote-preprocess' \
 >   '                      remote-side target: build container and start tmux' \
 >   '  make ml-cleaned     clean multilingual shards into one Parquet file' \
@@ -197,6 +199,8 @@ help:
 >   '  make ml-embed       embed existing indexed DuckDB occurrences' \
 >   '  make ml-run         ingest, index, embed, rank, heatmap, report from cleaned Parquet' \
 >   '  make ml-report-only regenerate report from existing DuckDB without prefix/embedding' \
+>   '  make ml-snippet-report-only' \
+>   '                      render multilingual peak/snippet HTML from existing prefix outputs' \
 >   '  make pipeline       ingest, targets, embed, sketch, detect' \
 >   '  make reports        full pipeline plus events, snippets, val HTML report, heatmap' \
 >   '  make timeline TIMELINE_CONCEPT=val' \
@@ -287,6 +291,7 @@ $(STATE_DIR)/snippets.params: Makefile | $(STATE_DIR)
 $(STATE_DIR)/snippet-report.params: Makefile | $(STATE_DIR)
 > $(call write_param_file,SNIPPET_DIR=$(SNIPPET_DIR)
 > REPORT_HTML=$(REPORT_HTML)
+> DB_PATH=$(DB_PATH)
 > REPORT_CONCEPT=$(REPORT_CONCEPT)
 > TOP_PERIODS=$(TOP_PERIODS)
 > PERIOD_SELECTION=$(PERIOD_SELECTION)
@@ -386,11 +391,37 @@ snippet-report: $(REPORT_HTML)
 report: $(SNIPPET_DIR)/snippets.csv $(DRIFT_DIR)/drift_scores.csv $(STATE_DIR)/snippet-report.params | $(STATE_DIR)
 > $(TRACECC) snippet-report $(SNIPPET_DIR)/snippets.csv --db $(DB_PATH) --output $(REPORT_HTML) $(REPORT_CONCEPT_ARG) --top-periods $(TOP_PERIODS) --period-selection $(PERIOD_SELECTION) --top-snippets $(TOP_SNIPPETS) --title "$(REPORT_TITLE)" --timeline-scores $(DRIFT_DIR)/drift_scores.csv
 > touch $(REPORT_STAMP)
+report-only: | $(STATE_DIR)
+> test -e $(STATE_DIR)/snippet-report.params || { echo "Missing $(STATE_DIR)/snippet-report.params; run 'make report' with the intended REPORT_ROOT/SNIPPET_DIR once to create report params."; exit 1; }
+> param_value() { sed -n "s/^$$1=//p" $(STATE_DIR)/snippet-report.params | head -n 1; }
+> SNIPPET_DIR="$$(param_value SNIPPET_DIR)"
+> DRIFT_DIR="$$(param_value DRIFT_DIR)"
+> REPORT_HTML="$$(param_value REPORT_HTML)"
+> DB_PATH="$$(param_value DB_PATH)"
+> REPORT_CONCEPT="$$(param_value REPORT_CONCEPT)"
+> TOP_PERIODS="$$(param_value TOP_PERIODS)"
+> PERIOD_SELECTION="$$(param_value PERIOD_SELECTION)"
+> TOP_SNIPPETS="$$(param_value TOP_SNIPPETS)"
+> REPORT_TITLE="$$(param_value REPORT_TITLE)"
+> : "$${SNIPPET_DIR:?Missing SNIPPET_DIR in $(STATE_DIR)/snippet-report.params}"
+> : "$${DRIFT_DIR:?Missing DRIFT_DIR in $(STATE_DIR)/snippet-report.params}"
+> : "$${REPORT_HTML:?Missing REPORT_HTML in $(STATE_DIR)/snippet-report.params}"
+> : "$${TOP_PERIODS:?Missing TOP_PERIODS in $(STATE_DIR)/snippet-report.params}"
+> : "$${PERIOD_SELECTION:?Missing PERIOD_SELECTION in $(STATE_DIR)/snippet-report.params}"
+> : "$${TOP_SNIPPETS:?Missing TOP_SNIPPETS in $(STATE_DIR)/snippet-report.params}"
+> : "$${REPORT_TITLE:?Missing REPORT_TITLE in $(STATE_DIR)/snippet-report.params}"
+> DB_PATH="$${DB_PATH:-$(DB_PATH)}"
+> REPORT_CONCEPT_ARG="$${REPORT_CONCEPT:+--concept-id $$REPORT_CONCEPT}"
+> test -e "$$SNIPPET_DIR/snippets.csv" || { echo "Missing $$SNIPPET_DIR/snippets.csv; run 'make snippets' or 'make reports' only if you intend to rebuild upstream outputs."; exit 1; }
+> test -e "$$DRIFT_DIR/drift_scores.csv" || { echo "Missing $$DRIFT_DIR/drift_scores.csv; run 'make detect' or 'make reports' only if you intend to rebuild upstream outputs."; exit 1; }
+> test -e "$$DB_PATH" || { echo "Missing $$DB_PATH; cannot render the sense inventory without the existing tracecc database."; exit 1; }
+> $(TRACECC) snippet-report "$$SNIPPET_DIR/snippets.csv" --db "$$DB_PATH" --output "$$REPORT_HTML" $$REPORT_CONCEPT_ARG --top-periods "$$TOP_PERIODS" --period-selection "$$PERIOD_SELECTION" --top-snippets "$$TOP_SNIPPETS" --title "$$REPORT_TITLE" --timeline-scores "$$DRIFT_DIR/drift_scores.csv"
+> touch $(REPORT_STAMP)
 heatmap: $(HEATMAP_PNG)
 timeline: $(TIMELINE_PNG)
 pipeline: detect
 reports: snippet-report heatmap $(TIMELINE_TARGET)
-.PHONY: ingest targets embed sketch detect events snippets snippet-report report heatmap timeline pipeline reports
+.PHONY: ingest targets embed sketch detect events snippets snippet-report report report-only heatmap timeline pipeline reports
 
 sync-to-remote:
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(RSYNC_EXCLUDES) ./ $(REMOTE_HOST):$(REMOTE_DIR)/
@@ -526,6 +557,21 @@ ml-report-only:
 >   --min-support 1 \
 >   --heatmap-min-support 1
 .PHONY: ml-report-only
+
+ml-snippet-report-only: $(PREPROCESS_CONTAINER_SIF)
+> $(APPTAINER) exec --bind '$(CURDIR)':/work --pwd /work $(PREPROCESS_CONTAINER_SIF) make ml-snippet-report-only-host
+.PHONY: ml-snippet-report-only
+
+ml-snippet-report-only-host:
+> python -m tracecc.cli prefix-event-report \
+>   --db $(ML_DB) \
+>   --scores-dir $(ML_REPORT_DIR) \
+>   --out $(ML_SNIPPET_REPORT_DIR) \
+>   --top-periods $(TOP_PERIODS) \
+>   --period-selection $(PERIOD_SELECTION) \
+>   --top-snippets $(TOP_SNIPPETS) \
+>   --context-words $(CONTEXT_WORDS)
+.PHONY: ml-snippet-report-only-host
 
 ml-run: ml-report
 .PHONY: ml-run

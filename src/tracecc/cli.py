@@ -390,6 +390,194 @@ def snippet_report(
 
 
 @app.command()
+def prefix_event_report(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB prefix database path.")],
+    scores_dir: Annotated[
+        Path,
+        typer.Option("--scores-dir", help="Directory containing drift_scores_*.csv files."),
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Output report directory.")],
+    top_periods: Annotated[
+        int,
+        typer.Option("--top-periods", help="Maximum periods to show per target."),
+    ] = 20,
+    period_selection: Annotated[
+        str,
+        typer.Option("--period-selection", help="Period selection rule: top or auto."),
+    ] = "auto",
+    top_snippets: Annotated[
+        int,
+        typer.Option("--top-snippets", help="Snippets to show per side and period."),
+    ] = 5,
+    context_words: Annotated[
+        int,
+        typer.Option("--context-words", help="Words of context around each occurrence."),
+    ] = 8,
+    min_size: Annotated[
+        int,
+        typer.Option("--min-size", help="Minimum timeline points per peak segment."),
+    ] = 2,
+    smooth: Annotated[
+        int,
+        typer.Option("--smooth", help="Rolling median width for peak segmentation."),
+    ] = 1,
+    title: Annotated[
+        str,
+        typer.Option("--title", help="Report title."),
+    ] = "Multilingual Prefix Drift Snippets",
+) -> None:
+    """Render a snippet-style event report from prefix drift outputs."""
+    from tracecc.prefix_pipeline import sample_occurrence_contexts
+    from tracecc.reports import load_scores
+    from tracecc.segments import segment_drift_timeline, write_segment_outputs
+    from tracecc.snippets import SNIPPET_COLUMNS, write_snippet_outputs
+    from tracecc.visualize import write_snippet_report
+
+    typer.echo(f"Loading prefix drift scores from {scores_dir}...")
+    score_paths = sorted(scores_dir.glob("drift_scores_*.csv"))
+    if not score_paths:
+        raise typer.BadParameter(f"No drift_scores_*.csv files found in {scores_dir}")
+    score_frames = [load_scores(path) for path in score_paths]
+    scores = pd.concat(score_frames, ignore_index=True)
+
+    typer.echo("Segmenting prefix drift peaks...")
+    segments, events, candidates = segment_drift_timeline(
+        scores,
+        min_size=min_size,
+        smooth=smooth,
+        event_stat="max",
+        include_candidates=True,
+    )
+    events = _attach_prefix_lemma_metadata(events, scores)
+    typer.echo(f"Found {len(events)} event windows across {scores['concept_id'].nunique()} concepts.")
+    events_dir = out / "events"
+    snippets_dir = out / "snippets"
+    out.mkdir(parents=True, exist_ok=True)
+    typer.echo(f"Writing event outputs to {events_dir}...")
+    write_segment_outputs(
+        segments=segments,
+        events=events,
+        candidates=candidates,
+        out_dir=events_dir,
+    )
+
+    connection = connect(db)
+    try:
+        typer.echo("Sampling baseline/current snippets from indexed occurrences...")
+        snippets = _prefix_event_snippets(
+            connection,
+            events,
+            top=top_snippets,
+            context_words=context_words,
+        )
+        typer.echo(f"Writing snippets to {snippets_dir}...")
+        write_snippet_outputs(snippets, snippets_dir)
+
+        timeline_scores = out / "prefix_drift_scores.csv"
+        scores.to_csv(timeline_scores, index=False)
+        report_path = out / "snippet_report.html"
+        typer.echo(f"Rendering HTML report to {report_path}...")
+        write_snippet_report(
+            snippets_dir / "snippets.csv",
+            report_path,
+            top_periods=top_periods,
+            period_selection=period_selection,
+            top_snippets=top_snippets,
+            title=title,
+            timeline_scores=timeline_scores,
+        )
+    finally:
+        connection.close()
+    typer.echo(f"Wrote {report_path}")
+
+
+def _prefix_event_snippets(
+    connection: object,
+    events: pd.DataFrame,
+    *,
+    top: int,
+    context_words: int,
+) -> pd.DataFrame:
+    """Sample baseline/current snippets for prefix drift events."""
+    from tracecc.prefix_pipeline import sample_occurrence_contexts
+    from tracecc.snippets import SNIPPET_COLUMNS
+
+    rows: list[dict[str, object]] = []
+    if events.empty:
+        return pd.DataFrame(columns=SNIPPET_COLUMNS)
+    for event in events.to_dict("records"):
+        lemma_id = event.get("lemma_id")
+        if pd.isna(lemma_id):
+            lemma_id = _lemma_id_for_concept(connection, str(event["concept_id"]))
+        if lemma_id is None:
+            continue
+        for side, start_key, end_key in [
+            ("baseline", "comparison_start", "comparison_end"),
+            ("current", "window_start", "window_end"),
+        ]:
+            contexts = sample_occurrence_contexts(
+                connection,  # type: ignore[arg-type]
+                lemma_id=int(lemma_id),
+                start=pd.Timestamp(event[start_key]),
+                end=pd.Timestamp(event[end_key]),
+                limit=top,
+                context_words=context_words,
+            )
+            for rank, context in enumerate(contexts.to_dict("records"), start=1):
+                rows.append(
+                    {
+                        "concept_id": str(event["concept_id"]),
+                        "window_start": event["window_start"],
+                        "window_end": event["window_end"],
+                        "comparison_start": event["comparison_start"],
+                        "comparison_end": event["comparison_end"],
+                        "scale": event.get("scale", ""),
+                        "drift_score": event.get("score", 0.0),
+                        "score": event.get("score", 0.0),
+                        "source_window_count": event.get("source_window_count"),
+                        "source_score_max": event.get("source_score_max"),
+                        "source_score_mean": event.get("source_score_mean"),
+                        "source_score_median": event.get("source_score_median"),
+                        "source_score_prominence": event.get("source_score_prominence"),
+                        "source_prominence_area": event.get("source_prominence_area"),
+                        "apd_left_right": event.get("apd_left_right"),
+                        "apd_right_right": event.get("apd_right_right"),
+                        "side": side,
+                        "occurrence_id": context["occurrence_id"],
+                        "document_id": context["document_id"],
+                        "timestamp": context["timestamp"],
+                        "term": context["lemma"],
+                        "snippet": context["snippet"],
+                        "contribution_score": event.get("score", 0.0),
+                        "rank": rank,
+                    }
+                )
+    return pd.DataFrame.from_records(rows, columns=SNIPPET_COLUMNS)
+
+
+def _attach_prefix_lemma_metadata(events: pd.DataFrame, scores: pd.DataFrame) -> pd.DataFrame:
+    """Restore prefix lemma metadata after score segmentation."""
+    if events.empty or "concept_id" not in events.columns:
+        return events
+    metadata_columns = [
+        column for column in ["concept_id", "lemma_id", "lemma"] if column in scores.columns
+    ]
+    if len(metadata_columns) <= 1:
+        return events
+    metadata = scores.loc[:, metadata_columns].drop_duplicates("concept_id")
+    result = events.merge(metadata, on="concept_id", how="left")
+    return cast(pd.DataFrame, result)
+
+
+def _lemma_id_for_concept(connection: object, concept_id: str) -> int | None:
+    row = connection.execute(  # type: ignore[attr-defined]
+        "SELECT lemma_id FROM lemmas WHERE lemma = ?",
+        [concept_id],
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
+@app.command()
 def prefix_report(
     db: Annotated[Path, typer.Option("--db", help="DuckDB prefix database path.")],
     out: Annotated[Path, typer.Option("--out", help="Output report directory.")],
@@ -474,7 +662,7 @@ def prefix_report(
     finally:
         connection.close()
 
-    report_path = out / "report.html"
+    report_path = out / "heatmap-report.html"
     _write_prefix_report_html(
         report_path,
         ranking=ranking,
