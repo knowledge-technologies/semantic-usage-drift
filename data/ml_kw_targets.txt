@@ -1,0 +1,160 @@
+# Multilingual keyword-match target rules.
+# Use with: scripts/run_multilingual_keyword_prefix.py --targets data/ml_kw_targets.txt
+#
+# Grammar:
+#   # starts a comment.
+#   <sign><target>[:<option>=<value>,<option>=<value>...]
+#   sign is + to allow a target or - to deny one.
+#   Options are comma-separated key=value pairs; option order does not matter.
+#   Supported options:
+#     concept=<id> maps a target to a canonical concept id.
+#     match=surface|lemma selects surface matching (default) or lemma matching.
+#     case=insensitive|sensitive selects case-insensitive matching (default) or
+#       exact source-case matching for surface rules.
+
+-*
+
+# zda
++USA:concept=zda,case=sensitive
++U.S.A.:concept=zda,case=sensitive
++united states:concept=zda
++united states of america:concept=zda
++ZDA:concept=zda,case=sensitive
++ZDA-ja:concept=zda,case=sensitive
++ZDA-ju:concept=zda,case=sensitive
++SAD:concept=zda,case=sensitive
++SAD-u:concept=zda,case=sensitive
++SAD-a:concept=zda,case=sensitive
++SAD-om:concept=zda,case=sensitive
++SAD-e:concept=zda,case=sensitive
++САД:concept=zda,case=sensitive
++САД-а:concept=zda,case=sensitive
++САД-у:concept=zda,case=sensitive
++САД-е:concept=zda,case=sensitive
++САД-ом:concept=zda,case=sensitive
++združene države amerike:concept=zda
++združenih držav amerike:concept=zda
++sjedinjene američke države:concept=zda
++sjedinjenih američkih država:concept=zda
++сједињене америчке државе:concept=zda
++соединети американски држави:concept=zda
++соединетите американски држави:concept=zda
+
+# nato
++NATO-m:concept=nato,case=sensitive
++NATO:concept=nato,case=sensitive
++NATA:concept=nato,case=sensitive
++NATU:concept=nato,case=sensitive
++NATOM:concept=nato,case=sensitive
++NATE:concept=nato,case=sensitive
++НАТО:concept=nato,case=sensitive
++НАТА:concept=nato,case=sensitive
++НАТУ:concept=nato,case=sensitive
++НАТОМ:concept=nato,case=sensitive
++НАТО-m:concept=nato,case=sensitive
++НАТЕ:concept=nato,case=sensitive
++north atlantic treaty organization:concept=nato
++severnoatlantska zveza:concept=nato
++severnoatlantske zveze:concept=nato
++severnoatlantski savez:concept=nato
++severnoatlantskog saveza:concept=nato
++severnoatlantskom savezu:concept=nato
++северноатлантски савез:concept=nato
++северноатлантског савеза:concept=nato
++северноатлантском савезу:concept=nato
++северно атлантски сојуз:concept=nato
++северно атлантскиот сојуз:concept=nato
+
+# tesla
++tesla:concept=tesla
++tesle:concept=tesla
++tesli:concept=tesla
++teslo:concept=tesla
++teslu:concept=tesla
++teslom:concept=tesla
++тесла:concept=tesla
++тесле:concept=tesla
++тесли:concept=tesla
++тесло:concept=tesla
++теслу:concept=tesla
++теслом:concept=tesla
++тесљa:concept=tesla
++тесља:concept=tesla
++теслата:concept=tesla
++теслава:concept=tesla
++теслана:concept=tesla
+
+# ikea
++ikea:concept=ikea
++ikee:concept=ikea
++ikei:concept=ikea
++ikeo:concept=ikea
++ikeu:concept=ikea
++ikeom:concept=ikea
++икеа:concept=ikea
++икее:concept=ikea
++икеи:concept=ikea
++икео:concept=ikea
++икеу:concept=ikea
++икеом:concept=ikea
++икеја:concept=ikea
++икеата:concept=ikea
++икеава:concept=ikea
++икеана:concept=ikea
++икејa:concept=ikea
+
+# volkswagen
++volkswagen:concept=volkswagen
++volkswagna:concept=volkswagen
++volkswagnu:concept=volkswagen
++volkswagnom:concept=volkswagen
++volkswagni:concept=volkswagen
++volkswagnih:concept=volkswagen
++volkswagne:concept=volkswagen
++vw:concept=volkswagen
++vwa:concept=volkswagen
++vwu:concept=volkswagen
++vwom:concept=volkswagen
++vwi:concept=volkswagen
++vwh:concept=volkswagen
++vwe:concept=volkswagen
++volkswagena:concept=volkswagen
++volkswagenu:concept=volkswagen
++volkswagenom:concept=volkswagen
++volkswagene:concept=volkswagen
++фолксваген:concept=volkswagen
++фолксвагена:concept=volkswagen
++фолксвагену:concept=volkswagen
++фолксвагеном:concept=volkswagen
++фолксвагене:concept=volkswagen
++фолксвагенот:concept=volkswagen
++фолксвагени:concept=volkswagen
+
+# global_warming
++globalno segrevanje:concept=global_warming
++globalnega segrevanja:concept=global_warming
++globalnemu segrevanju:concept=global_warming
++globalnem segrevanju:concept=global_warming
++globalnim segrevanjem:concept=global_warming
++globalno zagrijavanje:concept=global_warming
++globalnog zagrijavanja:concept=global_warming
++globalnom zagrijavanju:concept=global_warming
++globalnim zagrijavanjem:concept=global_warming
++globalno zatopljenje:concept=global_warming
++globalnog zatopljenja:concept=global_warming
++globalno zagrevanje:concept=global_warming
++globalnog zagrevanja:concept=global_warming
++globalnom zagrevanju:concept=global_warming
++globalnim zagrevanjem:concept=global_warming
++globalnom zatopljenju:concept=global_warming
++globalnim zatopljenjem:concept=global_warming
++глобално загревање:concept=global_warming
++глобалног загревања:concept=global_warming
++глобалном загревању:concept=global_warming
++глобалним загревањем:concept=global_warming
++глобално затопљење:concept=global_warming
++глобалног затопљења:concept=global_warming
++глобалном затопљењу:concept=global_warming
++глобалним затопљењем:concept=global_warming
++глобално затоплување:concept=global_warming
++глобалното затоплување:concept=global_warming

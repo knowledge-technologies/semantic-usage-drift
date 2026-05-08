@@ -90,7 +90,7 @@ def test_slovene_word_spans_yields_lemmas() -> None:
 def test_pipeline_step_state_detects_changed_config() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    rule_set = rules_from_lines(["-*", "+val:lemma"])
+    rule_set = rules_from_lines(["-*", "+val:match=lemma"])
     config = {
         "language": "sl",
         "target_rules": target_rules_config(rule_set),
@@ -106,7 +106,7 @@ def test_pipeline_step_state_detects_changed_config() -> None:
             step_name="word-index",
             config={
                 **config,
-                "target_rules": target_rules_config(rules_from_lines(["-*", "+b*:lemma"])),
+                "target_rules": target_rules_config(rules_from_lines(["-*", "+b*:match=lemma"])),
             },
         )
         == "changed"
@@ -383,7 +383,7 @@ def test_prefix_pipeline_indexes_target_rule_slovene_lemma_only(tmp_path: Path) 
 
     occurrence_count = materialize_target_rule_occurrences(
         connection,
-        rules_from_lines(["-*", "+val:lemma"]),
+        rules_from_lines(["-*", "+val:match=lemma"]),
         language="sl",
     )
     embedded_count = embed_word_occurrences_to_prefix(
@@ -435,7 +435,7 @@ def test_prefix_pipeline_ordered_rules_allow_exact_slovene_override(tmp_path: Pa
 
     occurrence_count = materialize_target_rule_occurrences(
         connection,
-        rules_from_lines(["-*", "+val:lemma"]),
+        rules_from_lines(["-*", "+val:match=lemma"]),
         language="sl",
     )
 
@@ -466,7 +466,7 @@ def test_prefix_pipeline_ordered_rules_skip_matching_slovene_lemmas(
 
     occurrence_count = materialize_target_rule_occurrences(
         connection,
-        rules_from_lines(["+*:lemma", "-a*:lemma", "+avto:lemma"]),
+        rules_from_lines(["+*:match=lemma", "-a*:match=lemma", "+avto:match=lemma"]),
         language="sl",
     )
 
@@ -559,7 +559,7 @@ def test_mwe_occurrences_can_be_filtered_with_target_rules(
 
     occurrence_count = materialize_target_rule_occurrences(
         connection,
-        rules_from_lines(["+socialno varstvo:concept:socialno varstvo"]),
+        rules_from_lines(["+socialno varstvo:concept=socialno varstvo"]),
     )
 
     assert occurrence_count == 1

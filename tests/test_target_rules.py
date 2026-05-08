@@ -15,19 +15,19 @@ from tracecc.target_rules import (
 )
 
 
-def test_target_rules_parse_includes_and_specifiers(tmp_path: Path) -> None:
+def test_target_rules_parse_includes_options_and_comments(tmp_path: Path) -> None:
     variants = tmp_path / "usa.txt"
     variants.write_text("USA\nU.S.A.\nUnited States\n", encoding="utf-8")
     stopwords = tmp_path / "stopwords.txt"
-    stopwords.write_text("biti\nimeti\n", encoding="utf-8")
+    stopwords.write_text("biti\nimeti # inline comment\n", encoding="utf-8")
     targets = tmp_path / "targets.txt"
     targets.write_text(
         "\n".join(
             [
                 "-*",
-                "+*:lemma",
-                "-@stopwords.txt:lemma",
-                "+@usa.txt:concept:zda",
+                "+*:match=lemma",
+                "-@stopwords.txt:match=lemma",
+                "+@usa.txt:case=insensitive,concept=zda",
             ]
         ),
         encoding="utf-8",
@@ -51,12 +51,12 @@ def test_target_rules_parse_includes_and_specifiers(tmp_path: Path) -> None:
 def test_target_rules_reject_invalid_shorthand_and_include_cycles(tmp_path: Path) -> None:
     shorthand = tmp_path / "bad.txt"
     shorthand.write_text("-Val 202:val\n", encoding="utf-8")
-    with pytest.raises(TargetRuleError, match="unknown specifier"):
+    with pytest.raises(TargetRuleError, match="key=value"):
         load_target_rules(shorthand)
 
     a = tmp_path / "a.txt"
     b = tmp_path / "b.txt"
-    a.write_text("+@b.txt:lemma\n", encoding="utf-8")
+    a.write_text("+@b.txt:match=lemma\n", encoding="utf-8")
     b.write_text("@a.txt\n", encoding="utf-8")
     with pytest.raises(TargetRuleError, match="nested includes"):
         load_target_rules(a)
@@ -66,9 +66,9 @@ def test_resolver_last_matching_rule_wins_and_scoped_deny() -> None:
     rule_set = rules_from_lines(
         [
             "-*",
-            "+*:lemma",
-            "-Val 202:concept:val",
-            "+U.S.A.:concept:zda",
+            "+*:match=lemma",
+            "-Val 202:concept=val",
+            "+U.S.A.:concept=zda",
         ]
     )
 
@@ -88,8 +88,59 @@ def test_resolver_last_matching_rule_wins_and_scoped_deny() -> None:
     }
 
 
+def test_case_sensitive_surface_rule_does_not_match_lowercase_conjunction() -> None:
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+NATO:case=sensitive,concept=nato",
+            "+NATU:concept=nato,case=sensitive",
+            "+НАТО:concept=nato,case=sensitive",
+            "+НАТУ:case=sensitive,concept=nato",
+        ]
+    )
+
+    occurrences = resolve_text_occurrences(
+        "NATO je omenjen, nato pride veznik in NATU. НАТО je omenjen, нато ni, НАТУ je.",
+        rule_set,
+    )
+
+    assert [(item.concept_id, item.matched_term) for item in occurrences] == [
+        ("nato", "NATO"),
+        ("nato", "NATU"),
+        ("nato", "НАТО"),
+        ("nato", "НАТУ"),
+    ]
+
+
+def test_case_sensitive_zda_acronym_rules_skip_lowercase_words() -> None:
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+USA:case=sensitive,concept=zda",
+            "+U.S.A.:concept=zda,case=sensitive",
+            "+ZDA:concept=zda,case=sensitive",
+            "+SAD:case=sensitive,concept=zda",
+            "+САД:concept=zda,case=sensitive",
+            "+САД-у:case=sensitive,concept=zda",
+        ]
+    )
+
+    occurrences = resolve_text_occurrences(
+        "USA, U.S.A., ZDA, SAD in САД so akronimi; sad, zda in сад niso.",
+        rule_set,
+    )
+
+    assert [(item.concept_id, item.matched_term) for item in occurrences] == [
+        ("zda", "USA"),
+        ("zda", "U.S.A."),
+        ("zda", "ZDA"),
+        ("zda", "SAD"),
+        ("zda", "САД"),
+    ]
+
+
 def test_phrase_rule_spans_remain_source_offsets_after_normalization_expansion() -> None:
-    rule_set = rules_from_lines(["-*", "+globalno segrevanje:concept:global_warming"])
+    rule_set = rules_from_lines(["-*", "+globalno segrevanje:concept=global_warming"])
     text = "Straße omenja globalno segrevanje še enkrat."
 
     occurrences = resolve_text_occurrences(text, rule_set)
@@ -121,10 +172,10 @@ def test_materialize_target_rules_groups_by_concept(tmp_path: Path) -> None:
     rule_set = rules_from_lines(
         [
             "-*",
-            "+U.S.A.:concept:zda",
-            "+ZDA:concept:zda",
-            "+val:lemma",
-            "-Val 202:concept:val",
+            "+U.S.A.:concept=zda",
+            "+ZDA:concept=zda",
+            "+val:match=lemma",
+            "-Val 202:concept=val",
         ]
     )
 
@@ -147,7 +198,7 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
     corpus = tmp_path / "corpus.csv"
     text = (
         "ZDA met U.S.A. and United States. "
-        "NATO met северноатлантски савез. "
+        "NATO met северноатлантски савез, nato ignored. "
         "globalno segrevanje affects Volkswagen and Тесла."
     )
     pd.DataFrame(
@@ -169,14 +220,14 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
     rule_set = rules_from_lines(
         [
             "-*",
-            "+zda:concept:zda",
-            "+u.s.a.:concept:zda",
-            "+united states:concept:zda",
-            "+nato:concept:nato",
-            "+северноатлантски савез:concept:nato",
-            "+globalno segrevanje:concept:global_warming",
-            "+volkswagen:concept:volkswagen",
-            "+тесла:concept:tesla",
+            "+zda:concept=zda",
+            "+u.s.a.:concept=zda",
+            "+united states:concept=zda",
+            "+NATO:case=sensitive,concept=nato",
+            "+северноатлантски савез:concept=nato",
+            "+globalno segrevanje:concept=global_warming",
+            "+volkswagen:concept=volkswagen",
+            "+тесла:concept=tesla",
         ]
     )
 
@@ -228,24 +279,24 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
         (
             "global_warming",
             "d1",
-            67,
-            86,
+            81,
+            100,
             pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
             "globalno segrevanje",
         ),
         (
             "volkswagen",
             "d1",
-            95,
-            105,
+            109,
+            119,
             pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
             "Volkswagen",
         ),
         (
             "tesla",
             "d1",
-            110,
-            115,
+            124,
+            129,
             pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
             "Тесла",
         ),

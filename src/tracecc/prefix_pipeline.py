@@ -112,7 +112,7 @@ def index_word_occurrences(
 
     return materialize_target_rule_occurrences(
         connection,
-        rules_from_lines(["+*:lemma"]),
+        rules_from_lines(["+*:match=lemma"]),
         language=language,
         chunk_size=chunk_size,
     )
@@ -141,7 +141,7 @@ def index_mwe_occurrences(
 
     return materialize_target_rule_occurrences(
         connection,
-        rules_from_lines([f"+{term}:concept:{term}" for term in normalized_terms]),
+        rules_from_lines([f"+{term}:concept={term}" for term in normalized_terms]),
         chunk_size=chunk_size,
     )
 

@@ -112,7 +112,7 @@ def main() -> None:
     rule_set = (
         load_target_rules(args.targets)
         if args.targets
-        else rules_from_lines(["-*", "+val:lemma"])
+        else rules_from_lines(["-*", "+val:match=lemma"])
     )
     index_config = {
         "language": "sl",

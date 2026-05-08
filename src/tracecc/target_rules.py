@@ -24,7 +24,7 @@ from tracecc.text import (
 )
 
 WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
-_WORKER_CONCEPT_REGEXES: dict[str, re.Pattern[str]] = {}
+_WORKER_CONCEPT_REGEXES: dict[str, list[tuple[re.Pattern[str], bool]]] = {}
 _WORKER_CONCEPT_IDS: dict[str, int] = {}
 
 RuleAction = Literal["allow", "deny"]
@@ -44,17 +44,23 @@ class TargetRule:
     normalized_target: str
     match_mode: MatchMode
     concept_id: str | None
+    case_sensitive: bool
     order: int
     source: str
     line_number: int
 
     @property
+    def match_target(self) -> str:
+        return self.raw_target if self.case_sensitive else self.normalized_target
+
+    @property
     def is_glob(self) -> bool:
-        return "*" in self.normalized_target
+        return "*" in self.match_target
 
     @property
     def is_phrase(self) -> bool:
-        return len(self.normalized_target.split()) > 1 or not self.normalized_target.isalnum()
+        target = self.match_target
+        return len(target.split()) > 1 or not target.isalnum()
 
     def emitted_concept(self, *, surface: str, lemma: str) -> str:
         if self.concept_id is not None:
@@ -66,9 +72,11 @@ class TargetRule:
     def as_config(self) -> dict[str, object]:
         return {
             "action": self.action,
+            "raw_target": self.raw_target,
             "target": self.normalized_target,
             "match_mode": self.match_mode,
             "concept_id": self.concept_id,
+            "case_sensitive": self.case_sensitive,
             "order": self.order,
         }
 
@@ -113,7 +121,7 @@ def parse_rule_line(
     line_number: int,
 ) -> TargetRule:
     """Parse one signed target rule line."""
-    stripped = line.strip()
+    stripped = _strip_rule_comment(line)
     if not stripped:
         raise TargetRuleError("target rule must not be empty")
     sign = stripped[0]
@@ -123,26 +131,41 @@ def parse_rule_line(
     if not body:
         raise TargetRuleError(f"{source}:{line_number}: target must not be empty")
 
-    parts = body.split(":")
-    raw_target = parts[0].strip()
+    raw_target, options_text = _split_rule_options(body)
     if not raw_target:
         raise TargetRuleError(f"{source}:{line_number}: target must not be empty")
     match_mode: MatchMode = "surface"
     concept_id: str | None = None
-    index = 1
-    while index < len(parts):
-        specifier = parts[index].strip()
-        if specifier == "lemma":
-            match_mode = "lemma"
-            index += 1
+    case_sensitive = False
+    for key, value in _parse_rule_options(
+        options_text,
+        source=source,
+        line_number=line_number,
+    ).items():
+        if key == "match":
+            if value not in {"surface", "lemma"}:
+                raise TargetRuleError(
+                    f"{source}:{line_number}: match must be surface or lemma"
+                )
+            match_mode = cast(MatchMode, value)
             continue
-        if specifier == "concept":
-            if index + 1 >= len(parts) or not parts[index + 1].strip():
-                raise TargetRuleError(f"{source}:{line_number}: :concept requires an id")
-            concept_id = parts[index + 1].strip()
-            index += 2
+        if key == "case":
+            if value not in {"sensitive", "insensitive"}:
+                raise TargetRuleError(
+                    f"{source}:{line_number}: case must be sensitive or insensitive"
+                )
+            case_sensitive = value == "sensitive"
             continue
-        raise TargetRuleError(f"{source}:{line_number}: unknown specifier {specifier!r}")
+        if key == "concept":
+            if not value:
+                raise TargetRuleError(f"{source}:{line_number}: concept must not be empty")
+            concept_id = value
+            continue
+        raise TargetRuleError(f"{source}:{line_number}: unknown option {key!r}")
+    if case_sensitive and match_mode == "lemma":
+        raise TargetRuleError(
+            f"{source}:{line_number}: case=sensitive is only supported for surface rules"
+        )
 
     normalized = normalize_for_match(raw_target).strip()
     if not normalized:
@@ -153,10 +176,52 @@ def parse_rule_line(
         normalized_target=normalized,
         match_mode=match_mode,
         concept_id=concept_id,
+        case_sensitive=case_sensitive,
         order=order,
         source=str(source),
         line_number=line_number,
     )
+
+
+def _split_rule_options(body: str) -> tuple[str, str]:
+    if ":" not in body:
+        return body.strip(), ""
+    target, options = body.split(":", 1)
+    return target.strip(), options.strip()
+
+
+def _parse_rule_options(
+    options_text: str,
+    *,
+    source: Path,
+    line_number: int,
+) -> dict[str, str]:
+    if not options_text:
+        return {}
+    options: dict[str, str] = {}
+    for raw_option in options_text.split(","):
+        option = raw_option.strip()
+        if not option:
+            continue
+        if "=" not in option:
+            raise TargetRuleError(
+                f"{source}:{line_number}: rule options must use key=value syntax"
+            )
+        key, value = option.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key or not value:
+            raise TargetRuleError(
+                f"{source}:{line_number}: rule options must use key=value syntax"
+            )
+        if key in options:
+            raise TargetRuleError(f"{source}:{line_number}: duplicate option {key!r}")
+        options[key] = value
+    return options
+
+
+def _strip_rule_comment(line: str) -> str:
+    return line.split("#", 1)[0].strip()
 
 
 def target_rules_config(rule_set: TargetRuleSet) -> dict[str, object]:
@@ -282,7 +347,7 @@ def materialize_target_rule_occurrences(
 
 @dataclass(frozen=True)
 class _FastSurfacePattern:
-    concept_regexes: Mapping[str, re.Pattern[str]]
+    concept_regexes: Mapping[str, tuple[tuple[re.Pattern[str], bool], ...]]
 
 
 def _build_fast_surface_index(
@@ -312,21 +377,26 @@ def _build_fast_surface_index(
     if not allow_rules:
         return None
 
-    concept_parts: dict[str, list[str]] = {}
+    concept_parts: dict[str, list[tuple[str, bool]]] = {}
     unique_rules = sorted(
         {
-            (rule.normalized_target, rule.concept_id): rule
+            (rule.match_target, rule.concept_id, rule.case_sensitive): rule
             for rule in allow_rules
         }.values(),
-        key=lambda rule: (-len(rule.normalized_target), rule.normalized_target),
+        key=lambda rule: (-len(rule.match_target), rule.match_target),
     )
     for rule in unique_rules:
         concept = rule.concept_id or rule.normalized_target
-        concept_parts.setdefault(concept, []).append(_surface_target_regex(rule.normalized_target))
+        concept_parts.setdefault(concept, []).append(
+            (_surface_target_regex(rule.match_target), rule.case_sensitive)
+        )
 
     return _FastSurfacePattern(
         concept_regexes={
-            concept: re.compile("|".join(parts), re.UNICODE)
+            concept: tuple(
+                (re.compile(pattern, re.UNICODE), case_sensitive)
+                for pattern, case_sensitive in parts
+            )
             for concept, parts in concept_parts.items()
         },
     )
@@ -407,8 +477,11 @@ def _materialize_fast_surface_occurrences(
                 initializer=_init_fast_surface_worker,
                 initargs=(
                     {
-                        concept: regex.pattern
-                        for concept, regex in fast_index.concept_regexes.items()
+                        concept: tuple(
+                            (regex.pattern, case_sensitive)
+                            for regex, case_sensitive in patterns
+                        )
+                        for concept, patterns in fast_index.concept_regexes.items()
                     },
                     dict(concept_ids),
                 ),
@@ -433,12 +506,16 @@ def _materialize_fast_surface_occurrences(
 
 
 def _init_fast_surface_worker(
-    concept_patterns: Mapping[str, str],
+    concept_patterns: Mapping[str, Sequence[tuple[str, bool]]],
     concept_ids: Mapping[str, int],
 ) -> None:
     global _WORKER_CONCEPT_REGEXES, _WORKER_CONCEPT_IDS
     _WORKER_CONCEPT_REGEXES = {
-        concept: re.compile(pattern, re.UNICODE) for concept, pattern in concept_patterns.items()
+        concept: [
+            (re.compile(pattern, re.UNICODE), case_sensitive)
+            for pattern, case_sensitive in patterns
+        ]
+        for concept, patterns in concept_patterns.items()
     }
     _WORKER_CONCEPT_IDS = dict(concept_ids)
 
@@ -456,40 +533,50 @@ def _fast_surface_records_for_worker_chunk(
 def _fast_surface_records_for_chunk(
     chunk: Sequence[tuple[object, object, object, object]],
     *,
-    concept_regexes: Mapping[str, re.Pattern[str]],
+    concept_regexes: Mapping[str, Sequence[tuple[re.Pattern[str], bool]]],
     concept_ids: Mapping[str, int],
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     for document_id_value, timestamp, text_value, categories_value in chunk:
         document_id = str(document_id_value)
-        normalized_text, source_offsets = normalize_for_match_with_offsets(str(text_value))
+        source_text = str(text_value)
+        normalized_text, source_offsets = normalize_for_match_with_offsets(source_text)
         seen_spans: set[tuple[str, int, int]] = set()
         for concept_id in _concepts_for_categories(
             categories_value,
             concepts=concept_regexes.keys(),
         ):
-            regex = concept_regexes[concept_id]
-            for match in regex.finditer(normalized_text):
-                span = normalized_span_to_source_span(source_offsets, match.start(), match.end())
-                key = (concept_id, span.start, span.end)
-                if key in seen_spans:
-                    continue
-                seen_spans.add(key)
-                lemma_id = concept_ids[concept_id]
-                records.append(
-                    {
-                        "occurrence_id": word_occurrence_id(
-                            document_id=document_id,
-                            lemma_id=lemma_id,
-                            span=span,
-                        ),
-                        "lemma_id": lemma_id,
-                        "document_id": document_id,
-                        "char_start": span.start,
-                        "char_end": span.end,
-                        "timestamp": timestamp,
-                    }
-                )
+            for regex, case_sensitive in concept_regexes[concept_id]:
+                match_text = source_text if case_sensitive else normalized_text
+                for match in regex.finditer(match_text):
+                    span = (
+                        TextSpan(match.start(), match.end())
+                        if case_sensitive
+                        else normalized_span_to_source_span(
+                            source_offsets,
+                            match.start(),
+                            match.end(),
+                        )
+                    )
+                    key = (concept_id, span.start, span.end)
+                    if key in seen_spans:
+                        continue
+                    seen_spans.add(key)
+                    lemma_id = concept_ids[concept_id]
+                    records.append(
+                        {
+                            "occurrence_id": word_occurrence_id(
+                                document_id=document_id,
+                                lemma_id=lemma_id,
+                                span=span,
+                            ),
+                            "lemma_id": lemma_id,
+                            "document_id": document_id,
+                            "char_start": span.start,
+                            "char_end": span.end,
+                            "timestamp": timestamp,
+                        }
+                    )
     return records
 
 
@@ -513,8 +600,8 @@ def rules_from_lines(lines: Sequence[str]) -> TargetRuleSet:
     builder = _RuleBuilder()
     source = Path("<memory>")
     for line_number, line in enumerate(lines, start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        stripped = _strip_rule_comment(line)
+        if not stripped:
             continue
         if stripped[1:].lstrip().startswith("@"):
             raise TargetRuleError("in-memory rules do not support includes")
@@ -545,8 +632,8 @@ class _RuleBuilder:
         try:
             lines = path.read_text(encoding="utf-8").splitlines()
             for line_number, raw_line in enumerate(lines, start=1):
-                stripped = raw_line.strip()
-                if not stripped or stripped.startswith("#"):
+                stripped = _strip_rule_comment(raw_line)
+                if not stripped:
                     continue
                 if (
                     len(stripped) >= 2
@@ -586,8 +673,8 @@ class _RuleBuilder:
                 include_path.read_text(encoding="utf-8").splitlines(),
                 start=1,
             ):
-                child = raw_child.strip()
-                if not child or child.startswith("#"):
+                child = _strip_rule_comment(raw_child)
+                if not child:
                     continue
                 if child[0] in {"+", "-"}:
                     raise TargetRuleError(
@@ -647,10 +734,14 @@ def _apply_token_rule(
     key_name: Literal["surface", "lemma"],
 ) -> None:
     for token in tokens:
-        key_value = str(token[key_name])
+        key_value = (
+            str(token["matched_term"])
+            if rule.case_sensitive and key_name == "surface"
+            else str(token[key_name])
+        )
         if not key_value:
             continue
-        if not _matches(rule.normalized_target, key_value):
+        if not _matches(rule.match_target, key_value):
             continue
         span = cast(TextSpan, token["span"])
         concept = rule.emitted_concept(
@@ -675,7 +766,11 @@ def _apply_phrase_rule(
     rule: TargetRule,
     text: str,
 ) -> None:
-    for span in _iter_phrase_spans(text, rule.normalized_target):
+    for span in _iter_phrase_spans(
+        text,
+        rule.match_target,
+        case_sensitive=rule.case_sensitive,
+    ):
         concept = rule.concept_id or rule.normalized_target
         if rule.action == "allow":
             decisions[(concept, span.start, span.end)] = ResolvedOccurrence(
@@ -702,8 +797,12 @@ def _deny_matching_decisions(
         if occurrence.span.start < span.start or occurrence.span.end > span.end:
             continue
         if concept_id is None and rule.match_mode == "surface":
-            normalized = normalize_for_match(occurrence.matched_term).strip()
-            if not _matches(rule.normalized_target, normalized):
+            value = (
+                occurrence.matched_term
+                if rule.case_sensitive
+                else normalize_for_match(occurrence.matched_term).strip()
+            )
+            if not _matches(rule.match_target, value):
                 continue
         if (
             concept_id is None
@@ -718,15 +817,22 @@ def _matches(pattern: str, value: str) -> bool:
     return fnmatchcase(value, pattern) if "*" in pattern else value == pattern
 
 
-def _iter_phrase_spans(text: str, normalized_term: str) -> Iterable[TextSpan]:
-    escaped_parts = [re.escape(part) for part in normalized_term.split()]
+def _iter_phrase_spans(
+    text: str,
+    target: str,
+    *,
+    case_sensitive: bool = False,
+) -> Iterable[TextSpan]:
+    escaped_parts = [re.escape(part) for part in target.split()]
     if not escaped_parts:
         return []
     pattern = re.compile(
-        (r"(?<!\w)" if normalized_term[0].isalnum() or normalized_term[0] == "_" else "")
+        (r"(?<!\w)" if target[0].isalnum() or target[0] == "_" else "")
         + r"\s+".join(escaped_parts)
         + r"(?!\w)"
     )
+    if case_sensitive:
+        return [TextSpan(match.start(), match.end()) for match in pattern.finditer(text)]
     normalized_text, source_offsets = normalize_for_match_with_offsets(text)
     return [
         normalized_span_to_source_span(source_offsets, match.start(), match.end())

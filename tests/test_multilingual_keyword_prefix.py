@@ -72,9 +72,16 @@ def test_default_target_file_maps_representative_variants() -> None:
     assert "usa" in rules_by_concept["zda"]
     assert "сад" in rules_by_concept["zda"]
     assert "united states of america" in rules_by_concept["zda"]
+    assert "nato" in rules_by_concept["nato"]
     assert "северноатлантски савез" in rules_by_concept["nato"]
     assert "globalno segrevanje" in rules_by_concept["global_warming"]
     assert "tesla" in rules_by_concept["tesla"]
+    latin_nato = [
+        rule
+        for rule in rule_set.rules
+        if rule.action == "allow" and rule.concept_id == "nato" and rule.raw_target == "NATO"
+    ]
+    assert latin_nato and latin_nato[0].case_sensitive
 
 
 def test_default_cleaned_paths() -> None:
@@ -259,13 +266,13 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
         rule_set=rules_from_lines(
             [
                 "-*",
-                "+zda:concept:zda",
-                "+zda:concept:zda",
-                "+sad:concept:zda",
-                "+united states:concept:zda",
-                "+u.s.a.:concept:zda",
-                "+nato:concept:nato",
-                "+globalno segrevanje:concept:global_warming",
+                "+zda:concept=zda",
+                "+zda:concept=zda",
+                "+sad:concept=zda",
+                "+united states:concept=zda",
+                "+u.s.a.:concept=zda",
+                "+NATO:concept=nato,case=sensitive",
+                "+globalno segrevanje:concept=global_warming",
             ]
         ),
         index_config={"target_rules": "test"},
@@ -308,7 +315,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     )
     materialize_target_rule_occurrences(
         connection,
-        rules_from_lines(["-*", "+globalno segrevanje:concept:global_warming"]),
+        rules_from_lines(["-*", "+globalno segrevanje:concept=global_warming"]),
     )
     lemma_id = int(
         connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'global_warming'").fetchone()[
@@ -437,7 +444,7 @@ def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: 
     raw = tmp_path / "ml-kw-match-00.csv"
     raw.write_text("a\n1\n", encoding="utf-8")
     targets = tmp_path / "targets.txt"
-    targets.write_text("+zda:concept:zda\n", encoding="utf-8")
+    targets.write_text("+zda:concept=zda\n", encoding="utf-8")
 
     config_v1 = ml_core.word_index_config(
         inputs=[raw],
@@ -445,7 +452,10 @@ def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: 
         keep_cleaned=False,
         rule_set=load_target_rules(targets),
     )
-    targets.write_text("+zda:concept:zda\n+nato:concept:nato\n", encoding="utf-8")
+    targets.write_text(
+        "+zda:concept=zda\n+NATO:concept=nato,case=sensitive\n",
+        encoding="utf-8",
+    )
     config_v2 = ml_core.word_index_config(
         inputs=[raw],
         cleaned_outputs=[tmp_path / "cleaned.csv"],
@@ -488,7 +498,9 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
     ensure_schema(connection)
 
     assert ml_script.ingest_multilingual_keyword_shards(connection, shards) == 2
-    rule_set = rules_from_lines(["-*", "+zda:concept:zda", "+nato:concept:nato"])
+    rule_set = rules_from_lines(
+        ["-*", "+zda:concept=zda", "+NATO:concept=nato,case=sensitive"]
+    )
     index_config = ml_core.word_index_config(
         inputs=shards,
         cleaned_outputs=shards,
@@ -512,8 +524,8 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
         batch_size=1,
     )
 
-    assert indexed == 4
-    assert embedded == 4
+    assert indexed == 3
+    assert embedded == 3
     embedded_count = connection.execute(
         "SELECT count(*) FROM lemma_day_prefix WHERE embedding_run_id = 'fake-ml'"
     ).fetchone()[0]
@@ -542,7 +554,7 @@ def test_script_no_embedding_indexes_without_prefix_rows(
     ).to_csv(raw, index=False)
     raw.replace(cleaned)
     raw.write_text("placeholder\n", encoding="utf-8")
-    targets.write_text("-*\n+zda:concept:zda\n+sad:concept:zda\n+u.s.a.:concept:zda\n")
+    targets.write_text("-*\n+zda:concept=zda\n+sad:concept=zda\n+u.s.a.:concept=zda\n")
     monkeypatch.setattr(
         sys,
         "argv",
