@@ -793,7 +793,16 @@ def _prefix_delta_units(
     )
     if window_count == 0:
         return pd.DataFrame(
-            columns=["side", "timestamp", "term", "context_text", "vector", "support"]
+            columns=[
+                "side",
+                "timestamp",
+                "term",
+                "context_text",
+                "highlight_start",
+                "highlight_end",
+                "vector",
+                "support",
+            ]
         )
     sample_size = min(max(1, limit), window_count)
     if sample_size >= window_count:
@@ -893,13 +902,24 @@ def _prefix_delta_units(
                 "timestamp": day,
                 "term": str(example.get("lemma", lemma_id)),
                 "context_text": str(example.get("snippet", example.get("lemma", lemma_id))),
+                "highlight_start": example.get("highlight_start"),
+                "highlight_end": example.get("highlight_end"),
                 "vector": delta_vector.tolist(),
                 "support": delta_n,
             }
         )
     return pd.DataFrame.from_records(
         records,
-        columns=["side", "timestamp", "term", "context_text", "vector", "support"],
+        columns=[
+            "side",
+            "timestamp",
+            "term",
+            "context_text",
+            "highlight_start",
+            "highlight_end",
+            "vector",
+            "support",
+        ],
     )
 
 
@@ -913,7 +933,7 @@ def _prefix_delta_context_examples(
     """Return one display context for each sampled prefix day."""
     if not days:
         return {}
-    from tracecc.text import TextSpan, context_window
+    from tracecc.text import TextSpan, context_slice
 
     unique_days = sorted({pd.Timestamp(day).normalize() for day in days})
     day_frame = pd.DataFrame({"day": unique_days})
@@ -950,10 +970,10 @@ def _prefix_delta_context_examples(
     finally:
         connection.unregister("_tracecc_prefix_delta_days")  # type: ignore[attr-defined]
 
-    examples: dict[pd.Timestamp, dict[str, str]] = {}
+    examples: dict[pd.Timestamp, dict[str, object]] = {}
     for day_value, lemma, matched_text, text, char_start, char_end in rows:
         day = pd.Timestamp(day_value).normalize()
-        snippet = context_window(
+        slice_ = context_slice(
             str(text),
             TextSpan(int(char_start), int(char_end)),
             token_radius=context_words,
@@ -963,7 +983,12 @@ def _prefix_delta_context_examples(
             if matched_text is not None and str(matched_text)
             else str(lemma)
         )
-        examples[day] = {"lemma": term, "snippet": snippet}
+        examples[day] = {
+            "lemma": term,
+            "snippet": slice_.text,
+            "highlight_start": str(slice_.target_span.start),
+            "highlight_end": str(slice_.target_span.end),
+        }
     return examples
 
 

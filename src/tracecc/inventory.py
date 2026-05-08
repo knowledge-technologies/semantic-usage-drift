@@ -14,6 +14,15 @@ import pandas as pd
 
 
 @dataclass(frozen=True)
+class CommunityExample:
+    timestamp: str
+    context_text: str
+    highlight_start: int | None = None
+    highlight_end: int | None = None
+    term: str = ""
+
+
+@dataclass(frozen=True)
 class CommunitySummary:
     label: str
     baseline_size: int
@@ -21,8 +30,8 @@ class CommunitySummary:
     baseline_share: float
     current_share: float
     centroid: np.ndarray
-    baseline_examples: list[str]
-    current_examples: list[str]
+    baseline_examples: list[CommunityExample]
+    current_examples: list[CommunityExample]
 
 
 @dataclass(frozen=True)
@@ -927,8 +936,8 @@ def _summarize_joint_communities(
             baseline_share=float(item["baseline_share"]),
             current_share=float(item["current_share"]),
             centroid=cast(np.ndarray, item["centroid"]),
-            baseline_examples=cast(list[str], item["baseline_examples"]),
-            current_examples=cast(list[str], item["current_examples"]),
+            baseline_examples=cast(list[CommunityExample], item["baseline_examples"]),
+            current_examples=cast(list[CommunityExample], item["current_examples"]),
         )
         for index, item in enumerate(displayed, start=1)
     ]
@@ -960,9 +969,6 @@ def _filter_display_communities(communities: list[dict[str, Any]]) -> list[dict[
     return ordered[:MAX_DISPLAY_SENSES]
 
 
-_TERM_MARKER = "\x01"
-
-
 def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:
     context_text = " ".join(context_text.split())
     match = re.search(rf"\b{re.escape(term)}\b", context_text, flags=re.IGNORECASE)
@@ -970,12 +976,22 @@ def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:
         if len(context_text) <= width:
             return html_escape(context_text)
         return html_escape(context_text[:width].rstrip() + "...")
-    pos = match.start()
-    end = match.end()
-    matched_term = context_text[pos:end]
-    head = context_text[:pos]
-    tail = context_text[end:]
-    budget = max(0, width - (end - pos))
+    return _centered_snippet_at(context_text, match.start(), match.end(), width=width)
+
+
+def _centered_snippet_at(
+    context_text: str,
+    highlight_start: int,
+    highlight_end: int,
+    *,
+    width: int = 90,
+) -> str:
+    highlight_start = max(0, min(highlight_start, len(context_text)))
+    highlight_end = max(highlight_start, min(highlight_end, len(context_text)))
+    matched_term = context_text[highlight_start:highlight_end]
+    head = context_text[:highlight_start]
+    tail = context_text[highlight_end:]
+    budget = max(0, width - (highlight_end - highlight_start))
     head_budget = budget // 2
     tail_budget = budget - head_budget
     if len(head) <= head_budget:
@@ -988,14 +1004,14 @@ def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:
     snippet_tail = tail[:tail_end] + ("..." if tail_end < len(tail) else "")
     return (
         html_escape(snippet_head)
-        + _TERM_MARKER
+        + "<strong>"
         + html_escape(matched_term)
-        + _TERM_MARKER
+        + "</strong>"
         + html_escape(snippet_tail)
     )
 
 
-def _community_examples(members: pd.DataFrame, centroid: np.ndarray) -> list[str]:
+def _community_examples(members: pd.DataFrame, centroid: np.ndarray) -> list[CommunityExample]:
     if members.empty:
         return []
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in members["vector"]])
@@ -1003,15 +1019,35 @@ def _community_examples(members: pd.DataFrame, centroid: np.ndarray) -> list[str
     centroid = _normalize_vector(centroid)
     scores = vectors @ centroid
     ranked = np.argsort(-scores)[:5]
-    examples: list[str] = []
+    examples: list[CommunityExample] = []
     for index in ranked:
         row = members.iloc[int(index)]
         timestamp = _format_date(_timestamp(row["timestamp"]))
         term = str(row.get("term", ""))
         context_text = str(row.get("context_text", term))
-        snippet = _centered_snippet(context_text, term)
-        examples.append(f"{html_escape(timestamp)}: {snippet}")
+        highlight_start = _optional_int(row.get("highlight_start"))
+        highlight_end = _optional_int(row.get("highlight_end"))
+        examples.append(
+            CommunityExample(
+                timestamp=timestamp,
+                context_text=context_text,
+                highlight_start=highlight_start,
+                highlight_end=highlight_end,
+                term=term,
+            )
+        )
     return examples
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None:
+        return None
+    try:
+        if pd.isna(value):
+            return None
+    except TypeError:
+        pass
+    return int(cast(Any, value))
 
 
 def _render_community_row(community: CommunitySummary) -> str:
@@ -1048,11 +1084,16 @@ def _render_community_row(community: CommunitySummary) -> str:
     )
 
 
-def _render_example(example: str) -> str:
-    parts = example.split(_TERM_MARKER)
-    if len(parts) == 3:
-        return f"{parts[0]}<strong>{parts[1]}</strong>{parts[2]}"
-    return html_escape(example)
+def _render_example(example: CommunityExample) -> str:
+    if example.highlight_start is not None and example.highlight_end is not None:
+        snippet = _centered_snippet_at(
+            example.context_text,
+            example.highlight_start,
+            example.highlight_end,
+        )
+    else:
+        snippet = _centered_snippet(example.context_text, example.term)
+    return f"{html_escape(example.timestamp)}: {snippet}"
 
 
 def _render_community_side(
@@ -1060,7 +1101,7 @@ def _render_community_side(
     label: str,
     size: int,
     share: float,
-    examples: list[str],
+    examples: list[CommunityExample],
     side: str,
 ) -> str:
     if size == 0:

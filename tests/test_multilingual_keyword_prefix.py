@@ -355,11 +355,14 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     )
     assert units.iloc[0]["term"] == "globalno segrevanje"
     assert "globalno segrevanje" in units.iloc[0]["context_text"]
+    start = int(units.iloc[0]["highlight_start"])
+    end = int(units.iloc[0]["highlight_end"])
+    assert units.iloc[0]["context_text"][start:end] == "globalno segrevanje"
     assert "global_warming" not in units.iloc[0]["context_text"]
 
 
 def test_inventory_snippet_fallback_does_not_fabricate_shifted_term() -> None:
-    from tracecc.inventory import _TERM_MARKER, _centered_snippet
+    from tracecc.inventory import _centered_snippet
 
     snippet = _centered_snippet(
         "Razprava omenja globalno segrevanje v Evropi.",
@@ -367,7 +370,39 @@ def test_inventory_snippet_fallback_does_not_fabricate_shifted_term() -> None:
     )
 
     assert "globalno segrevanje" in snippet
-    assert _TERM_MARKER not in snippet
+    assert "<strong>" not in snippet
+
+
+def test_inventory_snippet_renders_exact_span() -> None:
+    from tracecc.inventory import CommunityExample, _render_example
+
+    example = CommunityExample(
+        timestamp="2006-11-09",
+        context_text="odnose z Rusijo. ZDA pa namerava sporočiti, da",
+        highlight_start=17,
+        highlight_end=20,
+        term="USA",
+    )
+
+    assert _render_example(example) == (
+        "2006-11-09: odnose z Rusijo. <strong>ZDA</strong> pa namerava sporočiti, da"
+    )
+
+
+def test_inventory_snippet_offsets_survive_whitespace() -> None:
+    from tracecc.inventory import CommunityExample, _render_example
+
+    context = "odnose z Rusijo.\nZDA pa namerava sporočiti"
+    start = context.index("ZDA")
+    example = CommunityExample(
+        timestamp="2006-11-09",
+        context_text=context,
+        highlight_start=start,
+        highlight_end=start + len("ZDA"),
+        term="USA",
+    )
+
+    assert "<strong>ZDA</strong>" in _render_example(example)
 
 
 def test_prefix_delta_inventory_balances_side_samples() -> None:
