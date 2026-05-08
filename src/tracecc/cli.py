@@ -413,6 +413,14 @@ def prefix_event_report(
         int,
         typer.Option("--context-words", help="Words of context around each occurrence."),
     ] = 8,
+    inventory_sample: Annotated[
+        int,
+        typer.Option("--inventory-sample", help="Maximum prefix-delta units per side inventory."),
+    ] = 2000,
+    inventory_seed: Annotated[
+        int,
+        typer.Option("--inventory-seed", help="Random seed for prefix-delta inventory sampling."),
+    ] = 13,
     min_size: Annotated[
         int,
         typer.Option("--min-size", help="Minimum timeline points per peak segment."),
@@ -470,6 +478,27 @@ def prefix_event_report(
             top=top_snippets,
             context_words=context_words,
         )
+        embedding_run_id = _single_embedding_run_id(connection)
+        inventory_count = {"value": 0}
+
+        def inventory_renderer(period: pd.Series) -> tuple[str, None]:
+            inventory_count["value"] += 1
+            typer.echo(
+                "Building prefix-delta sense inventory "
+                f"{inventory_count['value']} for {period['concept_id']}..."
+            )
+            return (
+                _prefix_delta_inventory_html(
+                    connection,
+                    period,
+                    embedding_run_id=embedding_run_id,
+                    context_words=context_words,
+                    inventory_sample=inventory_sample,
+                    inventory_seed=inventory_seed,
+                ),
+                None,
+            )
+
         typer.echo(f"Writing snippets to {snippets_dir}...")
         write_snippet_outputs(snippets, snippets_dir)
 
@@ -485,6 +514,7 @@ def prefix_event_report(
             top_snippets=top_snippets,
             title=title,
             timeline_scores=timeline_scores,
+            inventory_renderer=inventory_renderer,
         )
     finally:
         connection.close()
@@ -575,6 +605,302 @@ def _lemma_id_for_concept(connection: object, concept_id: str) -> int | None:
         [concept_id],
     ).fetchone()
     return None if row is None else int(row[0])
+
+
+def _prefix_delta_inventory_html(
+    connection: object,
+    period: pd.Series,
+    *,
+    embedding_run_id: str,
+    context_words: int,
+    inventory_sample: int,
+    inventory_seed: int,
+) -> str:
+    """Render a sense inventory over prefix-delta aggregate vectors."""
+    import numpy as np
+
+    from tracecc.inventory import (
+        SenseInventory,
+        SideMetadata,
+        _cluster_occurrences,
+        _summarize_joint_communities,
+        render_sense_inventory_html,
+    )
+
+    lemma_id = period.get("lemma_id")
+    if pd.isna(lemma_id):
+        lemma_id = _lemma_id_for_concept(connection, str(period["concept_id"]))
+    if lemma_id is None:
+        return ""
+    baseline = _prefix_delta_units(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=int(lemma_id),
+        start=pd.Timestamp(period["comparison_start"]),
+        end=pd.Timestamp(period["comparison_end"]),
+        side="baseline",
+        context_words=context_words,
+        limit=inventory_sample,
+        seed=inventory_seed,
+    )
+    current = _prefix_delta_units(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=int(lemma_id),
+        start=pd.Timestamp(period["window_start"]),
+        end=pd.Timestamp(period["window_end"]),
+        side="current",
+        context_words=context_words,
+        limit=inventory_sample,
+        seed=inventory_seed + 1,
+    )
+    if baseline.empty and current.empty:
+        return ""
+    joint = pd.concat([baseline, current], ignore_index=True)
+    cluster = _cluster_occurrences(joint, mutual_k=20, tiny_fraction=0.02, seed=13)
+    baseline_total = int((joint["side"] == "baseline").sum())
+    current_total = int((joint["side"] == "current").sum())
+    inventory = SenseInventory(
+        concept_id=str(period["concept_id"]),
+        baseline=SideMetadata(
+            side="baseline",
+            original_start=pd.Timestamp(period["comparison_start"]),
+            original_end=pd.Timestamp(period["comparison_end"]),
+            expanded_start=pd.Timestamp(period["comparison_start"]),
+            expanded_end=pd.Timestamp(period["comparison_end"]),
+            original_nodes=baseline_total,
+            expanded_nodes=baseline_total,
+            target_nodes=baseline_total,
+            sampled_nodes=baseline_total,
+        ),
+        current=SideMetadata(
+            side="current",
+            original_start=pd.Timestamp(period["window_start"]),
+            original_end=pd.Timestamp(period["window_end"]),
+            expanded_start=pd.Timestamp(period["window_start"]),
+            expanded_end=pd.Timestamp(period["window_end"]),
+            original_nodes=current_total,
+            expanded_nodes=current_total,
+            target_nodes=current_total,
+            sampled_nodes=current_total,
+        ),
+        communities=_summarize_joint_communities(
+            joint,
+            np.asarray(cluster.labels),
+            baseline_total=baseline_total,
+            current_total=current_total,
+        ),
+        sample_fraction=1.0,
+        min_sample=0,
+        max_sample=len(joint),
+        mutual_k=20,
+        realized_mutual_k=cluster.realized_mutual_k,
+        graph_density=cluster.graph_density,
+        tiny_fraction=0.02,
+    )
+    return render_sense_inventory_html(inventory)
+
+
+def _prefix_delta_units(
+    connection: object,
+    *,
+    embedding_run_id: str,
+    lemma_id: int,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    side: str,
+    context_words: int,
+    limit: int,
+    seed: int,
+) -> pd.DataFrame:
+    """Return stored-prefix delta units for one interval."""
+    import numpy as np
+
+    start_day = pd.Timestamp(start).normalize()
+    end_day = pd.Timestamp(end).normalize()
+    if end_day <= start_day:
+        end_day = start_day + pd.Timedelta(days=1)
+    window_count = int(
+        connection.execute(  # type: ignore[attr-defined]
+            """
+            SELECT COUNT(*)
+            FROM lemma_day_prefix
+            WHERE embedding_run_id = ?
+              AND lemma_id = ?
+              AND day >= ?
+              AND day < ?
+            """,
+            [embedding_run_id, lemma_id, start_day, end_day],
+        ).fetchone()[0]
+    )
+    if window_count == 0:
+        return pd.DataFrame(
+            columns=["side", "timestamp", "term", "context_text", "vector", "support"]
+        )
+    sample_size = min(max(1, limit), window_count)
+    if sample_size >= window_count:
+        sampled_offsets = list(range(window_count))
+    else:
+        rng = np.random.default_rng(seed)
+        sampled_offsets = sorted(
+            int(value) for value in rng.choice(window_count, sample_size, replace=False)
+        )
+    rows = connection.execute(  # type: ignore[attr-defined]
+        """
+        WITH ordered AS (
+            SELECT
+                p.day,
+                p.cum_n,
+                p.cum_vector_sum,
+                row_number() OVER (ORDER BY p.day) - 1 AS idx
+            FROM lemma_day_prefix p
+            WHERE p.embedding_run_id = ?
+              AND p.lemma_id = ?
+              AND p.day < ?
+        ),
+        window_start AS (
+            SELECT MIN(idx) AS start_idx
+            FROM ordered
+            WHERE day >= ?
+        ),
+        sampled_offsets AS (
+            SELECT UNNEST(?::BIGINT[]) AS offset_idx
+        ),
+        sampled AS (
+            SELECT start_idx + offset_idx AS idx
+            FROM sampled_offsets, window_start
+            WHERE start_idx IS NOT NULL
+        ),
+        wanted AS (
+            SELECT idx, true AS is_sampled FROM sampled
+            UNION
+            SELECT idx - 1 AS idx, false AS is_sampled
+            FROM sampled
+            WHERE idx > 0
+        ),
+        wanted_dedup AS (
+            SELECT
+                idx,
+                bool_or(is_sampled) AS is_sampled
+            FROM wanted
+            GROUP BY idx
+        )
+        SELECT
+            o.day,
+            o.cum_n,
+            o.cum_vector_sum,
+            o.idx,
+            w.is_sampled
+        FROM ordered o
+        JOIN wanted_dedup w USING (idx)
+        ORDER BY o.idx
+        """,
+        [embedding_run_id, lemma_id, end_day, start_day, sampled_offsets],
+    ).fetchall()
+    rows_by_idx = {}
+    sampled_abs_indices = []
+    for day_value, cum_n, cum_sum, idx, is_sampled in rows:
+        row_idx = int(idx)
+        rows_by_idx[row_idx] = (
+            pd.Timestamp(day_value).normalize(),
+            int(cum_n),
+            np.asarray(cum_sum, dtype=float),
+        )
+        if bool(is_sampled):
+            sampled_abs_indices.append(row_idx)
+    first_vector = next((row[2] for row in rows_by_idx.values()), np.zeros(0, dtype=float))
+    sampled_abs_indices = sorted(sampled_abs_indices)
+    examples_by_day = _prefix_delta_context_examples(
+        connection,
+        lemma_id=lemma_id,
+        days=[rows_by_idx[idx][0] for idx in sampled_abs_indices],
+        context_words=context_words,
+    )
+    records: list[dict[str, object]] = []
+    for idx in sampled_abs_indices:
+        day, cum_n, cum_sum = rows_by_idx[idx]
+        if idx == 0:
+            prev_n = 0
+            prev_sum = np.zeros_like(cum_sum if cum_sum.size else first_vector)
+        else:
+            _prev_day, prev_n, prev_sum = rows_by_idx[idx - 1]
+        delta_n = cum_n - prev_n
+        if delta_n <= 0:
+            continue
+        delta_vector = cum_sum - prev_sum
+        example = examples_by_day.get(day, {})
+        records.append(
+            {
+                "side": side,
+                "timestamp": day,
+                "term": str(example.get("lemma", lemma_id)),
+                "context_text": str(example.get("snippet", example.get("lemma", lemma_id))),
+                "vector": delta_vector.tolist(),
+                "support": delta_n,
+            }
+        )
+    return pd.DataFrame.from_records(
+        records,
+        columns=["side", "timestamp", "term", "context_text", "vector", "support"],
+    )
+
+
+def _prefix_delta_context_examples(
+    connection: object,
+    *,
+    lemma_id: int,
+    days: Sequence[pd.Timestamp],
+    context_words: int,
+) -> dict[pd.Timestamp, dict[str, str]]:
+    """Return one display context for each sampled prefix day."""
+    if not days:
+        return {}
+    from tracecc.text import TextSpan, context_window
+
+    unique_days = sorted({pd.Timestamp(day).normalize() for day in days})
+    day_frame = pd.DataFrame({"day": unique_days})
+    connection.register("_tracecc_prefix_delta_days", day_frame)  # type: ignore[attr-defined]
+    try:
+        rows = connection.execute(  # type: ignore[attr-defined]
+            """
+            WITH ranked AS (
+                SELECT
+                    CAST(o.timestamp AS DATE) AS day,
+                    l.lemma,
+                    d.text,
+                    o.char_start,
+                    o.char_end,
+                    row_number() OVER (
+                        PARTITION BY CAST(o.timestamp AS DATE)
+                        ORDER BY o.timestamp, o.occurrence_id
+                    ) AS rn
+                FROM word_occurrences o
+                JOIN lemmas l USING (lemma_id)
+                JOIN documents d USING (document_id)
+                JOIN _tracecc_prefix_delta_days w
+                  ON CAST(o.timestamp AS DATE) = CAST(w.day AS DATE)
+                WHERE o.lemma_id = ?
+            )
+            SELECT day, lemma, text, char_start, char_end
+            FROM ranked
+            WHERE rn = 1
+            ORDER BY day
+            """,
+            [lemma_id],
+        ).fetchall()
+    finally:
+        connection.unregister("_tracecc_prefix_delta_days")  # type: ignore[attr-defined]
+
+    examples: dict[pd.Timestamp, dict[str, str]] = {}
+    for day_value, lemma, text, char_start, char_end in rows:
+        day = pd.Timestamp(day_value).normalize()
+        snippet = context_window(
+            str(text),
+            TextSpan(int(char_start), int(char_end)),
+            token_radius=context_words,
+        )
+        examples[day] = {"lemma": str(lemma), "snippet": snippet}
+    return examples
 
 
 @app.command()

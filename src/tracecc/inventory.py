@@ -556,7 +556,7 @@ def _cluster_occurrences(
         )
 
     topk_values, topk_indices = similarity.topk(max_k, dim=1)
-    topk_percentiles = _topk_similarity_percentiles(similarity, topk_values)
+    topk_percentiles = _topk_similarity_percentiles(topk_values)
     realized_k = _choose_adaptive_mutual_k(topk_indices, topk_percentiles, node_count=len(frame))
     edge_indices, edge_weights, graph_density = _build_mutual_graph(
         topk_indices,
@@ -712,11 +712,11 @@ def _percentile_matrix(
     return percentile_matrix
 
 
-def _topk_similarity_percentiles(similarity: Any, topk_values: Any) -> Any:
+def _topk_similarity_percentiles(topk_values: Any) -> Any:
     import torch
 
-    flat = similarity.reshape(-1)
-    finite = flat[torch.isfinite(flat)]
+    finite = topk_values.reshape(-1)
+    finite = finite[torch.isfinite(finite)]
     if finite.numel() == 0:
         return torch.zeros_like(topk_values)
     sorted_values = torch.sort(finite).values

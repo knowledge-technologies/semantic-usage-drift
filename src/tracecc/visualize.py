@@ -195,6 +195,7 @@ def write_snippet_report(
     title: str = "High-Drift Representative Snippets",
     timeline_scores: Path | None = None,
     period_selection: str = "top",
+    inventory_renderer: Any | None = None,
 ) -> Path:
     """Write a self-contained HTML report for presenting representative snippets."""
     if top_periods <= 0:
@@ -232,6 +233,7 @@ def write_snippet_report(
                 top_snippets=top_snippets,
                 period_selection=period_selection,
                 inventory_connection=inventory_connection,
+                inventory_renderer=inventory_renderer,
             ),
             encoding="utf-8",
         )
@@ -285,6 +287,7 @@ def snippet_report_html(
     top_snippets: int = 5,
     period_selection: str = "top",
     inventory_connection: Any | None = None,
+    inventory_renderer: Any | None = None,
 ) -> str:
     """Render snippet rows as presentation-friendly HTML."""
     period_columns = [
@@ -345,7 +348,10 @@ def snippet_report_html(
         concept_periods = selected_periods_by_concept[concept]
         period_cards = []
         for _, period in concept_periods.iterrows():
-            inventory_html, inventory = _period_inventory_html(inventory_connection, period)
+            if inventory_renderer is not None:
+                inventory_html, inventory = inventory_renderer(period)
+            else:
+                inventory_html, inventory = _period_inventory_html(inventory_connection, period)
             period_cards.append(
                 _snippet_period_card(
                     frame,
