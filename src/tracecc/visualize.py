@@ -334,7 +334,7 @@ def snippet_report_html(
     )
     unsorted_concepts = sorted(selected_periods_by_concept)
     timeline_frames = _timeline_frames(timeline_scores, unsorted_concepts)
-    shift_scores = _concept_shift_scores(
+    shift_scores = _concept_total_auc_scores(
         selected_periods_by_concept,
         timeline_frames=timeline_frames,
     )
@@ -731,7 +731,7 @@ def _timeline_frames(
     }
 
 
-def _concept_shift_scores(
+def _concept_total_auc_scores(
     selected_periods_by_concept: dict[str, pd.DataFrame],
     *,
     timeline_frames: dict[str, pd.DataFrame],
@@ -740,8 +740,29 @@ def _concept_shift_scores(
     for concept, periods in selected_periods_by_concept.items():
         source = timeline_frames.get(concept)
         frame = source if source is not None and not source.empty else periods
-        scores[concept] = _word_self_normalized_shift(frame)
+        scores[concept] = _word_total_auc(frame)
     return scores
+
+
+def _word_total_auc(frame: pd.DataFrame) -> float:
+    if frame.empty or "score" not in frame.columns:
+        return 0.0
+    clean = frame.copy()
+    if "scale" not in clean.columns:
+        clean["scale"] = ""
+    clean["score"] = pd.to_numeric(clean["score"], errors="coerce")
+    clean = cast(pd.DataFrame, clean[clean["score"].notna()])
+    if clean.empty:
+        return 0.0
+    total = 0.0
+    for _scale_key, scale_rows in _period_scale_groups(clean):
+        ordered = cast(pd.DataFrame, scale_rows.sort_values("window_start"))
+        values = cast(pd.Series, ordered["score"]).to_numpy(dtype=float)
+        if len(values) <= 1:
+            total += float(values.sum())
+        else:
+            total += float(np.trapezoid(values, np.arange(len(values), dtype=float)))
+    return total
 
 
 def _word_self_normalized_shift(frame: pd.DataFrame, *, threshold: float = 1.5) -> float:

@@ -716,7 +716,7 @@ def test_auto_period_selection_keeps_small_floor_for_long_event_rankings() -> No
     assert count == 4
 
 
-def test_write_snippet_report_orders_target_sections_by_self_normalized_shift(
+def test_write_snippet_report_orders_target_sections_by_total_auc_drift(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "snippets.csv"
@@ -756,7 +756,7 @@ def test_write_snippet_report_orders_target_sections_by_self_normalized_shift(
             "concept_id": "early",
             "window_start": "2010-03-01",
             "window_end": "2010-04-01",
-            "score": 0.12,
+            "score": 0.60,
             "scale": "30D",
         },
         {
@@ -777,7 +777,7 @@ def test_write_snippet_report_orders_target_sections_by_self_normalized_shift(
             "concept_id": "late",
             "window_start": "2020-03-01",
             "window_end": "2020-04-01",
-            "score": 0.80,
+            "score": 0.12,
             "scale": "30D",
         },
     ]
@@ -792,7 +792,7 @@ def test_write_snippet_report_orders_target_sections_by_self_normalized_shift(
     )
 
     content = output.read_text(encoding="utf-8")
-    assert content.index("<h2>late</h2>") < content.index("<h2>early</h2>")
+    assert content.index("<h2>early</h2>") < content.index("<h2>late</h2>")
 
 
 def test_write_snippet_report_ignores_empty_event_interval_fields(tmp_path: Path) -> None:
