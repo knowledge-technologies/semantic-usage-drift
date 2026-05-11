@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+import base64
 from dataclasses import dataclass, replace
+from io import BytesIO
 from math import ceil
 from math import sqrt
 from typing import Any, cast
@@ -63,6 +65,27 @@ class SenseInventory:
     graph_density: float
     tiny_fraction: float
     has_sparse_current_support: bool = False
+
+
+@dataclass(frozen=True)
+class TimelineCommunitySummary:
+    label: str
+    size: int
+    share: float
+    examples: list[CommunityExample]
+
+
+@dataclass(frozen=True)
+class TimelineSenseInventory:
+    concept_id: str
+    sampled_nodes: int
+    available_nodes: int
+    max_sample: int
+    bucket_label: str
+    plot_uri: str
+    communities: list[TimelineCommunitySummary]
+    realized_mutual_k: int
+    graph_density: float
 
 
 @dataclass(frozen=True)
@@ -267,6 +290,78 @@ def render_sense_inventory_html(inventory: SenseInventory | None) -> str:
             "</div>",
             '<div class="inventoryPairs">',
             community_rows,
+            "</div>",
+            "</section>",
+        ]
+    )
+
+
+def build_timeline_sense_inventory(
+    frame: pd.DataFrame,
+    *,
+    concept_id: str,
+    available_nodes: int,
+    max_sample: int = 20000,
+    mutual_k: int = 20,
+    tiny_fraction: float = 0.02,
+    seed: int = 13,
+) -> TimelineSenseInventory | None:
+    if frame.empty:
+        return None
+    working = frame.copy()
+    working["timestamp"] = pd.to_datetime(working["timestamp"])
+    cluster_result = _cluster_occurrences(
+        working,
+        mutual_k=mutual_k,
+        tiny_fraction=tiny_fraction,
+        seed=seed,
+    )
+    communities = _summarize_timeline_communities(working, cluster_result.labels)
+    plot_uri, smoothing_label = _timeline_sense_plot_uri(
+        working,
+        cluster_result.labels,
+        communities,
+    )
+    return TimelineSenseInventory(
+        concept_id=concept_id,
+        sampled_nodes=len(working),
+        available_nodes=available_nodes,
+        max_sample=max_sample,
+        bucket_label=smoothing_label,
+        plot_uri=plot_uri,
+        communities=communities,
+        realized_mutual_k=cluster_result.realized_mutual_k,
+        graph_density=cluster_result.graph_density,
+    )
+
+
+def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | None) -> str:
+    if inventory is None:
+        return ""
+    community_rows = "\n".join(
+        _render_timeline_community_row(community)
+        for community in inventory.communities[:5]
+    )
+    return "\n".join(
+        [
+            '<section class="senseInventory timelineSenseInventory">',
+            "<h4>Whole-timeline sense mix</h4>",
+            '<div class="senseInventoryIntro">',
+            (
+                "<p>"
+                f"Leiden inventory over {inventory.sampled_nodes} sampled document aggregates "
+                f"from {inventory.available_nodes} available "
+                f"(cap {inventory.max_sample}, mutual k={inventory.realized_mutual_k}, "
+                f"density {inventory.graph_density:.3f})."
+                "</p>"
+            ),
+            f"<p>Plot smoothing: {html_escape(inventory.bucket_label)}.</p>",
+            "</div>",
+            '<div class="timelineSensePlot">',
+            f'<img src="{inventory.plot_uri}" alt="Whole-timeline sense mix for {html_escape(inventory.concept_id)}">',
+            "</div>",
+            '<div class="timelineSenseClusters">',
+            community_rows or '<p class="inventoryEmpty">No communities were detected.</p>',
             "</div>",
             "</section>",
         ]
@@ -547,12 +642,6 @@ def _cluster_occurrences(
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
     vectors = _normalize_rows(vectors)
 
-    import torch
-
-    t_vecs = torch.from_numpy(vectors)
-    similarity = t_vecs @ t_vecs.T
-    similarity.fill_diagonal_(float("-inf"))
-
     max_k = min(_candidate_mutual_k_limit(mutual_k=mutual_k, node_count=len(frame)), len(frame) - 1)
     if max_k <= 0:
         labels = np.arange(len(frame), dtype=int)
@@ -564,7 +653,7 @@ def _cluster_occurrences(
             resolution=0.05,
         )
 
-    topk_values, topk_indices = similarity.topk(max_k, dim=1)
+    topk_values, topk_indices = _topk_similar_vectors(vectors, k=max_k)
     topk_percentiles = _topk_similarity_percentiles(topk_values)
     realized_k = _choose_adaptive_mutual_k(topk_indices, topk_percentiles, node_count=len(frame))
     edge_indices, edge_weights, graph_density = _build_mutual_graph(
@@ -650,6 +739,15 @@ def _build_mutual_graph(
     edge_weights = weight_matrix[edge_mask].tolist()
     density = (2.0 * len(edge_pairs)) / float(node_count * max(node_count - 1, 1))
     return edge_pairs, edge_weights, density
+
+
+def _topk_similar_vectors(vectors: np.ndarray, *, k: int) -> tuple[Any, Any]:
+    import torch
+
+    t_vecs = torch.from_numpy(vectors)
+    similarity = t_vecs @ t_vecs.T
+    similarity.fill_diagonal_(float("-inf"))
+    return similarity.topk(k, dim=1)
 
 
 def _build_symmetric_graph(
@@ -967,6 +1065,116 @@ def _filter_display_communities(communities: list[dict[str, Any]]) -> list[dict[
         ),
     )
     return ordered[:MAX_DISPLAY_SENSES]
+
+
+def _summarize_timeline_communities(
+    frame: pd.DataFrame,
+    labels: np.ndarray,
+) -> list[TimelineCommunitySummary]:
+    if frame.empty:
+        return []
+    vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
+    total = len(frame)
+    summaries: list[TimelineCommunitySummary] = []
+    for index, label in enumerate(
+        sorted(np.unique(labels), key=lambda value: (-int((labels == value).sum()), int(value))),
+        start=1,
+    ):
+        member_mask = labels == label
+        members = cast(pd.DataFrame, frame[member_mask]).reset_index(drop=True)
+        centroid = _community_centroid(vectors[member_mask])
+        size = int(member_mask.sum())
+        summaries.append(
+            TimelineCommunitySummary(
+                label=f"S{index}",
+                size=size,
+                share=size / float(total) if total else 0.0,
+                examples=_community_examples(members, centroid),
+            )
+        )
+    return summaries
+
+
+def _timeline_sense_plot_uri(
+    frame: pd.DataFrame,
+    labels: np.ndarray,
+    communities: list[TimelineCommunitySummary],
+) -> tuple[str, str]:
+    import matplotlib.pyplot as plt
+
+    working = frame.copy()
+    working["timestamp"] = pd.to_datetime(working["timestamp"])
+    ordered_labels = sorted(
+        np.unique(labels),
+        key=lambda value: (-int((labels == value).sum()), int(value)),
+    )
+    label_map = {
+        int(raw_label): communities[index].label
+        for index, raw_label in enumerate(ordered_labels)
+        if index < len(communities)
+    }
+    working["_cluster"] = [label_map.get(int(label), str(label)) for label in labels]
+    working["_day"] = working["timestamp"].dt.normalize()
+    counts = (
+        working.groupby(["_day", "_cluster"])
+        .size()
+        .unstack(fill_value=0)
+        .sort_index()
+    )
+    if counts.empty:
+        counts = pd.DataFrame()
+    display_labels = [community.label for community in communities[:8]]
+    smoothed = pd.DataFrame()
+    smoothing_label = "28-day rolling mean of daily document-aggregate counts"
+    if not counts.empty:
+        full_index = pd.date_range(counts.index.min(), counts.index.max(), freq="D")
+        daily = counts.reindex(full_index, fill_value=0).reindex(columns=display_labels, fill_value=0)
+        smoothed = daily.rolling(window=28, min_periods=1, center=True).mean()
+        if len(smoothed) > 900:
+            smoothed = smoothed.resample("W-MON").mean()
+            smoothing_label += ", plotted weekly"
+
+    fig, axis = plt.subplots(figsize=(14, 4.8))
+    if smoothed.empty:
+        axis.text(0.5, 0.5, "No timeline samples", ha="center", va="center")
+    else:
+        for label in smoothed.columns:
+            axis.plot(smoothed.index, smoothed[label], linewidth=2.0, label=label)
+        axis.legend(loc="upper left", ncol=min(4, max(1, len(smoothed.columns))), fontsize=8)
+    axis.set_ylabel("Smoothed sampled documents")
+    axis.set_xlabel("Time")
+    axis.set_title("Whole-timeline sense mix")
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    buffer = BytesIO()
+    fig.savefig(buffer, format="png", dpi=170)
+    plt.close(fig)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}", smoothing_label
+
+
+def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
+    example_lines = "\n".join(
+        f"<li>{_render_example(example)}</li>" for example in community.examples
+    )
+    return "\n".join(
+        [
+            '<div class="timelineSenseCluster">',
+            '<div class="inventoryCommunityHeader">',
+            f'<strong class="inventoryCommunityLabel">{html_escape(community.label)}</strong>',
+            f'<span class="inventoryCommunitySize">{community.size} samples</span>',
+            "</div>",
+            (
+                '<div class="inventoryBar inventoryBarCurrent">'
+                f'<span style="width: {community.share * 100:.1f}%"></span></div>'
+            ),
+            f'<div class="inventoryShare">{community.share * 100:.1f}% of sampled timeline</div>',
+            '<ul class="inventoryExamples">',
+            example_lines or '<li class="inventoryExampleEmpty">No examples available.</li>',
+            "</ul>",
+            "</div>",
+        ]
+    )
 
 
 def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:

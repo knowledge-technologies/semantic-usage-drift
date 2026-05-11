@@ -129,7 +129,7 @@ def test_default_schema_is_prefix_only() -> None:
         "documents",
         "lemmas",
         "word_occurrences",
-        "lemma_day_prefix",
+        "lemma_document_prefix",
         "analysis_runs",
         "drift_scores",
         "semantic_shift_auc",
@@ -238,7 +238,7 @@ def test_prefix_rows_store_document_aggregates_but_drift_uses_daily_last(
     prefix_rows = connection.execute(
         """
         SELECT day, document_id, cum_n
-        FROM lemma_day_prefix
+        FROM lemma_document_prefix
         WHERE embedding_run_id = 'embed-docs' AND lemma_id = ?
         ORDER BY prefix_order
         """,
@@ -412,7 +412,7 @@ def test_prefix_only_small_corpus_generates_heatmap_inputs_and_contexts(tmp_path
         connection.execute(
             """
             SELECT max(cum_n)
-            FROM lemma_day_prefix
+            FROM lemma_document_prefix
             WHERE embedding_run_id = 'embed-a'
             """
         ).fetchone()
@@ -533,7 +533,7 @@ def test_prefix_pipeline_indexes_target_rule_slovene_lemma_only(tmp_path: Path) 
         connection.execute(
             """
             SELECT max(cum_n)
-            FROM lemma_day_prefix
+            FROM lemma_document_prefix
             WHERE embedding_run_id = 'embed-val'
             """
         ).fetchone()
@@ -655,7 +655,7 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_prefix(tmp_path: Path) -
         connection.execute(
             """
             SELECT max(cum_n)
-            FROM lemma_day_prefix
+            FROM lemma_document_prefix
             WHERE embedding_run_id = 'embed-mwe'
             """
         ).fetchone()

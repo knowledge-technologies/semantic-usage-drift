@@ -198,6 +198,7 @@ def write_snippet_report(
     timeline_scores: Path | None = None,
     period_selection: str = "top",
     inventory_renderer: Any | None = None,
+    concept_renderer: Any | None = None,
 ) -> Path:
     """Write a self-contained HTML report for presenting representative snippets."""
     if top_periods <= 0:
@@ -236,6 +237,7 @@ def write_snippet_report(
                 period_selection=period_selection,
                 inventory_connection=inventory_connection,
                 inventory_renderer=inventory_renderer,
+                concept_renderer=concept_renderer,
             ),
             encoding="utf-8",
         )
@@ -290,6 +292,7 @@ def snippet_report_html(
     period_selection: str = "top",
     inventory_connection: Any | None = None,
     inventory_renderer: Any | None = None,
+    concept_renderer: Any | None = None,
 ) -> str:
     """Render snippet rows as presentation-friendly HTML."""
     period_columns = [
@@ -348,6 +351,7 @@ def snippet_report_html(
     )
     for concept in concept_order:
         concept_periods = selected_periods_by_concept[concept]
+        concept_extra_html = concept_renderer(concept) if concept_renderer is not None else ""
         period_cards = []
         for _, period in concept_periods.iterrows():
             if inventory_renderer is not None:
@@ -374,8 +378,9 @@ def snippet_report_html(
                         "<summary>"
                         f"<h2>{html.escape(concept)}</h2>"
                         f'<span class="targetSummaryMeta">{len(concept_periods)} periods</span>'
-                        "</summary>"
+                    "</summary>"
                     ),
+                    concept_extra_html,
                     *period_cards,
                     "</details>",
                 ]
@@ -1494,6 +1499,35 @@ h1 {
   height: auto;
   border: 1px solid var(--line);
   border-radius: 6px;
+}
+
+.timelineSenseInventory {
+  margin: 14px 16px 18px;
+}
+
+.timelineSensePlot img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
+}
+
+.timelineSenseClusters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.timelineSenseCluster {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: white;
 }
 
 .senseInventory {

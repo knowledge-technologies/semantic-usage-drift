@@ -419,7 +419,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
 
     connection.execute(
         """
-        INSERT INTO lemma_day_prefix (
+        INSERT INTO lemma_document_prefix (
             embedding_run_id, lemma_id, day, prefix_order, document_id, cum_n, cum_vector_sum
         )
         VALUES ('run', ?, '2020-01-01', 0, 'd1', 1, [1.0, 0.0])
@@ -531,7 +531,7 @@ def test_prefix_delta_inventory_balances_side_samples() -> None:
     )
     connection.executemany(
         """
-        INSERT INTO lemma_day_prefix (
+        INSERT INTO lemma_document_prefix (
             embedding_run_id, lemma_id, day, prefix_order, document_id, cum_n, cum_vector_sum
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -648,7 +648,7 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
     assert indexed == 3
     assert embedded == 3
     embedded_count = connection.execute(
-        "SELECT count(*) FROM lemma_day_prefix WHERE embedding_run_id = 'fake-ml'"
+        "SELECT count(*) FROM lemma_document_prefix WHERE embedding_run_id = 'fake-ml'"
     ).fetchone()[0]
 
     assert embedded_count == 2
@@ -696,7 +696,7 @@ def test_script_no_embedding_indexes_without_prefix_rows(
     connection = duckdb.connect(str(db_path))
     try:
         occurrence_count = connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
-        prefix_count = connection.execute("SELECT count(*) FROM lemma_day_prefix").fetchone()[0]
+        prefix_count = connection.execute("SELECT count(*) FROM lemma_document_prefix").fetchone()[0]
         assert occurrence_count == 3
         assert prefix_count == 0
         assert load_step_state(connection, step_name="word-index") is not None

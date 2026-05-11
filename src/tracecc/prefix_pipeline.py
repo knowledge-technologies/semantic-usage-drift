@@ -165,7 +165,7 @@ def embed_word_occurrences_to_prefix(
         raise ValueError("batch_size must be positive")
     _ = model_name
     run_id = embedding_run_id or str(uuid.uuid4())
-    connection.execute("DELETE FROM lemma_day_prefix WHERE embedding_run_id = ?", [run_id])
+    connection.execute("DELETE FROM lemma_document_prefix WHERE embedding_run_id = ?", [run_id])
     total_occurrences = int(
         connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
     )
@@ -254,7 +254,7 @@ def embed_word_occurrences_to_prefix_multi_gpu(
     run_id = embedding_run_id or str(uuid.uuid4())
     connection = duckdb.connect(db_path)
     try:
-        connection.execute("DELETE FROM lemma_day_prefix WHERE embedding_run_id = ?", [run_id])
+        connection.execute("DELETE FROM lemma_document_prefix WHERE embedding_run_id = ?", [run_id])
         total_occurrences = int(
             connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
         )
@@ -460,7 +460,7 @@ def compute_prefix_drift(
                     PARTITION BY lemma_id, day
                     ORDER BY prefix_order DESC
                 ) AS rn
-            FROM lemma_day_prefix
+            FROM lemma_document_prefix
             WHERE embedding_run_id = ?
         )
         SELECT lemma_id, day, prefix_order, cum_n, cum_vector_sum
@@ -1077,7 +1077,7 @@ def _replace_prefix_for_lemma(
     atoms: dict[tuple[pd.Timestamp, str], tuple[int, np.ndarray]],
 ) -> None:
     connection.execute(
-        "DELETE FROM lemma_day_prefix WHERE embedding_run_id = ? AND lemma_id = ?",
+        "DELETE FROM lemma_document_prefix WHERE embedding_run_id = ? AND lemma_id = ?",
         [embedding_run_id, lemma_id],
     )
     if not atoms:
@@ -1103,11 +1103,11 @@ def _replace_prefix_for_lemma(
     frame = pd.DataFrame.from_records(records)
     frame["embedding_run_id"] = frame["embedding_run_id"].astype(str).astype(object)
     frame["document_id"] = frame["document_id"].astype(str).astype(object)
-    connection.register("_tracecc_lemma_day_prefix", frame)
+    connection.register("_tracecc_lemma_document_prefix", frame)
     try:
         connection.execute(
             """
-            INSERT INTO lemma_day_prefix (
+            INSERT INTO lemma_document_prefix (
                 embedding_run_id,
                 lemma_id,
                 day,
@@ -1124,11 +1124,11 @@ def _replace_prefix_for_lemma(
                 document_id,
                 cum_n,
                 cum_vector_sum
-            FROM _tracecc_lemma_day_prefix
+            FROM _tracecc_lemma_document_prefix
             """
         )
     finally:
-        connection.unregister("_tracecc_lemma_day_prefix")
+        connection.unregister("_tracecc_lemma_document_prefix")
 
 
 def _prefix_rows_for_lemma(
@@ -1140,7 +1140,7 @@ def _prefix_rows_for_lemma(
     rows = connection.execute(
         """
         SELECT day, prefix_order, document_id, cum_n, cum_vector_sum
-        FROM lemma_day_prefix
+        FROM lemma_document_prefix
         WHERE embedding_run_id = ? AND lemma_id = ?
         ORDER BY prefix_order
         """,

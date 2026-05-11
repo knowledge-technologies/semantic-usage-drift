@@ -176,7 +176,7 @@ def main() -> None:
                     show_progress=True,
                 )
             record_step_state(connection, step_name="embedding-prefix", config=embedding_config)
-            print(f"Embedded {embedded_count} occurrences into lemma_day_prefix")
+            print(f"Embedded {embedded_count} occurrences into lemma_document_prefix")
         finally:
             connection.close()
         return
@@ -258,12 +258,12 @@ def main() -> None:
                 show_progress=True,
             )
         record_step_state(connection, step_name="embedding-prefix", config=embedding_config)
-        print(f"Embedded {embedded_count} occurrences into lemma_day_prefix")
+        print(f"Embedded {embedded_count} occurrences into lemma_document_prefix")
 
         max_cum_n = connection.execute(
             """
             SELECT COALESCE(max(cum_n), 0)
-            FROM lemma_day_prefix
+            FROM lemma_document_prefix
             WHERE embedding_run_id = ?
             """,
             [args.embedding_run_id],

@@ -18,11 +18,21 @@ def _drop_legacy_lemma_prefix_table(connection: duckdb.DuckDBPyConnection) -> No
     Existing rows cannot be migrated because the old schema had already folded
     all documents on the same day together.
     """
-    exists = connection.execute(
+    legacy_exists = connection.execute(
         """
         SELECT count(*)
         FROM duckdb_tables()
         WHERE table_name = 'lemma_day_prefix'
+        """
+    ).fetchone()[0]
+    if legacy_exists:
+        connection.execute("DROP TABLE lemma_day_prefix")
+
+    exists = connection.execute(
+        """
+        SELECT count(*)
+        FROM duckdb_tables()
+        WHERE table_name = 'lemma_document_prefix'
         """
     ).fetchone()[0]
     if not exists:
@@ -33,13 +43,13 @@ def _drop_legacy_lemma_prefix_table(connection: duckdb.DuckDBPyConnection) -> No
             """
             SELECT column_name
             FROM duckdb_columns()
-            WHERE table_name = 'lemma_day_prefix'
+            WHERE table_name = 'lemma_document_prefix'
             """
         ).fetchall()
     }
     if {"prefix_order", "document_id"}.issubset(columns):
         return
-    connection.execute("DROP TABLE lemma_day_prefix")
+    connection.execute("DROP TABLE lemma_document_prefix")
 
 
 def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
@@ -81,7 +91,7 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     )
     connection.execute(
         """
-        CREATE TABLE IF NOT EXISTS lemma_day_prefix (
+        CREATE TABLE IF NOT EXISTS lemma_document_prefix (
             embedding_run_id TEXT NOT NULL,
             lemma_id BIGINT NOT NULL,
             day DATE NOT NULL,
@@ -96,8 +106,8 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     )
     connection.execute(
         """
-        CREATE INDEX IF NOT EXISTS lemma_day_prefix_day_idx
-        ON lemma_day_prefix (embedding_run_id, lemma_id, day, prefix_order)
+        CREATE INDEX IF NOT EXISTS lemma_document_prefix_day_idx
+        ON lemma_document_prefix (embedding_run_id, lemma_id, day, prefix_order)
         """
     )
     connection.execute(

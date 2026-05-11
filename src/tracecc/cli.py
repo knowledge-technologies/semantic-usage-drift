@@ -499,6 +499,23 @@ def prefix_event_report(
                 None,
             )
 
+        timeline_inventory_count = {"value": 0}
+
+        def concept_renderer(concept_id: str) -> str:
+            timeline_inventory_count["value"] += 1
+            typer.echo(
+                "Building whole-timeline sense inventory "
+                f"{timeline_inventory_count['value']} for {concept_id}..."
+            )
+            return _prefix_timeline_inventory_html(
+                connection,
+                concept_id,
+                embedding_run_id=embedding_run_id,
+                context_words=context_words,
+                max_sample=20000,
+                seed=inventory_seed,
+            )
+
         typer.echo(f"Writing snippets to {snippets_dir}...")
         write_snippet_outputs(snippets, snippets_dir)
 
@@ -515,6 +532,7 @@ def prefix_event_report(
             title=title,
             timeline_scores=timeline_scores,
             inventory_renderer=inventory_renderer,
+            concept_renderer=concept_renderer,
         )
     finally:
         connection.close()
@@ -758,7 +776,7 @@ def _prefix_delta_unit_count(
         connection.execute(  # type: ignore[attr-defined]
             """
             SELECT COUNT(*)
-            FROM lemma_day_prefix
+            FROM lemma_document_prefix
             WHERE embedding_run_id = ?
               AND lemma_id = ?
               AND day >= ?
@@ -826,7 +844,7 @@ def _prefix_delta_units(
                 p.cum_n,
                 p.cum_vector_sum,
                 row_number() OVER (ORDER BY p.prefix_order) - 1 AS idx
-            FROM lemma_day_prefix p
+            FROM lemma_document_prefix p
             WHERE p.embedding_run_id = ?
               AND p.lemma_id = ?
               AND p.day < ?
@@ -931,6 +949,241 @@ def _prefix_delta_units(
             "support",
         ],
     )
+
+
+def _prefix_timeline_inventory_html(
+    connection: object,
+    concept_id: str,
+    *,
+    embedding_run_id: str,
+    context_words: int,
+    max_sample: int,
+    seed: int,
+) -> str:
+    from tracecc.inventory import (
+        build_timeline_sense_inventory,
+        render_timeline_sense_inventory_html,
+    )
+
+    lemma_id = _lemma_id_for_concept(connection, concept_id)
+    if lemma_id is None:
+        return ""
+    total_count = int(
+        connection.execute(  # type: ignore[attr-defined]
+            """
+            SELECT COUNT(*)
+            FROM lemma_document_prefix
+            WHERE embedding_run_id = ?
+              AND lemma_id = ?
+            """,
+            [embedding_run_id, lemma_id],
+        ).fetchone()[0]
+    )
+    if total_count == 0:
+        return ""
+    sampled_orders = _timeline_sample_prefix_orders(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=lemma_id,
+        total_count=total_count,
+        max_sample=max_sample,
+        seed=seed,
+    )
+    units = _prefix_delta_units_for_orders(
+        connection,
+        embedding_run_id=embedding_run_id,
+        lemma_id=lemma_id,
+        prefix_orders=sampled_orders,
+        context_words=context_words,
+    )
+    inventory = build_timeline_sense_inventory(
+        units,
+        concept_id=concept_id,
+        available_nodes=total_count,
+        max_sample=max_sample,
+        seed=seed,
+    )
+    return render_timeline_sense_inventory_html(inventory)
+
+
+def _timeline_sample_prefix_orders(
+    connection: object,
+    *,
+    embedding_run_id: str,
+    lemma_id: int,
+    total_count: int,
+    max_sample: int,
+    seed: int,
+) -> list[int]:
+    import numpy as np
+
+    if total_count <= max_sample:
+        return [
+            int(row[0])
+            for row in connection.execute(  # type: ignore[attr-defined]
+                """
+                SELECT prefix_order
+                FROM lemma_document_prefix
+                WHERE embedding_run_id = ?
+                  AND lemma_id = ?
+                ORDER BY prefix_order
+                """,
+                [embedding_run_id, lemma_id],
+            ).fetchall()
+        ]
+
+    day_counts = connection.execute(  # type: ignore[attr-defined]
+        """
+        SELECT day, COUNT(*) AS count
+        FROM lemma_document_prefix
+        WHERE embedding_run_id = ?
+          AND lemma_id = ?
+        GROUP BY day
+        ORDER BY day
+        """,
+        [embedding_run_id, lemma_id],
+    ).fetchdf()
+    if day_counts.empty:
+        return []
+    rng = np.random.default_rng(seed)
+    days = [pd.Timestamp(value).date() for value in day_counts["day"]]
+    if len(days) > max_sample:
+        day_indices = sorted(rng.choice(len(days), size=max_sample, replace=False).tolist())
+        selected_days = [days[int(index)] for index in day_indices]
+        per_day_quota = 1
+    else:
+        selected_days = days
+        per_day_quota = max(1, max_sample // len(selected_days))
+    day_frame = pd.DataFrame({"day": selected_days})
+    connection.register("_tracecc_timeline_sample_days", day_frame)  # type: ignore[attr-defined]
+    try:
+        candidates = connection.execute(  # type: ignore[attr-defined]
+            """
+            SELECT p.day, p.prefix_order
+            FROM lemma_document_prefix p
+            JOIN _tracecc_timeline_sample_days d
+              ON p.day = CAST(d.day AS DATE)
+            WHERE p.embedding_run_id = ?
+              AND p.lemma_id = ?
+            ORDER BY p.day, p.prefix_order
+            """,
+            [embedding_run_id, lemma_id],
+        ).fetchdf()
+    finally:
+        connection.unregister("_tracecc_timeline_sample_days")  # type: ignore[attr-defined]
+    sampled: list[int] = []
+    for _day, group in candidates.groupby("day", sort=True):
+        orders = [int(value) for value in group["prefix_order"].tolist()]
+        quota = min(per_day_quota, len(orders), max_sample - len(sampled))
+        if quota <= 0:
+            break
+        if quota >= len(orders):
+            sampled.extend(orders)
+        else:
+            sampled.extend(sorted(int(value) for value in rng.choice(orders, size=quota, replace=False)))
+    return sorted(sampled[:max_sample])
+
+
+def _prefix_delta_units_for_orders(
+    connection: object,
+    *,
+    embedding_run_id: str,
+    lemma_id: int,
+    prefix_orders: Sequence[int],
+    context_words: int,
+) -> pd.DataFrame:
+    import numpy as np
+
+    if not prefix_orders:
+        return pd.DataFrame(
+            columns=[
+                "timestamp",
+                "term",
+                "context_text",
+                "highlight_start",
+                "highlight_end",
+                "vector",
+                "support",
+            ]
+        )
+    order_frame = pd.DataFrame({"prefix_order": sorted({int(value) for value in prefix_orders})})
+    connection.register("_tracecc_timeline_prefix_orders", order_frame)  # type: ignore[attr-defined]
+    try:
+        rows = connection.execute(  # type: ignore[attr-defined]
+            """
+            WITH wanted AS (
+                SELECT prefix_order, true AS is_sampled
+                FROM _tracecc_timeline_prefix_orders
+                UNION
+                SELECT prefix_order - 1 AS prefix_order, false AS is_sampled
+                FROM _tracecc_timeline_prefix_orders
+                WHERE prefix_order > 0
+            ),
+            wanted_dedup AS (
+                SELECT prefix_order, bool_or(is_sampled) AS is_sampled
+                FROM wanted
+                GROUP BY prefix_order
+            )
+            SELECT
+                p.day,
+                p.prefix_order,
+                p.document_id,
+                p.cum_n,
+                p.cum_vector_sum,
+                w.is_sampled
+            FROM lemma_document_prefix p
+            JOIN wanted_dedup w USING (prefix_order)
+            WHERE p.embedding_run_id = ?
+              AND p.lemma_id = ?
+            ORDER BY p.prefix_order
+            """,
+            [embedding_run_id, lemma_id],
+        ).fetchall()
+    finally:
+        connection.unregister("_tracecc_timeline_prefix_orders")  # type: ignore[attr-defined]
+
+    rows_by_order: dict[int, tuple[pd.Timestamp, str, int, np.ndarray]] = {}
+    sampled_orders: list[int] = []
+    for day_value, prefix_order, document_id, cum_n, cum_sum, is_sampled in rows:
+        order = int(prefix_order)
+        rows_by_order[order] = (
+            pd.Timestamp(day_value).normalize(),
+            str(document_id),
+            int(cum_n),
+            np.asarray(cum_sum, dtype=float),
+        )
+        if bool(is_sampled):
+            sampled_orders.append(order)
+    examples = _prefix_delta_context_examples(
+        connection,
+        lemma_id=lemma_id,
+        document_ids=[rows_by_order[order][1] for order in sampled_orders],
+        context_words=context_words,
+    )
+    records: list[dict[str, object]] = []
+    for order in sorted(sampled_orders):
+        day, document_id, cum_n, cum_sum = rows_by_order[order]
+        if order == 0:
+            prev_n = 0
+            prev_sum = np.zeros_like(cum_sum)
+        else:
+            _prev_day, _prev_document_id, prev_n, prev_sum = rows_by_order[order - 1]
+        delta_n = cum_n - prev_n
+        if delta_n <= 0:
+            continue
+        example = examples.get(document_id, {})
+        records.append(
+            {
+                "timestamp": day,
+                "term": str(example.get("lemma", lemma_id)),
+                "context_text": str(example.get("snippet", example.get("lemma", lemma_id))),
+                "highlight_start": example.get("highlight_start"),
+                "highlight_end": example.get("highlight_end"),
+                "vector": (cum_sum - prev_sum).tolist(),
+                "support": delta_n,
+            }
+        )
+    return pd.DataFrame.from_records(records)
 
 
 def _prefix_delta_context_examples(
@@ -1101,12 +1354,12 @@ def _single_embedding_run_id(connection: object) -> str:
     rows = connection.execute(  # type: ignore[attr-defined]
         """
         SELECT DISTINCT embedding_run_id
-        FROM lemma_day_prefix
+        FROM lemma_document_prefix
         ORDER BY embedding_run_id
         """
     ).fetchall()
     if not rows:
-        raise typer.BadParameter("DB contains no lemma_day_prefix embedding run")
+        raise typer.BadParameter("DB contains no lemma_document_prefix embedding run")
     if len(rows) > 1:
         run_ids = ", ".join(str(row[0]) for row in rows)
         raise typer.BadParameter(f"DB contains multiple embedding runs: {run_ids}")
