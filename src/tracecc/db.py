@@ -12,8 +12,39 @@ def connect(db_path: Path | str) -> duckdb.DuckDBPyConnection:
     return connection
 
 
+def _drop_legacy_lemma_prefix_table(connection: duckdb.DuckDBPyConnection) -> None:
+    """Drop incompatible day-aggregate prefix tables.
+
+    Existing rows cannot be migrated because the old schema had already folded
+    all documents on the same day together.
+    """
+    exists = connection.execute(
+        """
+        SELECT count(*)
+        FROM duckdb_tables()
+        WHERE table_name = 'lemma_day_prefix'
+        """
+    ).fetchone()[0]
+    if not exists:
+        return
+    columns = {
+        str(row[0])
+        for row in connection.execute(
+            """
+            SELECT column_name
+            FROM duckdb_columns()
+            WHERE table_name = 'lemma_day_prefix'
+            """
+        ).fetchall()
+    }
+    if {"prefix_order", "document_id"}.issubset(columns):
+        return
+    connection.execute("DROP TABLE lemma_day_prefix")
+
+
 def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     """Create all durable tables used by the phase-one pipeline."""
+    _drop_legacy_lemma_prefix_table(connection)
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS documents (
@@ -54,11 +85,19 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
             embedding_run_id TEXT NOT NULL,
             lemma_id BIGINT NOT NULL,
             day DATE NOT NULL,
+            prefix_order UBIGINT NOT NULL,
+            document_id TEXT NOT NULL,
             cum_n UBIGINT NOT NULL,
             cum_vector_sum FLOAT[] NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (embedding_run_id, lemma_id, day)
+            PRIMARY KEY (embedding_run_id, lemma_id, prefix_order)
         )
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS lemma_day_prefix_day_idx
+        ON lemma_day_prefix (embedding_run_id, lemma_id, day, prefix_order)
         """
     )
     connection.execute(

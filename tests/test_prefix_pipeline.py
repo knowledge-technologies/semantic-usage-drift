@@ -190,6 +190,88 @@ def test_prefix_reconstruction_single_multi_day_and_empty(tmp_path: Path) -> Non
     assert np.allclose(empty.vector_sum, np.zeros(DEFAULT_PREFIX_DIM))
 
 
+def test_prefix_rows_store_document_aggregates_but_drift_uses_daily_last(
+    tmp_path: Path,
+) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        [
+            {
+                "document_id": "d1",
+                "timestamp": "2020-01-01",
+                "text": "alpha alpha",
+                "source_file": "test",
+            },
+            {
+                "document_id": "d2",
+                "timestamp": "2020-01-01",
+                "text": "alpha",
+                "source_file": "test",
+            },
+            {
+                "document_id": "d3",
+                "timestamp": "2020-01-02",
+                "text": "alpha",
+                "source_file": "test",
+            },
+        ]
+    ).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    index_word_occurrences(connection)
+
+    embed_word_occurrences_to_prefix(
+        connection,
+        PrefixFakeEmbedder(),
+        embedding_run_id="embed-docs",
+        model_name="fake",
+        batch_size=2,
+    )
+    alpha_id = connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'alpha'").fetchone()[0]
+    prefix_rows = connection.execute(
+        """
+        SELECT day, document_id, cum_n
+        FROM lemma_day_prefix
+        WHERE embedding_run_id = 'embed-docs' AND lemma_id = ?
+        ORDER BY prefix_order
+        """,
+        [alpha_id],
+    ).fetchall()
+
+    one_day = reconstruct_window(
+        connection,
+        embedding_run_id="embed-docs",
+        lemma_id=alpha_id,
+        start="2020-01-01",
+        end="2020-01-02",
+    )
+    run_id = create_analysis_run(
+        connection,
+        embedding_run_id="embed-docs",
+        window_size="1D",
+        window_step="1D",
+        min_support=1,
+        analysis_run_id="analysis-docs",
+    )
+    scores = compute_prefix_drift(connection, analysis_run_id=run_id)
+
+    assert [(str(row[1]), int(row[2])) for row in prefix_rows] == [
+        ("d1", 2),
+        ("d2", 3),
+        ("d3", 4),
+    ]
+    assert one_day.n == 3
+    assert scores.iloc[0]["left_count"] == 3
+    assert scores.iloc[0]["right_count"] == 1
+
+
 def test_scale_keyed_auc_and_top_selection_are_analysis_scoped(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)

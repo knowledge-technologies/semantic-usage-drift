@@ -419,8 +419,10 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
 
     connection.execute(
         """
-        INSERT INTO lemma_day_prefix (embedding_run_id, lemma_id, day, cum_n, cum_vector_sum)
-        VALUES ('run', ?, '2020-01-01', 1, [1.0, 0.0])
+        INSERT INTO lemma_day_prefix (
+            embedding_run_id, lemma_id, day, prefix_order, document_id, cum_n, cum_vector_sum
+        )
+        VALUES ('run', ?, '2020-01-01', 0, 'd1', 1, [1.0, 0.0])
         """,
         [lemma_id],
     )
@@ -504,7 +506,7 @@ def test_prefix_delta_inventory_balances_side_samples() -> None:
         rows.append((document_id, day, text, "{}", "test", f"o{index}", start, end))
         vector = np.asarray([1.0, 0.0] if index % 2 else [0.0, 1.0], dtype=float)
         cumulative = cumulative + vector
-        prefix_rows.append(("run", 1, day.date(), index, cumulative.tolist()))
+        prefix_rows.append(("run", 1, day.date(), index - 1, document_id, index, cumulative.tolist()))
     connection.executemany(
         """
         INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
@@ -529,8 +531,10 @@ def test_prefix_delta_inventory_balances_side_samples() -> None:
     )
     connection.executemany(
         """
-        INSERT INTO lemma_day_prefix (embedding_run_id, lemma_id, day, cum_n, cum_vector_sum)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO lemma_day_prefix (
+            embedding_run_id, lemma_id, day, prefix_order, document_id, cum_n, cum_vector_sum
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         prefix_rows,
     )

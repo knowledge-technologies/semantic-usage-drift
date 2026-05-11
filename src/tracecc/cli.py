@@ -821,9 +821,11 @@ def _prefix_delta_units(
         WITH ordered AS (
             SELECT
                 p.day,
+                p.prefix_order,
+                p.document_id,
                 p.cum_n,
                 p.cum_vector_sum,
-                row_number() OVER (ORDER BY p.day) - 1 AS idx
+                row_number() OVER (ORDER BY p.prefix_order) - 1 AS idx
             FROM lemma_day_prefix p
             WHERE p.embedding_run_id = ?
               AND p.lemma_id = ?
@@ -858,6 +860,8 @@ def _prefix_delta_units(
         )
         SELECT
             o.day,
+            o.prefix_order,
+            o.document_id,
             o.cum_n,
             o.cum_vector_sum,
             o.idx,
@@ -870,36 +874,38 @@ def _prefix_delta_units(
     ).fetchall()
     rows_by_idx = {}
     sampled_abs_indices = []
-    for day_value, cum_n, cum_sum, idx, is_sampled in rows:
+    for day_value, prefix_order, document_id, cum_n, cum_sum, idx, is_sampled in rows:
         row_idx = int(idx)
         rows_by_idx[row_idx] = (
             pd.Timestamp(day_value).normalize(),
+            int(prefix_order),
+            str(document_id),
             int(cum_n),
             np.asarray(cum_sum, dtype=float),
         )
         if bool(is_sampled):
             sampled_abs_indices.append(row_idx)
-    first_vector = next((row[2] for row in rows_by_idx.values()), np.zeros(0, dtype=float))
+    first_vector = next((row[4] for row in rows_by_idx.values()), np.zeros(0, dtype=float))
     sampled_abs_indices = sorted(sampled_abs_indices)
     examples_by_day = _prefix_delta_context_examples(
         connection,
         lemma_id=lemma_id,
-        days=[rows_by_idx[idx][0] for idx in sampled_abs_indices],
+        document_ids=[rows_by_idx[idx][2] for idx in sampled_abs_indices],
         context_words=context_words,
     )
     records: list[dict[str, object]] = []
     for idx in sampled_abs_indices:
-        day, cum_n, cum_sum = rows_by_idx[idx]
+        day, _prefix_order, document_id, cum_n, cum_sum = rows_by_idx[idx]
         if idx == 0:
             prev_n = 0
             prev_sum = np.zeros_like(cum_sum if cum_sum.size else first_vector)
         else:
-            _prev_day, prev_n, prev_sum = rows_by_idx[idx - 1]
+            _prev_day, _prev_order, _prev_document_id, prev_n, prev_sum = rows_by_idx[idx - 1]
         delta_n = cum_n - prev_n
         if delta_n <= 0:
             continue
         delta_vector = cum_sum - prev_sum
-        example = examples_by_day.get(day, {})
+        example = examples_by_day.get(document_id, {})
         records.append(
             {
                 "side": side,
@@ -931,52 +937,51 @@ def _prefix_delta_context_examples(
     connection: object,
     *,
     lemma_id: int,
-    days: Sequence[pd.Timestamp],
+    document_ids: Sequence[str],
     context_words: int,
-) -> dict[pd.Timestamp, dict[str, str]]:
-    """Return one display context for each sampled prefix day."""
-    if not days:
+) -> dict[str, dict[str, str]]:
+    """Return one display context for each sampled prefix document."""
+    if not document_ids:
         return {}
     from tracecc.text import TextSpan, context_slice
 
-    unique_days = sorted({pd.Timestamp(day).normalize() for day in days})
-    day_frame = pd.DataFrame({"day": unique_days})
-    connection.register("_tracecc_prefix_delta_days", day_frame)  # type: ignore[attr-defined]
+    unique_document_ids = sorted({str(document_id) for document_id in document_ids})
+    document_frame = pd.DataFrame({"document_id": unique_document_ids})
+    document_frame["document_id"] = document_frame["document_id"].astype(str).astype(object)
+    connection.register("_tracecc_prefix_delta_documents", document_frame)  # type: ignore[attr-defined]
     try:
         rows = connection.execute(  # type: ignore[attr-defined]
             """
             WITH ranked AS (
                 SELECT
-                    CAST(o.timestamp AS DATE) AS day,
+                    o.document_id,
                     l.lemma,
                     substring(d.text, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
                     d.text,
                     o.char_start,
                     o.char_end,
                     row_number() OVER (
-                        PARTITION BY CAST(o.timestamp AS DATE)
+                        PARTITION BY o.document_id
                         ORDER BY o.timestamp, o.occurrence_id
                     ) AS rn
                 FROM word_occurrences o
                 JOIN lemmas l USING (lemma_id)
                 JOIN documents d USING (document_id)
-                JOIN _tracecc_prefix_delta_days w
-                  ON CAST(o.timestamp AS DATE) = CAST(w.day AS DATE)
+                JOIN _tracecc_prefix_delta_documents w USING (document_id)
                 WHERE o.lemma_id = ?
             )
-            SELECT day, lemma, matched_text, text, char_start, char_end
+            SELECT document_id, lemma, matched_text, text, char_start, char_end
             FROM ranked
             WHERE rn = 1
-            ORDER BY day
+            ORDER BY document_id
             """,
             [lemma_id],
         ).fetchall()
     finally:
-        connection.unregister("_tracecc_prefix_delta_days")  # type: ignore[attr-defined]
+        connection.unregister("_tracecc_prefix_delta_documents")  # type: ignore[attr-defined]
 
-    examples: dict[pd.Timestamp, dict[str, object]] = {}
-    for day_value, lemma, matched_text, text, char_start, char_end in rows:
-        day = pd.Timestamp(day_value).normalize()
+    examples: dict[str, dict[str, object]] = {}
+    for document_id, lemma, matched_text, text, char_start, char_end in rows:
         slice_ = context_slice(
             str(text),
             TextSpan(int(char_start), int(char_end)),
@@ -987,7 +992,7 @@ def _prefix_delta_context_examples(
             if matched_text is not None and str(matched_text)
             else str(lemma)
         )
-        examples[day] = {
+        examples[str(document_id)] = {
             "lemma": term,
             "snippet": slice_.text,
             "highlight_start": str(slice_.target_span.start),

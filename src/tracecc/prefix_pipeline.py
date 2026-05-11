@@ -174,8 +174,8 @@ def embed_word_occurrences_to_prefix(
     total_batches = (total_occurrences + batch_size - 1) // batch_size
 
     embedded_count = 0
-    all_daily_sums: dict[tuple[int, pd.Timestamp], np.ndarray] = {}
-    all_daily_counts: dict[tuple[int, pd.Timestamp], int] = {}
+    all_document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray] = {}
+    all_document_counts: dict[tuple[int, pd.Timestamp, str], int] = {}
     cursor = connection.execute(
         """
         SELECT
@@ -213,18 +213,18 @@ def embed_word_occurrences_to_prefix(
             prefix = _normalized_prefix(vector, dimension=dimension)
             day = pd.Timestamp(context.timestamp).normalize()
             lemma_id = int(context.concept_id)
-            key = (lemma_id, day)
-            all_daily_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
-            all_daily_sums[key] += prefix
-            all_daily_counts[key] = all_daily_counts.get(key, 0) + 1
+            key = (lemma_id, day, str(context.document_id))
+            all_document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
+            all_document_sums[key] += prefix
+            all_document_counts[key] = all_document_counts.get(key, 0) + 1
             embedded_count += 1
 
-    if all_daily_sums:
+    if all_document_sums:
         _merge_batch_prefix(
             connection,
             embedding_run_id=run_id,
-            daily_sums=all_daily_sums,
-            daily_counts=all_daily_counts,
+            document_sums=all_document_sums,
+            document_counts=all_document_counts,
             dimension=dimension,
         )
     return embedded_count
@@ -290,8 +290,8 @@ def embed_word_occurrences_to_prefix_multi_gpu(
 
     completed = 0
     embedded_count = 0
-    all_daily_sums: dict[tuple[int, pd.Timestamp], np.ndarray] = {}
-    all_daily_counts: dict[tuple[int, pd.Timestamp], int] = {}
+    all_document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray] = {}
+    all_document_counts: dict[tuple[int, pd.Timestamp, str], int] = {}
     progress = progress_iter(
         range(total_occurrences),
         enabled=show_progress,
@@ -322,13 +322,13 @@ def embed_word_occurrences_to_prefix_multi_gpu(
                 )
             if kind != "done":
                 raise RuntimeError(f"Unknown embedding worker message: {kind}")
-            _kind, _worker_index, worker_embedded, daily_sums, daily_counts = message
+            _kind, _worker_index, worker_embedded, document_sums, document_counts = message
             embedded_count += int(worker_embedded)
-            _merge_daily_aggregates(
-                all_daily_sums,
-                all_daily_counts,
-                daily_sums,
-                daily_counts,
+            _merge_document_aggregates(
+                all_document_sums,
+                all_document_counts,
+                document_sums,
+                document_counts,
                 dimension=dimension,
             )
             completed += 1
@@ -342,12 +342,12 @@ def embed_word_occurrences_to_prefix_multi_gpu(
 
     connection = duckdb.connect(db_path)
     try:
-        if all_daily_sums:
+        if all_document_sums:
             _merge_batch_prefix(
                 connection,
                 embedding_run_id=run_id,
-                daily_sums=all_daily_sums,
-                daily_counts=all_daily_counts,
+                document_sums=all_document_sums,
+                document_counts=all_document_counts,
                 dimension=dimension,
             )
     finally:
@@ -449,10 +449,24 @@ def compute_prefix_drift(
 
     prefix = connection.execute(
         """
-        SELECT lemma_id, day, cum_n, cum_vector_sum
-        FROM lemma_day_prefix
-        WHERE embedding_run_id = ?
-        ORDER BY lemma_id, day
+        WITH day_last AS (
+            SELECT
+                lemma_id,
+                day,
+                prefix_order,
+                cum_n,
+                cum_vector_sum,
+                row_number() OVER (
+                    PARTITION BY lemma_id, day
+                    ORDER BY prefix_order DESC
+                ) AS rn
+            FROM lemma_day_prefix
+            WHERE embedding_run_id = ?
+        )
+        SELECT lemma_id, day, prefix_order, cum_n, cum_vector_sum
+        FROM day_last
+        WHERE rn = 1
+        ORDER BY lemma_id, prefix_order
         """,
         [embedding_run_id],
     ).fetchdf()
@@ -945,8 +959,8 @@ def _embed_word_occurrence_gpu_worker(
                 [worker_count, worker_index],
             )
             embedded_count = 0
-            daily_sums: dict[tuple[int, pd.Timestamp], np.ndarray] = {}
-            daily_counts: dict[tuple[int, pd.Timestamp], int] = {}
+            document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray] = {}
+            document_counts: dict[tuple[int, pd.Timestamp, str], int] = {}
             while True:
                 rows = cursor.fetchmany(batch_size)
                 if not rows:
@@ -959,24 +973,24 @@ def _embed_word_occurrence_gpu_worker(
                     prefix = _normalized_prefix(vector, dimension=dimension)
                     day = pd.Timestamp(context.timestamp).normalize()
                     lemma_id = int(context.concept_id)
-                    key = (lemma_id, day)
-                    daily_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
-                    daily_sums[key] += prefix
-                    daily_counts[key] = daily_counts.get(key, 0) + 1
+                    key = (lemma_id, day, str(context.document_id))
+                    document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
+                    document_sums[key] += prefix
+                    document_counts[key] = document_counts.get(key, 0) + 1
                     embedded_count += 1
                 progress_queue.put(len(rows))
-            result_queue.put(("done", worker_index, embedded_count, daily_sums, daily_counts))
+            result_queue.put(("done", worker_index, embedded_count, document_sums, document_counts))
         finally:
             connection.close()
     except Exception:
         result_queue.put(("error", worker_index, traceback.format_exc()))
 
 
-def _merge_daily_aggregates(
-    target_sums: dict[tuple[int, pd.Timestamp], np.ndarray],
-    target_counts: dict[tuple[int, pd.Timestamp], int],
-    source_sums: dict[tuple[int, pd.Timestamp], np.ndarray],
-    source_counts: dict[tuple[int, pd.Timestamp], int],
+def _merge_document_aggregates(
+    target_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray],
+    target_counts: dict[tuple[int, pd.Timestamp, str], int],
+    source_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray],
+    source_counts: dict[tuple[int, pd.Timestamp, str], int],
     *,
     dimension: int,
 ) -> None:
@@ -997,11 +1011,11 @@ def _merge_batch_prefix(
     connection: duckdb.DuckDBPyConnection,
     *,
     embedding_run_id: str,
-    daily_sums: dict[tuple[int, pd.Timestamp], np.ndarray],
-    daily_counts: dict[tuple[int, pd.Timestamp], int],
+    document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray],
+    document_counts: dict[tuple[int, pd.Timestamp, str], int],
     dimension: int,
 ) -> None:
-    affected = sorted({lemma_id for lemma_id, _day in daily_sums})
+    affected = sorted({lemma_id for lemma_id, _day, _document_id in document_sums})
     for lemma_id in affected:
         atoms = _prefix_atoms_for_lemma(
             connection,
@@ -1009,16 +1023,16 @@ def _merge_batch_prefix(
             lemma_id=lemma_id,
             dimension=dimension,
         )
-        for (batch_lemma_id, day), vector_sum in daily_sums.items():
+        for (batch_lemma_id, day, document_id), vector_sum in document_sums.items():
             if batch_lemma_id != lemma_id:
                 continue
-            key = pd.Timestamp(day).normalize()
+            key = (pd.Timestamp(day).normalize(), str(document_id))
             count, existing_sum = atoms.get(
                 key,
                 (0, np.zeros(dimension, dtype=np.float32)),
             )
             atoms[key] = (
-                count + daily_counts[(batch_lemma_id, day)],
+                count + document_counts[(batch_lemma_id, day, document_id)],
                 existing_sum + vector_sum.astype(np.float32),
             )
         _replace_prefix_for_lemma(
@@ -1035,20 +1049,21 @@ def _prefix_atoms_for_lemma(
     embedding_run_id: str,
     lemma_id: int,
     dimension: int,
-) -> dict[pd.Timestamp, tuple[int, np.ndarray]]:
+) -> dict[tuple[pd.Timestamp, str], tuple[int, np.ndarray]]:
     rows = _prefix_rows_for_lemma(
         connection,
         embedding_run_id=embedding_run_id,
         lemma_id=lemma_id,
     )
-    atoms: dict[pd.Timestamp, tuple[int, np.ndarray]] = {}
+    atoms: dict[tuple[pd.Timestamp, str], tuple[int, np.ndarray]] = {}
     previous_n = 0
     previous_sum = np.zeros(dimension, dtype=np.float32)
     for row in rows.itertuples(index=False):
         day = pd.Timestamp(row.day).normalize()
+        document_id = str(row.document_id)
         current_n = int(row.cum_n)
         current_sum = np.asarray(row.cum_vector_sum, dtype=np.float32)
-        atoms[day] = (current_n - previous_n, current_sum - previous_sum)
+        atoms[(day, document_id)] = (current_n - previous_n, current_sum - previous_sum)
         previous_n = current_n
         previous_sum = current_sum
     return atoms
@@ -1059,7 +1074,7 @@ def _replace_prefix_for_lemma(
     *,
     embedding_run_id: str,
     lemma_id: int,
-    atoms: dict[pd.Timestamp, tuple[int, np.ndarray]],
+    atoms: dict[tuple[pd.Timestamp, str], tuple[int, np.ndarray]],
 ) -> None:
     connection.execute(
         "DELETE FROM lemma_day_prefix WHERE embedding_run_id = ? AND lemma_id = ?",
@@ -1070,8 +1085,8 @@ def _replace_prefix_for_lemma(
     records: list[dict[str, object]] = []
     cum_n = 0
     cum_sum: np.ndarray | None = None
-    for day in sorted(atoms):
-        n, vector_sum = atoms[day]
+    for prefix_order, (day, document_id) in enumerate(sorted(atoms)):
+        n, vector_sum = atoms[(day, document_id)]
         cum_n += int(n)
         cum_sum = vector_sum.astype(np.float32) if cum_sum is None else cum_sum + vector_sum
         records.append(
@@ -1079,12 +1094,15 @@ def _replace_prefix_for_lemma(
                 "embedding_run_id": embedding_run_id,
                 "lemma_id": lemma_id,
                 "day": day.date(),
+                "prefix_order": prefix_order,
+                "document_id": document_id,
                 "cum_n": cum_n,
                 "cum_vector_sum": cum_sum.astype(float).tolist(),
             }
         )
     frame = pd.DataFrame.from_records(records)
     frame["embedding_run_id"] = frame["embedding_run_id"].astype(str).astype(object)
+    frame["document_id"] = frame["document_id"].astype(str).astype(object)
     connection.register("_tracecc_lemma_day_prefix", frame)
     try:
         connection.execute(
@@ -1093,10 +1111,19 @@ def _replace_prefix_for_lemma(
                 embedding_run_id,
                 lemma_id,
                 day,
+                prefix_order,
+                document_id,
                 cum_n,
                 cum_vector_sum
             )
-            SELECT embedding_run_id, lemma_id, day, cum_n, cum_vector_sum
+            SELECT
+                embedding_run_id,
+                lemma_id,
+                day,
+                prefix_order,
+                document_id,
+                cum_n,
+                cum_vector_sum
             FROM _tracecc_lemma_day_prefix
             """
         )
@@ -1112,10 +1139,10 @@ def _prefix_rows_for_lemma(
 ) -> pd.DataFrame:
     rows = connection.execute(
         """
-        SELECT day, cum_n, cum_vector_sum
+        SELECT day, prefix_order, document_id, cum_n, cum_vector_sum
         FROM lemma_day_prefix
         WHERE embedding_run_id = ? AND lemma_id = ?
-        ORDER BY day
+        ORDER BY prefix_order
         """,
         [embedding_run_id, lemma_id],
     ).fetchdf()
@@ -1133,7 +1160,8 @@ def _window_from_prefix_rows(
 ) -> WindowAggregate:
     if rows.empty or end <= start:
         return WindowAggregate(0, np.zeros(dimension, dtype=np.float32))
-    ordered = cast(pd.DataFrame, rows.sort_values("day"))
+    sort_column = "prefix_order" if "prefix_order" in rows.columns else "day"
+    ordered = cast(pd.DataFrame, rows.sort_values(sort_column))
     dates = [pd.Timestamp(value).normalize() for value in ordered["day"]]
     end_prefix = _prefix_at(ordered, dates, pd.Timestamp(end).normalize(), dimension=dimension)
     start_prefix = _prefix_at(ordered, dates, pd.Timestamp(start).normalize(), dimension=dimension)
