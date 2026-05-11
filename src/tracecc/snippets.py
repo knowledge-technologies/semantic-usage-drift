@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from heapq import nlargest
 from numbers import Real
 from pathlib import Path
@@ -16,10 +17,10 @@ from tracecc.sketch import (
     DEFAULT_PROTOTYPE_PRECISION,
     DEFAULT_SEGMENT_KEY,
     DEFAULT_VECTOR_DIM,
-    _PrototypePrefixData,
     _prototype_interval_sketch,
     _prototype_prefix_map,
     _prototype_prefix_table,
+    _PrototypePrefixData,
     prototype_config_id,
     quantized_normalized_prefix,
 )
@@ -46,8 +47,12 @@ SNIPPET_COLUMNS = [
     "occurrence_id",
     "document_id",
     "timestamp",
+    "title",
+    "media_name",
+    "language",
     "term",
     "snippet",
+    "display_snippet",
     "contribution_score",
     "rank",
 ]
@@ -240,8 +245,16 @@ def _score_prototype_occurrences(
                 "occurrence_id": str(record["occurrence_id"]),
                 "document_id": str(record["document_id"]),
                 "timestamp": _timestamp(record["timestamp"]),
+                "title": _optional_text(record.get("title")),
+                "media_name": _optional_text(record.get("media_name")),
+                "language": _optional_text(record.get("language")),
                 "term": str(record["term"]),
-                "snippet": context_window(text, span, token_radius=context_words),
+                "snippet": context_window(
+                    text,
+                    span,
+                    token_radius=_debug_context_words(context_words),
+                ),
+                "display_snippet": context_window(text, span, token_radius=context_words),
                 "contribution_score": score,
             }
         )
@@ -283,6 +296,9 @@ def _period_occurrences(
             o.char_start,
             o.char_end,
             d.text,
+            d.metadata->>'title' AS title,
+            d.metadata->>'media_name' AS media_name,
+            d.metadata->>'language' AS language,
             v.vector
         FROM occurrences o
         JOIN documents d USING (document_id)
@@ -306,6 +322,16 @@ def _dataframe_records(frame: pd.DataFrame) -> list[dict[str, object]]:
 
 def _timestamp(value: object) -> pd.Timestamp:
     return cast(pd.Timestamp, pd.Timestamp(cast(Any, value)))
+
+
+def _debug_context_words(context_words: int) -> int:
+    return max(context_words, math.ceil(context_words * 2.5))
+
+
+def _optional_text(value: object) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    return str(value)
 
 
 def _int_cell(value: object) -> int:

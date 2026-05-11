@@ -359,6 +359,51 @@ def test_prefix_only_small_corpus_generates_heatmap_inputs_and_contexts(tmp_path
     assert "alpha new beta" in set(contexts["snippet"])
 
 
+def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1"],
+            "text": ["zero one two three alpha four five six seven eight"],
+            "timestamp": ["2020-01-01"],
+            "title": ["Debug title"],
+            "media_name": ["Debug outlet"],
+            "language": ["sl"],
+        }
+    ).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+        metadata_cols=["title", "media_name", "language"],
+    )
+    occurrence_count = materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+alpha:concept=alpha"]),
+    )
+    lemma_id = connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'alpha'").fetchone()[0]
+
+    contexts = sample_occurrence_contexts(
+        connection,
+        lemma_id=lemma_id,
+        start="2020-01-01",
+        end="2020-01-02",
+        limit=1,
+        context_words=2,
+    )
+
+    assert occurrence_count == 1
+    assert contexts.iloc[0]["display_snippet"] == "two three alpha four five"
+    assert contexts.iloc[0]["snippet"] == "zero one two three alpha four five six seven eight"
+    assert contexts.iloc[0]["title"] == "Debug title"
+    assert contexts.iloc[0]["media_name"] == "Debug outlet"
+    assert contexts.iloc[0]["language"] == "sl"
+
+
 def test_prefix_pipeline_indexes_target_rule_slovene_lemma_only(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)

@@ -48,6 +48,22 @@ def test_target_rules_parse_includes_options_and_comments(tmp_path: Path) -> Non
     assert str(variants.resolve()) in rule_set.file_hashes
 
 
+def test_target_rules_parse_document_scope_deny() -> None:
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+tesla:concept=tesla",
+            "-Nikola Tesla:scope=document,concept=tesla",
+        ]
+    )
+
+    document_deny = rule_set.rules[-1]
+
+    assert document_deny.action == "deny"
+    assert document_deny.concept_id == "tesla"
+    assert document_deny.deny_scope == "document"
+
+
 def test_target_rules_reject_invalid_shorthand_and_include_cycles(tmp_path: Path) -> None:
     shorthand = tmp_path / "bad.txt"
     shorthand.write_text("-Val 202:val\n", encoding="utf-8")
@@ -60,6 +76,9 @@ def test_target_rules_reject_invalid_shorthand_and_include_cycles(tmp_path: Path
     b.write_text("@a.txt\n", encoding="utf-8")
     with pytest.raises(TargetRuleError, match="nested includes"):
         load_target_rules(a)
+
+    with pytest.raises(TargetRuleError, match="requires concept"):
+        rules_from_lines(["-Nikola Tesla:scope=document"])
 
 
 def test_resolver_last_matching_rule_wins_and_scoped_deny() -> None:
@@ -137,6 +156,54 @@ def test_case_sensitive_zda_acronym_rules_skip_lowercase_words() -> None:
         ("zda", "SAD"),
         ("zda", "САД"),
     ]
+
+
+def test_scoped_phrase_deny_removes_tesla_inside_nikola_tesla() -> None:
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+tesla:concept=tesla",
+            "+tesle:concept=tesla",
+            "+тесла:concept=tesla",
+            "+тесле:concept=tesla",
+            "-Nikola Tesla:concept=tesla",
+            "-Nikole Tesle:concept=tesla",
+            "-Никола Тесла:concept=tesla",
+            "-Николе Тесле:concept=tesla",
+            "-Tesla Electric Company:concept=tesla",
+        ]
+    )
+
+    occurrences = resolve_text_occurrences(
+        "Tesla in Nikola Tesla. Tesle in Nikole Tesle. Тесла и Никола Тесла. "
+        "Тесле и Николе Тесле. Tesla Electric Company.",
+        rule_set,
+    )
+
+    assert [(item.concept_id, item.matched_term) for item in occurrences] == [
+        ("tesla", "Tesla"),
+        ("tesla", "Tesle"),
+        ("tesla", "Тесла"),
+        ("tesla", "Тесле"),
+    ]
+
+
+def test_document_scope_deny_removes_all_concept_occurrences_in_document() -> None:
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+tesla:concept=tesla",
+            "+tesle:concept=tesla",
+            "-Nikola Tesla:concept=tesla,scope=document",
+        ]
+    )
+
+    occurrences = resolve_text_occurrences(
+        "Tesla je omenjena pred Nikola Tesla, Tesle pa kasneje.",
+        rule_set,
+    )
+
+    assert occurrences == []
 
 
 def test_phrase_rule_spans_remain_source_offsets_after_normalization_expansion() -> None:
@@ -301,3 +368,96 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
             "Тесла",
         ),
     ]
+
+
+def test_fast_surface_index_applies_scoped_phrase_denies(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2"],
+            "text": [
+                "Tesla ostane, Nikola Tesla ne. Tesla Electric Company tudi ne.",
+                "Тесла остане, Никола Тесла не.",
+            ],
+            "timestamp": ["2020-01-01", "2020-01-02"],
+        }
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+tesla:concept=tesla",
+            "+тесла:concept=tesla",
+            "-Nikola Tesla:concept=tesla",
+            "-Tesla Electric Company:concept=tesla",
+            "-Никола Тесла:concept=tesla",
+        ]
+    )
+
+    count = materialize_target_rule_occurrences(connection, rule_set, index_workers=2)
+
+    rows = connection.execute(
+        """
+        SELECT d.document_id, d.text[o.char_start + 1:o.char_end] AS matched_text
+        FROM word_occurrences o
+        JOIN lemmas l USING (lemma_id)
+        JOIN documents d USING (document_id)
+        WHERE l.lemma = 'tesla'
+        ORDER BY d.document_id, o.char_start
+        """
+    ).fetchall()
+    assert count == 2
+    assert rows == [("d1", "Tesla"), ("d2", "Тесла")]
+
+
+def test_fast_surface_index_applies_document_scope_denies(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2"],
+            "text": [
+                "Tesla ostane v samostojnem dokumentu.",
+                "Tesla se omenja, ampak tudi Nikola Tesla.",
+            ],
+            "timestamp": ["2020-01-01", "2020-01-02"],
+        }
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+tesla:concept=tesla",
+            "-Nikola Tesla:concept=tesla,scope=document",
+        ]
+    )
+
+    count = materialize_target_rule_occurrences(connection, rule_set, index_workers=2)
+
+    rows = connection.execute(
+        """
+        SELECT d.document_id, d.text[o.char_start + 1:o.char_end] AS matched_text
+        FROM word_occurrences o
+        JOIN lemmas l USING (lemma_id)
+        JOIN documents d USING (document_id)
+        WHERE l.lemma = 'tesla'
+        ORDER BY d.document_id, o.char_start
+        """
+    ).fetchall()
+    assert count == 1
+    assert rows == [("d1", "Tesla")]

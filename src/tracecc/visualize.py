@@ -41,6 +41,8 @@ def load_snippets(path: Path) -> pd.DataFrame:
     missing = sorted(required.difference(frame.columns))
     if missing:
         raise ValueError(f"snippet file is missing columns: {', '.join(missing)}")
+    if "display_snippet" not in frame.columns:
+        frame["display_snippet"] = frame["snippet"]
     for column in ["window_start", "window_end", "comparison_start", "comparison_end", "timestamp"]:
         frame[column] = pd.to_datetime(frame[column])
     return frame

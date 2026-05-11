@@ -11,6 +11,8 @@
 #     match=surface|lemma selects surface matching (default) or lemma matching.
 #     case=insensitive|sensitive selects case-insensitive matching (default) or
 #       exact source-case matching for surface rules.
+#     scope=span|document selects whether a deny rule removes only matching
+#       spans (default) or all matches for concept=<id> in a document.
 
 -*
 
@@ -26,12 +28,18 @@
 +SAD-u:concept=zda,case=sensitive
 +SAD-a:concept=zda,case=sensitive
 +SAD-om:concept=zda,case=sensitive
++SAD-i:concept=zda,case=sensitive
++SAD-h:concept=zda,case=sensitive
 +SAD-e:concept=zda,case=sensitive
 +САД:concept=zda,case=sensitive
 +САД-а:concept=zda,case=sensitive
 +САД-у:concept=zda,case=sensitive
 +САД-е:concept=zda,case=sensitive
 +САД-ом:concept=zda,case=sensitive
++САД-и:concept=zda,case=sensitive
++САД-х:concept=zda,case=sensitive
+-NOVI SAD:concept=zda,case=sensitive
+-НОВИ САД:concept=zda,case=sensitive
 +združene države amerike:concept=zda
 +združenih držav amerike:concept=zda
 +sjedinjene američke države:concept=zda
@@ -83,6 +91,70 @@
 +теслата:concept=tesla
 +теслава:concept=tesla
 +теслана:concept=tesla
+-Nikola Tesla:concept=tesla,scope=document
+-Nikole Tesle:concept=tesla,scope=document
+-Nikoli Tesli:concept=tesla,scope=document
+-Nikolu Teslu:concept=tesla,scope=document
+-Nikolo Teslo:concept=tesla,scope=document
+-Nikolom Teslom:concept=tesla,scope=document
+-Никола Тесла:concept=tesla,scope=document
+-Николе Тесле:concept=tesla,scope=document
+-Николи Тесли:concept=tesla,scope=document
+-Николу Теслу:concept=tesla,scope=document
+-Николо Тесло:concept=tesla,scope=document
+-Николом Теслом:concept=tesla,scope=document
+-Tesla Electric Company:concept=tesla,scope=document
+-N. Tesla:concept=tesla,scope=document
+-N. Tesle:concept=tesla,scope=document
+-N. Tesli:concept=tesla,scope=document
+-N. Teslu:concept=tesla,scope=document
+-N. Teslo:concept=tesla,scope=document
+-N. Teslom:concept=tesla,scope=document
+-Tesla Banka:concept=tesla,scope=document
+-Tesla Banke:concept=tesla,scope=document
+-Tesla Banci:concept=tesla,scope=document
+-Tesla Banku:concept=tesla,scope=document
+-Tesla Bankom:concept=tesla,scope=document
+-Teslina Banka:concept=tesla,scope=document
+-Tesline Banke:concept=tesla,scope=document
+-Teslini Banci:concept=tesla,scope=document
+-Teslinu Banku:concept=tesla,scope=document
+-Teslinom Bankom:concept=tesla,scope=document
+-Kino Tesla:concept=tesla,scope=document
+-Kina Tesla:concept=tesla,scope=document
+-Kinu Tesla:concept=tesla,scope=document
+-Kinom Tesla:concept=tesla,scope=document
+-Kino Tesle:concept=tesla,scope=document
+-Kina Tesle:concept=tesla,scope=document
+-Kinu Tesli:concept=tesla,scope=document
+-Kinom Teslom:concept=tesla,scope=document
+-Tesla Fabrika Sijalica:concept=tesla,scope=document
+-Tesle Fabrike Sijalica:concept=tesla,scope=document
+-Tesli Fabrici Sijalica:concept=tesla,scope=document
+-Teslu Fabriku Sijalica:concept=tesla,scope=document
+-Teslom Fabrikom Sijalica:concept=tesla,scope=document
+-Tesla Fabrike Sijalica:concept=tesla,scope=document
+-Tesla Fabrici Sijalica:concept=tesla,scope=document
+-Tesla Fabriku Sijalica:concept=tesla,scope=document
+-Tesla Fabrikom Sijalica:concept=tesla,scope=document
+-Fabrika Sijalica Tesla:concept=tesla,scope=document
+-Fabrike Sijalica Tesle:concept=tesla,scope=document
+-Fabrici Sijalica Tesli:concept=tesla,scope=document
+-Fabriku Sijalica Teslu:concept=tesla,scope=document
+-Fabrikom Sijalica Teslom:concept=tesla,scope=document
+-Fabrika Sijalica Tesle:concept=tesla,scope=document
+-Fabrike Sijalica Tesla:concept=tesla,scope=document
+-Fabrici Sijalica Tesla:concept=tesla,scope=document
+-Fabriku Sijalica Tesla:concept=tesla,scope=document
+-Fabrikom Sijalica Tesla:concept=tesla,scope=document
+-Mötley Crüe:concept=tesla,scope=document
+-Mötley Crüeja:concept=tesla,scope=document
+-Mötley Crüeju:concept=tesla,scope=document
+-Mötley Crüejem:concept=tesla,scope=document
+-Motley Crue:concept=tesla,scope=document
+-Motley Crueja:concept=tesla,scope=document
+-Motley Crueju:concept=tesla,scope=document
+-Motley Cruejem:concept=tesla,scope=document
 
 # ikea
 +ikea:concept=ikea
@@ -111,13 +183,13 @@
 +volkswagni:concept=volkswagen
 +volkswagnih:concept=volkswagen
 +volkswagne:concept=volkswagen
-+vw:concept=volkswagen
-+vwa:concept=volkswagen
-+vwu:concept=volkswagen
-+vwom:concept=volkswagen
-+vwi:concept=volkswagen
-+vwh:concept=volkswagen
-+vwe:concept=volkswagen
++VW:concept=volkswagen,case=sensitive
++VW-a:concept=volkswagen,case=sensitive
++VW-u:concept=volkswagen,case=sensitive
++VW-om:concept=volkswagen,case=sensitive
++VW-i:concept=volkswagen,case=sensitive
++VW-h:concept=volkswagen,case=sensitive
++VW-e:concept=volkswagen,case=sensitive
 +volkswagena:concept=volkswagen
 +volkswagenu:concept=volkswagen
 +volkswagenom:concept=volkswagen

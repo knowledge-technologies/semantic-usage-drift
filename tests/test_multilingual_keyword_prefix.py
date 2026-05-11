@@ -17,6 +17,7 @@ from tracecc.prefix_pipeline import DEFAULT_PREFIX_DIM, sample_occurrence_contex
 from tracecc.target_rules import (
     load_target_rules,
     materialize_target_rule_occurrences,
+    resolve_text_occurrences,
     rules_from_lines,
 )
 
@@ -89,12 +90,100 @@ def test_default_target_file_maps_representative_variants() -> None:
         if rule.action == "allow" and rule.concept_id == "nato" and rule.raw_target == "NATO"
     ]
     assert latin_nato and latin_nato[0].case_sensitive
+    latin_vw = [
+        rule
+        for rule in rule_set.rules
+        if rule.action == "allow" and rule.concept_id == "volkswagen" and rule.raw_target == "VW"
+    ]
+    assert latin_vw and latin_vw[0].case_sensitive
+
+
+def test_default_target_file_denies_novi_sad_as_zda_span() -> None:
+    rule_set = load_target_rules(Path("data/ml_kw_targets.txt"))
+
+    occurrences = resolve_text_occurrences(
+        "SAD, SAD-a, SAD-u, SAD-om, SAD-i, SAD-h in SAD-e ostanejo. "
+        "NOVI SAD ne. "
+        "САД, САД-а, САД-у, САД-ом, САД-и, САД-х и САД-е остају. "
+        "НОВИ САД не.",
+        rule_set,
+    )
+
+    assert [(item.concept_id, item.matched_term) for item in occurrences] == [
+        ("zda", "SAD"),
+        ("zda", "SAD-a"),
+        ("zda", "SAD-u"),
+        ("zda", "SAD-om"),
+        ("zda", "SAD-i"),
+        ("zda", "SAD-h"),
+        ("zda", "SAD-e"),
+        ("zda", "САД"),
+        ("zda", "САД-а"),
+        ("zda", "САД-у"),
+        ("zda", "САД-ом"),
+        ("zda", "САД-и"),
+        ("zda", "САД-х"),
+        ("zda", "САД-е"),
+    ]
+
+
+def test_default_target_file_matches_only_uppercase_vw_acronym() -> None:
+    rule_set = load_target_rules(Path("data/ml_kw_targets.txt"))
+
+    occurrences = resolve_text_occurrences("VW in VW-a ostaneta, vw in vw-a ne.", rule_set)
+
+    assert [(item.concept_id, item.matched_term) for item in occurrences] == [
+        ("volkswagen", "VW"),
+        ("volkswagen", "VW-a"),
+    ]
 
 
 def test_default_multilingual_input_is_combined_cleaned_parquet() -> None:
     assert ml_script.default_input_paths() == [
         Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")
     ]
+
+
+def test_embedding_devices_normalizes_cuda_ordinals() -> None:
+    assert ml_script.embedding_devices("0,1,cuda:2,cpu") == [
+        "cuda:0",
+        "cuda:1",
+        "cuda:2",
+        "cpu",
+    ]
+
+
+def test_default_target_file_excludes_tesla_document_blacklist_variants() -> None:
+    rule_set = load_target_rules(Path("data/ml_kw_targets.txt"))
+
+    standalone_occurrences = resolve_text_occurrences(
+        "Tesla in Tesle. Тесла и Тесле.",
+        rule_set,
+    )
+    blacklisted_texts = [
+        "Tesla ne ostane, ker je omenjen Nikola Tesla.",
+        "Tesle tudi ne zaradi Nikole Tesle.",
+        "Тесла не остане због Никола Тесла.",
+        "Тесле такође не због Николе Тесле.",
+        "Tesla Electric Company odstrani dokument.",
+        "Tesla ne ostane zaradi N. Tesle.",
+        "Tesla ne ostane zaradi Tesla Banke.",
+        "Tesla ne ostane zaradi Tesline Banke.",
+        "Tesla ne ostane zaradi Kina Tesla.",
+        "Tesla ne ostane zaradi Tesla Fabrike Sijalica.",
+        "Tesla ne ostane zaradi Fabrike Sijalica Tesle.",
+        "Tesla ne ostane zaradi Mötley Crüeja.",
+        "Tesla ne ostane zaradi Motley Crueja.",
+    ]
+
+    assert [(item.concept_id, item.matched_term) for item in standalone_occurrences] == [
+        ("tesla", "Tesla"),
+        ("tesla", "Tesle"),
+        ("tesla", "Тесла"),
+        ("tesla", "Тесле"),
+    ]
+    for text in blacklisted_texts:
+        assert resolve_text_occurrences(text, rule_set) == []
 
 
 def test_duckdb_cleanup_drops_rows_when_published_created_gap_exceeds_six_months(

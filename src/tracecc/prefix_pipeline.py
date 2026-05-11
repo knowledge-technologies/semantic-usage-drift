@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import multiprocessing as mp
 import queue
 import re
@@ -684,6 +685,9 @@ def sample_occurrence_contexts(
             o.timestamp,
             o.char_start,
             o.char_end,
+            d.metadata->>'title' AS title,
+            d.metadata->>'media_name' AS media_name,
+            d.metadata->>'language' AS language,
             d.text
         FROM word_occurrences o
         JOIN lemmas l USING (lemma_id)
@@ -707,10 +711,14 @@ def sample_occurrence_contexts(
                 "timestamp",
                 "char_start",
                 "char_end",
+                "title",
+                "media_name",
+                "language",
                 "snippet",
+                "display_snippet",
             ]
         )
-    snippets = [
+    display_snippets = [
         context_window(
             str(row["text"]),
             TextSpan(int(row["char_start"]), int(row["char_end"])),
@@ -718,9 +726,22 @@ def sample_occurrence_contexts(
         )
         for _index, row in rows.iterrows()
     ]
+    debug_snippets = [
+        context_window(
+            str(row["text"]),
+            TextSpan(int(row["char_start"]), int(row["char_end"])),
+            token_radius=_debug_context_words(context_words),
+        )
+        for _index, row in rows.iterrows()
+    ]
     result = rows.drop(columns=["text"]).copy()
-    result["snippet"] = snippets
+    result["snippet"] = debug_snippets
+    result["display_snippet"] = display_snippets
     return cast(pd.DataFrame, result)
+
+
+def _debug_context_words(context_words: int) -> int:
+    return max(context_words, math.ceil(context_words * 2.5))
 
 
 def _ensure_lemmas(connection: duckdb.DuckDBPyConnection, lemmas: Sequence[str]) -> dict[str, int]:

@@ -25,10 +25,13 @@ from tracecc.text import (
 
 WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
 _WORKER_CONCEPT_REGEXES: dict[str, list[tuple[re.Pattern[str], bool]]] = {}
+_WORKER_DENY_REGEXES: dict[str, list[tuple[re.Pattern[str], bool]]] = {}
+_WORKER_DOCUMENT_DENY_REGEXES: dict[str, list[tuple[re.Pattern[str], bool]]] = {}
 _WORKER_CONCEPT_IDS: dict[str, int] = {}
 
 RuleAction = Literal["allow", "deny"]
 MatchMode = Literal["surface", "lemma"]
+DenyScope = Literal["span", "document"]
 
 
 class TargetRuleError(ValueError):
@@ -45,6 +48,7 @@ class TargetRule:
     match_mode: MatchMode
     concept_id: str | None
     case_sensitive: bool
+    deny_scope: DenyScope
     order: int
     source: str
     line_number: int
@@ -77,6 +81,7 @@ class TargetRule:
             "match_mode": self.match_mode,
             "concept_id": self.concept_id,
             "case_sensitive": self.case_sensitive,
+            "deny_scope": self.deny_scope,
             "order": self.order,
         }
 
@@ -137,6 +142,7 @@ def parse_rule_line(
     match_mode: MatchMode = "surface"
     concept_id: str | None = None
     case_sensitive = False
+    deny_scope: DenyScope = "span"
     for key, value in _parse_rule_options(
         options_text,
         source=source,
@@ -156,6 +162,13 @@ def parse_rule_line(
                 )
             case_sensitive = value == "sensitive"
             continue
+        if key == "scope":
+            if value not in {"span", "document"}:
+                raise TargetRuleError(
+                    f"{source}:{line_number}: scope must be span or document"
+                )
+            deny_scope = cast(DenyScope, value)
+            continue
         if key == "concept":
             if not value:
                 raise TargetRuleError(f"{source}:{line_number}: concept must not be empty")
@@ -165,6 +178,14 @@ def parse_rule_line(
     if case_sensitive and match_mode == "lemma":
         raise TargetRuleError(
             f"{source}:{line_number}: case=sensitive is only supported for surface rules"
+        )
+    if deny_scope == "document" and sign == "+":
+        raise TargetRuleError(
+            f"{source}:{line_number}: scope=document is only supported for deny rules"
+        )
+    if deny_scope == "document" and concept_id is None:
+        raise TargetRuleError(
+            f"{source}:{line_number}: scope=document requires concept=<id>"
         )
 
     normalized = normalize_for_match(raw_target).strip()
@@ -177,6 +198,7 @@ def parse_rule_line(
         match_mode=match_mode,
         concept_id=concept_id,
         case_sensitive=case_sensitive,
+        deny_scope=deny_scope,
         order=order,
         source=str(source),
         line_number=line_number,
@@ -348,6 +370,8 @@ def materialize_target_rule_occurrences(
 @dataclass(frozen=True)
 class _FastSurfacePattern:
     concept_regexes: Mapping[str, tuple[tuple[re.Pattern[str], bool], ...]]
+    deny_regexes: Mapping[str, tuple[tuple[re.Pattern[str], bool], ...]]
+    document_deny_regexes: Mapping[str, tuple[tuple[re.Pattern[str], bool], ...]]
 
 
 def _build_fast_surface_index(
@@ -360,6 +384,8 @@ def _build_fast_surface_index(
         return None
 
     allow_rules: list[TargetRule] = []
+    deny_rules: list[TargetRule] = []
+    document_deny_rules: list[TargetRule] = []
     for index, rule in enumerate(rule_set.rules):
         if rule.action == "deny":
             if not (
@@ -368,6 +394,17 @@ def _build_fast_surface_index(
                 and rule.match_mode == "surface"
                 and rule.concept_id is None
             ):
+                if (
+                    rule.match_mode == "surface"
+                    and rule.concept_id is not None
+                    and rule.is_phrase
+                    and not rule.is_glob
+                ):
+                    if rule.deny_scope == "document":
+                        document_deny_rules.append(rule)
+                    else:
+                        deny_rules.append(rule)
+                    continue
                 return None
             continue
         if rule.match_mode != "surface" or rule.is_glob or rule.concept_id is None:
@@ -390,6 +427,22 @@ def _build_fast_surface_index(
         concept_parts.setdefault(concept, []).append(
             (_surface_target_regex(rule.match_target), rule.case_sensitive)
         )
+    deny_parts: dict[str, list[tuple[str, bool]]] = {}
+    for rule in deny_rules:
+        concept = rule.concept_id
+        if concept is None:
+            continue
+        deny_parts.setdefault(concept, []).append(
+            (_surface_target_regex(rule.match_target), rule.case_sensitive)
+        )
+    document_deny_parts: dict[str, list[tuple[str, bool]]] = {}
+    for rule in document_deny_rules:
+        concept = rule.concept_id
+        if concept is None:
+            continue
+        document_deny_parts.setdefault(concept, []).append(
+            (_surface_target_regex(rule.match_target), rule.case_sensitive)
+        )
 
     return _FastSurfacePattern(
         concept_regexes={
@@ -399,12 +452,26 @@ def _build_fast_surface_index(
             )
             for concept, parts in concept_parts.items()
         },
+        deny_regexes={
+            concept: tuple(
+                (re.compile(pattern, re.UNICODE), case_sensitive)
+                for pattern, case_sensitive in parts
+            )
+            for concept, parts in deny_parts.items()
+        },
+        document_deny_regexes={
+            concept: tuple(
+                (re.compile(pattern, re.UNICODE), case_sensitive)
+                for pattern, case_sensitive in parts
+            )
+            for concept, parts in document_deny_parts.items()
+        },
     )
 
 
 def _surface_target_regex(normalized_target: str) -> str:
     if normalized_target.isalnum() or normalized_target == "_":
-        return rf"(?<!\w){re.escape(normalized_target)}(?!\w)"
+        return rf"(?<![\w-]){re.escape(normalized_target)}(?![\w-])"
     if len(normalized_target.split()) > 1:
         escaped = r"\s+".join(re.escape(part) for part in normalized_target.split())
     else:
@@ -458,6 +525,8 @@ def _materialize_fast_surface_occurrences(
                     _fast_surface_records_for_chunk(
                         chunk,
                         concept_regexes=fast_index.concept_regexes,
+                        deny_regexes=fast_index.deny_regexes,
+                        document_deny_regexes=fast_index.document_deny_regexes,
                         concept_ids=concept_ids,
                     )
                 )
@@ -483,6 +552,20 @@ def _materialize_fast_surface_occurrences(
                         )
                         for concept, patterns in fast_index.concept_regexes.items()
                     },
+                    {
+                        concept: tuple(
+                            (regex.pattern, case_sensitive)
+                            for regex, case_sensitive in patterns
+                        )
+                        for concept, patterns in fast_index.deny_regexes.items()
+                    },
+                    {
+                        concept: tuple(
+                            (regex.pattern, case_sensitive)
+                            for regex, case_sensitive in patterns
+                        )
+                        for concept, patterns in fast_index.document_deny_regexes.items()
+                    },
                     dict(concept_ids),
                 ),
             ) as executor:
@@ -507,15 +590,34 @@ def _materialize_fast_surface_occurrences(
 
 def _init_fast_surface_worker(
     concept_patterns: Mapping[str, Sequence[tuple[str, bool]]],
+    deny_patterns: Mapping[str, Sequence[tuple[str, bool]]],
+    document_deny_patterns: Mapping[str, Sequence[tuple[str, bool]]],
     concept_ids: Mapping[str, int],
 ) -> None:
-    global _WORKER_CONCEPT_REGEXES, _WORKER_CONCEPT_IDS
+    global _WORKER_CONCEPT_REGEXES
+    global _WORKER_DENY_REGEXES
+    global _WORKER_DOCUMENT_DENY_REGEXES
+    global _WORKER_CONCEPT_IDS
     _WORKER_CONCEPT_REGEXES = {
         concept: [
             (re.compile(pattern, re.UNICODE), case_sensitive)
             for pattern, case_sensitive in patterns
         ]
         for concept, patterns in concept_patterns.items()
+    }
+    _WORKER_DENY_REGEXES = {
+        concept: [
+            (re.compile(pattern, re.UNICODE), case_sensitive)
+            for pattern, case_sensitive in patterns
+        ]
+        for concept, patterns in deny_patterns.items()
+    }
+    _WORKER_DOCUMENT_DENY_REGEXES = {
+        concept: [
+            (re.compile(pattern, re.UNICODE), case_sensitive)
+            for pattern, case_sensitive in patterns
+        ]
+        for concept, patterns in document_deny_patterns.items()
     }
     _WORKER_CONCEPT_IDS = dict(concept_ids)
 
@@ -526,6 +628,8 @@ def _fast_surface_records_for_worker_chunk(
     return _fast_surface_records_for_chunk(
         chunk,
         concept_regexes=_WORKER_CONCEPT_REGEXES,
+        deny_regexes=_WORKER_DENY_REGEXES,
+        document_deny_regexes=_WORKER_DOCUMENT_DENY_REGEXES,
         concept_ids=_WORKER_CONCEPT_IDS,
     )
 
@@ -534,6 +638,8 @@ def _fast_surface_records_for_chunk(
     chunk: Sequence[tuple[object, object, object, object]],
     *,
     concept_regexes: Mapping[str, Sequence[tuple[re.Pattern[str], bool]]],
+    deny_regexes: Mapping[str, Sequence[tuple[re.Pattern[str], bool]]],
+    document_deny_regexes: Mapping[str, Sequence[tuple[re.Pattern[str], bool]]],
     concept_ids: Mapping[str, int],
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
@@ -546,6 +652,18 @@ def _fast_surface_records_for_chunk(
             categories_value,
             concepts=concept_regexes.keys(),
         ):
+            if _fast_surface_document_denied(
+                source_text,
+                normalized_text,
+                document_deny_regexes.get(concept_id, ()),
+            ):
+                continue
+            denied_spans = _fast_surface_denied_spans(
+                source_text,
+                normalized_text,
+                source_offsets,
+                deny_regexes.get(concept_id, ()),
+            )
             for regex, case_sensitive in concept_regexes[concept_id]:
                 match_text = source_text if case_sensitive else normalized_text
                 for match in regex.finditer(match_text):
@@ -558,6 +676,8 @@ def _fast_surface_records_for_chunk(
                             match.end(),
                         )
                     )
+                    if _span_inside_any(span, denied_spans):
+                        continue
                     key = (concept_id, span.start, span.end)
                     if key in seen_spans:
                         continue
@@ -578,6 +698,47 @@ def _fast_surface_records_for_chunk(
                         }
                     )
     return records
+
+
+def _fast_surface_denied_spans(
+    source_text: str,
+    normalized_text: str,
+    source_offsets: Sequence[int],
+    patterns: Sequence[tuple[re.Pattern[str], bool]],
+) -> list[TextSpan]:
+    spans: list[TextSpan] = []
+    for regex, case_sensitive in patterns:
+        match_text = source_text if case_sensitive else normalized_text
+        for match in regex.finditer(match_text):
+            spans.append(
+                TextSpan(match.start(), match.end())
+                if case_sensitive
+                else normalized_span_to_source_span(
+                    source_offsets,
+                    match.start(),
+                    match.end(),
+                )
+            )
+    return spans
+
+
+def _fast_surface_document_denied(
+    source_text: str,
+    normalized_text: str,
+    patterns: Sequence[tuple[re.Pattern[str], bool]],
+) -> bool:
+    for regex, case_sensitive in patterns:
+        match_text = source_text if case_sensitive else normalized_text
+        if regex.search(match_text) is not None:
+            return True
+    return False
+
+
+def _span_inside_any(span: TextSpan, containers: Sequence[TextSpan]) -> bool:
+    return any(
+        container.start <= span.start and span.end <= container.end
+        for container in containers
+    )
 
 
 def _concepts_for_categories(
@@ -713,6 +874,10 @@ def _token_infos(text: str, *, language: str | None) -> list[dict[str, object]]:
             "lemma": _lemma(match.group(), language=language),
             "span": TextSpan(match.start(), match.end()),
             "matched_term": match.group(),
+            "hyphen_joined": (
+                (match.start() > 0 and text[match.start() - 1] == "-")
+                or (match.end() < len(text) and text[match.end()] == "-")
+            ),
         }
         for match in WORD_TOKEN_PATTERN.finditer(text)
     ]
@@ -741,6 +906,13 @@ def _apply_token_rule(
         )
         if not key_value:
             continue
+        if (
+            key_name == "surface"
+            and not rule.is_glob
+            and (rule.match_target.isalnum() or rule.match_target == "_")
+            and bool(token.get("hyphen_joined"))
+        ):
+            continue
         if not _matches(rule.match_target, key_value):
             continue
         span = cast(TextSpan, token["span"])
@@ -757,7 +929,15 @@ def _apply_token_rule(
                 order=rule.order,
             )
         else:
-            _deny_matching_decisions(decisions, rule=rule, span=span, concept_id=rule.concept_id)
+            if rule.deny_scope == "document":
+                _deny_concept_decisions(decisions, concept_id=rule.concept_id)
+            else:
+                _deny_matching_decisions(
+                    decisions,
+                    rule=rule,
+                    span=span,
+                    concept_id=rule.concept_id,
+                )
 
 
 def _apply_phrase_rule(
@@ -781,7 +961,27 @@ def _apply_phrase_rule(
                 order=rule.order,
             )
         else:
-            _deny_matching_decisions(decisions, rule=rule, span=span, concept_id=rule.concept_id)
+            if rule.deny_scope == "document":
+                _deny_concept_decisions(decisions, concept_id=rule.concept_id)
+            else:
+                _deny_matching_decisions(
+                    decisions,
+                    rule=rule,
+                    span=span,
+                    concept_id=rule.concept_id,
+                )
+
+
+def _deny_concept_decisions(
+    decisions: dict[tuple[str, int, int], ResolvedOccurrence],
+    *,
+    concept_id: str | None,
+) -> None:
+    if concept_id is None:
+        return
+    for key, occurrence in list(decisions.items()):
+        if occurrence.concept_id == concept_id:
+            del decisions[key]
 
 
 def _deny_matching_decisions(

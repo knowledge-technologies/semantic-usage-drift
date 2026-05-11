@@ -576,8 +576,12 @@ def _prefix_event_snippets(
                         "occurrence_id": context["occurrence_id"],
                         "document_id": context["document_id"],
                         "timestamp": context["timestamp"],
+                        "title": context.get("title", ""),
+                        "media_name": context.get("media_name", ""),
+                        "language": context.get("language", ""),
                         "term": context.get("matched_text", context["lemma"]),
                         "snippet": context["snippet"],
+                        "display_snippet": context.get("display_snippet", context["snippet"]),
                         "contribution_score": event.get("score", 0.0),
                         "rank": rank,
                     }

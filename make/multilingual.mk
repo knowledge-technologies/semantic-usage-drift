@@ -16,6 +16,8 @@ ML_EMBEDDING_DEVICES ?= 0
 ML_REPORT_DIR ?= reports/ml_keyword_prefix
 ML_SNIPPET_REPORT_DIR ?= $(ML_REPORT_DIR)/snippet_report
 ML_WINDOWS ?= 3M,1Y,5Y
+ML_MIN_SUPPORT ?= 10
+ML_HEATMAP_MIN_SUPPORT ?= 10
 
 ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
 ML_EMBED_STAMP := $(STATE_DIR)/ml-embed.stamp
@@ -151,8 +153,8 @@ $(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(ML_DB) | $(STATE_DIR)
 >   --db $(ML_DB) \
 >   --out $(ML_REPORT_DIR) \
 >   --windows $(ML_WINDOWS) \
->   --min-support 1 \
->   --heatmap-min-support 1
+>   --min-support $(ML_MIN_SUPPORT) \
+>   --heatmap-min-support $(ML_HEATMAP_MIN_SUPPORT)
 > touch $@
 
 ml-report: $(ML_REPORT_STAMP)
@@ -163,8 +165,8 @@ ml-report-only:
 >   --db $(ML_DB) \
 >   --out $(ML_REPORT_DIR) \
 >   --windows $(ML_WINDOWS) \
->   --min-support 1 \
->   --heatmap-min-support 1
+>   --min-support $(ML_MIN_SUPPORT) \
+>   --heatmap-min-support $(ML_HEATMAP_MIN_SUPPORT)
 .PHONY: ml-report-only
 
 ml-snippet-report-only: $(PREPROCESS_CONTAINER_SIF)

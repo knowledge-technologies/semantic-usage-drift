@@ -82,7 +82,13 @@ def parse_args() -> argparse.Namespace:
 
 def embedding_devices(value: str) -> list[str]:
     """Parse the optional comma-separated embedding device list."""
-    return [device.strip() for device in value.split(",") if device.strip()]
+    return [_embedding_device_name(device.strip()) for device in value.split(",") if device.strip()]
+
+
+def _embedding_device_name(device: str) -> str:
+    if device.startswith("cuda") or device == "cpu":
+        return device
+    return f"cuda:{device}"
 
 
 def main() -> None:
