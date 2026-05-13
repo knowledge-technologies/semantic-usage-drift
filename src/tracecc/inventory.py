@@ -744,10 +744,46 @@ def _build_mutual_graph(
 def _topk_similar_vectors(vectors: np.ndarray, *, k: int) -> tuple[Any, Any]:
     import torch
 
-    t_vecs = torch.from_numpy(vectors)
-    similarity = t_vecs @ t_vecs.T
-    similarity.fill_diagonal_(float("-inf"))
-    return similarity.topk(k, dim=1)
+    node_count = int(vectors.shape[0])
+    if node_count <= 4000:
+        t_vecs = torch.from_numpy(vectors)
+        similarity = t_vecs @ t_vecs.T
+        similarity.fill_diagonal_(float("-inf"))
+        return similarity.topk(k, dim=1)
+
+    from usearch.index import Index
+
+    query_count = min(node_count, (2 * k) + 1)
+    index = Index(
+        ndim=int(vectors.shape[1]),
+        metric="cos",
+        dtype="f32",
+        connectivity=32,
+        expansion_add=64,
+        expansion_search=max(64, 2 * k),
+    )
+    keys = np.arange(node_count, dtype=np.uint64)
+    index.add(keys, vectors.astype(np.float32, copy=False))
+    matches = index.search(
+        vectors.astype(np.float32, copy=False),
+        count=query_count,
+        exact=False,
+    )
+    top_indices = np.empty((node_count, k), dtype=np.int64)
+    top_values = np.empty((node_count, k), dtype=np.float32)
+    for row_index in range(node_count):
+        row_keys = np.asarray(matches.keys[row_index], dtype=np.int64)
+        row_distances = np.asarray(matches.distances[row_index], dtype=np.float32)
+        keep = row_keys != row_index
+        row_keys = row_keys[keep][:k]
+        row_distances = row_distances[keep][:k]
+        if len(row_keys) < k:
+            raise RuntimeError(
+                f"USEARCH returned {len(row_keys)} non-self neighbors for k={k}"
+            )
+        top_indices[row_index] = row_keys
+        top_values[row_index] = 1.0 - row_distances
+    return torch.from_numpy(top_values), torch.from_numpy(top_indices)
 
 
 def _build_symmetric_graph(
