@@ -12,6 +12,50 @@ def connect(db_path: Path | str) -> duckdb.DuckDBPyConnection:
     return connection
 
 
+def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
+    """Delete exact duplicate article texts, keeping the earliest stable row."""
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_duplicate_documents AS
+        SELECT document_id
+        FROM (
+            SELECT
+                document_id,
+                row_number() OVER (
+                    PARTITION BY text
+                    ORDER BY timestamp, document_id
+                ) AS duplicate_rank
+            FROM documents
+        )
+        WHERE duplicate_rank > 1
+        """
+    )
+    duplicate_count = int(
+        connection.execute("SELECT count(*) FROM _tracecc_duplicate_documents").fetchone()[0]
+    )
+    if duplicate_count == 0:
+        connection.execute("DROP TABLE IF EXISTS _tracecc_duplicate_documents")
+        return 0
+    connection.execute(
+        """
+        DELETE FROM word_occurrences
+        WHERE document_id IN (
+            SELECT document_id FROM _tracecc_duplicate_documents
+        )
+        """
+    )
+    connection.execute(
+        """
+        DELETE FROM documents
+        WHERE document_id IN (
+            SELECT document_id FROM _tracecc_duplicate_documents
+        )
+        """
+    )
+    connection.execute("DROP TABLE IF EXISTS _tracecc_duplicate_documents")
+    return duplicate_count
+
+
 def _drop_legacy_lemma_prefix_table(connection: duckdb.DuckDBPyConnection) -> None:
     """Drop incompatible day-aggregate prefix tables.
 

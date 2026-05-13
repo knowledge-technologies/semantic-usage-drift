@@ -31,6 +31,7 @@ from tracecc.text import (
 
 WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
 DEFAULT_PREFIX_DIM = 32
+_EMBEDDING_CANDIDATE_TABLE_PREFIX = "_tracecc_embedding_candidates"
 
 
 class PrefixEmbedder(Protocol):
@@ -166,68 +167,73 @@ def embed_word_occurrences_to_prefix(
     _ = model_name
     run_id = embedding_run_id or str(uuid.uuid4())
     connection.execute("DELETE FROM lemma_document_prefix WHERE embedding_run_id = ?", [run_id])
-    total_occurrences = int(
-        connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
+    candidate_table = _embedding_candidate_table_name(run_id)
+    total_occurrences = _materialize_embedding_candidates(
+        connection,
+        table_name=candidate_table,
+        context_tokens=context_tokens,
+        chunk_size=max(batch_size * 4, 1000),
+        temporary=True,
     )
     if total_occurrences == 0:
+        connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
         return 0
     total_batches = (total_occurrences + batch_size - 1) // batch_size
 
-    embedded_count = 0
-    all_document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray] = {}
-    all_document_counts: dict[tuple[int, pd.Timestamp, str], int] = {}
-    cursor = connection.execute(
-        """
-        SELECT
-            o.occurrence_id,
-            o.document_id,
-            o.lemma_id,
-            o.timestamp,
-            d.text,
-            o.char_start,
-            o.char_end
-        FROM word_occurrences o
-        JOIN documents d USING (document_id)
-        ORDER BY o.occurrence_id
-        """
-    )
-    for batch_index in progress_iter(
-        range(total_batches),
-        enabled=show_progress,
-        total=total_batches,
-        desc="Embedding prefix batches",
-        unit="batch",
-    ):
-        _ = batch_index
-        rows = cursor.fetchmany(batch_size)
-        if not rows:
-            break
-        batch = _word_contexts_from_rows(
-            rows,
-            context_tokens=context_tokens,
+    try:
+        embedded_count = 0
+        all_document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray] = {}
+        all_document_counts: dict[tuple[int, pd.Timestamp, str], int] = {}
+        cursor = connection.execute(
+            f"""
+            SELECT
+                occurrence_id,
+                document_id,
+                lemma_id,
+                timestamp,
+                context_text,
+                target_start,
+                target_end
+            FROM {candidate_table}
+            ORDER BY occurrence_id
+            """
         )
-        vectors, failures = embedder.encode(batch)
-        for context, vector, failure in zip(batch, vectors, failures, strict=True):
-            if failure is not None:
-                continue
-            prefix = _normalized_prefix(vector, dimension=dimension)
-            day = pd.Timestamp(context.timestamp).normalize()
-            lemma_id = int(context.concept_id)
-            key = (lemma_id, day, str(context.document_id))
-            all_document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
-            all_document_sums[key] += prefix
-            all_document_counts[key] = all_document_counts.get(key, 0) + 1
-            embedded_count += 1
+        for batch_index in progress_iter(
+            range(total_batches),
+            enabled=show_progress,
+            total=total_batches,
+            desc="Embedding prefix batches",
+            unit="batch",
+        ):
+            _ = batch_index
+            rows = cursor.fetchmany(batch_size)
+            if not rows:
+                break
+            batch = _candidate_contexts_from_rows(rows)
+            vectors, failures = embedder.encode(batch)
+            for context, vector, failure in zip(batch, vectors, failures, strict=True):
+                if failure is not None:
+                    continue
+                prefix = _normalized_prefix(vector, dimension=dimension)
+                day = pd.Timestamp(context.timestamp).normalize()
+                lemma_id = int(context.concept_id)
+                key = (lemma_id, day, str(context.document_id))
+                all_document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
+                all_document_sums[key] += prefix
+                all_document_counts[key] = all_document_counts.get(key, 0) + 1
+                embedded_count += 1
 
-    if all_document_sums:
-        _merge_batch_prefix(
-            connection,
-            embedding_run_id=run_id,
-            document_sums=all_document_sums,
-            document_counts=all_document_counts,
-            dimension=dimension,
-        )
-    return embedded_count
+        if all_document_sums:
+            _merge_batch_prefix(
+                connection,
+                embedding_run_id=run_id,
+                document_sums=all_document_sums,
+                document_counts=all_document_counts,
+                dimension=dimension,
+            )
+        return embedded_count
+    finally:
+        connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
 
 
 def embed_word_occurrences_to_prefix_multi_gpu(
@@ -252,15 +258,25 @@ def embed_word_occurrences_to_prefix_multi_gpu(
         raise ValueError("devices must not be empty")
 
     run_id = embedding_run_id or str(uuid.uuid4())
+    candidate_table = _embedding_candidate_table_name(run_id)
     connection = duckdb.connect(db_path)
     try:
         connection.execute("DELETE FROM lemma_document_prefix WHERE embedding_run_id = ?", [run_id])
-        total_occurrences = int(
-            connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
+        total_occurrences = _materialize_embedding_candidates(
+            connection,
+            table_name=candidate_table,
+            context_tokens=context_tokens,
+            chunk_size=max(batch_size * 4, 1000),
+            temporary=False,
         )
     finally:
         connection.close()
     if total_occurrences == 0:
+        cleanup_connection = duckdb.connect(db_path)
+        try:
+            cleanup_connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
+        finally:
+            cleanup_connection.close()
         return 0
 
     context = mp.get_context("spawn")
@@ -277,6 +293,7 @@ def embed_word_occurrences_to_prefix_multi_gpu(
                 "dimension": dimension,
                 "context_tokens": context_tokens,
                 "batch_size": batch_size,
+                "candidate_table": candidate_table,
                 "worker_index": worker_index,
                 "worker_count": len(normalized_devices),
                 "progress_queue": progress_queue,
@@ -350,6 +367,7 @@ def embed_word_occurrences_to_prefix_multi_gpu(
                 document_counts=all_document_counts,
                 dimension=dimension,
             )
+        connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
     finally:
         connection.close()
     return embedded_count
@@ -834,6 +852,142 @@ def _upsert_word_occurrences(
     return len(records)
 
 
+def _embedding_candidate_table_name(run_id: str) -> str:
+    digest = hashlib.sha1(run_id.encode("utf-8")).hexdigest()[:16]
+    return f"{_EMBEDDING_CANDIDATE_TABLE_PREFIX}_{digest}"
+
+
+def _materialize_embedding_candidates(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    table_name: str,
+    context_tokens: int,
+    chunk_size: int,
+    temporary: bool,
+) -> int:
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    raw_table = f"{table_name}_raw"
+    table_kind = "TEMP TABLE" if temporary else "TABLE"
+    connection.execute(f"DROP TABLE IF EXISTS {table_name}")
+    connection.execute(f"DROP TABLE IF EXISTS {raw_table}")
+    connection.execute(
+        f"""
+        CREATE {table_kind} {raw_table} (
+            occurrence_id TEXT NOT NULL,
+            document_id TEXT NOT NULL,
+            lemma_id BIGINT NOT NULL,
+            timestamp TIMESTAMP NOT NULL,
+            context_text TEXT NOT NULL,
+            target_start INTEGER NOT NULL,
+            target_end INTEGER NOT NULL
+        )
+        """
+    )
+    total_rows = int(
+        connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
+    )
+    for offset in range(0, total_rows, chunk_size):
+        rows = connection.execute(
+            """
+            SELECT
+                o.occurrence_id,
+                o.document_id,
+                o.lemma_id,
+                o.timestamp,
+                d.text,
+                o.char_start,
+                o.char_end
+            FROM word_occurrences o
+            JOIN documents d USING (document_id)
+            ORDER BY o.occurrence_id
+            LIMIT ?
+            OFFSET ?
+            """,
+            [chunk_size, offset],
+        ).fetchall()
+        if not rows:
+            break
+        records = []
+        for (
+            occurrence_id,
+            document_id,
+            lemma_id,
+            timestamp,
+            text,
+            char_start,
+            char_end,
+        ) in rows:
+            span = TextSpan(int(char_start), int(char_end))
+            sliced = context_slice(str(text), span, token_radius=context_tokens)
+            records.append(
+                {
+                    "occurrence_id": str(occurrence_id),
+                    "document_id": str(document_id),
+                    "lemma_id": int(lemma_id),
+                    "timestamp": timestamp,
+                    "context_text": sliced.text,
+                    "target_start": sliced.target_span.start,
+                    "target_end": sliced.target_span.end,
+                }
+            )
+        frame = pd.DataFrame.from_records(records)
+        for column in ["occurrence_id", "document_id", "context_text"]:
+            frame[column] = frame[column].astype(str).astype(object)
+        connection.register("_tracecc_embedding_candidate_rows", frame)
+        try:
+            connection.execute(
+                f"""
+                INSERT INTO {raw_table} (
+                    occurrence_id,
+                    document_id,
+                    lemma_id,
+                    timestamp,
+                    context_text,
+                    target_start,
+                    target_end
+                )
+                SELECT
+                    occurrence_id,
+                    document_id,
+                    lemma_id,
+                    timestamp,
+                    context_text,
+                    target_start,
+                    target_end
+                FROM _tracecc_embedding_candidate_rows
+                """
+            )
+        finally:
+            connection.unregister("_tracecc_embedding_candidate_rows")
+
+    connection.execute(
+        f"""
+        CREATE {table_kind} {table_name} AS
+        SELECT
+            occurrence_id,
+            document_id,
+            lemma_id,
+            timestamp,
+            context_text,
+            target_start,
+            target_end
+        FROM (
+            SELECT
+                *,
+                row_number() OVER (
+                    PARTITION BY lemma_id, context_text, target_start, target_end
+                    ORDER BY timestamp, document_id, occurrence_id
+                ) AS rn
+            FROM {raw_table}
+        )
+        WHERE rn = 1
+        """
+    )
+    connection.execute(f"DROP TABLE IF EXISTS {raw_table}")
+    return int(connection.execute(f"SELECT count(*) FROM {table_name}").fetchone()[0])
+
+
 def _load_word_contexts(
     connection: duckdb.DuckDBPyConnection,
     *,
@@ -898,6 +1052,24 @@ def _word_contexts_from_rows(
     return contexts
 
 
+def _candidate_contexts_from_rows(
+    rows: Sequence[tuple[object, object, object, object, object, object, object]],
+) -> list[OccurrenceContext]:
+    contexts: list[OccurrenceContext] = []
+    for occurrence_id, document_id, lemma_id, timestamp, text, target_start, target_end in rows:
+        contexts.append(
+            OccurrenceContext(
+                occurrence_id=str(occurrence_id),
+                document_id=str(document_id),
+                concept_id=str(int(lemma_id)),
+                timestamp=timestamp,
+                text=str(text),
+                target_span=TextSpan(int(target_start), int(target_end)),
+            )
+        )
+    return contexts
+
+
 def _cuda_device_name(device: str) -> str:
     if device.startswith("cuda") or device == "cpu":
         return device
@@ -926,6 +1098,7 @@ def _embed_word_occurrence_gpu_worker(
     dimension: int,
     context_tokens: int,
     batch_size: int,
+    candidate_table: str,
     worker_index: int,
     worker_count: int,
     progress_queue: mp.Queue,
@@ -936,6 +1109,7 @@ def _embed_word_occurrence_gpu_worker(
 
         connection = duckdb.connect(db_path, read_only=True)
         try:
+            _ = context_tokens
             embedder = TransformerSpanEmbedder(
                 model_name,
                 device=device,
@@ -943,18 +1117,17 @@ def _embed_word_occurrence_gpu_worker(
                 dtype=dtype,
             )
             cursor = connection.execute(
-                """
+                f"""
                 SELECT
-                    o.occurrence_id,
-                    o.document_id,
-                    o.lemma_id,
-                    o.timestamp,
-                    d.text,
-                    o.char_start,
-                    o.char_end
-                FROM word_occurrences o
-                JOIN documents d USING (document_id)
-                WHERE hash(o.occurrence_id) % ? = ?
+                    occurrence_id,
+                    document_id,
+                    lemma_id,
+                    timestamp,
+                    context_text,
+                    target_start,
+                    target_end
+                FROM {candidate_table}
+                WHERE hash(occurrence_id) % ? = ?
                 """,
                 [worker_count, worker_index],
             )
@@ -965,7 +1138,7 @@ def _embed_word_occurrence_gpu_worker(
                 rows = cursor.fetchmany(batch_size)
                 if not rows:
                     break
-                batch = _word_contexts_from_rows(rows, context_tokens=context_tokens)
+                batch = _candidate_contexts_from_rows(rows)
                 vectors, failures = embedder.encode(batch)
                 for context, vector, failure in zip(batch, vectors, failures, strict=True):
                     if failure is not None:

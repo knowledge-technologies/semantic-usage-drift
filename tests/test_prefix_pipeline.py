@@ -45,6 +45,18 @@ class PrefixFakeEmbedder:
         return vectors, [None] * len(contexts)
 
 
+class CountingPrefixFakeEmbedder(PrefixFakeEmbedder):
+    def __init__(self) -> None:
+        self.contexts: list[OccurrenceContext] = []
+
+    def encode(
+        self,
+        contexts: list[OccurrenceContext],
+    ) -> tuple[list[list[float]], list[str | None]]:
+        self.contexts.extend(contexts)
+        return super().encode(contexts)
+
+
 def _ingest_small_corpus(connection: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
     corpus = tmp_path / "corpus.csv"
     pd.DataFrame(
@@ -52,9 +64,9 @@ def _ingest_small_corpus(connection: duckdb.DuckDBPyConnection, tmp_path: Path) 
             "document_id": ["d1", "d2", "d3", "d4"],
             "text": [
                 "alpha old beta",
-                "alpha old beta",
+                "alpha old beta second",
                 "alpha new beta",
-                "alpha new beta",
+                "alpha new beta second",
             ],
             "timestamp": ["2020-01-01", "2020-01-02", "2020-01-03", "2020-01-04"],
         }
@@ -210,12 +222,12 @@ def test_prefix_rows_store_document_aggregates_but_drift_uses_daily_last(
                 "text": "alpha",
                 "source_file": "test",
             },
-            {
-                "document_id": "d3",
-                "timestamp": "2020-01-02",
-                "text": "alpha",
-                "source_file": "test",
-            },
+                {
+                    "document_id": "d3",
+                    "timestamp": "2020-01-02",
+                    "text": "later alpha",
+                    "source_file": "test",
+                },
         ]
     ).to_csv(corpus, index=False)
     ingest_corpus(
@@ -405,9 +417,9 @@ def test_prefix_only_small_corpus_generates_heatmap_inputs_and_contexts(tmp_path
         limit=5,
     )
 
-    assert occurrence_count == 12
-    assert embedded_count == 12
-    assert repeated_count == 12
+    assert occurrence_count == 14
+    assert embedded_count == 14
+    assert repeated_count == 14
     assert (
         connection.execute(
             """
@@ -439,6 +451,98 @@ def test_prefix_only_small_corpus_generates_heatmap_inputs_and_contexts(tmp_path
     assert not contexts.empty
     assert "snippet" in contexts.columns
     assert "alpha new beta" in set(contexts["snippet"])
+
+
+def test_prefix_embedding_skips_duplicate_target_contexts(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2", "d3"],
+            "text": [
+                "first before alpha after suffix",
+                "second before alpha after suffix",
+                "before alpha changed",
+            ],
+            "timestamp": ["2020-01-01", "2020-01-02", "2020-01-03"],
+        }
+    ).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    occurrence_count = materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+alpha:concept=alpha"]),
+    )
+    embedder = CountingPrefixFakeEmbedder()
+
+    embedded_count = embed_word_occurrences_to_prefix(
+        connection,
+        embedder,
+        embedding_run_id="embed-dedup",
+        model_name="fake",
+        context_tokens=1,
+        batch_size=1,
+    )
+    alpha_id = connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'alpha'").fetchone()[0]
+    rows = connection.execute(
+        """
+        SELECT day, document_id, cum_n
+        FROM lemma_document_prefix
+        WHERE embedding_run_id = 'embed-dedup' AND lemma_id = ?
+        ORDER BY prefix_order
+        """,
+        [alpha_id],
+    ).fetchall()
+
+    assert occurrence_count == 3
+    assert embedded_count == 2
+    assert [context.document_id for context in embedder.contexts] == ["d1", "d3"]
+    assert [(str(row[1]), int(row[2])) for row in rows] == [("d1", 1), ("d3", 2)]
+
+
+def test_target_rule_indexing_removes_exact_duplicate_documents(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2", "d3"],
+            "text": [
+                "before alpha after",
+                "before alpha after",
+                "before beta after",
+            ],
+            "timestamp": ["2020-01-02", "2020-01-01", "2020-01-03"],
+        }
+    ).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+
+    occurrence_count = materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+alpha:concept=alpha", "+beta:concept=beta"]),
+    )
+
+    document_ids = connection.execute(
+        "SELECT document_id FROM documents ORDER BY document_id"
+    ).fetchall()
+
+    assert occurrence_count == 2
+    assert document_ids == [
+        ("d2",),
+        ("d3",),
+    ]
 
 
 def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: Path) -> None:

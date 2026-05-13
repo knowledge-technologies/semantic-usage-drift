@@ -14,6 +14,7 @@ from typing import Literal, cast
 import duckdb
 from tqdm.auto import tqdm
 
+from tracecc.db import deduplicate_documents
 from tracecc.prefix_pipeline import _ensure_lemmas, _upsert_word_occurrences, word_occurrence_id
 from tracecc.progress import progress_iter
 from tracecc.text import (
@@ -284,6 +285,7 @@ def materialize_target_rule_occurrences(
     show_progress: bool = False,
 ) -> int:
     """Index target-rule occurrences into the prefix word_occurrences table."""
+    deduplicate_documents(connection)
     fast_index = _build_fast_surface_index(rule_set, language=language)
     if fast_index is not None:
         return _materialize_fast_surface_occurrences(
