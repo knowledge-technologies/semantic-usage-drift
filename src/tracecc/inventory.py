@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import re
 import base64
+import re
 from dataclasses import dataclass, replace
 from io import BytesIO
-from math import ceil
-from math import sqrt
+from math import ceil, sqrt
 from typing import Any, cast
 
 import duckdb
 import numpy as np
 import pandas as pd
+
+from tracecc.text import TextSpan, context_slice
 
 
 @dataclass(frozen=True)
@@ -70,8 +71,11 @@ class SenseInventory:
 @dataclass(frozen=True)
 class TimelineCommunitySummary:
     label: str
+    raw_label: int
     size: int
     share: float
+    color: str
+    plot_uri: str
     examples: list[CommunityExample]
 
 
@@ -108,6 +112,18 @@ class _ClusterResult:
 CURRENT_MIN_SUPPORTING_ITEMS = 50
 MAX_DISPLAY_COMMUNITY_THRESHOLD = 5
 MAX_DISPLAY_SENSES = 10
+TIMELINE_CLUSTER_PALETTE = [
+    "#2563eb",
+    "#f97316",
+    "#10b981",
+    "#8b5cf6",
+    "#ec4899",
+    "#06b6d4",
+    "#eab308",
+    "#ef4444",
+    "#14b8a6",
+    "#64748b",
+]
 
 
 def build_sense_inventory(
@@ -301,7 +317,7 @@ def build_timeline_sense_inventory(
     *,
     concept_id: str,
     available_nodes: int,
-    max_sample: int = 20000,
+    max_sample: int = 30000,
     mutual_k: int = 20,
     tiny_fraction: float = 0.02,
     seed: int = 13,
@@ -322,6 +338,19 @@ def build_timeline_sense_inventory(
         cluster_result.labels,
         communities,
     )
+    communities = [
+        replace(
+            community,
+            plot_uri=_cluster_timeline_plot_uri(
+                working,
+                cluster_result.labels,
+                raw_label=community.raw_label,
+                label=community.label,
+                color=community.color,
+            ),
+        )
+        for community in communities
+    ]
     return TimelineSenseInventory(
         concept_id=concept_id,
         sampled_nodes=len(working),
@@ -340,7 +369,7 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
         return ""
     community_rows = "\n".join(
         _render_timeline_community_row(community)
-        for community in inventory.communities[:5]
+        for community in inventory.communities[:MAX_DISPLAY_SENSES]
     )
     return "\n".join(
         [
@@ -358,7 +387,10 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
             f"<p>Plot smoothing: {html_escape(inventory.bucket_label)}.</p>",
             "</div>",
             '<div class="timelineSensePlot">',
-            f'<img src="{inventory.plot_uri}" alt="Whole-timeline sense mix for {html_escape(inventory.concept_id)}">',
+            (
+                f'<img src="{inventory.plot_uri}" '
+                f'alt="Whole-timeline sense mix for {html_escape(inventory.concept_id)}">'
+            ),
             "</div>",
             '<div class="timelineSenseClusters">',
             community_rows or '<p class="inventoryEmpty">No communities were detected.</p>',
@@ -366,6 +398,171 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
             "</section>",
         ]
     )
+
+
+def timeline_sense_inventory_for_concept(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    concept_id: str,
+    embedding_run_id: str,
+    max_sample: int = 30000,
+    context_words: int = 10,
+    seed: int = 13,
+) -> TimelineSenseInventory | None:
+    """Load sampled document embeddings for one concept and build its timeline inventory."""
+    lemma_row = connection.execute(
+        "SELECT lemma_id FROM lemmas WHERE lemma = ?",
+        [concept_id],
+    ).fetchone()
+    if lemma_row is None:
+        return None
+    lemma_id = int(lemma_row[0])
+    available_nodes = int(
+        connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM lemma_document_embeddings
+            WHERE embedding_run_id = ? AND lemma_id = ?
+            """,
+            [embedding_run_id, lemma_id],
+        ).fetchone()[0]
+    )
+    if available_nodes == 0:
+        return None
+    sample_indices = _timeline_sample_indices(
+        available_nodes,
+        max_sample=max_sample,
+        seed=seed,
+    )
+    sample_frame = pd.DataFrame({"idx": sample_indices})
+    connection.register("_tracecc_timeline_sample_indices", sample_frame)
+    try:
+        frame = connection.execute(
+            """
+            WITH ordered AS (
+                SELECT
+                    row_number() OVER (ORDER BY e.timestamp, e.document_id) - 1 AS idx,
+                    e.document_id,
+                    e.timestamp,
+                    e.occurrence_count,
+                    e.vector
+                FROM lemma_document_embeddings e
+                WHERE e.embedding_run_id = ?
+                  AND e.lemma_id = ?
+            )
+            SELECT
+                o.document_id,
+                o.timestamp,
+                o.occurrence_count,
+                o.vector
+            FROM ordered o
+            JOIN _tracecc_timeline_sample_indices s USING (idx)
+            ORDER BY o.timestamp, o.document_id
+            """,
+            [embedding_run_id, lemma_id],
+        ).fetchdf()
+    finally:
+        connection.unregister("_tracecc_timeline_sample_indices")
+    if frame.empty:
+        return None
+    examples = _document_context_examples(
+        connection,
+        lemma_id=lemma_id,
+        document_ids=[str(value) for value in frame["document_id"].tolist()],
+        context_words=context_words,
+    )
+    frame["term"] = [
+        examples.get(str(document_id), {}).get("term", concept_id)
+        for document_id in frame["document_id"]
+    ]
+    frame["context_text"] = [
+        examples.get(str(document_id), {}).get("context_text", str(term))
+        for document_id, term in zip(frame["document_id"], frame["term"], strict=True)
+    ]
+    frame["highlight_start"] = [
+        examples.get(str(document_id), {}).get("highlight_start")
+        for document_id in frame["document_id"]
+    ]
+    frame["highlight_end"] = [
+        examples.get(str(document_id), {}).get("highlight_end")
+        for document_id in frame["document_id"]
+    ]
+    return build_timeline_sense_inventory(
+        frame,
+        concept_id=concept_id,
+        available_nodes=available_nodes,
+        max_sample=max_sample,
+        seed=seed,
+    )
+
+
+def _timeline_sample_indices(total_count: int, *, max_sample: int, seed: int) -> list[int]:
+    if max_sample <= 0:
+        raise ValueError("max_sample must be positive")
+    if total_count <= max_sample:
+        return list(range(total_count))
+    rng = np.random.default_rng(seed)
+    return sorted(int(value) for value in rng.choice(total_count, size=max_sample, replace=False))
+
+
+def _document_context_examples(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    lemma_id: int,
+    document_ids: list[str],
+    context_words: int,
+) -> dict[str, dict[str, object]]:
+    if not document_ids:
+        return {}
+    documents = pd.DataFrame({"document_id": sorted(set(document_ids))})
+    documents["document_id"] = documents["document_id"].astype(str).astype(object)
+    connection.register("_tracecc_context_documents", documents)
+    try:
+        rows = connection.execute(
+            """
+            WITH ranked AS (
+                SELECT
+                    o.document_id,
+                    l.lemma,
+                    substring(d.text, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
+                    d.text,
+                    o.char_start,
+                    o.char_end,
+                    row_number() OVER (
+                        PARTITION BY o.document_id
+                        ORDER BY o.timestamp, o.occurrence_id
+                    ) AS rn
+                FROM word_occurrences o
+                JOIN lemmas l USING (lemma_id)
+                JOIN documents d USING (document_id)
+                JOIN _tracecc_context_documents w USING (document_id)
+                WHERE o.lemma_id = ?
+            )
+            SELECT document_id, lemma, matched_text, text, char_start, char_end
+            FROM ranked
+            WHERE rn = 1
+            ORDER BY document_id
+            """,
+            [lemma_id],
+        ).fetchall()
+    finally:
+        connection.unregister("_tracecc_context_documents")
+
+    examples: dict[str, dict[str, object]] = {}
+    for document_id, lemma, matched_text, text, char_start, char_end in rows:
+        sliced = context_slice(
+            str(text),
+            TextSpan(int(char_start), int(char_end)),
+            token_radius=context_words,
+        )
+        term = str(matched_text) if matched_text is not None and str(matched_text) else str(lemma)
+        examples[str(document_id)] = {
+            "term": term,
+            "context_text": sliced.text,
+            "highlight_start": sliced.target_span.start,
+            "highlight_end": sliced.target_span.end,
+        }
+    return examples
 
 
 def _sample_side(
@@ -925,7 +1122,7 @@ def _choose_adaptive_mutual_k(topk_indices: Any, topk_percentiles: Any, *, node_
 
 
 def _candidate_mutual_k_limit(*, mutual_k: int, node_count: int) -> int:
-    return max(mutual_k, int(ceil(sqrt(float(max(node_count, 1))))))
+    return max(mutual_k, ceil(sqrt(float(max(node_count, 1)))))
 
 
 def _graph_stats(node_count: int, edge_indices: list[tuple[int, int]]) -> _GraphStats:
@@ -1116,6 +1313,8 @@ def _summarize_timeline_communities(
         sorted(np.unique(labels), key=lambda value: (-int((labels == value).sum()), int(value))),
         start=1,
     ):
+        if index > MAX_DISPLAY_SENSES:
+            break
         member_mask = labels == label
         members = cast(pd.DataFrame, frame[member_mask]).reset_index(drop=True)
         centroid = _community_centroid(vectors[member_mask])
@@ -1123,8 +1322,11 @@ def _summarize_timeline_communities(
         summaries.append(
             TimelineCommunitySummary(
                 label=f"S{index}",
+                raw_label=int(label),
                 size=size,
                 share=size / float(total) if total else 0.0,
+                color=TIMELINE_CLUSTER_PALETTE[(index - 1) % len(TIMELINE_CLUSTER_PALETTE)],
+                plot_uri="",
                 examples=_community_examples(members, centroid),
             )
         )
@@ -1159,12 +1361,15 @@ def _timeline_sense_plot_uri(
     )
     if counts.empty:
         counts = pd.DataFrame()
-    display_labels = [community.label for community in communities[:8]]
+    display_labels = [community.label for community in communities[:MAX_DISPLAY_SENSES]]
     smoothed = pd.DataFrame()
     smoothing_label = "28-day rolling mean of daily document-aggregate counts"
     if not counts.empty:
         full_index = pd.date_range(counts.index.min(), counts.index.max(), freq="D")
-        daily = counts.reindex(full_index, fill_value=0).reindex(columns=display_labels, fill_value=0)
+        daily = counts.reindex(full_index, fill_value=0).reindex(
+            columns=display_labels,
+            fill_value=0,
+        )
         smoothed = daily.rolling(window=28, min_periods=1, center=True).mean()
         if len(smoothed) > 900:
             smoothed = smoothed.resample("W-MON").mean()
@@ -1174,8 +1379,15 @@ def _timeline_sense_plot_uri(
     if smoothed.empty:
         axis.text(0.5, 0.5, "No timeline samples", ha="center", va="center")
     else:
+        color_by_label = {community.label: community.color for community in communities}
         for label in smoothed.columns:
-            axis.plot(smoothed.index, smoothed[label], linewidth=2.0, label=label)
+            axis.plot(
+                smoothed.index,
+                smoothed[label],
+                linewidth=2.0,
+                label=label,
+                color=color_by_label.get(str(label)),
+            )
         axis.legend(loc="upper left", ncol=min(4, max(1, len(smoothed.columns))), fontsize=8)
     axis.set_ylabel("Smoothed sampled documents")
     axis.set_xlabel("Time")
@@ -1189,6 +1401,46 @@ def _timeline_sense_plot_uri(
     return f"data:image/png;base64,{encoded}", smoothing_label
 
 
+def _cluster_timeline_plot_uri(
+    frame: pd.DataFrame,
+    labels: np.ndarray,
+    *,
+    raw_label: int,
+    label: str,
+    color: str,
+) -> str:
+    import matplotlib.pyplot as plt
+
+    working = frame.copy()
+    working["timestamp"] = pd.to_datetime(working["timestamp"])
+    working["_day"] = working["timestamp"].dt.normalize()
+    working["_selected"] = labels == raw_label
+    counts = working.groupby(["_day", "_selected"]).size().unstack(fill_value=0).sort_index()
+    fig, axis = plt.subplots(figsize=(12.5, 3.8))
+    if counts.empty:
+        axis.text(0.5, 0.5, "No timeline samples", ha="center", va="center")
+    else:
+        full_index = pd.date_range(counts.index.min(), counts.index.max(), freq="D")
+        selected = counts.reindex(full_index, fill_value=0).get(
+            True,
+            pd.Series(0, index=full_index),
+        )
+        smoothed = selected.rolling(window=28, min_periods=1, center=True).mean()
+        if len(smoothed) > 900:
+            smoothed = smoothed.resample("W-MON").mean()
+        axis.plot(smoothed.index, smoothed.to_numpy(dtype=float), linewidth=2.2, color=color)
+    axis.set_ylabel("Samples")
+    axis.set_xlabel("Time")
+    axis.set_title(f"{label} timeline")
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    buffer = BytesIO()
+    fig.savefig(buffer, format="png", dpi=170)
+    plt.close(fig)
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
 def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
     example_lines = "\n".join(
         f"<li>{_render_example(example)}</li>" for example in community.examples
@@ -1197,14 +1449,27 @@ def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
         [
             '<div class="timelineSenseCluster">',
             '<div class="inventoryCommunityHeader">',
-            f'<strong class="inventoryCommunityLabel">{html_escape(community.label)}</strong>',
+            (
+                '<strong class="inventoryCommunityLabel" '
+                f'style="color: {html_escape(community.color)}">'
+                f"{html_escape(community.label)}</strong>"
+            ),
             f'<span class="inventoryCommunitySize">{community.size} samples</span>',
             "</div>",
             (
                 '<div class="inventoryBar inventoryBarCurrent">'
-                f'<span style="width: {community.share * 100:.1f}%"></span></div>'
+                f'<span style="width: {community.share * 100:.1f}%; '
+                f'background: {html_escape(community.color)}"></span></div>'
             ),
             f'<div class="inventoryShare">{community.share * 100:.1f}% of sampled timeline</div>',
+            '<div class="timelineSensePlot">',
+            (
+                f'<img src="{community.plot_uri}" '
+                f'alt="Timeline for {html_escape(community.label)}">'
+                if community.plot_uri
+                else ""
+            ),
+            "</div>",
             '<ul class="inventoryExamples">',
             example_lines or '<li class="inventoryExampleEmpty">No examples available.</li>',
             "</ul>",
@@ -1262,7 +1527,7 @@ def _community_examples(members: pd.DataFrame, centroid: np.ndarray) -> list[Com
     vectors = _normalize_rows(vectors)
     centroid = _normalize_vector(centroid)
     scores = vectors @ centroid
-    ranked = np.argsort(-scores)[:5]
+    ranked = np.argsort(-scores)[:10]
     examples: list[CommunityExample] = []
     for index in ranked:
         row = members.iloc[int(index)]

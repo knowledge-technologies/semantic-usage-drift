@@ -56,49 +56,31 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
     return duplicate_count
 
 
-def _drop_legacy_lemma_prefix_table(connection: duckdb.DuckDBPyConnection) -> None:
-    """Drop incompatible day-aggregate prefix tables.
-
-    Existing rows cannot be migrated because the old schema had already folded
-    all documents on the same day together.
-    """
-    legacy_exists = connection.execute(
+def _drop_legacy_prefix_tables(connection: duckdb.DuckDBPyConnection) -> None:
+    """Remove obsolete prefix/drift tables from pre-document-vector databases."""
+    for table_name in [
+        "lemma_day_prefix",
+        "lemma_document_prefix",
+        "analysis_runs",
+        "drift_scores",
+        "semantic_shift_auc",
+    ]:
+        connection.execute(f"DROP TABLE IF EXISTS {table_name}")
+    prototype_tables = connection.execute(
         """
-        SELECT count(*)
+        SELECT table_name
         FROM duckdb_tables()
-        WHERE table_name = 'lemma_day_prefix'
+        WHERE table_name LIKE 'prototype_atom_d%'
+           OR table_name LIKE 'prototype_prefix_d%'
         """
-    ).fetchone()[0]
-    if legacy_exists:
-        connection.execute("DROP TABLE lemma_day_prefix")
-
-    exists = connection.execute(
-        """
-        SELECT count(*)
-        FROM duckdb_tables()
-        WHERE table_name = 'lemma_document_prefix'
-        """
-    ).fetchone()[0]
-    if not exists:
-        return
-    columns = {
-        str(row[0])
-        for row in connection.execute(
-            """
-            SELECT column_name
-            FROM duckdb_columns()
-            WHERE table_name = 'lemma_document_prefix'
-            """
-        ).fetchall()
-    }
-    if {"prefix_order", "document_id"}.issubset(columns):
-        return
-    connection.execute("DROP TABLE lemma_document_prefix")
+    ).fetchall()
+    for (table_name,) in prototype_tables:
+        connection.execute(f"DROP TABLE IF EXISTS {table_name}")
 
 
 def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     """Create all durable tables used by the phase-one pipeline."""
-    _drop_legacy_lemma_prefix_table(connection)
+    _drop_legacy_prefix_tables(connection)
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS documents (
@@ -135,71 +117,24 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     )
     connection.execute(
         """
-        CREATE TABLE IF NOT EXISTS lemma_document_prefix (
+        CREATE TABLE IF NOT EXISTS lemma_document_embeddings (
             embedding_run_id TEXT NOT NULL,
             lemma_id BIGINT NOT NULL,
-            day DATE NOT NULL,
-            prefix_order UBIGINT NOT NULL,
             document_id TEXT NOT NULL,
-            cum_n UBIGINT NOT NULL,
-            cum_vector_sum FLOAT[] NOT NULL,
+            timestamp TIMESTAMP NOT NULL,
+            model_name TEXT NOT NULL,
+            dimension INTEGER NOT NULL,
+            occurrence_count UBIGINT NOT NULL,
+            vector FLOAT[] NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (embedding_run_id, lemma_id, prefix_order)
+            PRIMARY KEY (embedding_run_id, lemma_id, document_id)
         )
         """
     )
     connection.execute(
         """
-        CREATE INDEX IF NOT EXISTS lemma_document_prefix_day_idx
-        ON lemma_document_prefix (embedding_run_id, lemma_id, day, prefix_order)
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS drift_scores (
-            concept_id TEXT NOT NULL,
-            window_start TIMESTAMP NOT NULL,
-            window_end TIMESTAMP NOT NULL,
-            comparison_start TIMESTAMP NOT NULL,
-            comparison_end TIMESTAMP NOT NULL,
-            score DOUBLE NOT NULL,
-            weighted_score DOUBLE,
-            left_impurity DOUBLE,
-            right_impurity DOUBLE,
-            left_count INTEGER NOT NULL,
-            right_count INTEGER NOT NULL,
-            min_support INTEGER NOT NULL DEFAULT 0,
-            scale TEXT DEFAULT '',
-            method TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS analysis_runs (
-            analysis_run_id TEXT PRIMARY KEY,
-            embedding_run_id TEXT NOT NULL,
-            window_size TEXT NOT NULL,
-            window_step TEXT NOT NULL,
-            baseline TEXT NOT NULL,
-            min_support INTEGER NOT NULL,
-            scale TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS semantic_shift_auc (
-            analysis_run_id TEXT NOT NULL,
-            lemma_id BIGINT NOT NULL,
-            auc DOUBLE NOT NULL,
-            max_score DOUBLE NOT NULL,
-            support INTEGER NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (analysis_run_id, lemma_id)
-        )
+        CREATE INDEX IF NOT EXISTS lemma_document_embeddings_lemma_time_idx
+        ON lemma_document_embeddings (embedding_run_id, lemma_id, timestamp)
         """
     )
     connection.execute(
@@ -212,21 +147,6 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         )
         """
     )
-    connection.execute(
-        "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS min_support INTEGER DEFAULT 0"
-    )
-    connection.execute(
-        "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS weighted_score DOUBLE"
-    )
-    connection.execute(
-        "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS left_impurity DOUBLE"
-    )
-    connection.execute(
-        "ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS right_impurity DOUBLE"
-    )
-    connection.execute("ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS scale TEXT DEFAULT ''")
-    connection.execute("ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS analysis_run_id TEXT")
-    connection.execute("ALTER TABLE drift_scores ADD COLUMN IF NOT EXISTS lemma_id BIGINT")
 
 
 def ensure_prototype_schema(connection: duckdb.DuckDBPyConnection, *, vector_dim: int) -> None:

@@ -1,3 +1,5 @@
+# ruff: noqa: RUF001
+
 from __future__ import annotations
 
 import importlib.util
@@ -90,12 +92,7 @@ def test_default_target_file_maps_representative_variants() -> None:
         if rule.action == "allow" and rule.concept_id == "nato" and rule.raw_target == "NATO"
     ]
     assert latin_nato and latin_nato[0].case_sensitive
-    latin_vw = [
-        rule
-        for rule in rule_set.rules
-        if rule.action == "allow" and rule.concept_id == "volkswagen" and rule.raw_target == "VW"
-    ]
-    assert latin_vw and latin_vw[0].case_sensitive
+    assert "volkswagen" in rules_by_concept
 
 
 def test_default_target_file_denies_novi_sad_as_zda_span() -> None:
@@ -127,15 +124,12 @@ def test_default_target_file_denies_novi_sad_as_zda_span() -> None:
     ]
 
 
-def test_default_target_file_matches_only_uppercase_vw_acronym() -> None:
+def test_default_target_file_skips_short_vw_acronym() -> None:
     rule_set = load_target_rules(Path("data/ml_kw_targets.txt"))
 
     occurrences = resolve_text_occurrences("VW in VW-a ostaneta, vw in vw-a ne.", rule_set)
 
-    assert [(item.concept_id, item.matched_term) for item in occurrences] == [
-        ("volkswagen", "VW"),
-        ("volkswagen", "VW-a"),
-    ]
+    assert [(item.concept_id, item.matched_term) for item in occurrences] == []
 
 
 def test_default_multilingual_input_is_combined_cleaned_parquet() -> None:
@@ -379,7 +373,7 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
 
 
 def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None:
-    from tracecc.cli import _prefix_delta_units
+    from tracecc.inventory import _document_context_examples
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -417,32 +411,19 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     assert contexts.iloc[0]["matched_text"] == "globalno segrevanje"
     assert "globalno segrevanje" in contexts.iloc[0]["snippet"]
 
-    connection.execute(
-        """
-        INSERT INTO lemma_document_prefix (
-            embedding_run_id, lemma_id, day, prefix_order, document_id, cum_n, cum_vector_sum
-        )
-        VALUES ('run', ?, '2020-01-01', 0, 'd1', 1, [1.0, 0.0])
-        """,
-        [lemma_id],
-    )
-    units = _prefix_delta_units(
+    examples = _document_context_examples(
         connection,
-        embedding_run_id="run",
         lemma_id=lemma_id,
-        start=pd.Timestamp("2020-01-01"),
-        end=pd.Timestamp("2020-01-02"),
-        side="current",
+        document_ids=["d1"],
         context_words=4,
-        limit=1,
-        seed=13,
     )
-    assert units.iloc[0]["term"] == "globalno segrevanje"
-    assert "globalno segrevanje" in units.iloc[0]["context_text"]
-    start = int(units.iloc[0]["highlight_start"])
-    end = int(units.iloc[0]["highlight_end"])
-    assert units.iloc[0]["context_text"][start:end] == "globalno segrevanje"
-    assert "global_warming" not in units.iloc[0]["context_text"]
+    example = examples["d1"]
+    assert example["term"] == "globalno segrevanje"
+    assert "globalno segrevanje" in str(example["context_text"])
+    start = int(example["highlight_start"])
+    end = int(example["highlight_end"])
+    assert str(example["context_text"])[start:end] == "globalno segrevanje"
+    assert "global_warming" not in str(example["context_text"])
 
 
 def test_inventory_snippet_fallback_does_not_fabricate_shifted_term() -> None:
@@ -489,15 +470,17 @@ def test_inventory_snippet_offsets_survive_whitespace() -> None:
     assert "<strong>ZDA</strong>" in _render_example(example)
 
 
-def test_prefix_delta_inventory_balances_side_samples() -> None:
-    from tracecc.cli import _prefix_delta_inventory_html
+def test_timeline_sense_inventory_uses_document_embeddings() -> None:
+    from tracecc.inventory import (
+        render_timeline_sense_inventory_html,
+        timeline_sense_inventory_for_concept,
+    )
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'global_warming')")
     rows = []
-    prefix_rows = []
-    cumulative = np.zeros(2, dtype=float)
+    embedding_rows = []
     for index, day in enumerate(pd.date_range("2020-01-01", periods=6, freq="D"), start=1):
         document_id = f"d{index}"
         text = f"Dokument omenja globalno segrevanje {index}."
@@ -505,8 +488,7 @@ def test_prefix_delta_inventory_balances_side_samples() -> None:
         end = start + len("globalno segrevanje")
         rows.append((document_id, day, text, "{}", "test", f"o{index}", start, end))
         vector = np.asarray([1.0, 0.0] if index % 2 else [0.0, 1.0], dtype=float)
-        cumulative = cumulative + vector
-        prefix_rows.append(("run", 1, day.date(), index - 1, document_id, index, cumulative.tolist()))
+        embedding_rows.append(("run", 1, document_id, day, "fake", 2, 1, vector.tolist()))
     connection.executemany(
         """
         INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
@@ -531,34 +513,29 @@ def test_prefix_delta_inventory_balances_side_samples() -> None:
     )
     connection.executemany(
         """
-        INSERT INTO lemma_document_prefix (
-            embedding_run_id, lemma_id, day, prefix_order, document_id, cum_n, cum_vector_sum
+        INSERT INTO lemma_document_embeddings (
+            embedding_run_id, lemma_id, document_id, timestamp, model_name,
+            dimension, occurrence_count, vector
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        prefix_rows,
+        embedding_rows,
     )
 
-    html = _prefix_delta_inventory_html(
+    inventory = timeline_sense_inventory_for_concept(
         connection,
-        pd.Series(
-            {
-                "concept_id": "global_warming",
-                "lemma_id": 1,
-                "comparison_start": pd.Timestamp("2020-01-01"),
-                "comparison_end": pd.Timestamp("2020-01-05"),
-                "window_start": pd.Timestamp("2020-01-05"),
-                "window_end": pd.Timestamp("2020-01-07"),
-            }
-        ),
+        concept_id="global_warming",
         embedding_run_id="run",
         context_words=4,
-        inventory_sample=10,
-        inventory_seed=13,
+        max_sample=10,
+        seed=13,
     )
+    html = render_timeline_sense_inventory_html(inventory)
 
-    assert "Baseline side: 2 sampled nodes from 4 available" in html
-    assert "Current side: 2 sampled nodes from 2 available" in html
+    assert inventory is not None
+    assert inventory.available_nodes == 6
+    assert "Whole-timeline sense mix" in html
+    assert "globalno segrevanje" in html
 
 
 def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: Path) -> None:
@@ -648,7 +625,7 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
     assert indexed == 3
     assert embedded == 3
     embedded_count = connection.execute(
-        "SELECT count(*) FROM lemma_document_prefix WHERE embedding_run_id = 'fake-ml'"
+        "SELECT count(*) FROM lemma_document_embeddings WHERE embedding_run_id = 'fake-ml'"
     ).fetchone()[0]
 
     assert embedded_count == 2
@@ -696,9 +673,11 @@ def test_script_no_embedding_indexes_without_prefix_rows(
     connection = duckdb.connect(str(db_path))
     try:
         occurrence_count = connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
-        prefix_count = connection.execute("SELECT count(*) FROM lemma_document_prefix").fetchone()[0]
+        document_embedding_count = connection.execute(
+            "SELECT count(*) FROM lemma_document_embeddings"
+        ).fetchone()[0]
         assert occurrence_count == 3
-        assert prefix_count == 0
+        assert document_embedding_count == 0
         assert load_step_state(connection, step_name="word-index") is not None
         assert load_step_state(connection, step_name="embedding-prefix") is None
     finally:

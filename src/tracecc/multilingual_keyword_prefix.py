@@ -13,7 +13,7 @@ from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.pipeline_state import record_step_state
 from tracecc.prefix_pipeline import (
     DEFAULT_PREFIX_DIM,
-    embed_word_occurrences_to_prefix,
+    embed_word_occurrences_to_documents,
 )
 from tracecc.target_rules import (
     TargetRuleSet,
@@ -197,7 +197,7 @@ def run_multilingual_keyword_prefix(
     embedding_dtype: str = "float32",
     show_progress: bool = False,
 ) -> tuple[int, int]:
-    """Index category-level keyword occurrences and build the prefix table."""
+    """Index category-level keyword occurrences and build document embeddings."""
     occurrence_count = materialize_target_rule_occurrences(
         connection,
         rule_set,
@@ -212,7 +212,7 @@ def run_multilingual_keyword_prefix(
             local_files_only=True,
             dtype=embedding_dtype,
         )
-    embedded_count = embed_word_occurrences_to_prefix(
+    embedded_count = embed_word_occurrences_to_documents(
         connection,
         embedder,
         embedding_run_id=embedding_run_id,

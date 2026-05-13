@@ -390,6 +390,98 @@ def snippet_report(
 
 
 @app.command()
+def sense_report(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    out: Annotated[Path, typer.Option("--out", help="Output HTML path.")],
+    embedding_run_id: Annotated[
+        str | None,
+        typer.Option(
+            "--embedding-run-id",
+            help="Document embedding run id. Defaults to the only run.",
+        ),
+    ] = None,
+    concept_id: Annotated[
+        str | None,
+        typer.Option("--concept-id", help="Only render one target concept."),
+    ] = None,
+    max_sample: Annotated[
+        int,
+        typer.Option("--max-sample", help="Maximum sampled document nodes per concept."),
+    ] = 30000,
+    context_words: Annotated[
+        int,
+        typer.Option("--context-words", help="Words of context on each side of the target."),
+    ] = 10,
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Random seed for timeline sampling."),
+    ] = 13,
+    title: Annotated[
+        str,
+        typer.Option("--title", help="Report title."),
+    ] = "Whole-Timeline Sense Report",
+) -> None:
+    """Render a whole-timeline sense-cluster report from document embeddings."""
+    from tracecc.inventory import (
+        render_timeline_sense_inventory_html,
+        timeline_sense_inventory_for_concept,
+    )
+
+    if max_sample <= 0:
+        raise typer.BadParameter("--max-sample must be positive")
+    if context_words < 0:
+        raise typer.BadParameter("--context-words must be non-negative")
+
+    connection = connect(db)
+    try:
+        run_id = embedding_run_id or _single_embedding_run_id(connection)
+        concepts = _document_embedding_concepts(connection, embedding_run_id=run_id)
+        if concept_id is not None:
+            concepts = [concept for concept in concepts if concept == concept_id]
+        sections: list[str] = []
+        for index, concept in enumerate(concepts, start=1):
+            typer.echo(f"Building whole-timeline sense inventory {index} for {concept}...")
+            inventory = timeline_sense_inventory_for_concept(
+                connection,
+                concept_id=concept,
+                embedding_run_id=run_id,
+                max_sample=max_sample,
+                context_words=context_words,
+                seed=seed,
+            )
+            if inventory is None:
+                continue
+            sections.append(
+                "\n".join(
+                    [
+                        '<details class="target" open>',
+                        (
+                            "<summary>"
+                            f"<h2>{_html_escape(concept)}</h2>"
+                            '<span class="targetSummaryMeta">'
+                            f"{inventory.available_nodes} documents</span>"
+                            "</summary>"
+                        ),
+                        render_timeline_sense_inventory_html(inventory),
+                        "</details>",
+                    ]
+                )
+            )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(
+            _sense_report_html(
+                title=title,
+                embedding_run_id=run_id,
+                concept_count=len(sections),
+                sections=sections,
+            ),
+            encoding="utf-8",
+        )
+    finally:
+        connection.close()
+    typer.echo(f"Wrote {out}")
+
+
 def prefix_event_report(
     db: Annotated[Path, typer.Option("--db", help="DuckDB prefix database path.")],
     scores_dir: Annotated[
@@ -435,10 +527,9 @@ def prefix_event_report(
     ] = "Multilingual Prefix Drift Snippets",
 ) -> None:
     """Render a snippet-style event report from prefix drift outputs."""
-    from tracecc.prefix_pipeline import sample_occurrence_contexts
     from tracecc.reports import load_scores
     from tracecc.segments import segment_drift_timeline, write_segment_outputs
-    from tracecc.snippets import SNIPPET_COLUMNS, write_snippet_outputs
+    from tracecc.snippets import write_snippet_outputs
     from tracecc.visualize import write_snippet_report
 
     typer.echo(f"Loading prefix drift scores from {scores_dir}...")
@@ -457,7 +548,10 @@ def prefix_event_report(
         include_candidates=True,
     )
     events = _attach_prefix_lemma_metadata(events, scores)
-    typer.echo(f"Found {len(events)} event windows across {scores['concept_id'].nunique()} concepts.")
+    typer.echo(
+        f"Found {len(events)} event windows across "
+        f"{scores['concept_id'].nunique()} concepts."
+    )
     events_dir = out / "events"
     snippets_dir = out / "snippets"
     out.mkdir(parents=True, exist_ok=True)
@@ -1080,7 +1174,9 @@ def _timeline_sample_prefix_orders(
         if quota >= len(orders):
             sampled.extend(orders)
         else:
-            sampled.extend(sorted(int(value) for value in rng.choice(orders, size=quota, replace=False)))
+            sampled.extend(
+                sorted(int(value) for value in rng.choice(orders, size=quota, replace=False))
+            )
     return sorted(sampled[:max_sample])
 
 
@@ -1254,7 +1350,6 @@ def _prefix_delta_context_examples(
     return examples
 
 
-@app.command()
 def prefix_report(
     db: Annotated[Path, typer.Option("--db", help="DuckDB prefix database path.")],
     out: Annotated[Path, typer.Option("--out", help="Output report directory.")],
@@ -1350,20 +1445,82 @@ def prefix_report(
 
 
 def _single_embedding_run_id(connection: object) -> str:
-    """Return the only embedding run id in a prefix DB."""
+    """Return the only document embedding run id in the DB."""
     rows = connection.execute(  # type: ignore[attr-defined]
         """
         SELECT DISTINCT embedding_run_id
-        FROM lemma_document_prefix
+        FROM lemma_document_embeddings
         ORDER BY embedding_run_id
         """
     ).fetchall()
     if not rows:
-        raise typer.BadParameter("DB contains no lemma_document_prefix embedding run")
+        raise typer.BadParameter("DB contains no lemma_document_embeddings embedding run")
     if len(rows) > 1:
         run_ids = ", ".join(str(row[0]) for row in rows)
         raise typer.BadParameter(f"DB contains multiple embedding runs: {run_ids}")
     return str(rows[0][0])
+
+
+def _document_embedding_concepts(connection: object, *, embedding_run_id: str) -> list[str]:
+    rows = connection.execute(  # type: ignore[attr-defined]
+        """
+        SELECT l.lemma
+        FROM lemma_document_embeddings e
+        JOIN lemmas l USING (lemma_id)
+        WHERE e.embedding_run_id = ?
+        GROUP BY l.lemma
+        ORDER BY COUNT(*) DESC, l.lemma
+        """,
+        [embedding_run_id],
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def _sense_report_html(
+    *,
+    title: str,
+    embedding_run_id: str,
+    concept_count: int,
+    sections: list[str],
+) -> str:
+    from tracecc.visualize import _SNIPPET_REPORT_CSS
+
+    body = sections or [
+        (
+            '<section class="legend"><h2>No Senses</h2>'
+            "<p>No document embeddings were available.</p></section>"
+        )
+    ]
+    return "\n".join(
+        [
+            "<!doctype html>",
+            '<html lang="en">',
+            "<head>",
+            '<meta charset="utf-8">',
+            '<meta name="viewport" content="width=device-width, initial-scale=1">',
+            f"<title>{_html_escape(title)}</title>",
+            "<style>",
+            _SNIPPET_REPORT_CSS,
+            "</style>",
+            "</head>",
+            "<body>",
+            '<main class="page">',
+            '<header class="hero">',
+            f"<h1>{_html_escape(title)}</h1>",
+            f"<p>{concept_count} concepts, embedding run {_html_escape(embedding_run_id)}.</p>",
+            "</header>",
+            *body,
+            "</main>",
+            "</body>",
+            "</html>",
+        ]
+    )
+
+
+def _html_escape(value: object) -> str:
+    import html
+
+    return html.escape(str(value))
 
 
 def _prefix_auc_ranking(auc: pd.DataFrame) -> pd.DataFrame:

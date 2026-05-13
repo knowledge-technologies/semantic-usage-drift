@@ -31,12 +31,12 @@ def test_snippet_report_help() -> None:
     assert "Render a presentation-friendly representative snippet HTML report" in result.stdout
 
 
-def test_prefix_report_help_has_no_embedding_run_option() -> None:
-    result = CliRunner().invoke(app, ["prefix-report", "--help"])
+def test_sense_report_help_uses_document_embedding_run() -> None:
+    result = CliRunner().invoke(app, ["sense-report", "--help"])
 
     assert result.exit_code == 0
-    assert "Export prefix AUC rankings" in result.stdout
-    assert "--embedding-run-id" not in result.stdout
+    assert "Render a whole-timeline sense-cluster report" in result.stdout
+    assert "--embedding-run-id" in result.stdout
 
 
 def test_min_support_sets_both_thresholds() -> None:

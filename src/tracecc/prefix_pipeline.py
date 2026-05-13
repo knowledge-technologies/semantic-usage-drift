@@ -1,4 +1,4 @@
-"""Prefix-only semantic shift pipeline for large all-word corpora."""
+"""Document-level semantic sense pipeline for target-rule corpora."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from tracecc.text import (
 
 WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
 DEFAULT_PREFIX_DIM = 32
+DEFAULT_DOCUMENT_EMBEDDING_DIM = DEFAULT_PREFIX_DIM
 _EMBEDDING_CANDIDATE_TABLE_PREFIX = "_tracecc_embedding_candidates"
 
 
@@ -159,14 +160,37 @@ def embed_word_occurrences_to_prefix(
     batch_size: int = 256,
     show_progress: bool = False,
 ) -> int:
-    """Embed word occurrences in batches, rebuild one prefix run, and discard vectors."""
+    """Compatibility wrapper for the document-level embedding writer."""
+    return embed_word_occurrences_to_documents(
+        connection,
+        embedder,
+        embedding_run_id=embedding_run_id,
+        model_name=model_name,
+        dimension=dimension,
+        context_tokens=context_tokens,
+        batch_size=batch_size,
+        show_progress=show_progress,
+    )
+
+
+def embed_word_occurrences_to_documents(
+    connection: duckdb.DuckDBPyConnection,
+    embedder: PrefixEmbedder,
+    *,
+    embedding_run_id: str | None = None,
+    model_name: str,
+    dimension: int = DEFAULT_DOCUMENT_EMBEDDING_DIM,
+    context_tokens: int = 64,
+    batch_size: int = 256,
+    show_progress: bool = False,
+) -> int:
+    """Embed deduplicated occurrences and store one normalized vector per document."""
     if dimension <= 0:
         raise ValueError("dimension must be positive")
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
-    _ = model_name
     run_id = embedding_run_id or str(uuid.uuid4())
-    connection.execute("DELETE FROM lemma_document_prefix WHERE embedding_run_id = ?", [run_id])
+    connection.execute("DELETE FROM lemma_document_embeddings WHERE embedding_run_id = ?", [run_id])
     candidate_table = _embedding_candidate_table_name(run_id)
     total_occurrences = _materialize_embedding_candidates(
         connection,
@@ -182,8 +206,9 @@ def embed_word_occurrences_to_prefix(
 
     try:
         embedded_count = 0
-        all_document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray] = {}
-        all_document_counts: dict[tuple[int, pd.Timestamp, str], int] = {}
+        document_sums: dict[tuple[int, str], np.ndarray] = {}
+        document_counts: dict[tuple[int, str], int] = {}
+        document_timestamps: dict[tuple[int, str], pd.Timestamp] = {}
         cursor = connection.execute(
             f"""
             SELECT
@@ -214,21 +239,26 @@ def embed_word_occurrences_to_prefix(
             for context, vector, failure in zip(batch, vectors, failures, strict=True):
                 if failure is not None:
                     continue
-                prefix = _normalized_prefix(vector, dimension=dimension)
-                day = pd.Timestamp(context.timestamp).normalize()
+                normalized = _normalized_prefix(vector, dimension=dimension)
                 lemma_id = int(context.concept_id)
-                key = (lemma_id, day, str(context.document_id))
-                all_document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
-                all_document_sums[key] += prefix
-                all_document_counts[key] = all_document_counts.get(key, 0) + 1
+                key = (lemma_id, str(context.document_id))
+                document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
+                document_sums[key] += normalized
+                document_counts[key] = document_counts.get(key, 0) + 1
+                timestamp = pd.Timestamp(context.timestamp)
+                existing_timestamp = document_timestamps.get(key)
+                if existing_timestamp is None or timestamp < existing_timestamp:
+                    document_timestamps[key] = timestamp
                 embedded_count += 1
 
-        if all_document_sums:
-            _merge_batch_prefix(
+        if document_sums:
+            _replace_document_embeddings(
                 connection,
                 embedding_run_id=run_id,
-                document_sums=all_document_sums,
-                document_counts=all_document_counts,
+                model_name=model_name,
+                document_sums=document_sums,
+                document_counts=document_counts,
+                document_timestamps=document_timestamps,
                 dimension=dimension,
             )
         return embedded_count
@@ -248,7 +278,33 @@ def embed_word_occurrences_to_prefix_multi_gpu(
     batch_size: int = 256,
     show_progress: bool = False,
 ) -> int:
-    """Embed word occurrences across multiple CUDA devices and merge prefix atoms."""
+    """Compatibility wrapper for multi-process document-level embedding."""
+    return embed_word_occurrences_to_documents_multi_gpu(
+        db_path,
+        model_name=model_name,
+        devices=devices,
+        embedding_run_id=embedding_run_id,
+        dtype=dtype,
+        dimension=dimension,
+        context_tokens=context_tokens,
+        batch_size=batch_size,
+        show_progress=show_progress,
+    )
+
+
+def embed_word_occurrences_to_documents_multi_gpu(
+    db_path: str,
+    *,
+    model_name: str,
+    devices: Sequence[str],
+    embedding_run_id: str | None = None,
+    dtype: str = "float32",
+    dimension: int = DEFAULT_DOCUMENT_EMBEDDING_DIM,
+    context_tokens: int = 64,
+    batch_size: int = 256,
+    show_progress: bool = False,
+) -> int:
+    """Embed word occurrences across devices and store document-level vectors."""
     if dimension <= 0:
         raise ValueError("dimension must be positive")
     if batch_size <= 0:
@@ -261,7 +317,10 @@ def embed_word_occurrences_to_prefix_multi_gpu(
     candidate_table = _embedding_candidate_table_name(run_id)
     connection = duckdb.connect(db_path)
     try:
-        connection.execute("DELETE FROM lemma_document_prefix WHERE embedding_run_id = ?", [run_id])
+        connection.execute(
+            "DELETE FROM lemma_document_embeddings WHERE embedding_run_id = ?",
+            [run_id],
+        )
         total_occurrences = _materialize_embedding_candidates(
             connection,
             table_name=candidate_table,
@@ -307,8 +366,9 @@ def embed_word_occurrences_to_prefix_multi_gpu(
 
     completed = 0
     embedded_count = 0
-    all_document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray] = {}
-    all_document_counts: dict[tuple[int, pd.Timestamp, str], int] = {}
+    all_document_sums: dict[tuple[int, str], np.ndarray] = {}
+    all_document_counts: dict[tuple[int, str], int] = {}
+    all_document_timestamps: dict[tuple[int, str], pd.Timestamp] = {}
     progress = progress_iter(
         range(total_occurrences),
         enabled=show_progress,
@@ -339,13 +399,22 @@ def embed_word_occurrences_to_prefix_multi_gpu(
                 )
             if kind != "done":
                 raise RuntimeError(f"Unknown embedding worker message: {kind}")
-            _kind, _worker_index, worker_embedded, document_sums, document_counts = message
+            (
+                _kind,
+                _worker_index,
+                worker_embedded,
+                document_sums,
+                document_counts,
+                timestamps,
+            ) = message
             embedded_count += int(worker_embedded)
             _merge_document_aggregates(
                 all_document_sums,
                 all_document_counts,
+                all_document_timestamps,
                 document_sums,
                 document_counts,
+                timestamps,
                 dimension=dimension,
             )
             completed += 1
@@ -360,11 +429,13 @@ def embed_word_occurrences_to_prefix_multi_gpu(
     connection = duckdb.connect(db_path)
     try:
         if all_document_sums:
-            _merge_batch_prefix(
+            _replace_document_embeddings(
                 connection,
                 embedding_run_id=run_id,
+                model_name=model_name,
                 document_sums=all_document_sums,
                 document_counts=all_document_counts,
+                document_timestamps=all_document_timestamps,
                 dimension=dimension,
             )
         connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
@@ -1132,8 +1203,9 @@ def _embed_word_occurrence_gpu_worker(
                 [worker_count, worker_index],
             )
             embedded_count = 0
-            document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray] = {}
-            document_counts: dict[tuple[int, pd.Timestamp, str], int] = {}
+            document_sums: dict[tuple[int, str], np.ndarray] = {}
+            document_counts: dict[tuple[int, str], int] = {}
+            document_timestamps: dict[tuple[int, str], pd.Timestamp] = {}
             while True:
                 rows = cursor.fetchmany(batch_size)
                 if not rows:
@@ -1143,16 +1215,28 @@ def _embed_word_occurrence_gpu_worker(
                 for context, vector, failure in zip(batch, vectors, failures, strict=True):
                     if failure is not None:
                         continue
-                    prefix = _normalized_prefix(vector, dimension=dimension)
-                    day = pd.Timestamp(context.timestamp).normalize()
+                    normalized = _normalized_prefix(vector, dimension=dimension)
                     lemma_id = int(context.concept_id)
-                    key = (lemma_id, day, str(context.document_id))
+                    key = (lemma_id, str(context.document_id))
                     document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
-                    document_sums[key] += prefix
+                    document_sums[key] += normalized
                     document_counts[key] = document_counts.get(key, 0) + 1
+                    timestamp = pd.Timestamp(context.timestamp)
+                    existing_timestamp = document_timestamps.get(key)
+                    if existing_timestamp is None or timestamp < existing_timestamp:
+                        document_timestamps[key] = timestamp
                     embedded_count += 1
                 progress_queue.put(len(rows))
-            result_queue.put(("done", worker_index, embedded_count, document_sums, document_counts))
+            result_queue.put(
+                (
+                    "done",
+                    worker_index,
+                    embedded_count,
+                    document_sums,
+                    document_counts,
+                    document_timestamps,
+                )
+            )
         finally:
             connection.close()
     except Exception:
@@ -1160,10 +1244,12 @@ def _embed_word_occurrence_gpu_worker(
 
 
 def _merge_document_aggregates(
-    target_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray],
-    target_counts: dict[tuple[int, pd.Timestamp, str], int],
-    source_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray],
-    source_counts: dict[tuple[int, pd.Timestamp, str], int],
+    target_sums: dict[tuple[int, str], np.ndarray],
+    target_counts: dict[tuple[int, str], int],
+    target_timestamps: dict[tuple[int, str], pd.Timestamp],
+    source_sums: dict[tuple[int, str], np.ndarray],
+    source_counts: dict[tuple[int, str], int],
+    source_timestamps: dict[tuple[int, str], pd.Timestamp],
     *,
     dimension: int,
 ) -> None:
@@ -1171,6 +1257,10 @@ def _merge_document_aggregates(
         target_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
         target_sums[key] += vector_sum.astype(np.float32)
         target_counts[key] = target_counts.get(key, 0) + int(source_counts[key])
+        timestamp = pd.Timestamp(source_timestamps[key])
+        existing_timestamp = target_timestamps.get(key)
+        if existing_timestamp is None or timestamp < existing_timestamp:
+            target_timestamps[key] = timestamp
 
 
 def _normalized_prefix(vector: Iterable[float], *, dimension: int) -> np.ndarray:
@@ -1178,6 +1268,73 @@ def _normalized_prefix(vector: Iterable[float], *, dimension: int) -> np.ndarray
     if len(array) < dimension:
         raise ValueError(f"vector has dimension {len(array)}, expected at least {dimension}")
     return l2_normalize(array[:dimension]).astype(np.float32)
+
+
+def _replace_document_embeddings(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    embedding_run_id: str,
+    model_name: str,
+    document_sums: dict[tuple[int, str], np.ndarray],
+    document_counts: dict[tuple[int, str], int],
+    document_timestamps: dict[tuple[int, str], pd.Timestamp],
+    dimension: int,
+) -> None:
+    if not document_sums:
+        return
+    records: list[dict[str, object]] = []
+    for (lemma_id, document_id), vector_sum in sorted(document_sums.items()):
+        occurrence_count = int(document_counts[(lemma_id, document_id)])
+        mean = vector_sum.astype(np.float32) / float(max(occurrence_count, 1))
+        records.append(
+            {
+                "embedding_run_id": embedding_run_id,
+                "lemma_id": int(lemma_id),
+                "document_id": str(document_id),
+                "timestamp": pd.Timestamp(document_timestamps[(lemma_id, document_id)]),
+                "model_name": model_name,
+                "dimension": dimension,
+                "occurrence_count": occurrence_count,
+                "vector": l2_normalize(mean).astype(float).tolist(),
+            }
+        )
+    frame = pd.DataFrame.from_records(records)
+    for column in ["embedding_run_id", "document_id", "model_name"]:
+        frame[column] = frame[column].astype(str).astype(object)
+    connection.register("_tracecc_lemma_document_embeddings", frame)
+    try:
+        connection.execute(
+            """
+            INSERT INTO lemma_document_embeddings (
+                embedding_run_id,
+                lemma_id,
+                document_id,
+                timestamp,
+                model_name,
+                dimension,
+                occurrence_count,
+                vector
+            )
+            SELECT
+                embedding_run_id,
+                lemma_id,
+                document_id,
+                timestamp,
+                model_name,
+                dimension,
+                occurrence_count,
+                vector
+            FROM _tracecc_lemma_document_embeddings
+            ON CONFLICT (embedding_run_id, lemma_id, document_id) DO UPDATE SET
+                timestamp = excluded.timestamp,
+                model_name = excluded.model_name,
+                dimension = excluded.dimension,
+                occurrence_count = excluded.occurrence_count,
+                vector = excluded.vector
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_lemma_document_embeddings")
 
 
 def _merge_batch_prefix(
