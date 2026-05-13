@@ -92,6 +92,7 @@
 +теслава:concept=tesla
 +теслана:concept=tesla
 -Nikola Tesla:concept=tesla,scope=document
+-Nikola Tesli:concept=tesla,scope=document
 -Nikole Tesle:concept=tesla,scope=document
 -Nikoli Tesli:concept=tesla,scope=document
 -Nikolu Teslu:concept=tesla,scope=document
@@ -103,6 +104,7 @@
 -Николу Теслу:concept=tesla,scope=document
 -Николо Тесло:concept=tesla,scope=document
 -Николом Теслом:concept=tesla,scope=document
+-Н. Тесла:concept=tesla,scope=document
 -Tesla Electric Company:concept=tesla,scope=document
 -N. Tesla:concept=tesla,scope=document
 -N. Tesle:concept=tesla,scope=document
@@ -120,6 +122,7 @@
 -Teslini Banci:concept=tesla,scope=document
 -Teslinu Banku:concept=tesla,scope=document
 -Teslinom Bankom:concept=tesla,scope=document
+-Тесла банци:concept=tesla,scope=document
 -Kino Tesla:concept=tesla,scope=document
 -Kina Tesla:concept=tesla,scope=document
 -Kinu Tesla:concept=tesla,scope=document
@@ -155,6 +158,15 @@
 -Motley Crueja:concept=tesla,scope=document
 -Motley Crueju:concept=tesla,scope=document
 -Motley Cruejem:concept=tesla,scope=document
+-АеродромНикола Тесла:concept=tesla,scope=document
+-Аеродром Тесла:concept=tesla,scope=document
+-Ericsson Nikola:concept=tesla,scope=document
+-EricssonNikola:concept=tesla,scope=document
+-AerodromNikola:concept=tesla,scope=document
+-letališčeNikola:concept=tesla,scope=document
+-tesla:concept=tesla,case=sensitive
+-Ericsson Tesla:concept=tesla,scope=document
+
 
 # ikea
 +ikea:concept=ikea
@@ -174,6 +186,13 @@
 +икеава:concept=ikea
 +икеана:concept=ikea
 +икејa:concept=ikea
+-tina turner:concept=ikea,scope=document
+-ike turner:concept=ikea,scope=document
+-ike tarner:concept=ikea,scope=document
+-ikea turnera:concept=ikea,scope=document
+-ikea tarnera:concept=ikea,scope=document
+-Ikea Tarnerom:concept=ikea,scope=document
+-Ikea Laurence Fishburne:concept=ikea,scope=document
 
 # volkswagen
 +volkswagen:concept=volkswagen
@@ -183,13 +202,13 @@
 +volkswagni:concept=volkswagen
 +volkswagnih:concept=volkswagen
 +volkswagne:concept=volkswagen
-+VW:concept=volkswagen,case=sensitive
-+VW-a:concept=volkswagen,case=sensitive
-+VW-u:concept=volkswagen,case=sensitive
-+VW-om:concept=volkswagen,case=sensitive
-+VW-i:concept=volkswagen,case=sensitive
-+VW-h:concept=volkswagen,case=sensitive
-+VW-e:concept=volkswagen,case=sensitive
+#+VW:concept=volkswagen,case=sensitive
+#+VW-a:concept=volkswagen,case=sensitive
+#+VW-u:concept=volkswagen,case=sensitive
+#+VW-om:concept=volkswagen,case=sensitive
+#+VW-i:concept=volkswagen,case=sensitive
+#+VW-h:concept=volkswagen,case=sensitive
+#+VW-e:concept=volkswagen,case=sensitive
 +volkswagena:concept=volkswagen
 +volkswagenu:concept=volkswagen
 +volkswagenom:concept=volkswagen
