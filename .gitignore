@@ -12,3 +12,6 @@ build/
 *.duckdb
 *.duckdb.wal
 reports/
+data/*.cleaned.csv
+data/cleaned/
+data/cleaned-duckdb-fast/
