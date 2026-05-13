@@ -534,8 +534,81 @@ def test_timeline_sense_inventory_uses_document_embeddings() -> None:
 
     assert inventory is not None
     assert inventory.available_nodes == 6
+    assert inventory.change_score.nmi_time_sense >= 0.0
+    assert inventory.change_score.active_time_bins > 0
+    assert inventory.change_score.ranking_bin == "quarter"
+    assert not inventory.change_score.eligible
     assert "Whole-timeline sense mix" in html
+    assert "Ranking score:" in html
+    assert "quarter bins" in html
+    assert "Ineligible for ranking gates" in html
     assert "globalno segrevanje" in html
+
+
+def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
+    from tracecc.inventory import _timeline_score_bins
+
+    timestamps = pd.Series(pd.date_range("2020-01-01", periods=6, freq="D"))
+
+    assert set(_timeline_score_bins(timestamps, ranking_bin="quarter")) == {"2020Q1"}
+    assert set(_timeline_score_bins(timestamps, ranking_bin="month")) == {"2020-01"}
+    assert set(_timeline_score_bins(timestamps, ranking_bin="year")) == {"2020"}
+
+
+def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
+    from tracecc.inventory import build_timeline_sense_inventory
+
+    dates = pd.date_range("2020-01-01", periods=8, freq="QS")
+    changed_rows = []
+    stable_rows = []
+    for quarter_index, day in enumerate(dates):
+        early = quarter_index < len(dates) // 2
+        for within_quarter in range(75):
+            row_index = (quarter_index * 75) + within_quarter
+            changed_vector = [1.0, 0.0] if early else [0.0, 1.0]
+            stable_vector = [1.0, 0.0] if within_quarter % 2 == 0 else [0.0, 1.0]
+            changed_rows.append(
+                {
+                    "document_id": f"changed-{row_index}",
+                    "timestamp": day + pd.Timedelta(days=within_quarter),
+                    "occurrence_count": 1,
+                    "vector": changed_vector,
+                    "term": "target",
+                    "context_text": "changed target",
+                }
+            )
+            stable_rows.append(
+                {
+                    "document_id": f"stable-{row_index}",
+                    "timestamp": day + pd.Timedelta(days=within_quarter),
+                    "occurrence_count": 1,
+                    "vector": stable_vector,
+                    "term": "target",
+                    "context_text": "stable target",
+                }
+            )
+
+    changed = build_timeline_sense_inventory(
+        pd.DataFrame(changed_rows),
+        concept_id="changed",
+        available_nodes=len(changed_rows),
+        null_permutations=20,
+        seed=7,
+    )
+    stable = build_timeline_sense_inventory(
+        pd.DataFrame(stable_rows),
+        concept_id="stable",
+        available_nodes=len(stable_rows),
+        null_permutations=20,
+        seed=7,
+    )
+
+    assert changed is not None
+    assert stable is not None
+    assert changed.change_score.eligible
+    assert stable.change_score.eligible
+    assert changed.change_score.nmi_time_sense > stable.change_score.nmi_time_sense
+    assert changed.change_score.score > stable.change_score.score
 
 
 def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: Path) -> None:

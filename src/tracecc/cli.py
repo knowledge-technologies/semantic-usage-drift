@@ -412,6 +412,20 @@ def sense_report(
         int,
         typer.Option("--context-words", help="Words of context on each side of the target."),
     ] = 10,
+    ranking_bin: Annotated[
+        str,
+        typer.Option(
+            "--ranking-bin",
+            help="Shared calendar bin resolution for ranking: month, quarter, or year.",
+        ),
+    ] = "quarter",
+    null_permutations: Annotated[
+        int,
+        typer.Option(
+            "--null-permutations",
+            help="Permutation count for bias-correcting the time/sense ranking score.",
+        ),
+    ] = 100,
     seed: Annotated[
         int,
         typer.Option("--seed", help="Random seed for timeline sampling."),
@@ -431,6 +445,10 @@ def sense_report(
         raise typer.BadParameter("--max-sample must be positive")
     if context_words < 0:
         raise typer.BadParameter("--context-words must be non-negative")
+    if ranking_bin not in {"month", "quarter", "year"}:
+        raise typer.BadParameter("--ranking-bin must be one of: month, quarter, year")
+    if null_permutations < 0:
+        raise typer.BadParameter("--null-permutations must be non-negative")
 
     connection = connect(db)
     try:
@@ -438,7 +456,7 @@ def sense_report(
         concepts = _document_embedding_concepts(connection, embedding_run_id=run_id)
         if concept_id is not None:
             concepts = [concept for concept in concepts if concept == concept_id]
-        sections: list[str] = []
+        inventories = []
         for index, concept in enumerate(concepts, start=1):
             typer.echo(f"Building whole-timeline sense inventory {index} for {concept}...")
             inventory = timeline_sense_inventory_for_concept(
@@ -447,18 +465,32 @@ def sense_report(
                 embedding_run_id=run_id,
                 max_sample=max_sample,
                 context_words=context_words,
+                ranking_bin=ranking_bin,
+                null_permutations=null_permutations,
                 seed=seed,
             )
             if inventory is None:
                 continue
+            inventories.append(inventory)
+        inventories.sort(
+            key=lambda inventory: (
+                -inventory.change_score.score,
+                -inventory.change_score.nmi_time_sense,
+                -inventory.available_nodes,
+                inventory.concept_id,
+            )
+        )
+        sections: list[str] = []
+        for rank, inventory in enumerate(inventories, start=1):
             sections.append(
                 "\n".join(
                     [
                         '<details class="target" open>',
                         (
                             "<summary>"
-                            f"<h2>{_html_escape(concept)}</h2>"
+                            f"<h2>{rank}. {_html_escape(inventory.concept_id)}</h2>"
                             '<span class="targetSummaryMeta">'
+                            f"score {inventory.change_score.score:.4f}; "
                             f"{inventory.available_nodes} documents</span>"
                             "</summary>"
                         ),
