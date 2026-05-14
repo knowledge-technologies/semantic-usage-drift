@@ -135,6 +135,8 @@ class _ClusterResult:
 CURRENT_MIN_SUPPORTING_ITEMS = 50
 MAX_DISPLAY_COMMUNITY_THRESHOLD = 5
 MAX_DISPLAY_SENSES = 10
+MAX_COMMUNITY_EXAMPLES = 10
+COMMUNITY_CONTEXT_CANDIDATE_MULTIPLIER = 10
 TIMELINE_CLUSTER_PALETTE = [
     "#2563eb",
     "#f97316",
@@ -569,6 +571,7 @@ def timeline_sense_inventory_for_concept(
         working,
         cluster_result.labels,
         fallback_term=concept_id,
+        max_examples=MAX_COMMUNITY_EXAMPLES * COMMUNITY_CONTEXT_CANDIDATE_MULTIPLIER,
     )
     representative_document_ids = sorted(
         {
@@ -1020,22 +1023,16 @@ def _build_mutual_graph(
     k: int,
 ) -> tuple[list[tuple[int, int]], list[float], float]:
     node_count = int(topk_indices.shape[0])
-    edge_lookup = _directed_topk_lookup(topk_indices, directed_weights, k=k)
-    if not edge_lookup:
+    edge_left, edge_right, edge_weights_array = _mutual_weighted_edges(
+        topk_indices,
+        directed_weights,
+        k=k,
+        node_count=node_count,
+    )
+    if len(edge_left) == 0:
         return [], [], 0.0
-
-    edge_pairs: list[tuple[int, int]] = []
-    edge_weights: list[float] = []
-    for encoded, left_weight in edge_lookup.items():
-        left = encoded // node_count
-        right = encoded % node_count
-        if left >= right:
-            continue
-        reverse_weight = edge_lookup.get((right * node_count) + left)
-        if reverse_weight is None:
-            continue
-        edge_pairs.append((left, right))
-        edge_weights.append(float(np.sqrt(left_weight * reverse_weight)))
+    edge_pairs = list(zip(edge_left.tolist(), edge_right.tolist(), strict=True))
+    edge_weights = edge_weights_array.astype(float, copy=False).tolist()
     density = (2.0 * len(edge_pairs)) / float(node_count * max(node_count - 1, 1))
     return edge_pairs, edge_weights, density
 
@@ -1126,6 +1123,31 @@ def _directed_topk_lookup(topk_indices: Any, directed_weights: Any, *, k: int) -
         for right, weight in zip(indices[left], weights[left], strict=True):
             lookup[(left * node_count) + int(right)] = float(weight)
     return lookup
+
+
+def _mutual_weighted_edges(
+    topk_indices: Any,
+    directed_weights: Any,
+    *,
+    k: int,
+    node_count: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    from scipy import sparse
+
+    indices = _as_numpy_array(topk_indices)[:, :k].astype(np.int64, copy=False)
+    weights = _as_numpy_array(directed_weights)[:, :k].astype(np.float32, copy=False)
+    rows = np.repeat(np.arange(node_count, dtype=np.int64), k)
+    directed = sparse.csr_matrix(
+        (weights.reshape(-1), (rows, indices.reshape(-1))),
+        shape=(node_count, node_count),
+    )
+    mutual_product = directed.multiply(directed.T)
+    weighted = sparse.triu(mutual_product, k=1).tocoo()
+    return (
+        weighted.row.astype(np.int64, copy=False),
+        weighted.col.astype(np.int64, copy=False),
+        np.sqrt(weighted.data.astype(np.float32, copy=False)),
+    )
 
 
 def _ones_like_topk_indices(topk_indices: Any) -> Any:
@@ -1276,23 +1298,14 @@ def _mutual_graph_stats_by_k(topk_indices: Any, *, node_count: int) -> list[_Gra
             for _ in range(max_k)
         ]
 
-    indices = _as_numpy_array(topk_indices).astype(np.int64, copy=False)
-    ranks: dict[int, int] = {}
-    for left in range(node_count):
-        for offset, right in enumerate(indices[left, :max_k], start=1):
-            ranks[(left * node_count) + int(right)] = offset
-
-    edge_buckets: list[list[tuple[int, int]]] = [[] for _ in range(max_k)]
-    for encoded, rank in ranks.items():
-        left = encoded // node_count
-        right = encoded % node_count
-        if left >= right:
-            continue
-        reverse_rank = ranks.get((right * node_count) + left)
-        if reverse_rank is None:
-            continue
-        threshold = max(rank, reverse_rank)
-        edge_buckets[threshold - 1].append((left, right))
+    edge_left, edge_right, edge_threshold = _mutual_edge_thresholds(
+        topk_indices,
+        node_count=node_count,
+    )
+    order = np.argsort(edge_threshold, kind="stable")
+    edge_left = edge_left[order]
+    edge_right = edge_right[order]
+    edge_threshold = edge_threshold[order]
 
     parent = list(range(node_count))
     sizes = [1] * node_count
@@ -1319,10 +1332,18 @@ def _mutual_graph_stats_by_k(topk_indices: Any, *, node_count: int) -> list[_Gra
     stats_by_k: list[_GraphStats] = []
     edge_count = 0
     denominator = float(node_count * (node_count - 1))
-    for bucket in edge_buckets:
-        edge_count += len(bucket)
-        for left, right in bucket:
-            union(left, right)
+    edge_offset = 0
+    total_edges = len(edge_threshold)
+    for candidate_k in range(1, max_k + 1):
+        next_offset = int(np.searchsorted(edge_threshold, candidate_k, side="right"))
+        for left, right in zip(
+            edge_left[edge_offset:next_offset],
+            edge_right[edge_offset:next_offset],
+            strict=True,
+        ):
+            union(int(left), int(right))
+        edge_count += next_offset - edge_offset
+        edge_offset = next_offset
         density = (2.0 * edge_count) / denominator
         stats_by_k.append(
             _GraphStats(
@@ -1332,7 +1353,35 @@ def _mutual_graph_stats_by_k(topk_indices: Any, *, node_count: int) -> list[_Gra
                 largest_component_ratio=largest_component / float(node_count),
             )
         )
+        if edge_offset >= total_edges and candidate_k == max_k:
+            break
     return stats_by_k
+
+
+def _mutual_edge_thresholds(
+    topk_indices: Any,
+    *,
+    node_count: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    from scipy import sparse
+
+    indices = _as_numpy_array(topk_indices).astype(np.int64, copy=False)
+    max_k = int(indices.shape[1])
+    rows = np.repeat(np.arange(node_count, dtype=np.int64), max_k)
+    cols = indices.reshape(-1)
+    ranks = np.tile(np.arange(1, max_k + 1, dtype=np.int16), node_count)
+    rank_matrix = sparse.csr_matrix(
+        (ranks, (rows, cols)),
+        shape=(node_count, node_count),
+    )
+    mutual_forward = rank_matrix.multiply(rank_matrix.T.astype(bool))
+    mutual_reverse = rank_matrix.T.multiply(rank_matrix.astype(bool))
+    thresholds = sparse.triu(mutual_forward.maximum(mutual_reverse), k=1).tocoo()
+    return (
+        thresholds.row.astype(np.int64, copy=False),
+        thresholds.col.astype(np.int64, copy=False),
+        thresholds.data.astype(np.int16, copy=False),
+    )
 
 
 def _candidate_mutual_k_limit(*, mutual_k: int, node_count: int) -> int:
@@ -1520,6 +1569,7 @@ def _summarize_timeline_communities(
     *,
     context_examples: dict[str, dict[str, object]] | None = None,
     fallback_term: str = "",
+    max_examples: int = MAX_COMMUNITY_EXAMPLES,
 ) -> list[TimelineCommunitySummary]:
     if frame.empty:
         return []
@@ -1549,6 +1599,9 @@ def _summarize_timeline_communities(
                     centroid,
                     context_examples=context_examples,
                     fallback_term=fallback_term,
+                    max_examples=max_examples,
+                    deduplicate_contexts=context_examples is not None,
+                    require_context=context_examples is not None,
                 ),
             )
         )
@@ -2113,6 +2166,9 @@ def _community_examples(
     *,
     context_examples: dict[str, dict[str, object]] | None = None,
     fallback_term: str = "",
+    max_examples: int = MAX_COMMUNITY_EXAMPLES,
+    deduplicate_contexts: bool = False,
+    require_context: bool = False,
 ) -> list[CommunityExample]:
     if members.empty:
         return []
@@ -2120,17 +2176,25 @@ def _community_examples(
     vectors = _normalize_rows(vectors)
     centroid = _normalize_vector(centroid)
     scores = vectors @ centroid
-    ranked = np.argsort(-scores)[:10]
+    ranked = np.argsort(-scores)
     examples: list[CommunityExample] = []
+    seen_contexts: set[str] = set()
     for index in ranked:
         row = members.iloc[int(index)]
         document_id = str(row.get("document_id", ""))
         loaded = context_examples.get(document_id, {}) if context_examples is not None else {}
+        if require_context and not loaded:
+            continue
         timestamp = _format_date(_timestamp(row["timestamp"]))
         term = str(loaded.get("term", row.get("term", fallback_term)))
         context_text = str(loaded.get("context_text", row.get("context_text", term)))
         highlight_start = _optional_int(loaded.get("highlight_start", row.get("highlight_start")))
         highlight_end = _optional_int(loaded.get("highlight_end", row.get("highlight_end")))
+        if deduplicate_contexts:
+            context_key = _example_context_key(context_text)
+            if context_key in seen_contexts:
+                continue
+            seen_contexts.add(context_key)
         examples.append(
             CommunityExample(
                 timestamp=timestamp,
@@ -2141,7 +2205,13 @@ def _community_examples(
                 document_id=document_id,
             )
         )
+        if len(examples) >= max_examples:
+            break
     return examples
+
+
+def _example_context_key(context_text: str) -> str:
+    return " ".join(context_text.casefold().split())
 
 
 def _optional_int(value: object) -> int | None:

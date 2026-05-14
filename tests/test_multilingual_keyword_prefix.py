@@ -559,7 +559,7 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
     ensure_schema(connection)
     connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
     embedding_rows = []
-    for index, day in enumerate(pd.date_range("2020-01-01", periods=40, freq="D"), start=1):
+    for index, day in enumerate(pd.date_range("2020-01-01", periods=200, freq="D"), start=1):
         embedding_rows.append(("run", 1, f"d{index}", day, "fake", 2, 1, [1.0, 0.0]))
     connection.executemany(
         """
@@ -599,15 +599,52 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
         connection,
         concept_id="target",
         embedding_run_id="run",
-        max_sample=40,
+        max_sample=200,
         seed=13,
     )
     html = render_timeline_sense_inventory_html(result)
 
     assert result is not None
-    assert len(requested_document_ids) <= 10
+    assert len(requested_document_ids) <= 100
     assert len(requested_document_ids) < result.sampled_nodes
     assert "context for" in html
+
+
+def test_timeline_community_examples_deduplicate_loaded_contexts() -> None:
+    from tracecc.inventory import _community_examples
+
+    rows = []
+    context_examples = {}
+    for index in range(12):
+        document_id = f"d{index}"
+        rows.append(
+            {
+                "document_id": document_id,
+                "timestamp": pd.Timestamp("2020-01-01") + pd.Timedelta(days=index),
+                "vector": [1.0 - (index * 0.001), 0.0],
+            }
+        )
+        context_examples[document_id] = {
+            "term": "target",
+            "context_text": "same context target" if index < 10 else f"unique {index} target",
+            "highlight_start": 13 if index < 10 else len(f"unique {index} "),
+            "highlight_end": 19 if index < 10 else len(f"unique {index} target"),
+        }
+
+    examples = _community_examples(
+        pd.DataFrame(rows),
+        np.asarray([1.0, 0.0]),
+        context_examples=context_examples,
+        max_examples=10,
+        deduplicate_contexts=True,
+        require_context=True,
+    )
+
+    assert [example.context_text for example in examples] == [
+        "same context target",
+        "unique 10 target",
+        "unique 11 target",
+    ]
 
 
 def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
