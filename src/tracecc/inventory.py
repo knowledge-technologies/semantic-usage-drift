@@ -23,6 +23,7 @@ class CommunityExample:
     highlight_start: int | None = None
     highlight_end: int | None = None
     term: str = ""
+    document_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -366,7 +367,38 @@ def build_timeline_sense_inventory(
         tiny_fraction=tiny_fraction,
         seed=seed,
     )
-    communities = _summarize_timeline_communities(working, cluster_result.labels)
+    return _build_clustered_timeline_sense_inventory(
+        working,
+        cluster_result=cluster_result,
+        concept_id=concept_id,
+        available_nodes=available_nodes,
+        max_sample=max_sample,
+        ranking_bin=ranking_bin,
+        null_permutations=null_permutations,
+        seed=seed,
+        fallback_term=concept_id,
+    )
+
+
+def _build_clustered_timeline_sense_inventory(
+    working: pd.DataFrame,
+    *,
+    cluster_result: _ClusterResult,
+    concept_id: str,
+    available_nodes: int,
+    max_sample: int,
+    ranking_bin: str,
+    null_permutations: int,
+    seed: int,
+    fallback_term: str = "",
+    context_examples: dict[str, dict[str, object]] | None = None,
+) -> TimelineSenseInventory:
+    communities = _summarize_timeline_communities(
+        working,
+        cluster_result.labels,
+        context_examples=context_examples,
+        fallback_term=fallback_term,
+    )
     change_score = _timeline_change_score(
         working,
         cluster_result.labels,
@@ -525,36 +557,44 @@ def timeline_sense_inventory_for_concept(
         connection.unregister("_tracecc_timeline_sample_indices")
     if frame.empty:
         return None
+    working = frame.copy()
+    working["timestamp"] = pd.to_datetime(working["timestamp"])
+    cluster_result = _cluster_occurrences(
+        working,
+        mutual_k=20,
+        tiny_fraction=0.02,
+        seed=seed,
+    )
+    preliminary_communities = _summarize_timeline_communities(
+        working,
+        cluster_result.labels,
+        fallback_term=concept_id,
+    )
+    representative_document_ids = sorted(
+        {
+            example.document_id
+            for community in preliminary_communities
+            for example in community.examples
+            if example.document_id
+        }
+    )
     examples = _document_context_examples(
         connection,
         lemma_id=lemma_id,
-        document_ids=[str(value) for value in frame["document_id"].tolist()],
+        document_ids=representative_document_ids,
         context_words=context_words,
     )
-    frame["term"] = [
-        examples.get(str(document_id), {}).get("term", concept_id)
-        for document_id in frame["document_id"]
-    ]
-    frame["context_text"] = [
-        examples.get(str(document_id), {}).get("context_text", str(term))
-        for document_id, term in zip(frame["document_id"], frame["term"], strict=True)
-    ]
-    frame["highlight_start"] = [
-        examples.get(str(document_id), {}).get("highlight_start")
-        for document_id in frame["document_id"]
-    ]
-    frame["highlight_end"] = [
-        examples.get(str(document_id), {}).get("highlight_end")
-        for document_id in frame["document_id"]
-    ]
-    return build_timeline_sense_inventory(
-        frame,
+    return _build_clustered_timeline_sense_inventory(
+        working,
+        cluster_result=cluster_result,
         concept_id=concept_id,
         available_nodes=available_nodes,
         max_sample=max_sample,
         ranking_bin=ranking_bin,
         null_permutations=null_permutations,
         seed=seed,
+        fallback_term=concept_id,
+        context_examples=examples,
     )
 
 
@@ -1480,6 +1520,9 @@ def _filter_display_communities(communities: list[dict[str, Any]]) -> list[dict[
 def _summarize_timeline_communities(
     frame: pd.DataFrame,
     labels: np.ndarray,
+    *,
+    context_examples: dict[str, dict[str, object]] | None = None,
+    fallback_term: str = "",
 ) -> list[TimelineCommunitySummary]:
     if frame.empty:
         return []
@@ -1504,7 +1547,12 @@ def _summarize_timeline_communities(
                 share=size / float(total) if total else 0.0,
                 color=TIMELINE_CLUSTER_PALETTE[(index - 1) % len(TIMELINE_CLUSTER_PALETTE)],
                 plot_uri="",
-                examples=_community_examples(members, centroid),
+                examples=_community_examples(
+                    members,
+                    centroid,
+                    context_examples=context_examples,
+                    fallback_term=fallback_term,
+                ),
             )
         )
     return summaries
@@ -2062,7 +2110,13 @@ def _centered_snippet_at(
     )
 
 
-def _community_examples(members: pd.DataFrame, centroid: np.ndarray) -> list[CommunityExample]:
+def _community_examples(
+    members: pd.DataFrame,
+    centroid: np.ndarray,
+    *,
+    context_examples: dict[str, dict[str, object]] | None = None,
+    fallback_term: str = "",
+) -> list[CommunityExample]:
     if members.empty:
         return []
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in members["vector"]])
@@ -2073,11 +2127,13 @@ def _community_examples(members: pd.DataFrame, centroid: np.ndarray) -> list[Com
     examples: list[CommunityExample] = []
     for index in ranked:
         row = members.iloc[int(index)]
+        document_id = str(row.get("document_id", ""))
+        loaded = context_examples.get(document_id, {}) if context_examples is not None else {}
         timestamp = _format_date(_timestamp(row["timestamp"]))
-        term = str(row.get("term", ""))
-        context_text = str(row.get("context_text", term))
-        highlight_start = _optional_int(row.get("highlight_start"))
-        highlight_end = _optional_int(row.get("highlight_end"))
+        term = str(loaded.get("term", row.get("term", fallback_term)))
+        context_text = str(loaded.get("context_text", row.get("context_text", term)))
+        highlight_start = _optional_int(loaded.get("highlight_start", row.get("highlight_start")))
+        highlight_end = _optional_int(loaded.get("highlight_end", row.get("highlight_end")))
         examples.append(
             CommunityExample(
                 timestamp=timestamp,
@@ -2085,6 +2141,7 @@ def _community_examples(members: pd.DataFrame, centroid: np.ndarray) -> list[Com
                 highlight_start=highlight_start,
                 highlight_end=highlight_end,
                 term=term,
+                document_id=document_id,
             )
         )
     return examples

@@ -10,6 +10,7 @@ from typing import Any
 import duckdb
 import numpy as np
 import pandas as pd
+import pytest
 
 import tracecc.multilingual_keyword_prefix as ml_core
 from tracecc.db import ensure_schema
@@ -543,6 +544,70 @@ def test_timeline_sense_inventory_uses_document_embeddings() -> None:
     assert "quarter bins" in html
     assert "Ineligible for ranking gates" in html
     assert "globalno segrevanje" in html
+
+
+def test_timeline_sense_inventory_fetches_only_representative_contexts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tracecc.inventory as inventory_module
+    from tracecc.inventory import (
+        render_timeline_sense_inventory_html,
+        timeline_sense_inventory_for_concept,
+    )
+
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
+    embedding_rows = []
+    for index, day in enumerate(pd.date_range("2020-01-01", periods=40, freq="D"), start=1):
+        embedding_rows.append(("run", 1, f"d{index}", day, "fake", 2, 1, [1.0, 0.0]))
+    connection.executemany(
+        """
+        INSERT INTO lemma_document_embeddings (
+            embedding_run_id, lemma_id, document_id, timestamp, model_name,
+            dimension, occurrence_count, vector
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        embedding_rows,
+    )
+
+    requested_document_ids: list[str] = []
+
+    def fake_context_examples(
+        connection: duckdb.DuckDBPyConnection,
+        *,
+        lemma_id: int,
+        document_ids: list[str],
+        context_words: int,
+    ) -> dict[str, dict[str, object]]:
+        del connection, lemma_id, context_words
+        requested_document_ids.extend(document_ids)
+        return {
+            document_id: {
+                "term": "target",
+                "context_text": f"context for {document_id} target",
+                "highlight_start": len(f"context for {document_id} "),
+                "highlight_end": len(f"context for {document_id} target"),
+            }
+            for document_id in document_ids
+        }
+
+    monkeypatch.setattr(inventory_module, "_document_context_examples", fake_context_examples)
+
+    result = timeline_sense_inventory_for_concept(
+        connection,
+        concept_id="target",
+        embedding_run_id="run",
+        max_sample=40,
+        seed=13,
+    )
+    html = render_timeline_sense_inventory_html(result)
+
+    assert result is not None
+    assert len(requested_document_ids) <= 10
+    assert len(requested_document_ids) < result.sampled_nodes
+    assert "context for" in html
 
 
 def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
