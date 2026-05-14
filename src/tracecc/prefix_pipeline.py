@@ -967,30 +967,6 @@ def _simhash128(text: str) -> int | None:
     return result
 
 
-def _target_marked_context_text(context_text: str, target_span: TextSpan) -> str:
-    start = max(0, min(target_span.start, len(context_text)))
-    end = max(start, min(target_span.end, len(context_text)))
-    return f"{context_text[:start]} tgt {context_text[start:end]} tgt {context_text[end:]}"
-
-
-def _simhash_to_hex_pair(value: int | None) -> tuple[str | None, str | None]:
-    if value is None:
-        return None, None
-    high = (value >> 64) & ((1 << 64) - 1)
-    low = value & ((1 << 64) - 1)
-    return f"{high:016x}", f"{low:016x}"
-
-
-def _simhash_from_hex_pair(high: object, low: object) -> int | None:
-    if high is None or low is None:
-        return None
-    high_text = str(high)
-    low_text = str(low)
-    if not high_text or not low_text:
-        return None
-    return (int(high_text, 16) << 64) | int(low_text, 16)
-
-
 def _simhash_block_ranges(*, bits: int, threshold: int) -> tuple[tuple[int, int], ...]:
     if bits <= 0:
         raise ValueError("bits must be positive")
@@ -1106,9 +1082,7 @@ def _materialize_embedding_candidates(
             timestamp TIMESTAMP NOT NULL,
             context_text TEXT NOT NULL,
             target_start INTEGER NOT NULL,
-            target_end INTEGER NOT NULL,
-            simhash_high TEXT,
-            simhash_low TEXT
+            target_end INTEGER NOT NULL
         )
         """
     )
@@ -1157,9 +1131,6 @@ def _materialize_embedding_candidates(
         ) in rows:
             span = TextSpan(int(char_start), int(char_end))
             sliced = context_slice(str(text), span, token_radius=context_tokens)
-            simhash_high, simhash_low = _simhash_to_hex_pair(
-                _simhash128(_target_marked_context_text(sliced.text, sliced.target_span))
-            )
             records.append(
                 {
                     "occurrence_id": str(occurrence_id),
@@ -1169,21 +1140,11 @@ def _materialize_embedding_candidates(
                     "context_text": sliced.text,
                     "target_start": sliced.target_span.start,
                     "target_end": sliced.target_span.end,
-                    "simhash_high": simhash_high,
-                    "simhash_low": simhash_low,
                 }
             )
         frame = pd.DataFrame.from_records(records)
-        for column in [
-            "occurrence_id",
-            "document_id",
-            "context_text",
-            "simhash_high",
-            "simhash_low",
-        ]:
+        for column in ["occurrence_id", "document_id", "context_text"]:
             frame[column] = frame[column].astype(str).astype(object)
-        frame.loc[frame["simhash_high"] == "None", "simhash_high"] = None
-        frame.loc[frame["simhash_low"] == "None", "simhash_low"] = None
         connection.register("_tracecc_embedding_candidate_rows", frame)
         try:
             connection.execute(
@@ -1195,9 +1156,7 @@ def _materialize_embedding_candidates(
                     timestamp,
                     context_text,
                     target_start,
-                    target_end,
-                    simhash_high,
-                    simhash_low
+                    target_end
                 )
                 SELECT
                     occurrence_id,
@@ -1206,9 +1165,7 @@ def _materialize_embedding_candidates(
                     timestamp,
                     context_text,
                     target_start,
-                    target_end,
-                    simhash_high,
-                    simhash_low
+                    target_end
                 FROM _tracecc_embedding_candidate_rows
                 """
             )
@@ -1225,9 +1182,7 @@ def _materialize_embedding_candidates(
             timestamp,
             context_text,
             target_start,
-            target_end,
-            simhash_high,
-            simhash_low
+            target_end
         FROM (
             SELECT
                 *,
@@ -1282,15 +1237,43 @@ def _materialize_context_simhash_candidates(
             timestamp,
             context_text,
             target_start,
-            target_end,
-            simhash_high,
-            simhash_low
+            target_end
         FROM {source_table}
         ORDER BY lemma_id, timestamp, document_id, occurrence_id
         """
     )
     indexes: dict[int, _SimHashNearDuplicateIndex] = {}
     buffered: list[dict[str, object]] = []
+    current_key: tuple[int, str] | None = None
+    current_rows: list[dict[str, object]] = []
+
+    def flush_current_group() -> None:
+        nonlocal current_rows
+        if not current_rows:
+            return
+        lemma_key = int(current_rows[0]["lemma_id"])
+        signature = _simhash128(
+            "\n".join(str(row["context_text"]) for row in current_rows)
+        )
+        if signature is not None:
+            index = indexes.setdefault(
+                lemma_key,
+                _SimHashNearDuplicateIndex(threshold=_CONTEXT_SIMHASH_THRESHOLD),
+            )
+            if index.contains_near_duplicate(signature):
+                current_rows = []
+                return
+            index.add(signature)
+        buffered.extend(current_rows)
+        current_rows = []
+        if len(buffered) >= 10000:
+            _insert_embedding_candidate_rows(
+                connection,
+                target_table=target_table,
+                rows=buffered,
+            )
+            buffered.clear()
+
     while True:
         rows = cursor.fetchmany(10000)
         if not rows:
@@ -1303,23 +1286,16 @@ def _materialize_context_simhash_candidates(
             context_text,
             target_start,
             target_end,
-            simhash_high,
-            simhash_low,
         ) in rows:
             lemma_key = int(lemma_id)
-            simhash = _simhash_from_hex_pair(simhash_high, simhash_low)
-            if simhash is not None:
-                index = indexes.setdefault(
-                    lemma_key,
-                    _SimHashNearDuplicateIndex(threshold=_CONTEXT_SIMHASH_THRESHOLD),
-                )
-                if index.contains_near_duplicate(simhash):
-                    continue
-                index.add(simhash)
-            buffered.append(
+            group_key = (lemma_key, str(document_id))
+            if current_key is not None and group_key != current_key:
+                flush_current_group()
+            current_key = group_key
+            current_rows.append(
                 {
                     "occurrence_id": str(occurrence_id),
-                    "document_id": str(document_id),
+                    "document_id": group_key[1],
                     "lemma_id": lemma_key,
                     "timestamp": timestamp,
                     "context_text": str(context_text),
@@ -1327,9 +1303,7 @@ def _materialize_context_simhash_candidates(
                     "target_end": int(target_end),
                 }
             )
-        if len(buffered) >= 10000:
-            _insert_embedding_candidate_rows(connection, target_table=target_table, rows=buffered)
-            buffered.clear()
+    flush_current_group()
     if buffered:
         _insert_embedding_candidate_rows(connection, target_table=target_table, rows=buffered)
 
