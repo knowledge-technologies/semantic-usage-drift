@@ -1068,20 +1068,17 @@ def _topk_similar_vectors(vectors: np.ndarray, *, k: int) -> tuple[Any, Any]:
         count=query_count,
         exact=False,
     )
-    top_indices = np.empty((node_count, k), dtype=np.int64)
-    top_values = np.empty((node_count, k), dtype=np.float32)
-    for row_index in range(node_count):
-        row_keys = np.asarray(matches.keys[row_index], dtype=np.int64)
-        row_distances = np.asarray(matches.distances[row_index], dtype=np.float32)
-        keep = row_keys != row_index
-        row_keys = row_keys[keep][:k]
-        row_distances = row_distances[keep][:k]
-        if len(row_keys) < k:
-            raise RuntimeError(
-                f"USEARCH returned {len(row_keys)} non-self neighbors for k={k}"
-            )
-        top_indices[row_index] = row_keys
-        top_values[row_index] = 1.0 - row_distances
+    match_keys = matches.keys.astype(np.int64, copy=False)
+    match_distances = matches.distances.astype(np.float32, copy=False)
+    keep = match_keys != np.arange(node_count, dtype=np.int64)[:, None]
+    keep_rank = np.cumsum(keep, axis=1)
+    selected = keep & (keep_rank <= k)
+    selected_counts = selected.sum(axis=1)
+    if np.any(selected_counts < k):
+        min_count = int(selected_counts.min(initial=0))
+        raise RuntimeError(f"USEARCH returned {min_count} non-self neighbors for k={k}")
+    top_indices = match_keys[selected].reshape(node_count, k)
+    top_values = 1.0 - match_distances[selected].reshape(node_count, k)
     return torch.from_numpy(top_values), torch.from_numpy(top_indices)
 
 
