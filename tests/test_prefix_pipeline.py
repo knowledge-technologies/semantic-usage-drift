@@ -360,6 +360,98 @@ def test_prefix_embedding_skips_duplicate_target_contexts(tmp_path: Path) -> Non
     assert [(str(row[0]), int(row[1])) for row in rows] == [("d1", 1), ("d3", 1)]
 
 
+def test_prefix_embedding_skips_near_duplicate_target_contexts(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    shared = (
+        "carbon dioxide emissions from heavy industry and transport are the most "
+        "important greenhouse gas alpha causes global warming and raises atmospheric "
+        "temperature"
+    )
+    ocr_variant = shared.replace("dioxide", "diox1de")
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2", "d3"],
+            "text": [
+                f"{' '.join(f'astronomy{i}' for i in range(40))} {shared}",
+                f"{' '.join(f'budget{i}' for i in range(40))} {ocr_variant}",
+                "public housing budgets alpha changed in a distinct local context",
+            ],
+            "timestamp": ["2020-01-01", "2020-01-02", "2020-01-03"],
+        }
+    ).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    occurrence_count = materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+alpha:concept=alpha"]),
+    )
+    embedder = CountingPrefixFakeEmbedder()
+
+    embedded_count = embed_word_occurrences_to_prefix(
+        connection,
+        embedder,
+        model_name="fake",
+        context_tokens=10,
+        batch_size=1,
+    )
+
+    assert occurrence_count == 3
+    assert embedded_count == 2
+    assert [context.document_id for context in embedder.contexts] == ["d1", "d3"]
+
+
+def test_prefix_embedding_skips_near_duplicate_documents(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    text = (
+        "carbon dioxide is the most important greenhouse gas alpha causes global "
+        "warming and raises atmospheric temperature in recent decades"
+    )
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2", "d3"],
+            "text": [
+                text,
+                text.replace("dioxide", "diox1de"),
+                "public housing budgets alpha changed in a distinct local context",
+            ],
+            "timestamp": ["2020-01-01", "2020-01-02", "2020-01-03"],
+        }
+    ).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    occurrence_count = materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+alpha:concept=alpha"]),
+    )
+    embedder = CountingPrefixFakeEmbedder()
+
+    embedded_count = embed_word_occurrences_to_prefix(
+        connection,
+        embedder,
+        model_name="fake",
+        context_tokens=10,
+        batch_size=1,
+    )
+
+    assert occurrence_count == 3
+    assert embedded_count == 2
+    assert [context.document_id for context in embedder.contexts] == ["d1", "d3"]
+
+
 def test_target_rule_indexing_removes_exact_duplicate_documents(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)

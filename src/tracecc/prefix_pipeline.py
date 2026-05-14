@@ -8,6 +8,7 @@ import multiprocessing as mp
 import queue
 import re
 import traceback
+import unicodedata
 import uuid
 from bisect import bisect_left
 from collections.abc import Iterable, Sequence
@@ -33,6 +34,13 @@ WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
 DEFAULT_PREFIX_DIM = 32
 DEFAULT_DOCUMENT_EMBEDDING_DIM = DEFAULT_PREFIX_DIM
 _EMBEDDING_CANDIDATE_TABLE_PREFIX = "_tracecc_embedding_candidates"
+_SIMHASH_BITS = 128
+_SIMHASH_BANDS = 8
+_SIMHASH_BAND_BITS = _SIMHASH_BITS // _SIMHASH_BANDS
+_SIMHASH_FEATURE_NGRAM = 3
+_SIMHASH_MIN_FEATURES = 24
+_DOCUMENT_SIMHASH_THRESHOLD = 10
+_CONTEXT_SIMHASH_THRESHOLD = 12
 
 
 class PrefixEmbedder(Protocol):
@@ -56,6 +64,30 @@ class WindowAggregate:
         if self.n == 0:
             return self.vector_sum.copy()
         return self.vector_sum / float(self.n)
+
+
+class _SimHashNearDuplicateIndex:
+    def __init__(self, *, threshold: int) -> None:
+        if threshold < 0:
+            raise ValueError("threshold must be non-negative")
+        self.threshold = threshold
+        self.hashes: list[int] = []
+        self.bands: dict[tuple[int, int], list[int]] = {}
+
+    def contains_near_duplicate(self, value: int) -> bool:
+        candidates: set[int] = set()
+        for band_index, band_value in _simhash_bands(value):
+            candidates.update(self.bands.get((band_index, band_value), []))
+        return any(
+            (value ^ self.hashes[candidate]).bit_count() <= self.threshold
+            for candidate in candidates
+        )
+
+    def add(self, value: int) -> None:
+        position = len(self.hashes)
+        self.hashes.append(value)
+        for band_index, band_value in _simhash_bands(value):
+            self.bands.setdefault((band_index, band_value), []).append(position)
 
 
 def simple_lemma(token: str) -> str:
@@ -906,6 +938,124 @@ def _embedding_candidate_table_name(run_id: str) -> str:
     return f"{_EMBEDDING_CANDIDATE_TABLE_PREFIX}_{digest}"
 
 
+def _normalized_simhash_features(text: str) -> list[str]:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    normalized = re.sub(r"[^\w]+", " ", normalized, flags=re.UNICODE)
+    compact = re.sub(r"\s+", "", normalized)
+    if len(compact) >= _SIMHASH_FEATURE_NGRAM:
+        return [
+            compact[index : index + _SIMHASH_FEATURE_NGRAM]
+            for index in range(len(compact) - _SIMHASH_FEATURE_NGRAM + 1)
+        ]
+    tokens = normalized.split()
+    return tokens if tokens else ([compact] if compact else [])
+
+
+def _simhash128(text: str) -> int | None:
+    features = _normalized_simhash_features(text)
+    if len(features) < _SIMHASH_MIN_FEATURES:
+        return None
+    totals = [0] * _SIMHASH_BITS
+    for feature in features:
+        digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=16).digest()
+        value = int.from_bytes(digest, byteorder="big", signed=False)
+        for bit_index in range(_SIMHASH_BITS):
+            totals[bit_index] += 1 if value & (1 << bit_index) else -1
+    result = 0
+    for bit_index, total in enumerate(totals):
+        if total >= 0:
+            result |= 1 << bit_index
+    return result
+
+
+def _target_marked_context_text(context_text: str, target_span: TextSpan) -> str:
+    start = max(0, min(target_span.start, len(context_text)))
+    end = max(start, min(target_span.end, len(context_text)))
+    return f"{context_text[:start]} tgt {context_text[start:end]} tgt {context_text[end:]}"
+
+
+def _simhash_to_hex_pair(value: int | None) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, None
+    high = (value >> 64) & ((1 << 64) - 1)
+    low = value & ((1 << 64) - 1)
+    return f"{high:016x}", f"{low:016x}"
+
+
+def _simhash_from_hex_pair(high: object, low: object) -> int | None:
+    if high is None or low is None:
+        return None
+    high_text = str(high)
+    low_text = str(low)
+    if not high_text or not low_text:
+        return None
+    return (int(high_text, 16) << 64) | int(low_text, 16)
+
+
+def _simhash_bands(value: int) -> Iterable[tuple[int, int]]:
+    mask = (1 << _SIMHASH_BAND_BITS) - 1
+    for band_index in range(_SIMHASH_BANDS):
+        shift = band_index * _SIMHASH_BAND_BITS
+        yield band_index, (value >> shift) & mask
+
+
+def _near_duplicate_document_ids(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    threshold: int = _DOCUMENT_SIMHASH_THRESHOLD,
+) -> list[str]:
+    rows = connection.execute(
+        """
+        SELECT document_id, text
+        FROM documents
+        ORDER BY timestamp, document_id
+        """
+    ).fetchall()
+    index = _SimHashNearDuplicateIndex(threshold=threshold)
+    duplicate_ids: list[str] = []
+    for document_id, text in rows:
+        simhash = _simhash128(str(text))
+        if simhash is None:
+            continue
+        if index.contains_near_duplicate(simhash):
+            duplicate_ids.append(str(document_id))
+            continue
+        index.add(simhash)
+    return duplicate_ids
+
+
+def _materialize_near_duplicate_document_table(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    table_name: str,
+    table_kind: str,
+) -> None:
+    duplicate_ids = _near_duplicate_document_ids(connection)
+    connection.execute(f"DROP TABLE IF EXISTS {table_name}")
+    connection.execute(
+        f"""
+        CREATE {table_kind} {table_name} (
+            document_id TEXT PRIMARY KEY
+        )
+        """
+    )
+    if not duplicate_ids:
+        return
+    frame = pd.DataFrame({"document_id": duplicate_ids})
+    frame["document_id"] = frame["document_id"].astype(str).astype(object)
+    connection.register("_tracecc_near_duplicate_documents", frame)
+    try:
+        connection.execute(
+            f"""
+            INSERT INTO {table_name} (document_id)
+            SELECT document_id
+            FROM _tracecc_near_duplicate_documents
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_near_duplicate_documents")
+
+
 def _materialize_embedding_candidates(
     connection: duckdb.DuckDBPyConnection,
     *,
@@ -917,9 +1067,17 @@ def _materialize_embedding_candidates(
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
     raw_table = f"{table_name}_raw"
+    exact_table = f"{table_name}_exact"
+    duplicate_document_table = f"{table_name}_duplicate_documents"
     table_kind = "TEMP TABLE" if temporary else "TABLE"
     connection.execute(f"DROP TABLE IF EXISTS {table_name}")
     connection.execute(f"DROP TABLE IF EXISTS {raw_table}")
+    connection.execute(f"DROP TABLE IF EXISTS {exact_table}")
+    _materialize_near_duplicate_document_table(
+        connection,
+        table_name=duplicate_document_table,
+        table_kind=table_kind,
+    )
     connection.execute(
         f"""
         CREATE {table_kind} {raw_table} (
@@ -929,16 +1087,25 @@ def _materialize_embedding_candidates(
             timestamp TIMESTAMP NOT NULL,
             context_text TEXT NOT NULL,
             target_start INTEGER NOT NULL,
-            target_end INTEGER NOT NULL
+            target_end INTEGER NOT NULL,
+            simhash_high TEXT,
+            simhash_low TEXT
         )
         """
     )
     total_rows = int(
-        connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
+        connection.execute(
+            f"""
+            SELECT count(*)
+            FROM word_occurrences o
+            LEFT JOIN {duplicate_document_table} dd USING (document_id)
+            WHERE dd.document_id IS NULL
+            """
+        ).fetchone()[0]
     )
     for offset in range(0, total_rows, chunk_size):
         rows = connection.execute(
-            """
+            f"""
             SELECT
                 o.occurrence_id,
                 o.document_id,
@@ -949,6 +1116,8 @@ def _materialize_embedding_candidates(
                 o.char_end
             FROM word_occurrences o
             JOIN documents d USING (document_id)
+            LEFT JOIN {duplicate_document_table} dd USING (document_id)
+            WHERE dd.document_id IS NULL
             ORDER BY o.occurrence_id
             LIMIT ?
             OFFSET ?
@@ -969,6 +1138,9 @@ def _materialize_embedding_candidates(
         ) in rows:
             span = TextSpan(int(char_start), int(char_end))
             sliced = context_slice(str(text), span, token_radius=context_tokens)
+            simhash_high, simhash_low = _simhash_to_hex_pair(
+                _simhash128(_target_marked_context_text(sliced.text, sliced.target_span))
+            )
             records.append(
                 {
                     "occurrence_id": str(occurrence_id),
@@ -978,11 +1150,21 @@ def _materialize_embedding_candidates(
                     "context_text": sliced.text,
                     "target_start": sliced.target_span.start,
                     "target_end": sliced.target_span.end,
+                    "simhash_high": simhash_high,
+                    "simhash_low": simhash_low,
                 }
             )
         frame = pd.DataFrame.from_records(records)
-        for column in ["occurrence_id", "document_id", "context_text"]:
+        for column in [
+            "occurrence_id",
+            "document_id",
+            "context_text",
+            "simhash_high",
+            "simhash_low",
+        ]:
             frame[column] = frame[column].astype(str).astype(object)
+        frame.loc[frame["simhash_high"] == "None", "simhash_high"] = None
+        frame.loc[frame["simhash_low"] == "None", "simhash_low"] = None
         connection.register("_tracecc_embedding_candidate_rows", frame)
         try:
             connection.execute(
@@ -994,7 +1176,9 @@ def _materialize_embedding_candidates(
                     timestamp,
                     context_text,
                     target_start,
-                    target_end
+                    target_end,
+                    simhash_high,
+                    simhash_low
                 )
                 SELECT
                     occurrence_id,
@@ -1003,7 +1187,9 @@ def _materialize_embedding_candidates(
                     timestamp,
                     context_text,
                     target_start,
-                    target_end
+                    target_end,
+                    simhash_high,
+                    simhash_low
                 FROM _tracecc_embedding_candidate_rows
                 """
             )
@@ -1012,7 +1198,7 @@ def _materialize_embedding_candidates(
 
     connection.execute(
         f"""
-        CREATE {table_kind} {table_name} AS
+        CREATE {table_kind} {exact_table} AS
         SELECT
             occurrence_id,
             document_id,
@@ -1020,7 +1206,9 @@ def _materialize_embedding_candidates(
             timestamp,
             context_text,
             target_start,
-            target_end
+            target_end,
+            simhash_high,
+            simhash_low
         FROM (
             SELECT
                 *,
@@ -1033,8 +1221,135 @@ def _materialize_embedding_candidates(
         WHERE rn = 1
         """
     )
+    _materialize_context_simhash_candidates(
+        connection,
+        source_table=exact_table,
+        target_table=table_name,
+        table_kind=table_kind,
+    )
+    connection.execute(f"DROP TABLE IF EXISTS {duplicate_document_table}")
+    connection.execute(f"DROP TABLE IF EXISTS {exact_table}")
     connection.execute(f"DROP TABLE IF EXISTS {raw_table}")
     return int(connection.execute(f"SELECT count(*) FROM {table_name}").fetchone()[0])
+
+
+def _materialize_context_simhash_candidates(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    source_table: str,
+    target_table: str,
+    table_kind: str,
+) -> None:
+    connection.execute(f"DROP TABLE IF EXISTS {target_table}")
+    connection.execute(
+        f"""
+        CREATE {table_kind} {target_table} (
+            occurrence_id TEXT NOT NULL,
+            document_id TEXT NOT NULL,
+            lemma_id BIGINT NOT NULL,
+            timestamp TIMESTAMP NOT NULL,
+            context_text TEXT NOT NULL,
+            target_start INTEGER NOT NULL,
+            target_end INTEGER NOT NULL
+        )
+        """
+    )
+    cursor = connection.execute(
+        f"""
+        SELECT
+            occurrence_id,
+            document_id,
+            lemma_id,
+            timestamp,
+            context_text,
+            target_start,
+            target_end,
+            simhash_high,
+            simhash_low
+        FROM {source_table}
+        ORDER BY lemma_id, timestamp, document_id, occurrence_id
+        """
+    )
+    indexes: dict[int, _SimHashNearDuplicateIndex] = {}
+    buffered: list[dict[str, object]] = []
+    while True:
+        rows = cursor.fetchmany(10000)
+        if not rows:
+            break
+        for (
+            occurrence_id,
+            document_id,
+            lemma_id,
+            timestamp,
+            context_text,
+            target_start,
+            target_end,
+            simhash_high,
+            simhash_low,
+        ) in rows:
+            lemma_key = int(lemma_id)
+            simhash = _simhash_from_hex_pair(simhash_high, simhash_low)
+            if simhash is not None:
+                index = indexes.setdefault(
+                    lemma_key,
+                    _SimHashNearDuplicateIndex(threshold=_CONTEXT_SIMHASH_THRESHOLD),
+                )
+                if index.contains_near_duplicate(simhash):
+                    continue
+                index.add(simhash)
+            buffered.append(
+                {
+                    "occurrence_id": str(occurrence_id),
+                    "document_id": str(document_id),
+                    "lemma_id": lemma_key,
+                    "timestamp": timestamp,
+                    "context_text": str(context_text),
+                    "target_start": int(target_start),
+                    "target_end": int(target_end),
+                }
+            )
+        if len(buffered) >= 10000:
+            _insert_embedding_candidate_rows(connection, target_table=target_table, rows=buffered)
+            buffered.clear()
+    if buffered:
+        _insert_embedding_candidate_rows(connection, target_table=target_table, rows=buffered)
+
+
+def _insert_embedding_candidate_rows(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    target_table: str,
+    rows: Sequence[dict[str, object]],
+) -> None:
+    frame = pd.DataFrame.from_records(rows)
+    for column in ["occurrence_id", "document_id", "context_text"]:
+        frame[column] = frame[column].astype(str).astype(object)
+    connection.register("_tracecc_embedding_candidate_rows", frame)
+    try:
+        connection.execute(
+            f"""
+            INSERT INTO {target_table} (
+                occurrence_id,
+                document_id,
+                lemma_id,
+                timestamp,
+                context_text,
+                target_start,
+                target_end
+            )
+            SELECT
+                occurrence_id,
+                document_id,
+                lemma_id,
+                timestamp,
+                context_text,
+                target_start,
+                target_end
+            FROM _tracecc_embedding_candidate_rows
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_embedding_candidate_rows")
 
 
 def _load_word_contexts(
