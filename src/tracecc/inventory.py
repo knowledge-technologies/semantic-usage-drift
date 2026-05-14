@@ -979,28 +979,23 @@ def _build_mutual_graph(
     *,
     k: int,
 ) -> tuple[list[tuple[int, int]], list[float], float]:
-    import torch
-
     node_count = int(topk_indices.shape[0])
-    rank_matrix = _rank_matrix(topk_indices, k=k, node_count=node_count)
-    weight_matrix_directed = _directed_weight_matrix(
-        topk_indices,
-        directed_weights,
-        k=k,
-        node_count=node_count,
-    )
-    mutual = (rank_matrix > 0) & (rank_matrix.T > 0)
-    weight_matrix = torch.where(
-        mutual,
-        (weight_matrix_directed * weight_matrix_directed.T).sqrt(),
-        torch.zeros(node_count, node_count),
-    )
-    upper = torch.triu(torch.ones(node_count, node_count, dtype=torch.bool), diagonal=1)
-    edge_mask = mutual & upper
-    if not edge_mask.any():
+    edge_lookup = _directed_topk_lookup(topk_indices, directed_weights, k=k)
+    if not edge_lookup:
         return [], [], 0.0
-    edge_pairs = [tuple(pair) for pair in edge_mask.nonzero(as_tuple=False).tolist()]
-    edge_weights = weight_matrix[edge_mask].tolist()
+
+    edge_pairs: list[tuple[int, int]] = []
+    edge_weights: list[float] = []
+    for encoded, left_weight in edge_lookup.items():
+        left = encoded // node_count
+        right = encoded % node_count
+        if left >= right:
+            continue
+        reverse_weight = edge_lookup.get((right * node_count) + left)
+        if reverse_weight is None:
+            continue
+        edge_pairs.append((left, right))
+        edge_weights.append(float(np.sqrt(left_weight * reverse_weight)))
     density = (2.0 * len(edge_pairs)) / float(node_count * max(node_count - 1, 1))
     return edge_pairs, edge_weights, density
 
@@ -1057,49 +1052,43 @@ def _build_symmetric_graph(
     k: int,
     one_way_penalty: float = SYMMETRIC_ONE_WAY_EDGE_PENALTY,
 ) -> tuple[list[tuple[int, int]], list[float], float]:
-    import torch
-
     node_count = int(topk_indices.shape[0])
-    rank_matrix = _rank_matrix(topk_indices, k=k, node_count=node_count)
-    weight_matrix_directed = _directed_weight_matrix(
-        topk_indices,
-        directed_weights,
-        k=k,
-        node_count=node_count,
-    )
-    left_rank = rank_matrix
-    right_rank = rank_matrix.T
-    left_present = left_rank > 0
-    right_present = right_rank > 0
-    connected = left_present | right_present
-    left_weight = weight_matrix_directed
-    right_weight = weight_matrix_directed.T
-    combined_weight = torch.where(
-        left_present & right_present,
-        (left_weight * right_weight).sqrt(),
-        torch.where(left_present, left_weight, right_weight) * one_way_penalty,
-    )
-    weight_matrix = torch.where(connected, combined_weight, torch.zeros(node_count, node_count))
-    upper = torch.triu(torch.ones(node_count, node_count, dtype=torch.bool), diagonal=1)
-    edge_mask = connected & upper
-    if not edge_mask.any():
+    edge_lookup = _directed_topk_lookup(topk_indices, directed_weights, k=k)
+    if not edge_lookup:
         return [], [], 0.0
-    edge_pairs = [tuple(pair) for pair in edge_mask.nonzero(as_tuple=False).tolist()]
-    edge_weights = weight_matrix[edge_mask].tolist()
+
+    seen: set[tuple[int, int]] = set()
+    edge_pairs: list[tuple[int, int]] = []
+    edge_weights: list[float] = []
+    for encoded, left_weight in edge_lookup.items():
+        left = encoded // node_count
+        right = encoded % node_count
+        if left == right:
+            continue
+        pair = (left, right) if left < right else (right, left)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        reverse_weight = edge_lookup.get((right * node_count) + left)
+        if reverse_weight is None:
+            weight = left_weight * one_way_penalty
+        else:
+            weight = float(np.sqrt(left_weight * reverse_weight))
+        edge_pairs.append(pair)
+        edge_weights.append(float(weight))
     density = (2.0 * len(edge_pairs)) / float(node_count * max(node_count - 1, 1))
     return edge_pairs, edge_weights, density
 
 
-def _rank_matrix(topk_indices: Any, *, k: int, node_count: int) -> Any:
-    import torch
-
-    rank_matrix = torch.zeros(node_count, node_count)
-    rank_matrix.scatter_(
-        1,
-        topk_indices[:, :k],
-        torch.arange(1, k + 1, dtype=torch.float32).unsqueeze(0).expand(node_count, -1),
-    )
-    return rank_matrix
+def _directed_topk_lookup(topk_indices: Any, directed_weights: Any, *, k: int) -> dict[int, float]:
+    node_count = int(topk_indices.shape[0])
+    indices = _as_numpy_array(topk_indices)[:, :k].astype(np.int64, copy=False)
+    weights = _as_numpy_array(directed_weights)[:, :k].astype(float, copy=False)
+    lookup: dict[int, float] = {}
+    for left in range(node_count):
+        for right, weight in zip(indices[left], weights[left], strict=True):
+            lookup[(left * node_count) + int(right)] = float(weight)
+    return lookup
 
 
 def _ones_like_topk_indices(topk_indices: Any) -> Any:
@@ -1129,6 +1118,16 @@ def _directed_weight_matrix(
         directed_weights[:, :k],
     )
     return weight_matrix
+
+
+def _as_numpy_array(values: Any) -> np.ndarray:
+    if hasattr(values, "detach"):
+        values = values.detach()
+    if hasattr(values, "cpu"):
+        values = values.cpu()
+    if hasattr(values, "numpy"):
+        return cast(np.ndarray, values.numpy())
+    return np.asarray(values)
 
 
 def _local_gap_directed_weights(
@@ -1184,17 +1183,13 @@ def _choose_adaptive_mutual_k(topk_indices: Any, *, node_count: int) -> int:
     if max_k <= 0:
         return 0
 
+    stats_by_k = _mutual_graph_stats_by_k(topk_indices, node_count=node_count)
     best_candidate = 1
     best_stats = _graph_stats(node_count=node_count, edge_indices=[])
     candidates_with_density_cap: list[tuple[int, _GraphStats]] = []
     candidates_with_large_component: list[tuple[int, _GraphStats]] = []
     for candidate_k in range(1, max_k + 1):
-        edge_indices, _weights, _density = _build_mutual_graph(
-            topk_indices,
-            _ones_like_topk_indices(topk_indices),
-            k=candidate_k,
-        )
-        stats = _graph_stats(node_count=node_count, edge_indices=edge_indices)
+        stats = stats_by_k[candidate_k - 1]
         min_average_degree = max(2.0, float(np.log2(node_count)))
         if stats.density <= 0.25:
             candidates_with_density_cap.append((candidate_k, stats))
@@ -1229,6 +1224,78 @@ def _choose_adaptive_mutual_k(topk_indices: Any, *, node_count: int) -> int:
         candidates_with_large_component.sort(key=lambda item: (item[1].density, item[0]))
         return candidates_with_large_component[0][0]
     return best_candidate
+
+
+def _mutual_graph_stats_by_k(topk_indices: Any, *, node_count: int) -> list[_GraphStats]:
+    max_k = int(topk_indices.shape[1])
+    if node_count <= 1:
+        return [
+            _GraphStats(
+                edge_count=0,
+                density=0.0,
+                average_degree=0.0,
+                largest_component_ratio=1.0 if node_count == 1 else 0.0,
+            )
+            for _ in range(max_k)
+        ]
+
+    indices = _as_numpy_array(topk_indices).astype(np.int64, copy=False)
+    ranks: dict[int, int] = {}
+    for left in range(node_count):
+        for offset, right in enumerate(indices[left, :max_k], start=1):
+            ranks[(left * node_count) + int(right)] = offset
+
+    edge_buckets: list[list[tuple[int, int]]] = [[] for _ in range(max_k)]
+    for encoded, rank in ranks.items():
+        left = encoded // node_count
+        right = encoded % node_count
+        if left >= right:
+            continue
+        reverse_rank = ranks.get((right * node_count) + left)
+        if reverse_rank is None:
+            continue
+        threshold = max(rank, reverse_rank)
+        edge_buckets[threshold - 1].append((left, right))
+
+    parent = list(range(node_count))
+    sizes = [1] * node_count
+    largest_component = 1
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(left: int, right: int) -> None:
+        nonlocal largest_component
+        left_root = find(left)
+        right_root = find(right)
+        if left_root == right_root:
+            return
+        if sizes[left_root] < sizes[right_root]:
+            left_root, right_root = right_root, left_root
+        parent[right_root] = left_root
+        sizes[left_root] += sizes[right_root]
+        largest_component = max(largest_component, sizes[left_root])
+
+    stats_by_k: list[_GraphStats] = []
+    edge_count = 0
+    denominator = float(node_count * (node_count - 1))
+    for bucket in edge_buckets:
+        edge_count += len(bucket)
+        for left, right in bucket:
+            union(left, right)
+        density = (2.0 * edge_count) / denominator
+        stats_by_k.append(
+            _GraphStats(
+                edge_count=edge_count,
+                density=density,
+                average_degree=(2.0 * edge_count) / float(node_count),
+                largest_component_ratio=largest_component / float(node_count),
+            )
+        )
+    return stats_by_k
 
 
 def _candidate_mutual_k_limit(*, mutual_k: int, node_count: int) -> int:
@@ -1953,7 +2020,7 @@ def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
     )
 
 
-def _centered_snippet(context_text: str, term: str, *, width: int = 90) -> str:
+def _centered_snippet(context_text: str, term: str, *, width: int = 120) -> str:
     context_text = " ".join(context_text.split())
     match = re.search(rf"\b{re.escape(term)}\b", context_text, flags=re.IGNORECASE)
     if match is None:
@@ -1968,7 +2035,7 @@ def _centered_snippet_at(
     highlight_start: int,
     highlight_end: int,
     *,
-    width: int = 90,
+    width: int = 120,
 ) -> str:
     highlight_start = max(0, min(highlight_start, len(context_text)))
     highlight_end = max(highlight_start, min(highlight_end, len(context_text)))
