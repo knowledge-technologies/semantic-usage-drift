@@ -135,8 +135,6 @@ class _ClusterResult:
 CURRENT_MIN_SUPPORTING_ITEMS = 50
 MAX_DISPLAY_COMMUNITY_THRESHOLD = 5
 MAX_DISPLAY_SENSES = 10
-MAX_COMMUNITY_EXAMPLES = 10
-COMMUNITY_CONTEXT_CANDIDATE_MULTIPLIER = 10
 TIMELINE_CLUSTER_PALETTE = [
     "#2563eb",
     "#f97316",
@@ -496,7 +494,6 @@ def timeline_sense_inventory_for_concept(
     connection: duckdb.DuckDBPyConnection,
     *,
     concept_id: str,
-    embedding_run_id: str,
     max_sample: int = 30000,
     context_words: int = 10,
     ranking_bin: str = "quarter",
@@ -516,9 +513,9 @@ def timeline_sense_inventory_for_concept(
             """
             SELECT COUNT(*)
             FROM lemma_document_embeddings
-            WHERE embedding_run_id = ? AND lemma_id = ?
+            WHERE lemma_id = ?
             """,
-            [embedding_run_id, lemma_id],
+            [lemma_id],
         ).fetchone()[0]
     )
     if available_nodes == 0:
@@ -541,8 +538,7 @@ def timeline_sense_inventory_for_concept(
                     e.occurrence_count,
                     e.vector
                 FROM lemma_document_embeddings e
-                WHERE e.embedding_run_id = ?
-                  AND e.lemma_id = ?
+                WHERE e.lemma_id = ?
             )
             SELECT
                 o.document_id,
@@ -553,7 +549,7 @@ def timeline_sense_inventory_for_concept(
             JOIN _tracecc_timeline_sample_indices s USING (idx)
             ORDER BY o.timestamp, o.document_id
             """,
-            [embedding_run_id, lemma_id],
+            [lemma_id],
         ).fetchdf()
     finally:
         connection.unregister("_tracecc_timeline_sample_indices")
@@ -571,7 +567,6 @@ def timeline_sense_inventory_for_concept(
         working,
         cluster_result.labels,
         fallback_term=concept_id,
-        max_examples=MAX_COMMUNITY_EXAMPLES * COMMUNITY_CONTEXT_CANDIDATE_MULTIPLIER,
     )
     representative_document_ids = sorted(
         {
@@ -1569,7 +1564,6 @@ def _summarize_timeline_communities(
     *,
     context_examples: dict[str, dict[str, object]] | None = None,
     fallback_term: str = "",
-    max_examples: int = MAX_COMMUNITY_EXAMPLES,
 ) -> list[TimelineCommunitySummary]:
     if frame.empty:
         return []
@@ -1599,9 +1593,6 @@ def _summarize_timeline_communities(
                     centroid,
                     context_examples=context_examples,
                     fallback_term=fallback_term,
-                    max_examples=max_examples,
-                    deduplicate_contexts=context_examples is not None,
-                    require_context=context_examples is not None,
                 ),
             )
         )
@@ -2166,9 +2157,6 @@ def _community_examples(
     *,
     context_examples: dict[str, dict[str, object]] | None = None,
     fallback_term: str = "",
-    max_examples: int = MAX_COMMUNITY_EXAMPLES,
-    deduplicate_contexts: bool = False,
-    require_context: bool = False,
 ) -> list[CommunityExample]:
     if members.empty:
         return []
@@ -2176,25 +2164,17 @@ def _community_examples(
     vectors = _normalize_rows(vectors)
     centroid = _normalize_vector(centroid)
     scores = vectors @ centroid
-    ranked = np.argsort(-scores)
+    ranked = np.argsort(-scores)[:10]
     examples: list[CommunityExample] = []
-    seen_contexts: set[str] = set()
     for index in ranked:
         row = members.iloc[int(index)]
         document_id = str(row.get("document_id", ""))
         loaded = context_examples.get(document_id, {}) if context_examples is not None else {}
-        if require_context and not loaded:
-            continue
         timestamp = _format_date(_timestamp(row["timestamp"]))
         term = str(loaded.get("term", row.get("term", fallback_term)))
         context_text = str(loaded.get("context_text", row.get("context_text", term)))
         highlight_start = _optional_int(loaded.get("highlight_start", row.get("highlight_start")))
         highlight_end = _optional_int(loaded.get("highlight_end", row.get("highlight_end")))
-        if deduplicate_contexts:
-            context_key = _example_context_key(context_text)
-            if context_key in seen_contexts:
-                continue
-            seen_contexts.add(context_key)
         examples.append(
             CommunityExample(
                 timestamp=timestamp,
@@ -2205,13 +2185,7 @@ def _community_examples(
                 document_id=document_id,
             )
         )
-        if len(examples) >= max_examples:
-            break
     return examples
-
-
-def _example_context_key(context_text: str) -> str:
-    return " ".join(context_text.casefold().split())
 
 
 def _optional_int(value: object) -> int | None:

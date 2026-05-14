@@ -188,7 +188,6 @@ def run_multilingual_keyword_prefix(
     index_config: Mapping[str, Any],
     embedding_config: Mapping[str, Any],
     model_name: str,
-    embedding_run_id: str,
     embedder: Any | None = None,
     prefix_dim: int = DEFAULT_PREFIX_DIM,
     context_radius: int = 64,
@@ -215,7 +214,6 @@ def run_multilingual_keyword_prefix(
     embedded_count = embed_word_occurrences_to_documents(
         connection,
         embedder,
-        embedding_run_id=embedding_run_id,
         model_name=model_name,
         dimension=prefix_dim,
         context_tokens=context_radius,

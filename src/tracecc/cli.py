@@ -369,13 +369,6 @@ def snippet_report(
 def sense_report(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     out: Annotated[Path, typer.Option("--out", help="Output HTML path.")],
-    embedding_run_id: Annotated[
-        str | None,
-        typer.Option(
-            "--embedding-run-id",
-            help="Document embedding run id. Defaults to the only run.",
-        ),
-    ] = None,
     concept_id: Annotated[
         str | None,
         typer.Option("--concept-id", help="Only render one target concept."),
@@ -428,8 +421,7 @@ def sense_report(
 
     connection = connect(db)
     try:
-        run_id = embedding_run_id or _single_embedding_run_id(connection)
-        concepts = _document_embedding_concepts(connection, embedding_run_id=run_id)
+        concepts = _document_embedding_concepts(connection)
         if concept_id is not None:
             concepts = [concept for concept in concepts if concept == concept_id]
         inventories = []
@@ -438,7 +430,6 @@ def sense_report(
             inventory = timeline_sense_inventory_for_concept(
                 connection,
                 concept_id=concept,
-                embedding_run_id=run_id,
                 max_sample=max_sample,
                 context_words=context_words,
                 ranking_bin=ranking_bin,
@@ -479,7 +470,6 @@ def sense_report(
         out.write_text(
             _sense_report_html(
                 title=title,
-                embedding_run_id=run_id,
                 concept_count=len(sections),
                 sections=sections,
             ),
@@ -490,34 +480,15 @@ def sense_report(
     typer.echo(f"Wrote {out}")
 
 
-def _single_embedding_run_id(connection: object) -> str:
-    """Return the only document embedding run id in the DB."""
-    rows = connection.execute(  # type: ignore[attr-defined]
-        """
-        SELECT DISTINCT embedding_run_id
-        FROM lemma_document_embeddings
-        ORDER BY embedding_run_id
-        """
-    ).fetchall()
-    if not rows:
-        raise typer.BadParameter("DB contains no lemma_document_embeddings embedding run")
-    if len(rows) > 1:
-        run_ids = ", ".join(str(row[0]) for row in rows)
-        raise typer.BadParameter(f"DB contains multiple embedding runs: {run_ids}")
-    return str(rows[0][0])
-
-
-def _document_embedding_concepts(connection: object, *, embedding_run_id: str) -> list[str]:
+def _document_embedding_concepts(connection: object) -> list[str]:
     rows = connection.execute(  # type: ignore[attr-defined]
         """
         SELECT l.lemma
         FROM lemma_document_embeddings e
         JOIN lemmas l USING (lemma_id)
-        WHERE e.embedding_run_id = ?
         GROUP BY l.lemma
         ORDER BY COUNT(*) DESC, l.lemma
         """,
-        [embedding_run_id],
     ).fetchall()
     return [str(row[0]) for row in rows]
 
@@ -525,7 +496,6 @@ def _document_embedding_concepts(connection: object, *, embedding_run_id: str) -
 def _sense_report_html(
     *,
     title: str,
-    embedding_run_id: str,
     concept_count: int,
     sections: list[str],
 ) -> str:
@@ -553,7 +523,7 @@ def _sense_report_html(
             '<main class="page">',
             '<header class="hero">',
             f"<h1>{_html_escape(title)}</h1>",
-            f"<p>{concept_count} concepts, embedding run {_html_escape(embedding_run_id)}.</p>",
+            f"<p>{concept_count} concepts.</p>",
             "</header>",
             *body,
             "</main>",

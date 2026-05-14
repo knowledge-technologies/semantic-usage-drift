@@ -118,7 +118,6 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS lemma_document_embeddings (
-            embedding_run_id TEXT NOT NULL,
             lemma_id BIGINT NOT NULL,
             document_id TEXT NOT NULL,
             timestamp TIMESTAMP NOT NULL,
@@ -127,14 +126,14 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
             occurrence_count UBIGINT NOT NULL,
             vector FLOAT[] NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (embedding_run_id, lemma_id, document_id)
+            PRIMARY KEY (lemma_id, document_id)
         )
         """
     )
     connection.execute(
         """
         CREATE INDEX IF NOT EXISTS lemma_document_embeddings_lemma_time_idx
-        ON lemma_document_embeddings (embedding_run_id, lemma_id, timestamp)
+        ON lemma_document_embeddings (lemma_id, timestamp)
         """
     )
     connection.execute(

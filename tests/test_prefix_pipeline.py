@@ -162,7 +162,6 @@ def test_embedding_stores_one_normalized_vector_per_document(tmp_path: Path) -> 
     embed_word_occurrences_to_prefix(
         connection,
         PrefixFakeEmbedder(),
-        embedding_run_id="embed-a",
         model_name="fake",
         batch_size=2,
     )
@@ -172,7 +171,7 @@ def test_embedding_stores_one_normalized_vector_per_document(tmp_path: Path) -> 
         """
         SELECT document_id, occurrence_count, vector
         FROM lemma_document_embeddings
-        WHERE embedding_run_id = 'embed-a' AND lemma_id = ?
+        WHERE lemma_id = ?
         ORDER BY document_id
         """,
         [alpha_id],
@@ -228,7 +227,6 @@ def test_document_embeddings_average_multiple_occurrences_in_one_document(
     embed_word_occurrences_to_prefix(
         connection,
         PrefixFakeEmbedder(),
-        embedding_run_id="embed-docs",
         model_name="fake",
         batch_size=2,
     )
@@ -237,7 +235,7 @@ def test_document_embeddings_average_multiple_occurrences_in_one_document(
         """
         SELECT document_id, occurrence_count, vector
         FROM lemma_document_embeddings
-        WHERE embedding_run_id = 'embed-docs' AND lemma_id = ?
+        WHERE lemma_id = ?
         ORDER BY document_id
         """,
         [alpha_id],
@@ -259,14 +257,12 @@ def test_document_embedding_small_corpus_generates_contexts(tmp_path: Path) -> N
     embedded_count = embed_word_occurrences_to_prefix(
         connection,
         PrefixFakeEmbedder(),
-        embedding_run_id="embed-a",
         model_name="fake",
         batch_size=4,
     )
     repeated_count = embed_word_occurrences_to_prefix(
         connection,
         PrefixFakeEmbedder(),
-        embedding_run_id="embed-a",
         model_name="fake",
         batch_size=4,
     )
@@ -287,7 +283,7 @@ def test_document_embedding_small_corpus_generates_contexts(tmp_path: Path) -> N
             """
             SELECT count(*)
             FROM lemma_document_embeddings
-            WHERE embedding_run_id = 'embed-a' AND lemma_id = ?
+            WHERE lemma_id = ?
             """,
             [alpha_id],
         ).fetchone()
@@ -343,7 +339,6 @@ def test_prefix_embedding_skips_duplicate_target_contexts(tmp_path: Path) -> Non
     embedded_count = embed_word_occurrences_to_prefix(
         connection,
         embedder,
-        embedding_run_id="embed-dedup",
         model_name="fake",
         context_tokens=1,
         batch_size=1,
@@ -353,7 +348,7 @@ def test_prefix_embedding_skips_duplicate_target_contexts(tmp_path: Path) -> Non
         """
         SELECT document_id, occurrence_count
         FROM lemma_document_embeddings
-        WHERE embedding_run_id = 'embed-dedup' AND lemma_id = ?
+        WHERE lemma_id = ?
         ORDER BY document_id
         """,
         [alpha_id],
@@ -479,7 +474,6 @@ def test_document_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: Pat
     embedded_count = embed_word_occurrences_to_prefix(
         connection,
         PrefixFakeEmbedder(),
-        embedding_run_id="embed-val",
         model_name="fake",
         batch_size=2,
     )
@@ -497,7 +491,6 @@ def test_document_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: Pat
             """
             SELECT count(*)
             FROM lemma_document_embeddings
-            WHERE embedding_run_id = 'embed-val'
             """
         ).fetchone()
         == (1,)
@@ -593,7 +586,6 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_documents(tmp_path: Path
     embedded_count = embed_word_occurrences_to_prefix(
         connection,
         PrefixFakeEmbedder(),
-        embedding_run_id="embed-mwe",
         model_name="fake",
         batch_size=2,
     )
@@ -619,7 +611,6 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_documents(tmp_path: Path
             """
             SELECT count(*)
             FROM lemma_document_embeddings
-            WHERE embedding_run_id = 'embed-mwe'
             """
         ).fetchone()
         == (2,)

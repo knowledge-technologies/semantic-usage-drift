@@ -36,7 +36,6 @@ def test_sense_report_help_uses_document_embedding_run() -> None:
 
     assert result.exit_code == 0
     assert "Render a whole-timeline sense-cluster report" in result.stdout
-    assert "--embedding-run-id" in result.stdout
     assert "--ranking-bin" in result.stdout
 
 

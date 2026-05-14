@@ -153,7 +153,6 @@ def embed_word_occurrences_to_prefix(
     connection: duckdb.DuckDBPyConnection,
     embedder: PrefixEmbedder,
     *,
-    embedding_run_id: str | None = None,
     model_name: str,
     dimension: int = DEFAULT_PREFIX_DIM,
     context_tokens: int = 64,
@@ -164,7 +163,6 @@ def embed_word_occurrences_to_prefix(
     return embed_word_occurrences_to_documents(
         connection,
         embedder,
-        embedding_run_id=embedding_run_id,
         model_name=model_name,
         dimension=dimension,
         context_tokens=context_tokens,
@@ -177,7 +175,6 @@ def embed_word_occurrences_to_documents(
     connection: duckdb.DuckDBPyConnection,
     embedder: PrefixEmbedder,
     *,
-    embedding_run_id: str | None = None,
     model_name: str,
     dimension: int = DEFAULT_DOCUMENT_EMBEDDING_DIM,
     context_tokens: int = 64,
@@ -189,9 +186,8 @@ def embed_word_occurrences_to_documents(
         raise ValueError("dimension must be positive")
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
-    run_id = embedding_run_id or str(uuid.uuid4())
-    connection.execute("DELETE FROM lemma_document_embeddings WHERE embedding_run_id = ?", [run_id])
-    candidate_table = _embedding_candidate_table_name(run_id)
+    connection.execute("DELETE FROM lemma_document_embeddings")
+    candidate_table = _embedding_candidate_table_name("single")
     total_occurrences = _materialize_embedding_candidates(
         connection,
         table_name=candidate_table,
@@ -254,7 +250,6 @@ def embed_word_occurrences_to_documents(
         if document_sums:
             _replace_document_embeddings(
                 connection,
-                embedding_run_id=run_id,
                 model_name=model_name,
                 document_sums=document_sums,
                 document_counts=document_counts,
@@ -271,7 +266,6 @@ def embed_word_occurrences_to_prefix_multi_gpu(
     *,
     model_name: str,
     devices: Sequence[str],
-    embedding_run_id: str | None = None,
     dtype: str = "float32",
     dimension: int = DEFAULT_PREFIX_DIM,
     context_tokens: int = 64,
@@ -283,7 +277,6 @@ def embed_word_occurrences_to_prefix_multi_gpu(
         db_path,
         model_name=model_name,
         devices=devices,
-        embedding_run_id=embedding_run_id,
         dtype=dtype,
         dimension=dimension,
         context_tokens=context_tokens,
@@ -297,7 +290,6 @@ def embed_word_occurrences_to_documents_multi_gpu(
     *,
     model_name: str,
     devices: Sequence[str],
-    embedding_run_id: str | None = None,
     dtype: str = "float32",
     dimension: int = DEFAULT_DOCUMENT_EMBEDDING_DIM,
     context_tokens: int = 64,
@@ -313,14 +305,10 @@ def embed_word_occurrences_to_documents_multi_gpu(
     if not normalized_devices:
         raise ValueError("devices must not be empty")
 
-    run_id = embedding_run_id or str(uuid.uuid4())
-    candidate_table = _embedding_candidate_table_name(run_id)
+    candidate_table = _embedding_candidate_table_name("single")
     connection = duckdb.connect(db_path)
     try:
-        connection.execute(
-            "DELETE FROM lemma_document_embeddings WHERE embedding_run_id = ?",
-            [run_id],
-        )
+        connection.execute("DELETE FROM lemma_document_embeddings")
         total_occurrences = _materialize_embedding_candidates(
             connection,
             table_name=candidate_table,
@@ -431,7 +419,6 @@ def embed_word_occurrences_to_documents_multi_gpu(
         if all_document_sums:
             _replace_document_embeddings(
                 connection,
-                embedding_run_id=run_id,
                 model_name=model_name,
                 document_sums=all_document_sums,
                 document_counts=all_document_counts,
@@ -447,7 +434,6 @@ def embed_word_occurrences_to_documents_multi_gpu(
 def reconstruct_window(
     connection: duckdb.DuckDBPyConnection,
     *,
-    embedding_run_id: str,
     lemma_id: int,
     start: pd.Timestamp | str,
     end: pd.Timestamp | str,
@@ -456,7 +442,6 @@ def reconstruct_window(
     """Reconstruct a half-open day window from cumulative prefix rows."""
     rows = _prefix_rows_for_lemma(
         connection,
-        embedding_run_id=embedding_run_id,
         lemma_id=lemma_id,
     )
     return _window_from_prefix_rows(
@@ -470,7 +455,6 @@ def reconstruct_window(
 def create_analysis_run(
     connection: duckdb.DuckDBPyConnection,
     *,
-    embedding_run_id: str,
     window_size: str,
     window_step: str,
     baseline: str = "adjacent",
@@ -489,23 +473,21 @@ def create_analysis_run(
         """
         INSERT INTO analysis_runs (
             analysis_run_id,
-            embedding_run_id,
             window_size,
             window_step,
             baseline,
             min_support,
             scale
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT (analysis_run_id) DO UPDATE SET
-            embedding_run_id = excluded.embedding_run_id,
             window_size = excluded.window_size,
             window_step = excluded.window_step,
             baseline = excluded.baseline,
             min_support = excluded.min_support,
             scale = excluded.scale
         """,
-        [run_id, embedding_run_id, window_size, window_step, baseline, min_support, scale_value],
+        [run_id, window_size, window_step, baseline, min_support, scale_value],
     )
     return run_id
 
@@ -519,7 +501,7 @@ def compute_prefix_drift(
     """Compute adjacent-window drift from lemma-day prefix rows and store AUC."""
     run = connection.execute(
         """
-        SELECT embedding_run_id, window_size, window_step, baseline, min_support, scale
+        SELECT window_size, window_step, baseline, min_support, scale
         FROM analysis_runs
         WHERE analysis_run_id = ?
         """,
@@ -527,7 +509,7 @@ def compute_prefix_drift(
     ).fetchone()
     if run is None:
         raise ValueError(f"unknown analysis_run_id: {analysis_run_id}")
-    embedding_run_id, window_size, window_step, baseline, min_support, scale = run
+    window_size, window_step, baseline, min_support, scale = run
     if str(baseline) != "adjacent":
         raise ValueError("baseline must be 'adjacent'")
 
@@ -550,14 +532,12 @@ def compute_prefix_drift(
                     ORDER BY prefix_order DESC
                 ) AS rn
             FROM lemma_document_prefix
-            WHERE embedding_run_id = ?
         )
         SELECT lemma_id, day, prefix_order, cum_n, cum_vector_sum
         FROM day_last
         WHERE rn = 1
         ORDER BY lemma_id, prefix_order
         """,
-        [embedding_run_id],
     ).fetchdf()
     connection.execute("DELETE FROM drift_scores WHERE analysis_run_id = ?", [analysis_run_id])
     connection.execute(
@@ -706,7 +686,6 @@ def heatmap_scores_for_analysis(
 def export_prefix_auc_frame(
     connection: duckdb.DuckDBPyConnection,
     *,
-    embedding_run_id: str,
     windows: Sequence[str],
     dimension: int = DEFAULT_PREFIX_DIM,
     min_support: int = 1,
@@ -715,10 +694,9 @@ def export_prefix_auc_frame(
     frames: list[pd.DataFrame] = []
     for window in windows:
         window_label, _window_delta = parse_window_spec(window)
-        analysis_run_id = f"{embedding_run_id}-{window_label}-adjacent"
+        analysis_run_id = f"{window_label}-adjacent"
         create_analysis_run(
             connection,
-            embedding_run_id=embedding_run_id,
             window_size=window_label,
             window_step=window_label,
             min_support=min_support,
@@ -1273,7 +1251,6 @@ def _normalized_prefix(vector: Iterable[float], *, dimension: int) -> np.ndarray
 def _replace_document_embeddings(
     connection: duckdb.DuckDBPyConnection,
     *,
-    embedding_run_id: str,
     model_name: str,
     document_sums: dict[tuple[int, str], np.ndarray],
     document_counts: dict[tuple[int, str], int],
@@ -1288,7 +1265,6 @@ def _replace_document_embeddings(
         mean = vector_sum.astype(np.float32) / float(max(occurrence_count, 1))
         records.append(
             {
-                "embedding_run_id": embedding_run_id,
                 "lemma_id": int(lemma_id),
                 "document_id": str(document_id),
                 "timestamp": pd.Timestamp(document_timestamps[(lemma_id, document_id)]),
@@ -1299,14 +1275,13 @@ def _replace_document_embeddings(
             }
         )
     frame = pd.DataFrame.from_records(records)
-    for column in ["embedding_run_id", "document_id", "model_name"]:
+    for column in ["document_id", "model_name"]:
         frame[column] = frame[column].astype(str).astype(object)
     connection.register("_tracecc_lemma_document_embeddings", frame)
     try:
         connection.execute(
             """
             INSERT INTO lemma_document_embeddings (
-                embedding_run_id,
                 lemma_id,
                 document_id,
                 timestamp,
@@ -1316,7 +1291,6 @@ def _replace_document_embeddings(
                 vector
             )
             SELECT
-                embedding_run_id,
                 lemma_id,
                 document_id,
                 timestamp,
@@ -1325,7 +1299,7 @@ def _replace_document_embeddings(
                 occurrence_count,
                 vector
             FROM _tracecc_lemma_document_embeddings
-            ON CONFLICT (embedding_run_id, lemma_id, document_id) DO UPDATE SET
+            ON CONFLICT (lemma_id, document_id) DO UPDATE SET
                 timestamp = excluded.timestamp,
                 model_name = excluded.model_name,
                 dimension = excluded.dimension,
@@ -1340,7 +1314,6 @@ def _replace_document_embeddings(
 def _merge_batch_prefix(
     connection: duckdb.DuckDBPyConnection,
     *,
-    embedding_run_id: str,
     document_sums: dict[tuple[int, pd.Timestamp, str], np.ndarray],
     document_counts: dict[tuple[int, pd.Timestamp, str], int],
     dimension: int,
@@ -1349,7 +1322,6 @@ def _merge_batch_prefix(
     for lemma_id in affected:
         atoms = _prefix_atoms_for_lemma(
             connection,
-            embedding_run_id=embedding_run_id,
             lemma_id=lemma_id,
             dimension=dimension,
         )
@@ -1367,7 +1339,6 @@ def _merge_batch_prefix(
             )
         _replace_prefix_for_lemma(
             connection,
-            embedding_run_id=embedding_run_id,
             lemma_id=lemma_id,
             atoms=atoms,
         )
@@ -1376,13 +1347,11 @@ def _merge_batch_prefix(
 def _prefix_atoms_for_lemma(
     connection: duckdb.DuckDBPyConnection,
     *,
-    embedding_run_id: str,
     lemma_id: int,
     dimension: int,
 ) -> dict[tuple[pd.Timestamp, str], tuple[int, np.ndarray]]:
     rows = _prefix_rows_for_lemma(
         connection,
-        embedding_run_id=embedding_run_id,
         lemma_id=lemma_id,
     )
     atoms: dict[tuple[pd.Timestamp, str], tuple[int, np.ndarray]] = {}
@@ -1402,13 +1371,12 @@ def _prefix_atoms_for_lemma(
 def _replace_prefix_for_lemma(
     connection: duckdb.DuckDBPyConnection,
     *,
-    embedding_run_id: str,
     lemma_id: int,
     atoms: dict[tuple[pd.Timestamp, str], tuple[int, np.ndarray]],
 ) -> None:
     connection.execute(
-        "DELETE FROM lemma_document_prefix WHERE embedding_run_id = ? AND lemma_id = ?",
-        [embedding_run_id, lemma_id],
+        "DELETE FROM lemma_document_prefix WHERE lemma_id = ?",
+        [lemma_id],
     )
     if not atoms:
         return
@@ -1421,7 +1389,6 @@ def _replace_prefix_for_lemma(
         cum_sum = vector_sum.astype(np.float32) if cum_sum is None else cum_sum + vector_sum
         records.append(
             {
-                "embedding_run_id": embedding_run_id,
                 "lemma_id": lemma_id,
                 "day": day.date(),
                 "prefix_order": prefix_order,
@@ -1431,14 +1398,12 @@ def _replace_prefix_for_lemma(
             }
         )
     frame = pd.DataFrame.from_records(records)
-    frame["embedding_run_id"] = frame["embedding_run_id"].astype(str).astype(object)
     frame["document_id"] = frame["document_id"].astype(str).astype(object)
     connection.register("_tracecc_lemma_document_prefix", frame)
     try:
         connection.execute(
             """
             INSERT INTO lemma_document_prefix (
-                embedding_run_id,
                 lemma_id,
                 day,
                 prefix_order,
@@ -1447,7 +1412,6 @@ def _replace_prefix_for_lemma(
                 cum_vector_sum
             )
             SELECT
-                embedding_run_id,
                 lemma_id,
                 day,
                 prefix_order,
@@ -1464,17 +1428,16 @@ def _replace_prefix_for_lemma(
 def _prefix_rows_for_lemma(
     connection: duckdb.DuckDBPyConnection,
     *,
-    embedding_run_id: str,
     lemma_id: int,
 ) -> pd.DataFrame:
     rows = connection.execute(
         """
         SELECT day, prefix_order, document_id, cum_n, cum_vector_sum
         FROM lemma_document_prefix
-        WHERE embedding_run_id = ? AND lemma_id = ?
+        WHERE lemma_id = ?
         ORDER BY prefix_order
         """,
-        [embedding_run_id, lemma_id],
+        [lemma_id],
     ).fetchdf()
     if not rows.empty:
         rows["day"] = pd.to_datetime(rows["day"])

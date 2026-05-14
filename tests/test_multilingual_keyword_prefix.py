@@ -353,9 +353,8 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
             ]
         ),
         index_config={"target_rules": "test"},
-        embedding_config={"embedding_run_id": "skip", "model": "fake"},
+        embedding_config={"model": "fake"},
         model_name="fake",
-        embedding_run_id="skip",
         embedder=PrefixFakeEmbedder(),
     )
     indexed = count[0]
@@ -489,7 +488,7 @@ def test_timeline_sense_inventory_uses_document_embeddings() -> None:
         end = start + len("globalno segrevanje")
         rows.append((document_id, day, text, "{}", "test", f"o{index}", start, end))
         vector = np.asarray([1.0, 0.0] if index % 2 else [0.0, 1.0], dtype=float)
-        embedding_rows.append(("run", 1, document_id, day, "fake", 2, 1, vector.tolist()))
+        embedding_rows.append((1, document_id, day, "fake", 2, 1, vector.tolist()))
     connection.executemany(
         """
         INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
@@ -515,10 +514,10 @@ def test_timeline_sense_inventory_uses_document_embeddings() -> None:
     connection.executemany(
         """
         INSERT INTO lemma_document_embeddings (
-            embedding_run_id, lemma_id, document_id, timestamp, model_name,
+            lemma_id, document_id, timestamp, model_name,
             dimension, occurrence_count, vector
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         embedding_rows,
     )
@@ -526,7 +525,6 @@ def test_timeline_sense_inventory_uses_document_embeddings() -> None:
     inventory = timeline_sense_inventory_for_concept(
         connection,
         concept_id="global_warming",
-        embedding_run_id="run",
         context_words=4,
         max_sample=10,
         seed=13,
@@ -559,15 +557,15 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
     ensure_schema(connection)
     connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
     embedding_rows = []
-    for index, day in enumerate(pd.date_range("2020-01-01", periods=200, freq="D"), start=1):
-        embedding_rows.append(("run", 1, f"d{index}", day, "fake", 2, 1, [1.0, 0.0]))
+    for index, day in enumerate(pd.date_range("2020-01-01", periods=40, freq="D"), start=1):
+        embedding_rows.append((1, f"d{index}", day, "fake", 2, 1, [1.0, 0.0]))
     connection.executemany(
         """
         INSERT INTO lemma_document_embeddings (
-            embedding_run_id, lemma_id, document_id, timestamp, model_name,
+            lemma_id, document_id, timestamp, model_name,
             dimension, occurrence_count, vector
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         embedding_rows,
     )
@@ -598,53 +596,15 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
     result = timeline_sense_inventory_for_concept(
         connection,
         concept_id="target",
-        embedding_run_id="run",
-        max_sample=200,
+        max_sample=40,
         seed=13,
     )
     html = render_timeline_sense_inventory_html(result)
 
     assert result is not None
-    assert len(requested_document_ids) <= 100
+    assert len(requested_document_ids) <= 10
     assert len(requested_document_ids) < result.sampled_nodes
     assert "context for" in html
-
-
-def test_timeline_community_examples_deduplicate_loaded_contexts() -> None:
-    from tracecc.inventory import _community_examples
-
-    rows = []
-    context_examples = {}
-    for index in range(12):
-        document_id = f"d{index}"
-        rows.append(
-            {
-                "document_id": document_id,
-                "timestamp": pd.Timestamp("2020-01-01") + pd.Timedelta(days=index),
-                "vector": [1.0 - (index * 0.001), 0.0],
-            }
-        )
-        context_examples[document_id] = {
-            "term": "target",
-            "context_text": "same context target" if index < 10 else f"unique {index} target",
-            "highlight_start": 13 if index < 10 else len(f"unique {index} "),
-            "highlight_end": 19 if index < 10 else len(f"unique {index} target"),
-        }
-
-    examples = _community_examples(
-        pd.DataFrame(rows),
-        np.asarray([1.0, 0.0]),
-        context_examples=context_examples,
-        max_examples=10,
-        deduplicate_contexts=True,
-        require_context=True,
-    )
-
-    assert [example.context_text for example in examples] == [
-        "same context target",
-        "unique 10 target",
-        "unique 11 target",
-    ]
 
 
 def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
@@ -805,7 +765,6 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
         rule_set=rule_set,
     )
     embedding_config = {
-        "embedding_run_id": "fake-ml",
         "model": "fake",
         "prefix_dim": DEFAULT_PREFIX_DIM,
         "context_radius": 64,
@@ -816,7 +775,6 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
         index_config=index_config,
         embedding_config=embedding_config,
         model_name="fake",
-        embedding_run_id="fake-ml",
         embedder=PrefixFakeEmbedder(),
         batch_size=1,
     )
@@ -824,7 +782,7 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
     assert indexed == 3
     assert embedded == 3
     embedded_count = connection.execute(
-        "SELECT count(*) FROM lemma_document_embeddings WHERE embedding_run_id = 'fake-ml'"
+        "SELECT count(*) FROM lemma_document_embeddings "
     ).fetchone()[0]
 
     assert embedded_count == 2

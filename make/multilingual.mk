@@ -6,7 +6,6 @@ ML_CLEANED ?= data/ml-kw-match.duckdb-fast.cleaned.parquet
 ML_DB ?= data/ml_keyword_prefix.duckdb
 ML_TARGETS ?= data/ml_kw_targets.txt
 ML_MODEL ?= model/focus-v3-pyramid-06-08-s16-nopsl
-ML_EMBEDDING_RUN_ID ?= xlmr-large-ml-keywords-v1
 ML_BATCH_SIZE ?= 2048
 ML_CONTEXT_RADIUS ?= 64
 ML_CLEAN_THREADS ?= 32
@@ -80,7 +79,6 @@ $(STATE_DIR)/ml-index.params: Makefile make/multilingual.mk | $(STATE_DIR)
 $(STATE_DIR)/ml-embed.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > $(call write_param_file,ML_DB=$(ML_DB)
 > ML_MODEL=$(ML_MODEL)
-> ML_EMBEDDING_RUN_ID=$(ML_EMBEDDING_RUN_ID)
 > ML_BATCH_SIZE=$(ML_BATCH_SIZE)
 > ML_CONTEXT_RADIUS=$(ML_CONTEXT_RADIUS)
 > ML_EMBEDDING_DTYPE=$(ML_EMBEDDING_DTYPE)
@@ -89,7 +87,6 @@ $(STATE_DIR)/ml-embed.params: Makefile make/multilingual.mk | $(STATE_DIR)
 $(STATE_DIR)/ml-report.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > $(call write_param_file,ML_DB=$(ML_DB)
 > ML_SENSE_REPORT=$(ML_SENSE_REPORT)
-> ML_EMBEDDING_RUN_ID=$(ML_EMBEDDING_RUN_ID)
 > ML_SENSE_MAX_SAMPLE=$(ML_SENSE_MAX_SAMPLE)
 > ML_SENSE_CONTEXT_WORDS=$(ML_SENSE_CONTEXT_WORDS)
 > ML_SENSE_RANKING_BIN=$(ML_SENSE_RANKING_BIN)
@@ -137,7 +134,6 @@ $(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML
 >   --db $(ML_DB) \
 >   --targets $(ML_TARGETS) \
 >   --model $(ML_MODEL) \
->   --embedding-run-id $(ML_EMBEDDING_RUN_ID) \
 >   --batch-size $(ML_BATCH_SIZE) \
 >   --index-workers $(ML_INDEX_WORKERS) \
 >   --embedding-dtype $(ML_EMBEDDING_DTYPE) \
@@ -154,7 +150,6 @@ $(ML_EMBED_STAMP): $(ML_INDEX_STAMP) $(ML_DB) $(ML_EMBED_SOURCES) $(STATE_DIR)/m
 >   --db $(ML_DB) \
 >   --targets $(ML_TARGETS) \
 >   --model $(ML_MODEL) \
->   --embedding-run-id $(ML_EMBEDDING_RUN_ID) \
 >   --batch-size $(ML_BATCH_SIZE) \
 >   --embedding-devices $(ML_EMBEDDING_DEVICES) \
 >   --embedding-dtype $(ML_EMBEDDING_DTYPE) \
@@ -172,7 +167,6 @@ $(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(ML_DB) $(STATE_DIR)/ml-report.params $(M
 > python -m tracecc.cli sense-report \
 >   --db $(ML_DB) \
 >   --out $(ML_SENSE_REPORT) \
->   --embedding-run-id $(ML_EMBEDDING_RUN_ID) \
 >   --max-sample $(ML_SENSE_MAX_SAMPLE) \
 >   --context-words $(ML_SENSE_CONTEXT_WORDS) \
 >   --ranking-bin $(ML_SENSE_RANKING_BIN) \
@@ -187,7 +181,6 @@ ml-report-only:
 > python -m tracecc.cli sense-report \
 >   --db $(ML_DB) \
 >   --out $(ML_SENSE_REPORT) \
->   --embedding-run-id $(ML_EMBEDDING_RUN_ID) \
 >   --max-sample $(ML_SENSE_MAX_SAMPLE) \
 >   --context-words $(ML_SENSE_CONTEXT_WORDS) \
 >   --ranking-bin $(ML_SENSE_RANKING_BIN) \

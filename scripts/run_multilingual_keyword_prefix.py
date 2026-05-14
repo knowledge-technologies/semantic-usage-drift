@@ -24,7 +24,6 @@ DEFAULT_TARGETS = Path("data/ml_kw_targets.txt")
 DEFAULT_INPUT = Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")
 DEFAULT_DB = Path("data/ml_keyword_prefix.duckdb")
 DEFAULT_MODEL = Path("model/focus-v3-pyramid-06-08-s16-nopsl")
-DEFAULT_RUN_ID = "xlmr-large-ml-keywords-v1"
 
 
 def default_input_paths() -> list[Path]:
@@ -55,7 +54,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--targets", type=Path, default=DEFAULT_TARGETS)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    parser.add_argument("--embedding-run-id", default=DEFAULT_RUN_ID)
     parser.add_argument("--prefix-dim", type=int, default=DEFAULT_PREFIX_DIM)
     parser.add_argument("--context-radius", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=16)
@@ -105,7 +103,6 @@ def main() -> None:
         rule_set=rule_set,
     )
     embedding_config = {
-        "embedding_run_id": args.embedding_run_id,
         "model": str(args.model),
         "prefix_dim": args.prefix_dim,
         "context_radius": args.context_radius,
@@ -149,7 +146,6 @@ def main() -> None:
                     str(args.db),
                     model_name=str(args.model),
                     devices=devices,
-                    embedding_run_id=args.embedding_run_id,
                     dtype=args.embedding_dtype,
                     dimension=args.prefix_dim,
                     context_tokens=args.context_radius,
@@ -168,7 +164,6 @@ def main() -> None:
                 embedded_count = embed_word_occurrences_to_prefix(
                     connection,
                     embedder,
-                    embedding_run_id=args.embedding_run_id,
                     model_name=str(args.model),
                     dimension=args.prefix_dim,
                     context_tokens=args.context_radius,
@@ -231,7 +226,6 @@ def main() -> None:
                 str(args.db),
                 model_name=str(args.model),
                 devices=devices,
-                embedding_run_id=args.embedding_run_id,
                 dtype=args.embedding_dtype,
                 dimension=args.prefix_dim,
                 context_tokens=args.context_radius,
@@ -250,7 +244,6 @@ def main() -> None:
             embedded_count = embed_word_occurrences_to_prefix(
                 connection,
                 embedder,
-                embedding_run_id=args.embedding_run_id,
                 model_name=str(args.model),
                 dimension=args.prefix_dim,
                 context_tokens=args.context_radius,
@@ -260,15 +253,6 @@ def main() -> None:
         record_step_state(connection, step_name="embedding-prefix", config=embedding_config)
         print(f"Embedded {embedded_count} occurrences into lemma_document_prefix")
 
-        max_cum_n = connection.execute(
-            """
-            SELECT COALESCE(max(cum_n), 0)
-            FROM lemma_document_prefix
-            WHERE embedding_run_id = ?
-            """,
-            [args.embedding_run_id],
-        ).fetchone()[0]
-        print(f"Max prefix cum_n for {args.embedding_run_id}: {max_cum_n}")
     finally:
         connection.close()
 
