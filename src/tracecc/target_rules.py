@@ -399,7 +399,6 @@ def _build_fast_surface_index(
                 if (
                     rule.match_mode == "surface"
                     and rule.concept_id is not None
-                    and rule.is_phrase
                     and not rule.is_glob
                 ):
                     if rule.deny_scope == "document":

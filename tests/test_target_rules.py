@@ -461,3 +461,51 @@ def test_fast_surface_index_applies_document_scope_denies(tmp_path: Path) -> Non
     ).fetchall()
     assert count == 1
     assert rows == [("d1", "Tesla")]
+
+
+def test_fast_surface_index_accepts_token_denies(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2", "d3"],
+            "text": [
+                "Tesla ostane, tesla lowercase ne.",
+                "Tesla se omenja pri EricssonNikola.",
+                "Tesla se omenja pri Ericsson Tesla.",
+            ],
+            "timestamp": ["2020-01-01", "2020-01-02", "2020-01-03"],
+        }
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+tesla:concept=tesla",
+            "-EricssonNikola:concept=tesla,scope=document",
+            "-tesla:concept=tesla,case=sensitive",
+            "-Ericsson Tesla:concept=tesla,scope=document",
+        ]
+    )
+
+    count = materialize_target_rule_occurrences(connection, rule_set, index_workers=2)
+
+    rows = connection.execute(
+        """
+        SELECT d.document_id, d.text[o.char_start + 1:o.char_end] AS matched_text
+        FROM word_occurrences o
+        JOIN lemmas l USING (lemma_id)
+        JOIN documents d USING (document_id)
+        WHERE l.lemma = 'tesla'
+        ORDER BY d.document_id, o.char_start
+        """
+    ).fetchall()
+    assert count == 1
+    assert rows == [("d1", "Tesla")]
