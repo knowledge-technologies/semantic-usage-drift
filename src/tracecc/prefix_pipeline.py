@@ -35,8 +35,6 @@ DEFAULT_PREFIX_DIM = 32
 DEFAULT_DOCUMENT_EMBEDDING_DIM = DEFAULT_PREFIX_DIM
 _EMBEDDING_CANDIDATE_TABLE_PREFIX = "_tracecc_embedding_candidates"
 _SIMHASH_BITS = 128
-_SIMHASH_BANDS = 8
-_SIMHASH_BAND_BITS = _SIMHASH_BITS // _SIMHASH_BANDS
 _SIMHASH_FEATURE_NGRAM = 3
 _SIMHASH_MIN_FEATURES = 24
 _DOCUMENT_SIMHASH_THRESHOLD = 10
@@ -71,12 +69,13 @@ class _SimHashNearDuplicateIndex:
         if threshold < 0:
             raise ValueError("threshold must be non-negative")
         self.threshold = threshold
+        self.blocks = _simhash_block_ranges(bits=_SIMHASH_BITS, threshold=threshold)
         self.hashes: list[int] = []
         self.bands: dict[tuple[int, int], list[int]] = {}
 
     def contains_near_duplicate(self, value: int) -> bool:
         candidates: set[int] = set()
-        for band_index, band_value in _simhash_bands(value):
+        for band_index, band_value in _simhash_bands(value, blocks=self.blocks):
             candidates.update(self.bands.get((band_index, band_value), []))
         return any(
             (value ^ self.hashes[candidate]).bit_count() <= self.threshold
@@ -86,7 +85,7 @@ class _SimHashNearDuplicateIndex:
     def add(self, value: int) -> None:
         position = len(self.hashes)
         self.hashes.append(value)
-        for band_index, band_value in _simhash_bands(value):
+        for band_index, band_value in _simhash_bands(value, blocks=self.blocks):
             self.bands.setdefault((band_index, band_value), []).append(position)
 
 
@@ -992,11 +991,31 @@ def _simhash_from_hex_pair(high: object, low: object) -> int | None:
     return (int(high_text, 16) << 64) | int(low_text, 16)
 
 
-def _simhash_bands(value: int) -> Iterable[tuple[int, int]]:
-    mask = (1 << _SIMHASH_BAND_BITS) - 1
-    for band_index in range(_SIMHASH_BANDS):
-        shift = band_index * _SIMHASH_BAND_BITS
-        yield band_index, (value >> shift) & mask
+def _simhash_block_ranges(*, bits: int, threshold: int) -> tuple[tuple[int, int], ...]:
+    if bits <= 0:
+        raise ValueError("bits must be positive")
+    if threshold < 0:
+        raise ValueError("threshold must be non-negative")
+    block_count = min(bits, threshold + 1)
+    base_width = bits // block_count
+    remainder = bits % block_count
+    offset = 0
+    blocks: list[tuple[int, int]] = []
+    for block_index in range(block_count):
+        width = base_width + (1 if block_index < remainder else 0)
+        blocks.append((offset, width))
+        offset += width
+    return tuple(blocks)
+
+
+def _simhash_bands(
+    value: int,
+    *,
+    blocks: Sequence[tuple[int, int]],
+) -> Iterable[tuple[int, int]]:
+    for band_index, (offset, width) in enumerate(blocks):
+        mask = (1 << width) - 1
+        yield band_index, (value >> offset) & mask
 
 
 def _near_duplicate_document_ids(
