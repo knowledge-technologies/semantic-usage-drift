@@ -146,6 +146,10 @@ TIMELINE_CLUSTER_PALETTE = [
     "#14b8a6",
     "#64748b",
 ]
+LOCAL_GAP_WEIGHT_ALPHA = 0.25
+LOCAL_RANK_WEIGHT_BETA = 1.0
+LOCAL_QUALITY_WEIGHT_GAMMA = 0.5
+SYMMETRIC_ONE_WAY_EDGE_PENALTY = 0.5
 MIN_RANKING_EFFECTIVE_DOCS = 500.0
 MIN_RANKING_ACTIVE_BINS = 6
 MIN_RANKING_SENSE_ENTROPY = 0.35
@@ -909,18 +913,23 @@ def _cluster_occurrences(
         )
 
     topk_values, topk_indices = _topk_similar_vectors(vectors, k=max_k)
-    topk_percentiles = _topk_similarity_percentiles(topk_values)
-    realized_k = _choose_adaptive_mutual_k(topk_indices, topk_percentiles, node_count=len(frame))
+    directed_weights = _local_gap_directed_weights(
+        topk_values,
+        alpha=LOCAL_GAP_WEIGHT_ALPHA,
+        beta=LOCAL_RANK_WEIGHT_BETA,
+        quality_gamma=LOCAL_QUALITY_WEIGHT_GAMMA,
+    )
+    realized_k = _choose_adaptive_mutual_k(topk_indices, node_count=len(frame))
     edge_indices, edge_weights, graph_density = _build_mutual_graph(
         topk_indices,
-        topk_percentiles,
+        directed_weights,
         k=realized_k,
     )
     graph_stats = _graph_stats(node_count=len(frame), edge_indices=edge_indices)
     if len(frame) >= 200 and realized_k > 0 and graph_stats.largest_component_ratio < 0.5:
         symmetric_edges, symmetric_weights, symmetric_density = _build_symmetric_graph(
             topk_indices,
-            topk_percentiles,
+            directed_weights,
             k=realized_k,
         )
         symmetric_stats = _graph_stats(node_count=len(frame), edge_indices=symmetric_edges)
@@ -966,7 +975,7 @@ def _cluster_occurrences(
 
 def _build_mutual_graph(
     topk_indices: Any,
-    topk_percentiles: Any,
+    directed_weights: Any,
     *,
     k: int,
 ) -> tuple[list[tuple[int, int]], list[float], float]:
@@ -974,16 +983,16 @@ def _build_mutual_graph(
 
     node_count = int(topk_indices.shape[0])
     rank_matrix = _rank_matrix(topk_indices, k=k, node_count=node_count)
-    percentile_matrix = _percentile_matrix(
+    weight_matrix_directed = _directed_weight_matrix(
         topk_indices,
-        topk_percentiles,
+        directed_weights,
         k=k,
         node_count=node_count,
     )
     mutual = (rank_matrix > 0) & (rank_matrix.T > 0)
     weight_matrix = torch.where(
         mutual,
-        (percentile_matrix * percentile_matrix.T).sqrt(),
+        (weight_matrix_directed * weight_matrix_directed.T).sqrt(),
         torch.zeros(node_count, node_count),
     )
     upper = torch.triu(torch.ones(node_count, node_count, dtype=torch.bool), diagonal=1)
@@ -1043,17 +1052,18 @@ def _topk_similar_vectors(vectors: np.ndarray, *, k: int) -> tuple[Any, Any]:
 
 def _build_symmetric_graph(
     topk_indices: Any,
-    topk_percentiles: Any,
+    directed_weights: Any,
     *,
     k: int,
+    one_way_penalty: float = SYMMETRIC_ONE_WAY_EDGE_PENALTY,
 ) -> tuple[list[tuple[int, int]], list[float], float]:
     import torch
 
     node_count = int(topk_indices.shape[0])
     rank_matrix = _rank_matrix(topk_indices, k=k, node_count=node_count)
-    percentile_matrix = _percentile_matrix(
+    weight_matrix_directed = _directed_weight_matrix(
         topk_indices,
-        topk_percentiles,
+        directed_weights,
         k=k,
         node_count=node_count,
     )
@@ -1062,14 +1072,14 @@ def _build_symmetric_graph(
     left_present = left_rank > 0
     right_present = right_rank > 0
     connected = left_present | right_present
-    left_percentile = percentile_matrix
-    right_percentile = percentile_matrix.T
-    combined_percentile = torch.where(
+    left_weight = weight_matrix_directed
+    right_weight = weight_matrix_directed.T
+    combined_weight = torch.where(
         left_present & right_present,
-        (left_percentile * right_percentile).sqrt(),
-        torch.where(left_present, left_percentile, right_percentile),
+        (left_weight * right_weight).sqrt(),
+        torch.where(left_present, left_weight, right_weight) * one_way_penalty,
     )
-    weight_matrix = torch.where(connected, combined_percentile, torch.zeros(node_count, node_count))
+    weight_matrix = torch.where(connected, combined_weight, torch.zeros(node_count, node_count))
     upper = torch.triu(torch.ones(node_count, node_count, dtype=torch.bool), diagonal=1)
     edge_mask = connected & upper
     if not edge_mask.any():
@@ -1092,42 +1102,84 @@ def _rank_matrix(topk_indices: Any, *, k: int, node_count: int) -> Any:
     return rank_matrix
 
 
-def _percentile_matrix(
+def _ones_like_topk_indices(topk_indices: Any) -> Any:
+    import torch
+
+    return torch.ones_like(topk_indices, dtype=torch.float32)
+
+
+def _directed_weight_matrix(
     topk_indices: Any,
-    topk_percentiles: Any,
+    directed_weights: Any,
     *,
     k: int,
     node_count: int,
 ) -> Any:
     import torch
 
-    percentile_matrix = torch.zeros(node_count, node_count)
-    percentile_matrix.scatter_(
+    weight_matrix = torch.zeros(
+        node_count,
+        node_count,
+        dtype=directed_weights.dtype,
+        device=directed_weights.device,
+    )
+    weight_matrix.scatter_(
         1,
         topk_indices[:, :k],
-        topk_percentiles[:, :k],
+        directed_weights[:, :k],
     )
-    return percentile_matrix
+    return weight_matrix
 
 
-def _topk_similarity_percentiles(topk_values: Any) -> Any:
+def _local_gap_directed_weights(
+    topk_values: Any,
+    *,
+    alpha: float,
+    beta: float,
+    quality_gamma: float,
+) -> Any:
     import torch
 
-    finite = topk_values.reshape(-1)
-    finite = finite[torch.isfinite(finite)]
-    if finite.numel() == 0:
+    if topk_values.numel() == 0:
         return torch.zeros_like(topk_values)
-    sorted_values = torch.sort(finite).values
-    percentile_ranks = torch.searchsorted(
-        sorted_values,
-        topk_values.reshape(-1),
-        right=True,
-    ).to(torch.float32)
-    percentiles = percentile_ranks / float(sorted_values.numel())
-    return percentiles.reshape(topk_values.shape)
+    finite_values = torch.where(
+        torch.isfinite(topk_values),
+        topk_values,
+        torch.full_like(topk_values, -1.0),
+    )
+    neighbor_count = int(finite_values.shape[1])
+    if neighbor_count <= 0:
+        return torch.zeros_like(finite_values)
+    rank_weight = torch.linspace(
+        1.0,
+        1.0 / float(neighbor_count),
+        steps=neighbor_count,
+        dtype=finite_values.dtype,
+        device=finite_values.device,
+    ).unsqueeze(0).expand_as(finite_values)
+    distances = torch.sqrt(torch.clamp(2.0 * (1.0 - finite_values), min=0.0))
+    d_near = torch.quantile(distances, 0.10, dim=1, keepdim=True)
+    d_far = torch.quantile(distances, 0.90, dim=1, keepdim=True)
+    z = (distances - d_near) / (d_far - d_near).clamp_min(1e-6)
+    gap_weight = torch.exp(-torch.square(torch.clamp(z, min=0.0, max=3.0)))
+    quality = _local_neighbor_quality(finite_values).pow(quality_gamma)
+    weights = torch.pow(rank_weight, beta) * torch.pow(gap_weight, alpha) * quality
+    return torch.where(torch.isfinite(topk_values), weights, torch.zeros_like(weights))
 
 
-def _choose_adaptive_mutual_k(topk_indices: Any, topk_percentiles: Any, *, node_count: int) -> int:
+def _local_neighbor_quality(topk_values: Any) -> Any:
+    import torch
+
+    row_p90 = torch.quantile(topk_values, 0.90, dim=1, keepdim=True)
+    background = torch.quantile(topk_values.reshape(-1), 0.50)
+    row_spread = (
+        torch.quantile(topk_values, 0.90, dim=1, keepdim=True)
+        - torch.quantile(topk_values, 0.50, dim=1, keepdim=True)
+    ).clamp_min(1e-3)
+    return torch.sigmoid((row_p90 - background) / row_spread)
+
+
+def _choose_adaptive_mutual_k(topk_indices: Any, *, node_count: int) -> int:
     max_k = int(topk_indices.shape[1])
     if max_k <= 0:
         return 0
@@ -1139,7 +1191,7 @@ def _choose_adaptive_mutual_k(topk_indices: Any, topk_percentiles: Any, *, node_
     for candidate_k in range(1, max_k + 1):
         edge_indices, _weights, _density = _build_mutual_graph(
             topk_indices,
-            topk_percentiles,
+            _ones_like_topk_indices(topk_indices),
             k=candidate_k,
         )
         stats = _graph_stats(node_count=node_count, edge_indices=edge_indices)

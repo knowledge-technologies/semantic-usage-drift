@@ -555,6 +555,30 @@ def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
     assert set(_timeline_score_bins(timestamps, ranking_bin="year")) == {"2020"}
 
 
+def test_local_gap_weights_preserve_local_similarity_contrast() -> None:
+    import torch
+
+    from tracecc.inventory import _local_gap_directed_weights
+
+    values = torch.tensor(
+        [
+            [0.99, 0.98, 0.97],
+            [0.99, 0.95, 0.90],
+        ],
+        dtype=torch.float32,
+    )
+
+    weights = _local_gap_directed_weights(
+        values,
+        alpha=0.25,
+        beta=1.0,
+        quality_gamma=0.5,
+    )
+
+    assert torch.all(weights[:, :-1] > weights[:, 1:])
+    assert weights[1, 0] / weights[1, 1] > weights[0, 0] / weights[0, 1]
+
+
 def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
     from tracecc.inventory import build_timeline_sense_inventory
 
