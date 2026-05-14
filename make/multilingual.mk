@@ -14,7 +14,13 @@ ML_INDEX_WORKERS ?= 32
 ML_EMBEDDING_DTYPE ?= bfloat16
 ML_EMBEDDING_DEVICES ?= 0
 ML_REPORT_DIR ?= reports/ml_keyword_prefix
+ML_SENSE_REPORT ?= $(ML_REPORT_DIR)/sense_report.html
 ML_SNIPPET_REPORT_DIR ?= $(ML_REPORT_DIR)/snippet_report
+ML_SENSE_MAX_SAMPLE ?= 30000
+ML_SENSE_CONTEXT_WORDS ?= 10
+ML_SENSE_RANKING_BIN ?= quarter
+ML_SENSE_NULL_PERMUTATIONS ?= 100
+ML_SENSE_REPORT_TITLE ?= Whole-Timeline Multilingual Sense Report
 ML_WINDOWS ?= 3M,1Y,5Y
 ML_MIN_SUPPORT ?= 10
 ML_HEATMAP_MIN_SUPPORT ?= 10
@@ -36,6 +42,10 @@ ML_EMBED_SOURCES := \
 	src/tracecc/prefix_pipeline.py \
 	src/tracecc/pipeline_state.py \
 	src/tracecc/text.py
+ML_REPORT_SOURCES := \
+	src/tracecc/cli.py \
+	src/tracecc/inventory.py \
+	src/tracecc/visualize.py
 
 ML_RSYNC_EXCLUDES := \
 	--exclude=.git \
@@ -75,6 +85,16 @@ $(STATE_DIR)/ml-embed.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > ML_CONTEXT_RADIUS=$(ML_CONTEXT_RADIUS)
 > ML_EMBEDDING_DTYPE=$(ML_EMBEDDING_DTYPE)
 > ML_EMBEDDING_DEVICES=$(ML_EMBEDDING_DEVICES))
+
+$(STATE_DIR)/ml-report.params: Makefile make/multilingual.mk | $(STATE_DIR)
+> $(call write_param_file,ML_DB=$(ML_DB)
+> ML_SENSE_REPORT=$(ML_SENSE_REPORT)
+> ML_EMBEDDING_RUN_ID=$(ML_EMBEDDING_RUN_ID)
+> ML_SENSE_MAX_SAMPLE=$(ML_SENSE_MAX_SAMPLE)
+> ML_SENSE_CONTEXT_WORDS=$(ML_SENSE_CONTEXT_WORDS)
+> ML_SENSE_RANKING_BIN=$(ML_SENSE_RANKING_BIN)
+> ML_SENSE_NULL_PERMUTATIONS=$(ML_SENSE_NULL_PERMUTATIONS)
+> ML_SENSE_REPORT_TITLE=$(ML_SENSE_REPORT_TITLE))
 
 prepare-remote-dir:
 > $(SSH) $(REMOTE_HOST) "mkdir -p $(REMOTE_DIR)"
@@ -148,25 +168,31 @@ ml-embed: $(ML_EMBED_STAMP)
 ml-prefix: $(ML_EMBED_STAMP)
 .PHONY: ml-prefix
 
-$(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(ML_DB) | $(STATE_DIR)
-> python -m tracecc.cli prefix-report \
+$(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(ML_DB) $(STATE_DIR)/ml-report.params $(ML_REPORT_SOURCES) | $(STATE_DIR)
+> python -m tracecc.cli sense-report \
 >   --db $(ML_DB) \
->   --out $(ML_REPORT_DIR) \
->   --windows $(ML_WINDOWS) \
->   --min-support $(ML_MIN_SUPPORT) \
->   --heatmap-min-support $(ML_HEATMAP_MIN_SUPPORT)
+>   --out $(ML_SENSE_REPORT) \
+>   --embedding-run-id $(ML_EMBEDDING_RUN_ID) \
+>   --max-sample $(ML_SENSE_MAX_SAMPLE) \
+>   --context-words $(ML_SENSE_CONTEXT_WORDS) \
+>   --ranking-bin $(ML_SENSE_RANKING_BIN) \
+>   --null-permutations $(ML_SENSE_NULL_PERMUTATIONS) \
+>   --title "$(ML_SENSE_REPORT_TITLE)"
 > touch $@
 
 ml-report: $(ML_REPORT_STAMP)
 .PHONY: ml-report
 
 ml-report-only:
-> python -m tracecc.cli prefix-report \
+> python -m tracecc.cli sense-report \
 >   --db $(ML_DB) \
->   --out $(ML_REPORT_DIR) \
->   --windows $(ML_WINDOWS) \
->   --min-support $(ML_MIN_SUPPORT) \
->   --heatmap-min-support $(ML_HEATMAP_MIN_SUPPORT)
+>   --out $(ML_SENSE_REPORT) \
+>   --embedding-run-id $(ML_EMBEDDING_RUN_ID) \
+>   --max-sample $(ML_SENSE_MAX_SAMPLE) \
+>   --context-words $(ML_SENSE_CONTEXT_WORDS) \
+>   --ranking-bin $(ML_SENSE_RANKING_BIN) \
+>   --null-permutations $(ML_SENSE_NULL_PERMUTATIONS) \
+>   --title "$(ML_SENSE_REPORT_TITLE)"
 .PHONY: ml-report-only
 
 ml-snippet-report-only: $(PREPROCESS_CONTAINER_SIF)
@@ -174,14 +200,7 @@ ml-snippet-report-only: $(PREPROCESS_CONTAINER_SIF)
 .PHONY: ml-snippet-report-only
 
 ml-snippet-report-only-host:
-> python -m tracecc.cli prefix-event-report \
->   --db $(ML_DB) \
->   --scores-dir $(ML_REPORT_DIR) \
->   --out $(ML_SNIPPET_REPORT_DIR) \
->   --top-periods $(TOP_PERIODS) \
->   --period-selection $(PERIOD_SELECTION) \
->   --top-snippets $(TOP_SNIPPETS) \
->   --context-words $(CONTEXT_WORDS)
+> $(MAKE) ml-report-only
 .PHONY: ml-snippet-report-only-host
 
 ml-run: ml-report

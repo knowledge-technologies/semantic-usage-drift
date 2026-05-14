@@ -32,10 +32,10 @@ help:
 >   '  make ml-cleaned     clean multilingual shards into one Parquet file' \
 >   '  make ml-index       ingest and index existing cleaned Parquet into DuckDB' \
 >   '  make ml-embed       embed existing indexed DuckDB occurrences' \
->   '  make ml-run         ingest, index, embed, rank, heatmap, report from cleaned Parquet' \
->   '  make ml-report-only regenerate report from existing DuckDB without prefix/embedding' \
+>   '  make ml-run         ingest, index, embed, sense report from cleaned Parquet' \
+>   '  make ml-report-only regenerate sense report from existing DuckDB' \
 >   '  make ml-snippet-report-only' \
->   '                      render multilingual peak/snippet HTML from existing prefix outputs' \
+>   '                      compatibility alias for the multilingual sense report' \
 >   '  make pipeline       ingest, targets, embed, sketch, detect' \
 >   '  make reports        full pipeline plus events, snippets, val HTML report, heatmap' \
 >   '  make timeline TIMELINE_CONCEPT=val' \
@@ -45,7 +45,8 @@ help:
 >   'Common parameters:' \
 >   '  REPORT_CONCEPT=val TOP_PERIODS=20 PERIOD_SELECTION=auto TOP_SNIPPETS=5' \
 >   '  WINDOW=30D,6M,2Y WINDOW_STEP=1D MIN_SUPPORT=10 BASELINE=adjacent' \
->   '  ML_WINDOWS=3M,1Y,5Y ML_MIN_SUPPORT=10 ML_HEATMAP_MIN_SUPPORT=10' \
+>   '  ML_SENSE_RANKING_BIN=quarter ML_SENSE_MAX_SAMPLE=30000' \
+>   '  ML_SENSE_CONTEXT_WORDS=10 ML_SENSE_NULL_PERMUTATIONS=100' \
 >   '  EVENT_WINDOW=7D EVENT_WINDOW_STEP=1D EVENT_MIN_SUPPORT=1' \
 >   '  VECTOR_DIM=32 PRECISION=float16' \
 >   '' \
