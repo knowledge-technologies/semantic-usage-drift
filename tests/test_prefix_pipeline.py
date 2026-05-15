@@ -10,7 +10,6 @@ from tracecc.ingest import ingest_corpus
 from tracecc.pipeline_state import record_step_state, stable_config_hash, step_state_status
 from tracecc.prefix_pipeline import (
     DEFAULT_PREFIX_DIM,
-    _SimHashNearDuplicateIndex,
     embed_word_occurrences_to_prefix,
     index_mwe_occurrences,
     index_word_occurrences,
@@ -408,7 +407,9 @@ def test_prefix_embedding_skips_near_duplicate_target_contexts(tmp_path: Path) -
     assert [context.document_id for context in embedder.contexts] == ["d1", "d3"]
 
 
-def test_prefix_embedding_skips_near_duplicate_documents(tmp_path: Path) -> None:
+def test_prefix_embedding_skips_near_duplicate_document_context_groups(
+    tmp_path: Path,
+) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     text = (
@@ -451,14 +452,6 @@ def test_prefix_embedding_skips_near_duplicate_documents(tmp_path: Path) -> None
     assert occurrence_count == 3
     assert embedded_count == 2
     assert [context.document_id for context in embedder.contexts] == ["d1", "d3"]
-
-
-def test_simhash_index_finds_threshold_match_spread_across_bands() -> None:
-    index = _SimHashNearDuplicateIndex(threshold=12)
-    index.add(0)
-    near_value = sum(1 << bit for bit in [0, 16, 32, 48, 64, 80, 96, 112])
-
-    assert index.contains_near_duplicate(near_value)
 
 
 def test_target_rule_indexing_removes_exact_duplicate_documents(tmp_path: Path) -> None:
