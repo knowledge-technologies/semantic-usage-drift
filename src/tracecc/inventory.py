@@ -151,6 +151,7 @@ LOCAL_GAP_WEIGHT_ALPHA = 0.25
 LOCAL_RANK_WEIGHT_BETA = 1.0
 LOCAL_QUALITY_WEIGHT_GAMMA = 0.5
 SYMMETRIC_ONE_WAY_EDGE_PENALTY = 0.5
+DEFAULT_CPM_RESOLUTION = 0.0005
 MIN_RANKING_EFFECTIVE_DOCS = 500.0
 MIN_RANKING_ACTIVE_BINS = 6
 MIN_RANKING_SENSE_ENTROPY = 0.35
@@ -984,7 +985,7 @@ def _cluster_occurrences(
             raw_labels=labels,
             realized_mutual_k=realized_k,
             graph_density=graph_density,
-            resolution=_adaptive_resolution(node_count=len(frame), density=graph_density),
+            resolution=DEFAULT_CPM_RESOLUTION,
         )
 
     import igraph as ig
@@ -992,7 +993,7 @@ def _cluster_occurrences(
 
     graph = ig.Graph(n=len(frame), edges=edge_indices, directed=False)
     graph.es["weight"] = edge_weights
-    resolution = _adaptive_resolution(node_count=len(frame), density=graph_density)
+    resolution = DEFAULT_CPM_RESOLUTION
     partition = leidenalg.find_partition(
         graph,
         leidenalg.CPMVertexPartition,
@@ -1420,14 +1421,6 @@ def _graph_stats(node_count: int, edge_indices: list[tuple[int, int]]) -> _Graph
         average_degree=average_degree,
         largest_component_ratio=largest_component / float(node_count),
     )
-
-
-def _adaptive_resolution(*, node_count: int, density: float) -> float:
-    density_factor = float(np.clip(density / 0.15 if density > 0 else 0.0, 0.5, 3.0))
-    # Keep smaller samples slightly more separable without making 20-item and
-    # 500-item inventories behave like different clustering regimes.
-    size_factor = float(np.clip(np.sqrt(100.0 / float(max(node_count, 1))), 0.8, 1.25))
-    return float(np.clip(0.1 * density_factor * size_factor, 0.05, 0.5))
 
 
 def _merge_tiny_communities(
