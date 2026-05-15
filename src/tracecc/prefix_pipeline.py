@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import multiprocessing as mp
 import os
 import queue
 import re
+import tempfile
 import traceback
 import uuid
 from bisect import bisect_left
 from collections.abc import Iterable, Sequence
+from contextlib import redirect_stderr
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Protocol, cast
@@ -34,11 +37,11 @@ WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
 DEFAULT_PREFIX_DIM = 32
 DEFAULT_DOCUMENT_EMBEDDING_DIM = DEFAULT_PREFIX_DIM
 _EMBEDDING_CANDIDATE_TABLE_PREFIX = "_tracecc_embedding_candidates"
-_CONTEXT_LSH_NGRAM = 3
-_CONTEXT_LSH_BAND_COUNT = 16
-_CONTEXT_LSH_BAND_SIZE = 4
-_CONTEXT_LSH_SEED = 123
-_CONTEXT_LSH_JACCARD_THRESHOLD = 0.86
+_TEXT_DEDUP_NGRAM = 3
+_TEXT_DEDUP_THRESHOLD = 0.85
+_TEXT_DEDUP_NUM_PERM = 128
+_TEXT_DEDUP_MIN_LENGTH = 1
+_TEXT_DEDUP_MIN_OCCURRENCES = 1000
 
 
 class PrefixEmbedder(Protocol):
@@ -192,7 +195,6 @@ def embed_word_occurrences_to_documents(
         raise ValueError("dimension must be positive")
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
-    _require_lsh_extension(connection)
     connection.execute("DELETE FROM lemma_document_embeddings")
     candidate_table = _embedding_candidate_table_name("single")
     total_occurrences = _materialize_embedding_candidates(
@@ -315,7 +317,6 @@ def embed_word_occurrences_to_documents_multi_gpu(
     candidate_table = _embedding_candidate_table_name("single")
     connection = duckdb.connect(db_path)
     try:
-        _require_lsh_extension(connection)
         connection.execute("DELETE FROM lemma_document_embeddings")
         total_occurrences = _materialize_embedding_candidates(
             connection,
@@ -914,20 +915,6 @@ def _embedding_candidate_table_name(run_id: str) -> str:
     return f"{_EMBEDDING_CANDIDATE_TABLE_PREFIX}_{digest}"
 
 
-def _require_lsh_extension(connection: duckdb.DuckDBPyConnection) -> None:
-    _configure_duckdb_threads(connection)
-    extension_directory = os.environ.get("DUCKDB_EXTENSION_DIRECTORY")
-    if extension_directory:
-        connection.execute("SET extension_directory = ?", [extension_directory])
-    try:
-        connection.execute("LOAD lsh")
-    except duckdb.Error as error:
-        raise RuntimeError(
-            "DuckDB LSH extension is required for context near-deduplication. "
-            "Install it with: INSTALL lsh FROM community;"
-        ) from error
-
-
 def _configure_duckdb_threads(connection: duckdb.DuckDBPyConnection) -> None:
     raw_value = os.environ.get("TRACECC_DUCKDB_THREADS")
     if not raw_value:
@@ -939,6 +926,36 @@ def _configure_duckdb_threads(connection: duckdb.DuckDBPyConnection) -> None:
     if thread_count <= 0:
         raise ValueError("TRACECC_DUCKDB_THREADS must be positive")
     connection.execute(f"SET threads = {thread_count}")
+
+
+def _env_int(name: str, default: int) -> int:
+    raw_value = os.environ.get(name)
+    if raw_value is None or raw_value == "":
+        return default
+    try:
+        value = int(raw_value)
+    except ValueError as error:
+        raise ValueError(f"{name} must be an integer") from error
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return value
+
+
+def _env_float(name: str, default: float) -> float:
+    raw_value = os.environ.get(name)
+    if raw_value is None or raw_value == "":
+        return default
+    try:
+        value = float(raw_value)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a number") from error
+    if not 0.0 < value <= 1.0:
+        raise ValueError(f"{name} must be in (0, 1]")
+    return value
+
+
+def _sql_string_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 def _materialize_embedding_candidates(
@@ -1057,82 +1074,141 @@ def _materialize_embedding_candidates(
         WHERE rn = 1
         """
     )
-    _materialize_context_lsh_candidates(
+    _materialize_text_dedup_candidates(
         connection,
         source_table=exact_table,
         target_table=table_name,
         table_kind=table_kind,
+        show_progress=True,
     )
     connection.execute(f"DROP TABLE IF EXISTS {exact_table}")
     connection.execute(f"DROP TABLE IF EXISTS {raw_table}")
     return int(connection.execute(f"SELECT count(*) FROM {table_name}").fetchone()[0])
 
 
-def _materialize_context_lsh_candidates(
+def _materialize_text_dedup_candidates(
     connection: duckdb.DuckDBPyConnection,
     *,
     source_table: str,
     target_table: str,
     table_kind: str,
+    show_progress: bool,
 ) -> None:
-    _require_lsh_extension(connection)
     connection.execute(f"DROP TABLE IF EXISTS {target_table}")
+    survivor_table = f"{target_table}_survivors"
+    connection.execute(f"DROP TABLE IF EXISTS {survivor_table}")
+    connection.execute(
+        f"""
+        CREATE {table_kind} {survivor_table} (
+            occurrence_id VARCHAR
+        )
+        """
+    )
+    lemma_rows = connection.execute(
+        f"""
+        SELECT lemma_id, count(*) AS occurrence_count
+        FROM {source_table}
+        GROUP BY lemma_id
+        ORDER BY occurrence_count DESC, lemma_id
+        """
+    ).fetchall()
+    if not lemma_rows:
+        connection.execute(
+            f"""
+            CREATE {table_kind} {target_table} AS
+            SELECT
+                occurrence_id,
+                document_id,
+                lemma_id,
+                timestamp,
+                context_text,
+                target_start,
+                target_end
+            FROM {source_table}
+            WHERE false
+            """
+        )
+        connection.execute(f"DROP TABLE IF EXISTS {survivor_table}")
+        return
+
+    num_proc = _env_int("TRACECC_TEXT_DEDUP_NUM_PROC", 0)
+    threshold = _env_float("TRACECC_TEXT_DEDUP_THRESHOLD", _TEXT_DEDUP_THRESHOLD)
+    num_perm = _env_int("TRACECC_TEXT_DEDUP_NUM_PERM", _TEXT_DEDUP_NUM_PERM)
+    if num_perm <= 0:
+        raise ValueError("TRACECC_TEXT_DEDUP_NUM_PERM must be positive")
+    ngram = _env_int("TRACECC_TEXT_DEDUP_NGRAM", _TEXT_DEDUP_NGRAM)
+    if ngram <= 0:
+        raise ValueError("TRACECC_TEXT_DEDUP_NGRAM must be positive")
+    min_length = _env_int("TRACECC_TEXT_DEDUP_MIN_LENGTH", _TEXT_DEDUP_MIN_LENGTH)
+    if min_length <= 0:
+        raise ValueError("TRACECC_TEXT_DEDUP_MIN_LENGTH must be positive")
+    min_occurrences = _env_int(
+        "TRACECC_TEXT_DEDUP_MIN_OCCURRENCES",
+        _TEXT_DEDUP_MIN_OCCURRENCES,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="tracecc-text-dedup-") as tmp_dir:
+        tmp_path = os.fspath(tmp_dir)
+        input_path = os.path.join(tmp_path, "lemma_contexts.parquet")
+        cache_dir = os.path.join(tmp_path, "hf-cache")
+        for lemma_id, occurrence_count in progress_iter(
+            lemma_rows,
+            enabled=show_progress,
+            total=len(lemma_rows),
+            desc="Text-dedup lemmas",
+            unit="lemma",
+        ):
+            if int(occurrence_count) < min_occurrences:
+                connection.execute(
+                    f"""
+                    INSERT INTO {survivor_table}
+                    SELECT occurrence_id
+                    FROM {source_table}
+                    WHERE lemma_id = ?
+                    """,
+                    [lemma_id],
+                )
+                continue
+            connection.execute(
+                f"""
+                COPY (
+                    SELECT
+                        occurrence_id,
+                        context_text
+                    FROM {source_table}
+                    WHERE lemma_id = ?
+                    ORDER BY timestamp, document_id, occurrence_id
+                ) TO {_sql_string_literal(input_path)} (FORMAT PARQUET)
+                """,
+                [lemma_id],
+            )
+            survivor_ids = _text_dedup_surviving_occurrence_ids(
+                input_path=input_path,
+                cache_dir=cache_dir,
+                num_proc=num_proc,
+                threshold=threshold,
+                num_perm=num_perm,
+                ngram=ngram,
+                min_length=min_length,
+            )
+            if not survivor_ids:
+                continue
+            survivor_frame = pd.DataFrame({"occurrence_id": survivor_ids})
+            connection.register("_tracecc_text_dedup_survivors", survivor_frame)
+            try:
+                connection.execute(
+                    f"""
+                    INSERT INTO {survivor_table}
+                    SELECT occurrence_id
+                    FROM _tracecc_text_dedup_survivors
+                    """
+                )
+            finally:
+                connection.unregister("_tracecc_text_dedup_survivors")
+
     connection.execute(
         f"""
         CREATE {table_kind} {target_table} AS
-        WITH grouped AS (
-            SELECT
-                lemma_id,
-                document_id,
-                min(timestamp) AS first_timestamp,
-                min(occurrence_id) AS first_occurrence_id,
-                string_agg(context_text, '\n' ORDER BY occurrence_id) AS signature_text
-            FROM {source_table}
-            GROUP BY lemma_id, document_id
-        ),
-        context_groups AS (
-            SELECT
-                row_number() OVER (
-                    ORDER BY lemma_id, first_timestamp, document_id, first_occurrence_id
-                ) AS group_id,
-                lemma_id,
-                document_id,
-                signature_text
-            FROM grouped
-        ),
-        group_bands AS (
-            SELECT
-                group_id,
-                lemma_id,
-                band_hash
-            FROM context_groups,
-            UNNEST(
-                lsh_min(
-                    signature_text,
-                    {_CONTEXT_LSH_NGRAM},
-                    {_CONTEXT_LSH_BAND_COUNT},
-                    {_CONTEXT_LSH_BAND_SIZE},
-                    {_CONTEXT_LSH_SEED}
-                )
-            ) AS bands(band_hash)
-        ),
-        duplicate_groups AS (
-            SELECT DISTINCT later.group_id
-            FROM group_bands later
-            JOIN group_bands earlier
-                ON later.lemma_id = earlier.lemma_id
-                AND later.band_hash = earlier.band_hash
-                AND earlier.group_id < later.group_id
-            JOIN context_groups later_group
-                ON later_group.group_id = later.group_id
-            JOIN context_groups earlier_group
-                ON earlier_group.group_id = earlier.group_id
-            WHERE lsh_jaccard(
-                later_group.signature_text,
-                earlier_group.signature_text,
-                {_CONTEXT_LSH_NGRAM}
-            ) >= {_CONTEXT_LSH_JACCARD_THRESHOLD}
-        )
         SELECT
             source.occurrence_id,
             source.document_id,
@@ -1142,11 +1218,67 @@ def _materialize_context_lsh_candidates(
             source.target_start,
             source.target_end
         FROM {source_table} source
-        JOIN context_groups groups USING (lemma_id, document_id)
-        LEFT JOIN duplicate_groups duplicates USING (group_id)
-        WHERE duplicates.group_id IS NULL
+        JOIN {survivor_table} survivors USING (occurrence_id)
         """
     )
+    connection.execute(f"DROP TABLE IF EXISTS {survivor_table}")
+
+
+def _text_dedup_surviving_occurrence_ids(
+    *,
+    input_path: str,
+    cache_dir: str,
+    num_proc: int,
+    threshold: float,
+    num_perm: int,
+    ngram: int,
+    min_length: int,
+) -> list[str]:
+    try:
+        from text_dedup.config import Config, MinHashAlgorithmConfig
+        from text_dedup.config.debug import DebugConfig
+        from text_dedup.config.io import LocalInputConfig, OutputConfig
+        from text_dedup.minhash import (
+            assign,
+            cluster,
+            fingerprint,
+            load_and_preprocess,
+            remove_duplicates,
+        )
+    except ImportError as error:
+        raise RuntimeError(
+            "text-dedup is required for context near-deduplication. "
+            "Install the text-dedup package or rebuild the preprocess container."
+        ) from error
+
+    config = Config.model_construct(
+        input=LocalInputConfig(
+            read_arguments={
+                "path": "parquet",
+                "data_files": input_path,
+                "split": "train",
+                "cache_dir": cache_dir,
+            }
+        ),
+        algorithm=MinHashAlgorithmConfig(
+            algorithm_name="minhash",
+            text_column="context_text",
+            num_proc=num_proc,
+            num_perm=num_perm,
+            ngram_size=ngram,
+            threshold=threshold,
+            min_length=min_length,
+        ),
+        output=OutputConfig(output_dir=os.path.join(cache_dir, "unused-output")),
+        debug=DebugConfig(),
+    )
+    with redirect_stderr(io.StringIO()):
+        data, _original_len, _filtered_len = load_and_preprocess(config)
+        embedded = fingerprint(config, data)
+        assignment = cluster(config, embedded)
+        assigned = assign(config, data, assignment)
+        final_data = remove_duplicates(config, assigned)
+    return [str(value) for value in final_data["occurrence_id"]]
 
 
 def _load_word_contexts(

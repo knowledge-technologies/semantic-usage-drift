@@ -19,24 +19,9 @@ From: python:3.12
     uv venv --seed /opt/venv
     uv pip install --python /opt/venv --no-cache --torch-backend cu128 /opt/tracecc
 
-    mkdir -p /opt/duckdb/extensions
-    /opt/venv/bin/python - <<'PY'
-import duckdb
-
-connection = duckdb.connect(
-    ":memory:",
-    config={"extension_directory": "/opt/duckdb/extensions"},
-)
-try:
-    connection.execute("INSTALL lsh FROM community")
-finally:
-    connection.close()
-PY
-
 %environment
     export PATH="/opt/venv/bin:/root/.local/bin:/usr/local/bin:$PATH"
     export PYTHONPATH="/work/src:/opt/tracecc/src:/opt/venv/lib/python3.12/site-packages:$PYTHONPATH"
-    export DUCKDB_EXTENSION_DIRECTORY="/opt/duckdb/extensions"
     export https_proxy=http://proxy.invalid:8080
     export http_proxy=http://proxy.invalid:8080
     export no_proxy=127.0.0.0/8,0.0.0.0,localhost

@@ -16,6 +16,7 @@ dependencies = [
     "plotly>=5.24",
     "pyarrow>=17.0",
     "scipy>=1.14",
+    "text-dedup>=0.4.1",
     "torch>=2.4",
     "tqdm>=4.66",
     "transformers>=4.45",

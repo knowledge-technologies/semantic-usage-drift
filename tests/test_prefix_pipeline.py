@@ -3,6 +3,7 @@ from pathlib import Path
 import duckdb
 import numpy as np
 import pandas as pd
+import pytest
 
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
@@ -360,7 +361,11 @@ def test_prefix_embedding_skips_duplicate_target_contexts(tmp_path: Path) -> Non
     assert [(str(row[0]), int(row[1])) for row in rows] == [("d1", 1), ("d3", 1)]
 
 
-def test_prefix_embedding_skips_near_duplicate_target_contexts(tmp_path: Path) -> None:
+def test_prefix_embedding_skips_near_duplicate_target_contexts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TRACECC_TEXT_DEDUP_MIN_OCCURRENCES", "2")
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     shared = (
@@ -409,7 +414,9 @@ def test_prefix_embedding_skips_near_duplicate_target_contexts(tmp_path: Path) -
 
 def test_prefix_embedding_skips_near_duplicate_document_context_groups(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("TRACECC_TEXT_DEDUP_MIN_OCCURRENCES", "2")
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     text = (
@@ -451,7 +458,7 @@ def test_prefix_embedding_skips_near_duplicate_document_context_groups(
 
     assert occurrence_count == 3
     assert embedded_count == 2
-    assert [context.document_id for context in embedder.contexts] == ["d1", "d3"]
+    assert {context.document_id for context in embedder.contexts} == {"d2", "d3"}
 
 
 def test_target_rule_indexing_removes_exact_duplicate_documents(tmp_path: Path) -> None:
