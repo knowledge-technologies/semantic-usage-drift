@@ -550,6 +550,249 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
     assert "globalno segrevanje" in html
 
 
+def _insert_dedup_occurrence(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    occurrence_id: str,
+    lemma_id: int,
+    document_id: str,
+    timestamp: str,
+    lemma_text: str,
+    vector: list[float],
+    text: str | None = None,
+) -> None:
+    document_text = text or f"Before {lemma_text} after."
+    char_start = document_text.index(lemma_text)
+    char_end = char_start + len(lemma_text)
+    connection.execute(
+        """
+        INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
+        VALUES (?, ?, ?, '{}'::JSON, 'test')
+        """,
+        [document_id, timestamp, document_text],
+    )
+    connection.execute(
+        """
+        INSERT INTO word_occurrences (
+            occurrence_id, lemma_id, document_id, char_start, char_end, timestamp
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        [occurrence_id, lemma_id, document_id, char_start, char_end, timestamp],
+    )
+    connection.execute(
+        """
+        INSERT INTO lemma_occurrence_embeddings (
+            occurrence_id, lemma_id, document_id, timestamp, model_name,
+            dimension, vector
+        )
+        VALUES (?, ?, ?, ?, 'fake', 2, ?)
+        """,
+        [occurrence_id, lemma_id, document_id, timestamp, vector],
+    )
+
+
+def test_suppress_duplicate_occurrences_marks_duplicate_contexts() -> None:
+    from tracecc.dedup import suppress_duplicate_occurrences
+
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
+    for index in range(1, 4):
+        _insert_dedup_occurrence(
+            connection,
+            occurrence_id=f"o{index}",
+            lemma_id=1,
+            document_id=f"d{index}",
+            timestamp=f"2020-01-0{index}",
+            lemma_text="target",
+            vector=[1.0, 0.0],
+        )
+
+    result = suppress_duplicate_occurrences(
+        connection,
+        min_cluster_size=2,
+        top_per_cluster=3,
+        max_sample=10,
+    )
+    rows = connection.execute(
+        """
+        SELECT occurrence_id, suppressed
+        FROM lemma_occurrence_embeddings
+        ORDER BY occurrence_id
+        """
+    ).fetchall()
+
+    assert result.suppressed == 2
+    assert rows == [("o1", False), ("o2", True), ("o3", True)]
+
+
+def test_suppress_duplicate_occurrences_does_not_compare_across_concepts() -> None:
+    from tracecc.dedup import suppress_duplicate_occurrences
+
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'alpha'), (2, 'beta')")
+    _insert_dedup_occurrence(
+        connection,
+        occurrence_id="o1",
+        lemma_id=1,
+        document_id="d1",
+        timestamp="2020-01-01",
+        lemma_text="target",
+        vector=[1.0, 0.0],
+        text="Before target after.",
+    )
+    _insert_dedup_occurrence(
+        connection,
+        occurrence_id="o2",
+        lemma_id=2,
+        document_id="d2",
+        timestamp="2020-01-02",
+        lemma_text="target",
+        vector=[1.0, 0.0],
+        text="Before target after.",
+    )
+
+    result = suppress_duplicate_occurrences(
+        connection,
+        min_cluster_size=2,
+        top_per_cluster=2,
+        max_sample=10,
+    )
+    suppressed = connection.execute(
+        "SELECT COUNT(*) FROM lemma_occurrence_embeddings WHERE suppressed = true"
+    ).fetchone()[0]
+
+    assert result.suppressed == 0
+    assert suppressed == 0
+
+
+def test_suppress_duplicate_occurrences_dry_run_does_not_mutate_db(
+    tmp_path: Path,
+) -> None:
+    from typer.testing import CliRunner
+
+    from tracecc.cli import app
+
+    db_path = tmp_path / "dedup.duckdb"
+    connection = duckdb.connect(str(db_path))
+    ensure_schema(connection)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
+    for index in range(1, 4):
+        _insert_dedup_occurrence(
+            connection,
+            occurrence_id=f"o{index}",
+            lemma_id=1,
+            document_id=f"d{index}",
+            timestamp=f"2020-01-0{index}",
+            lemma_text="target",
+            vector=[1.0, 0.0],
+        )
+    connection.close()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "suppress-duplicate-occurrences",
+            "--db",
+            str(db_path),
+            "--min-cluster-size",
+            "2",
+            "--top-per-cluster",
+            "3",
+            "--dry-run",
+        ],
+    )
+    connection = duckdb.connect(str(db_path))
+    suppressed = connection.execute(
+        "SELECT COUNT(*) FROM lemma_occurrence_embeddings WHERE suppressed = true"
+    ).fetchone()[0]
+    connection.close()
+
+    assert result.exit_code == 0
+    assert "Would suppress 2 duplicate occurrences" in result.stdout
+    assert suppressed == 0
+
+
+def test_dedup_reduces_timeline_sense_inventory_available_nodes() -> None:
+    from tracecc.dedup import suppress_duplicate_occurrences
+    from tracecc.inventory import timeline_sense_inventory_for_concept
+
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
+    for index in range(1, 4):
+        _insert_dedup_occurrence(
+            connection,
+            occurrence_id=f"o{index}",
+            lemma_id=1,
+            document_id=f"d{index}",
+            timestamp=f"2020-01-0{index}",
+            lemma_text="target",
+            vector=[1.0, 0.0],
+        )
+
+    before = timeline_sense_inventory_for_concept(connection, concept_id="target", max_sample=10)
+    suppress_duplicate_occurrences(
+        connection,
+        min_cluster_size=2,
+        top_per_cluster=3,
+        max_sample=10,
+    )
+    after = timeline_sense_inventory_for_concept(connection, concept_id="target", max_sample=10)
+
+    assert before is not None
+    assert after is not None
+    assert before.available_nodes == 3
+    assert after.available_nodes == 1
+
+
+def test_sense_report_does_not_mutate_suppressed(tmp_path: Path) -> None:
+    from typer.testing import CliRunner
+
+    from tracecc.cli import app
+
+    db_path = tmp_path / "report.duckdb"
+    out_path = tmp_path / "report.html"
+    connection = duckdb.connect(str(db_path))
+    ensure_schema(connection)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
+    for index in range(1, 4):
+        _insert_dedup_occurrence(
+            connection,
+            occurrence_id=f"o{index}",
+            lemma_id=1,
+            document_id=f"d{index}",
+            timestamp=f"2020-01-0{index}",
+            lemma_text="target",
+            vector=[1.0, 0.0],
+        )
+    connection.close()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sense-report",
+            "--db",
+            str(db_path),
+            "--out",
+            str(out_path),
+            "--max-sample",
+            "10",
+        ],
+    )
+    connection = duckdb.connect(str(db_path))
+    suppressed = connection.execute(
+        "SELECT COUNT(*) FROM lemma_occurrence_embeddings WHERE suppressed = true"
+    ).fetchone()[0]
+    connection.close()
+
+    assert result.exit_code == 0
+    assert suppressed == 0
+    assert out_path.exists()
+
+
 def test_timeline_sense_inventory_fetches_only_representative_contexts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

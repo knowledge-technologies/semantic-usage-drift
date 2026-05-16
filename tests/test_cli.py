@@ -39,6 +39,14 @@ def test_sense_report_help_uses_document_embedding_run() -> None:
     assert "--ranking-bin" in result.stdout
 
 
+def test_suppress_duplicate_occurrences_help() -> None:
+    result = CliRunner().invoke(app, ["suppress-duplicate-occurrences", "--help"])
+
+    assert result.exit_code == 0
+    assert "Mark near-duplicate occurrence embeddings as suppressed" in result.stdout
+    assert "--dry-run" in result.stdout
+
+
 def test_min_support_sets_both_thresholds() -> None:
     assert resolve_support_thresholds(
         min_support="10",

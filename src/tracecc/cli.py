@@ -480,6 +480,83 @@ def sense_report(
     typer.echo(f"Wrote {out}")
 
 
+@app.command()
+def suppress_duplicate_occurrences(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    concept_id: Annotated[
+        str | None,
+        typer.Option("--concept-id", help="Only deduplicate one target concept."),
+    ] = None,
+    max_sample: Annotated[
+        int,
+        typer.Option("--max-sample", help="Maximum sampled occurrence embeddings per concept."),
+    ] = 30000,
+    passes: Annotated[
+        int,
+        typer.Option("--passes", help="Maximum sampled dedup passes per concept."),
+    ] = 3,
+    context_words: Annotated[
+        int,
+        typer.Option("--context-words", help="Words of context on each side of the target."),
+    ] = 10,
+    top_per_cluster: Annotated[
+        int,
+        typer.Option(
+            "--top-per-cluster",
+            help="Centroid-nearest occurrences to inspect before expanding a duplicate cluster.",
+        ),
+    ] = 100,
+    min_cluster_size: Annotated[
+        int,
+        typer.Option("--min-cluster-size", help="Minimum cluster size considered for dedup."),
+    ] = 20,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Print planned suppressions without updating the DB."),
+    ] = False,
+) -> None:
+    """Mark near-duplicate occurrence embeddings as suppressed before report generation."""
+    from tracecc.dedup import suppress_duplicate_occurrences as suppress_duplicates
+
+    if max_sample <= 0:
+        raise typer.BadParameter("--max-sample must be positive")
+    if passes <= 0:
+        raise typer.BadParameter("--passes must be positive")
+    if context_words < 0:
+        raise typer.BadParameter("--context-words must be non-negative")
+    if top_per_cluster <= 0:
+        raise typer.BadParameter("--top-per-cluster must be positive")
+    if min_cluster_size <= 1:
+        raise typer.BadParameter("--min-cluster-size must be greater than 1")
+
+    connection = connect(db)
+    try:
+        result = suppress_duplicates(
+            connection,
+            concept_id=concept_id,
+            max_sample=max_sample,
+            passes=passes,
+            context_words=context_words,
+            top_per_cluster=top_per_cluster,
+            min_cluster_size=min_cluster_size,
+            dry_run=dry_run,
+        )
+    finally:
+        connection.close()
+
+    mode = "Would suppress" if dry_run else "Suppressed"
+    typer.echo(
+        f"{mode} {result.suppressed} duplicate occurrences "
+        f"across {len(result.concepts)} concepts."
+    )
+    for concept in result.concepts:
+        typer.echo(
+            f"{concept.concept_id}: {concept.suppressed} "
+            f"of {concept.sampled_nodes}/{concept.available_nodes} sampled occurrences "
+            f"over {concept.passes_run} pass(es)"
+        )
+
+
 def _document_embedding_concepts(connection: object) -> list[str]:
     rows = connection.execute(  # type: ignore[attr-defined]
         """

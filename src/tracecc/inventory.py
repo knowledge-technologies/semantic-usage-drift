@@ -921,6 +921,7 @@ def _cluster_occurrences(
     mutual_k: int,
     tiny_fraction: float,
     seed: int,
+    resolution: float = DEFAULT_CPM_RESOLUTION,
 ) -> _ClusterResult:
     if len(frame) <= 1:
         labels = np.zeros(len(frame), dtype=int)
@@ -929,7 +930,7 @@ def _cluster_occurrences(
             raw_labels=labels,
             realized_mutual_k=0,
             graph_density=0.0,
-            resolution=0.05,
+            resolution=resolution,
         )
 
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
@@ -943,7 +944,7 @@ def _cluster_occurrences(
             raw_labels=labels,
             realized_mutual_k=0,
             graph_density=0.0,
-            resolution=0.05,
+            resolution=resolution,
         )
 
     topk_values, topk_indices = _topk_similar_vectors(vectors, k=max_k)
@@ -980,7 +981,7 @@ def _cluster_occurrences(
             raw_labels=labels,
             realized_mutual_k=realized_k,
             graph_density=graph_density,
-            resolution=DEFAULT_CPM_RESOLUTION,
+            resolution=resolution,
         )
 
     import igraph as ig
@@ -988,7 +989,6 @@ def _cluster_occurrences(
 
     graph = ig.Graph(n=len(frame), edges=edge_indices, directed=False)
     graph.es["weight"] = edge_weights
-    resolution = DEFAULT_CPM_RESOLUTION
     partition = leidenalg.find_partition(
         graph,
         leidenalg.CPMVertexPartition,
