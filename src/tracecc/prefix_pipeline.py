@@ -1,9 +1,8 @@
-"""Document-level semantic sense pipeline for target-rule corpora."""
+"""Occurrence-level semantic sense pipeline for target-rule corpora."""
 
 from __future__ import annotations
 
 import hashlib
-import io
 import math
 import multiprocessing as mp
 import os
@@ -14,7 +13,6 @@ import traceback
 import uuid
 from bisect import bisect_left
 from collections.abc import Iterable, Sequence
-from contextlib import redirect_stderr
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Protocol, cast
@@ -24,7 +22,7 @@ import numpy as np
 import pandas as pd
 
 from tracecc.embeddings import OccurrenceContext, l2_normalize
-from tracecc.progress import progress_iter
+from tracecc.progress import progress_iter, progress_message
 from tracecc.sketch import parse_window_spec
 from tracecc.text import (
     TextSpan,
@@ -37,11 +35,6 @@ WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
 DEFAULT_PREFIX_DIM = 32
 DEFAULT_DOCUMENT_EMBEDDING_DIM = DEFAULT_PREFIX_DIM
 _EMBEDDING_CANDIDATE_TABLE_PREFIX = "_tracecc_embedding_candidates"
-_TEXT_DEDUP_NGRAM = 3
-_TEXT_DEDUP_THRESHOLD = 0.85
-_TEXT_DEDUP_NUM_PERM = 128
-_TEXT_DEDUP_MIN_LENGTH = 1
-_TEXT_DEDUP_MIN_OCCURRENCES = 1000
 
 
 class PrefixEmbedder(Protocol):
@@ -168,7 +161,7 @@ def embed_word_occurrences_to_prefix(
     batch_size: int = 256,
     show_progress: bool = False,
 ) -> int:
-    """Compatibility wrapper for the document-level embedding writer."""
+    """Compatibility wrapper for the occurrence-level embedding writer."""
     return embed_word_occurrences_to_documents(
         connection,
         embedder,
@@ -190,12 +183,12 @@ def embed_word_occurrences_to_documents(
     batch_size: int = 256,
     show_progress: bool = False,
 ) -> int:
-    """Embed deduplicated occurrences and store one normalized vector per document."""
+    """Embed occurrence contexts and store one normalized vector per occurrence."""
     if dimension <= 0:
         raise ValueError("dimension must be positive")
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
-    connection.execute("DELETE FROM lemma_document_embeddings")
+    connection.execute("DELETE FROM lemma_occurrence_embeddings")
     candidate_table = _embedding_candidate_table_name("single")
     total_occurrences = _materialize_embedding_candidates(
         connection,
@@ -203,6 +196,7 @@ def embed_word_occurrences_to_documents(
         context_tokens=context_tokens,
         chunk_size=max(batch_size * 4, 1000),
         temporary=True,
+        show_progress=show_progress,
     )
     if total_occurrences == 0:
         connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
@@ -211,23 +205,6 @@ def embed_word_occurrences_to_documents(
 
     try:
         embedded_count = 0
-        document_sums: dict[tuple[int, str], np.ndarray] = {}
-        document_counts: dict[tuple[int, str], int] = {}
-        document_timestamps: dict[tuple[int, str], pd.Timestamp] = {}
-        cursor = connection.execute(
-            f"""
-            SELECT
-                occurrence_id,
-                document_id,
-                lemma_id,
-                timestamp,
-                context_text,
-                target_start,
-                target_end
-            FROM {candidate_table}
-            ORDER BY occurrence_id
-            """
-        )
         for batch_index in progress_iter(
             range(total_batches),
             enabled=show_progress,
@@ -235,36 +212,44 @@ def embed_word_occurrences_to_documents(
             desc="Embedding prefix batches",
             unit="batch",
         ):
-            _ = batch_index
-            rows = cursor.fetchmany(batch_size)
+            rows = connection.execute(
+                f"""
+                SELECT
+                    occurrence_id,
+                    document_id,
+                    lemma_id,
+                    timestamp,
+                    context_text,
+                    target_start,
+                    target_end
+                FROM {candidate_table}
+                ORDER BY occurrence_id
+                LIMIT ? OFFSET ?
+                """,
+                [batch_size, batch_index * batch_size],
+            ).fetchall()
             if not rows:
                 break
             batch = _candidate_contexts_from_rows(rows)
             vectors, failures = embedder.encode(batch)
+            records: list[dict[str, object]] = []
             for context, vector, failure in zip(batch, vectors, failures, strict=True):
                 if failure is not None:
                     continue
                 normalized = _normalized_prefix(vector, dimension=dimension)
-                lemma_id = int(context.concept_id)
-                key = (lemma_id, str(context.document_id))
-                document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
-                document_sums[key] += normalized
-                document_counts[key] = document_counts.get(key, 0) + 1
-                timestamp = pd.Timestamp(context.timestamp)
-                existing_timestamp = document_timestamps.get(key)
-                if existing_timestamp is None or timestamp < existing_timestamp:
-                    document_timestamps[key] = timestamp
+                records.append(
+                    {
+                        "occurrence_id": str(context.occurrence_id),
+                        "lemma_id": int(context.concept_id),
+                        "document_id": str(context.document_id),
+                        "timestamp": pd.Timestamp(context.timestamp),
+                        "model_name": model_name,
+                        "dimension": dimension,
+                        "vector": normalized.astype(float).tolist(),
+                    }
+                )
                 embedded_count += 1
-
-        if document_sums:
-            _replace_document_embeddings(
-                connection,
-                model_name=model_name,
-                document_sums=document_sums,
-                document_counts=document_counts,
-                document_timestamps=document_timestamps,
-                dimension=dimension,
-            )
+            _insert_occurrence_embeddings(connection, records)
         return embedded_count
     finally:
         connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
@@ -281,7 +266,7 @@ def embed_word_occurrences_to_prefix_multi_gpu(
     batch_size: int = 256,
     show_progress: bool = False,
 ) -> int:
-    """Compatibility wrapper for multi-process document-level embedding."""
+    """Compatibility wrapper for multi-process occurrence-level embedding."""
     return embed_word_occurrences_to_documents_multi_gpu(
         db_path,
         model_name=model_name,
@@ -305,7 +290,7 @@ def embed_word_occurrences_to_documents_multi_gpu(
     batch_size: int = 256,
     show_progress: bool = False,
 ) -> int:
-    """Embed word occurrences across devices and store document-level vectors."""
+    """Embed word occurrences across devices and store occurrence-level vectors."""
     if dimension <= 0:
         raise ValueError("dimension must be positive")
     if batch_size <= 0:
@@ -317,13 +302,14 @@ def embed_word_occurrences_to_documents_multi_gpu(
     candidate_table = _embedding_candidate_table_name("single")
     connection = duckdb.connect(db_path)
     try:
-        connection.execute("DELETE FROM lemma_document_embeddings")
+        connection.execute("DELETE FROM lemma_occurrence_embeddings")
         total_occurrences = _materialize_embedding_candidates(
             connection,
             table_name=candidate_table,
             context_tokens=context_tokens,
             chunk_size=max(batch_size * 4, 1000),
             temporary=False,
+            show_progress=show_progress,
         )
     finally:
         connection.close()
@@ -335,108 +321,87 @@ def embed_word_occurrences_to_documents_multi_gpu(
             cleanup_connection.close()
         return 0
 
-    context = mp.get_context("spawn")
-    progress_queue: mp.Queue = context.Queue()
-    result_queue: mp.Queue = context.Queue()
-    processes = [
-        context.Process(
-            target=_embed_word_occurrence_gpu_worker,
-            kwargs={
-                "db_path": db_path,
-                "model_name": model_name,
-                "device": _cuda_device_name(device),
-                "dtype": dtype,
-                "dimension": dimension,
-                "context_tokens": context_tokens,
-                "batch_size": batch_size,
-                "candidate_table": candidate_table,
-                "worker_index": worker_index,
-                "worker_count": len(normalized_devices),
-                "progress_queue": progress_queue,
-                "result_queue": result_queue,
-            },
-        )
-        for worker_index, device in enumerate(normalized_devices)
-    ]
-    for process in processes:
-        process.start()
-
-    completed = 0
+    parquet_paths: list[str] = []
     embedded_count = 0
-    all_document_sums: dict[tuple[int, str], np.ndarray] = {}
-    all_document_counts: dict[tuple[int, str], int] = {}
-    all_document_timestamps: dict[tuple[int, str], pd.Timestamp] = {}
-    progress = progress_iter(
-        range(total_occurrences),
-        enabled=show_progress,
-        total=total_occurrences,
-        desc=f"Embedding prefix occurrences ({len(processes)} GPUs)",
-        unit="occurrence",
-    )
-    progress_iterator = iter(progress)
-    try:
-        while completed < len(processes):
-            try:
-                message = result_queue.get(timeout=0.2)
-            except queue.Empty as error:
-                _drain_embedding_progress(progress_queue, progress_iterator)
-                if any(process.exitcode not in (None, 0) for process in processes):
-                    failed = [process.exitcode for process in processes if process.exitcode]
-                    raise RuntimeError(
-                        f"Embedding worker exited unexpectedly: {failed}"
-                    ) from error
-                continue
-
-            _drain_embedding_progress(progress_queue, progress_iterator)
-            kind = message[0]
-            if kind == "error":
-                _kind, worker_index, formatted_traceback = message
-                raise RuntimeError(
-                    f"Embedding worker {worker_index} failed:\n{formatted_traceback}"
-                )
-            if kind != "done":
-                raise RuntimeError(f"Unknown embedding worker message: {kind}")
-            (
-                _kind,
-                _worker_index,
-                worker_embedded,
-                document_sums,
-                document_counts,
-                timestamps,
-            ) = message
-            embedded_count += int(worker_embedded)
-            _merge_document_aggregates(
-                all_document_sums,
-                all_document_counts,
-                all_document_timestamps,
-                document_sums,
-                document_counts,
-                timestamps,
-                dimension=dimension,
+    with tempfile.TemporaryDirectory(prefix="tracecc-occurrence-embeddings-") as output_dir:
+        context = mp.get_context("spawn")
+        progress_queue: mp.Queue = context.Queue()
+        result_queue: mp.Queue = context.Queue()
+        processes = [
+            context.Process(
+                target=_embed_word_occurrence_gpu_worker,
+                kwargs={
+                    "db_path": db_path,
+                    "model_name": model_name,
+                    "device": _cuda_device_name(device),
+                    "dtype": dtype,
+                    "dimension": dimension,
+                    "context_tokens": context_tokens,
+                    "batch_size": batch_size,
+                    "candidate_table": candidate_table,
+                    "worker_index": worker_index,
+                    "worker_count": len(normalized_devices),
+                    "output_dir": output_dir,
+                    "progress_queue": progress_queue,
+                    "result_queue": result_queue,
+                },
             )
-            completed += 1
-        _drain_embedding_progress(progress_queue, progress_iterator)
-    finally:
+            for worker_index, device in enumerate(normalized_devices)
+        ]
         for process in processes:
-            process.join(timeout=1)
-            if process.is_alive():
-                process.terminate()
-                process.join(timeout=5)
+            process.start()
 
-    connection = duckdb.connect(db_path)
-    try:
-        if all_document_sums:
-            _replace_document_embeddings(
-                connection,
-                model_name=model_name,
-                document_sums=all_document_sums,
-                document_counts=all_document_counts,
-                document_timestamps=all_document_timestamps,
-                dimension=dimension,
-            )
-        connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
-    finally:
-        connection.close()
+        completed = 0
+        progress = progress_iter(
+            range(total_occurrences),
+            enabled=show_progress,
+            total=total_occurrences,
+            desc=f"Embedding prefix occurrences ({len(processes)} GPUs)",
+            unit="occurrence",
+        )
+        progress_iterator = iter(progress)
+        try:
+            while completed < len(processes):
+                try:
+                    message = result_queue.get(timeout=0.2)
+                except queue.Empty as error:
+                    _drain_embedding_progress(progress_queue, progress_iterator)
+                    if any(process.exitcode not in (None, 0) for process in processes):
+                        failed = [process.exitcode for process in processes if process.exitcode]
+                        raise RuntimeError(
+                            f"Embedding worker exited unexpectedly: {failed}"
+                        ) from error
+                    continue
+
+                _drain_embedding_progress(progress_queue, progress_iterator)
+                kind = message[0]
+                if kind == "error":
+                    _kind, worker_index, formatted_traceback = message
+                    raise RuntimeError(
+                        f"Embedding worker {worker_index} failed:\n{formatted_traceback}"
+                    )
+                if kind == "file":
+                    _kind, worker_embedded, parquet_path = message
+                    embedded_count += int(worker_embedded)
+                    parquet_paths.append(str(parquet_path))
+                    continue
+                if kind != "done":
+                    raise RuntimeError(f"Unknown embedding worker message: {kind}")
+                completed += 1
+            _drain_embedding_progress(progress_queue, progress_iterator)
+        finally:
+            for process in processes:
+                process.join(timeout=1)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(timeout=5)
+
+        connection = duckdb.connect(db_path)
+        try:
+            _insert_occurrence_embedding_parquets(connection, parquet_paths)
+            connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
+        finally:
+            connection.close()
     return embedded_count
 
 
@@ -928,36 +893,6 @@ def _configure_duckdb_threads(connection: duckdb.DuckDBPyConnection) -> None:
     connection.execute(f"SET threads = {thread_count}")
 
 
-def _env_int(name: str, default: int) -> int:
-    raw_value = os.environ.get(name)
-    if raw_value is None or raw_value == "":
-        return default
-    try:
-        value = int(raw_value)
-    except ValueError as error:
-        raise ValueError(f"{name} must be an integer") from error
-    if value < 0:
-        raise ValueError(f"{name} must be non-negative")
-    return value
-
-
-def _env_float(name: str, default: float) -> float:
-    raw_value = os.environ.get(name)
-    if raw_value is None or raw_value == "":
-        return default
-    try:
-        value = float(raw_value)
-    except ValueError as error:
-        raise ValueError(f"{name} must be a number") from error
-    if not 0.0 < value <= 1.0:
-        raise ValueError(f"{name} must be in (0, 1]")
-    return value
-
-
-def _sql_string_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
-
-
 def _materialize_embedding_candidates(
     connection: duckdb.DuckDBPyConnection,
     *,
@@ -965,18 +900,17 @@ def _materialize_embedding_candidates(
     context_tokens: int,
     chunk_size: int,
     temporary: bool,
+    show_progress: bool,
 ) -> int:
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
-    raw_table = f"{table_name}_raw"
-    exact_table = f"{table_name}_exact"
+    _configure_duckdb_threads(connection)
     table_kind = "TEMP TABLE" if temporary else "TABLE"
     connection.execute(f"DROP TABLE IF EXISTS {table_name}")
-    connection.execute(f"DROP TABLE IF EXISTS {raw_table}")
-    connection.execute(f"DROP TABLE IF EXISTS {exact_table}")
+    progress_message("Materializing embedding context windows", enabled=show_progress)
     connection.execute(
         f"""
-        CREATE {table_kind} {raw_table} AS
+        CREATE {table_kind} {table_name} AS
         WITH tokenized AS (
             SELECT
                 o.occurrence_id,
@@ -1050,235 +984,7 @@ def _materialize_embedding_candidates(
         FROM contexts
         """
     )
-
-    connection.execute(
-        f"""
-        CREATE {table_kind} {exact_table} AS
-        SELECT
-            occurrence_id,
-            document_id,
-            lemma_id,
-            timestamp,
-            context_text,
-            target_start,
-            target_end
-        FROM (
-            SELECT
-                *,
-                row_number() OVER (
-                    PARTITION BY lemma_id, context_text, target_start, target_end
-                    ORDER BY timestamp, document_id, occurrence_id
-                ) AS rn
-            FROM {raw_table}
-        )
-        WHERE rn = 1
-        """
-    )
-    _materialize_text_dedup_candidates(
-        connection,
-        source_table=exact_table,
-        target_table=table_name,
-        table_kind=table_kind,
-        show_progress=True,
-    )
-    connection.execute(f"DROP TABLE IF EXISTS {exact_table}")
-    connection.execute(f"DROP TABLE IF EXISTS {raw_table}")
     return int(connection.execute(f"SELECT count(*) FROM {table_name}").fetchone()[0])
-
-
-def _materialize_text_dedup_candidates(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    source_table: str,
-    target_table: str,
-    table_kind: str,
-    show_progress: bool,
-) -> None:
-    connection.execute(f"DROP TABLE IF EXISTS {target_table}")
-    survivor_table = f"{target_table}_survivors"
-    connection.execute(f"DROP TABLE IF EXISTS {survivor_table}")
-    connection.execute(
-        f"""
-        CREATE {table_kind} {survivor_table} (
-            occurrence_id VARCHAR
-        )
-        """
-    )
-    lemma_rows = connection.execute(
-        f"""
-        SELECT lemma_id, count(*) AS occurrence_count
-        FROM {source_table}
-        GROUP BY lemma_id
-        ORDER BY occurrence_count DESC, lemma_id
-        """
-    ).fetchall()
-    if not lemma_rows:
-        connection.execute(
-            f"""
-            CREATE {table_kind} {target_table} AS
-            SELECT
-                occurrence_id,
-                document_id,
-                lemma_id,
-                timestamp,
-                context_text,
-                target_start,
-                target_end
-            FROM {source_table}
-            WHERE false
-            """
-        )
-        connection.execute(f"DROP TABLE IF EXISTS {survivor_table}")
-        return
-
-    num_proc = _env_int("TRACECC_TEXT_DEDUP_NUM_PROC", 0)
-    threshold = _env_float("TRACECC_TEXT_DEDUP_THRESHOLD", _TEXT_DEDUP_THRESHOLD)
-    num_perm = _env_int("TRACECC_TEXT_DEDUP_NUM_PERM", _TEXT_DEDUP_NUM_PERM)
-    if num_perm <= 0:
-        raise ValueError("TRACECC_TEXT_DEDUP_NUM_PERM must be positive")
-    ngram = _env_int("TRACECC_TEXT_DEDUP_NGRAM", _TEXT_DEDUP_NGRAM)
-    if ngram <= 0:
-        raise ValueError("TRACECC_TEXT_DEDUP_NGRAM must be positive")
-    min_length = _env_int("TRACECC_TEXT_DEDUP_MIN_LENGTH", _TEXT_DEDUP_MIN_LENGTH)
-    if min_length <= 0:
-        raise ValueError("TRACECC_TEXT_DEDUP_MIN_LENGTH must be positive")
-    min_occurrences = _env_int(
-        "TRACECC_TEXT_DEDUP_MIN_OCCURRENCES",
-        _TEXT_DEDUP_MIN_OCCURRENCES,
-    )
-
-    with tempfile.TemporaryDirectory(prefix="tracecc-text-dedup-") as tmp_dir:
-        tmp_path = os.fspath(tmp_dir)
-        input_path = os.path.join(tmp_path, "lemma_contexts.parquet")
-        cache_dir = os.path.join(tmp_path, "hf-cache")
-        for lemma_id, occurrence_count in progress_iter(
-            lemma_rows,
-            enabled=show_progress,
-            total=len(lemma_rows),
-            desc="Text-dedup lemmas",
-            unit="lemma",
-        ):
-            if int(occurrence_count) < min_occurrences:
-                connection.execute(
-                    f"""
-                    INSERT INTO {survivor_table}
-                    SELECT occurrence_id
-                    FROM {source_table}
-                    WHERE lemma_id = ?
-                    """,
-                    [lemma_id],
-                )
-                continue
-            connection.execute(
-                f"""
-                COPY (
-                    SELECT
-                        occurrence_id,
-                        context_text
-                    FROM {source_table}
-                    WHERE lemma_id = ?
-                    ORDER BY timestamp, document_id, occurrence_id
-                ) TO {_sql_string_literal(input_path)} (FORMAT PARQUET)
-                """,
-                [lemma_id],
-            )
-            survivor_ids = _text_dedup_surviving_occurrence_ids(
-                input_path=input_path,
-                cache_dir=cache_dir,
-                num_proc=num_proc,
-                threshold=threshold,
-                num_perm=num_perm,
-                ngram=ngram,
-                min_length=min_length,
-            )
-            if not survivor_ids:
-                continue
-            survivor_frame = pd.DataFrame({"occurrence_id": survivor_ids})
-            connection.register("_tracecc_text_dedup_survivors", survivor_frame)
-            try:
-                connection.execute(
-                    f"""
-                    INSERT INTO {survivor_table}
-                    SELECT occurrence_id
-                    FROM _tracecc_text_dedup_survivors
-                    """
-                )
-            finally:
-                connection.unregister("_tracecc_text_dedup_survivors")
-
-    connection.execute(
-        f"""
-        CREATE {table_kind} {target_table} AS
-        SELECT
-            source.occurrence_id,
-            source.document_id,
-            source.lemma_id,
-            source.timestamp,
-            source.context_text,
-            source.target_start,
-            source.target_end
-        FROM {source_table} source
-        JOIN {survivor_table} survivors USING (occurrence_id)
-        """
-    )
-    connection.execute(f"DROP TABLE IF EXISTS {survivor_table}")
-
-
-def _text_dedup_surviving_occurrence_ids(
-    *,
-    input_path: str,
-    cache_dir: str,
-    num_proc: int,
-    threshold: float,
-    num_perm: int,
-    ngram: int,
-    min_length: int,
-) -> list[str]:
-    try:
-        from text_dedup.config import Config, MinHashAlgorithmConfig
-        from text_dedup.config.debug import DebugConfig
-        from text_dedup.config.io import LocalInputConfig, OutputConfig
-        from text_dedup.minhash import (
-            assign,
-            cluster,
-            fingerprint,
-            load_and_preprocess,
-            remove_duplicates,
-        )
-    except ImportError as error:
-        raise RuntimeError(
-            "text-dedup is required for context near-deduplication. "
-            "Install the text-dedup package or rebuild the preprocess container."
-        ) from error
-
-    config = Config.model_construct(
-        input=LocalInputConfig(
-            read_arguments={
-                "path": "parquet",
-                "data_files": input_path,
-                "split": "train",
-                "cache_dir": cache_dir,
-            }
-        ),
-        algorithm=MinHashAlgorithmConfig(
-            algorithm_name="minhash",
-            text_column="context_text",
-            num_proc=num_proc,
-            num_perm=num_perm,
-            ngram_size=ngram,
-            threshold=threshold,
-            min_length=min_length,
-        ),
-        output=OutputConfig(output_dir=os.path.join(cache_dir, "unused-output")),
-        debug=DebugConfig(),
-    )
-    with redirect_stderr(io.StringIO()):
-        data, _original_len, _filtered_len = load_and_preprocess(config)
-        embedded = fingerprint(config, data)
-        assignment = cluster(config, embedded)
-        assigned = assign(config, data, assignment)
-        final_data = remove_duplicates(config, assigned)
-    return [str(value) for value in final_data["occurrence_id"]]
 
 
 def _load_word_contexts(
@@ -1394,6 +1100,7 @@ def _embed_word_occurrence_gpu_worker(
     candidate_table: str,
     worker_index: int,
     worker_count: int,
+    output_dir: str,
     progress_queue: mp.Queue,
     result_queue: mp.Queue,
 ) -> None:
@@ -1425,64 +1132,44 @@ def _embed_word_occurrence_gpu_worker(
                 [worker_count, worker_index],
             )
             embedded_count = 0
-            document_sums: dict[tuple[int, str], np.ndarray] = {}
-            document_counts: dict[tuple[int, str], int] = {}
-            document_timestamps: dict[tuple[int, str], pd.Timestamp] = {}
+            batch_index = 0
             while True:
                 rows = cursor.fetchmany(batch_size)
                 if not rows:
                     break
                 batch = _candidate_contexts_from_rows(rows)
                 vectors, failures = embedder.encode(batch)
+                records: list[dict[str, object]] = []
                 for context, vector, failure in zip(batch, vectors, failures, strict=True):
                     if failure is not None:
                         continue
                     normalized = _normalized_prefix(vector, dimension=dimension)
-                    lemma_id = int(context.concept_id)
-                    key = (lemma_id, str(context.document_id))
-                    document_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
-                    document_sums[key] += normalized
-                    document_counts[key] = document_counts.get(key, 0) + 1
-                    timestamp = pd.Timestamp(context.timestamp)
-                    existing_timestamp = document_timestamps.get(key)
-                    if existing_timestamp is None or timestamp < existing_timestamp:
-                        document_timestamps[key] = timestamp
+                    records.append(
+                        {
+                            "occurrence_id": str(context.occurrence_id),
+                            "lemma_id": int(context.concept_id),
+                            "document_id": str(context.document_id),
+                            "timestamp": pd.Timestamp(context.timestamp),
+                            "model_name": model_name,
+                            "dimension": dimension,
+                            "vector": normalized.astype(float).tolist(),
+                        }
+                    )
                     embedded_count += 1
+                if records:
+                    output_path = os.path.join(
+                        output_dir,
+                        f"worker-{worker_index:03d}-batch-{batch_index:08d}.parquet",
+                    )
+                    pd.DataFrame.from_records(records).to_parquet(output_path, index=False)
+                    result_queue.put(("file", len(records), output_path))
+                    batch_index += 1
                 progress_queue.put(len(rows))
-            result_queue.put(
-                (
-                    "done",
-                    worker_index,
-                    embedded_count,
-                    document_sums,
-                    document_counts,
-                    document_timestamps,
-                )
-            )
+            result_queue.put(("done", worker_index, embedded_count))
         finally:
             connection.close()
     except Exception:
         result_queue.put(("error", worker_index, traceback.format_exc()))
-
-
-def _merge_document_aggregates(
-    target_sums: dict[tuple[int, str], np.ndarray],
-    target_counts: dict[tuple[int, str], int],
-    target_timestamps: dict[tuple[int, str], pd.Timestamp],
-    source_sums: dict[tuple[int, str], np.ndarray],
-    source_counts: dict[tuple[int, str], int],
-    source_timestamps: dict[tuple[int, str], pd.Timestamp],
-    *,
-    dimension: int,
-) -> None:
-    for key, vector_sum in source_sums.items():
-        target_sums.setdefault(key, np.zeros(dimension, dtype=np.float32))
-        target_sums[key] += vector_sum.astype(np.float32)
-        target_counts[key] = target_counts.get(key, 0) + int(source_counts[key])
-        timestamp = pd.Timestamp(source_timestamps[key])
-        existing_timestamp = target_timestamps.get(key)
-        if existing_timestamp is None or timestamp < existing_timestamp:
-            target_timestamps[key] = timestamp
 
 
 def _normalized_prefix(vector: Iterable[float], *, dimension: int) -> np.ndarray:
@@ -1492,67 +1179,87 @@ def _normalized_prefix(vector: Iterable[float], *, dimension: int) -> np.ndarray
     return l2_normalize(array[:dimension]).astype(np.float32)
 
 
-def _replace_document_embeddings(
+def _insert_occurrence_embeddings(
     connection: duckdb.DuckDBPyConnection,
-    *,
-    model_name: str,
-    document_sums: dict[tuple[int, str], np.ndarray],
-    document_counts: dict[tuple[int, str], int],
-    document_timestamps: dict[tuple[int, str], pd.Timestamp],
-    dimension: int,
+    records: list[dict[str, object]],
 ) -> None:
-    if not document_sums:
+    if not records:
         return
-    records: list[dict[str, object]] = []
-    for (lemma_id, document_id), vector_sum in sorted(document_sums.items()):
-        occurrence_count = int(document_counts[(lemma_id, document_id)])
-        mean = vector_sum.astype(np.float32) / float(max(occurrence_count, 1))
-        records.append(
-            {
-                "lemma_id": int(lemma_id),
-                "document_id": str(document_id),
-                "timestamp": pd.Timestamp(document_timestamps[(lemma_id, document_id)]),
-                "model_name": model_name,
-                "dimension": dimension,
-                "occurrence_count": occurrence_count,
-                "vector": l2_normalize(mean).astype(float).tolist(),
-            }
-        )
     frame = pd.DataFrame.from_records(records)
-    for column in ["document_id", "model_name"]:
+    for column in ["occurrence_id", "document_id", "model_name"]:
         frame[column] = frame[column].astype(str).astype(object)
-    connection.register("_tracecc_lemma_document_embeddings", frame)
+    connection.register("_tracecc_lemma_occurrence_embeddings", frame)
     try:
         connection.execute(
             """
-            INSERT INTO lemma_document_embeddings (
+            INSERT INTO lemma_occurrence_embeddings (
+                occurrence_id,
                 lemma_id,
                 document_id,
                 timestamp,
                 model_name,
                 dimension,
-                occurrence_count,
                 vector
             )
             SELECT
+                occurrence_id,
                 lemma_id,
                 document_id,
                 timestamp,
                 model_name,
                 dimension,
-                occurrence_count,
                 vector
-            FROM _tracecc_lemma_document_embeddings
-            ON CONFLICT (lemma_id, document_id) DO UPDATE SET
+            FROM _tracecc_lemma_occurrence_embeddings
+            ON CONFLICT (occurrence_id) DO UPDATE SET
+                lemma_id = excluded.lemma_id,
+                document_id = excluded.document_id,
                 timestamp = excluded.timestamp,
                 model_name = excluded.model_name,
                 dimension = excluded.dimension,
-                occurrence_count = excluded.occurrence_count,
+                suppressed = false,
                 vector = excluded.vector
             """
         )
     finally:
-        connection.unregister("_tracecc_lemma_document_embeddings")
+        connection.unregister("_tracecc_lemma_occurrence_embeddings")
+
+
+def _insert_occurrence_embedding_parquets(
+    connection: duckdb.DuckDBPyConnection,
+    parquet_paths: Sequence[str],
+) -> None:
+    for parquet_path in parquet_paths:
+        connection.execute(
+            """
+            INSERT INTO lemma_occurrence_embeddings (
+                occurrence_id,
+                lemma_id,
+                document_id,
+                timestamp,
+                model_name,
+                dimension,
+                vector
+            )
+            SELECT
+                occurrence_id,
+                lemma_id,
+                document_id,
+                timestamp,
+                model_name,
+                dimension,
+                vector
+            FROM read_parquet(?)
+            ON CONFLICT (occurrence_id) DO UPDATE SET
+                lemma_id = excluded.lemma_id,
+                document_id = excluded.document_id,
+                timestamp = excluded.timestamp,
+                model_name = excluded.model_name,
+                dimension = excluded.dimension,
+                suppressed = false,
+                vector = excluded.vector
+            """,
+            [parquet_path],
+        )
 
 
 def _merge_batch_prefix(

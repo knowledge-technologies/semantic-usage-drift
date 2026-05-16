@@ -404,7 +404,7 @@ def sense_report(
         typer.Option("--title", help="Report title."),
     ] = "Whole-Timeline Sense Report",
 ) -> None:
-    """Render a whole-timeline sense-cluster report from document embeddings."""
+    """Render a whole-timeline sense-cluster report from occurrence embeddings."""
     from tracecc.inventory import (
         render_timeline_sense_inventory_html,
         timeline_sense_inventory_for_concept,
@@ -458,7 +458,7 @@ def sense_report(
                             f"<h2>{rank}. {_html_escape(inventory.concept_id)}</h2>"
                             '<span class="targetSummaryMeta">'
                             f"score {inventory.change_score.score:.4f}; "
-                            f"{inventory.available_nodes} documents</span>"
+                            f"{inventory.available_nodes} occurrences</span>"
                             "</summary>"
                         ),
                         render_timeline_sense_inventory_html(inventory),
@@ -484,8 +484,9 @@ def _document_embedding_concepts(connection: object) -> list[str]:
     rows = connection.execute(  # type: ignore[attr-defined]
         """
         SELECT l.lemma
-        FROM lemma_document_embeddings e
+        FROM lemma_occurrence_embeddings e
         JOIN lemmas l USING (lemma_id)
+        WHERE e.suppressed = false
         GROUP BY l.lemma
         ORDER BY COUNT(*) DESC, l.lemma
         """,
@@ -504,7 +505,7 @@ def _sense_report_html(
     body = sections or [
         (
             '<section class="legend"><h2>No Senses</h2>'
-            "<p>No document embeddings were available.</p></section>"
+            "<p>No occurrence embeddings were available.</p></section>"
         )
     ]
     return "\n".join(

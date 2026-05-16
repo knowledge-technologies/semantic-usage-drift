@@ -24,6 +24,7 @@ class CommunityExample:
     highlight_end: int | None = None
     term: str = ""
     document_id: str = ""
+    occurrence_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -468,7 +469,7 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
             '<div class="senseInventoryIntro">',
             (
                 "<p>"
-                f"Leiden inventory over {inventory.sampled_nodes} sampled document aggregates "
+                f"Leiden inventory over {inventory.sampled_nodes} sampled occurrences "
                 f"from {inventory.available_nodes} available "
                 f"(cap {inventory.max_sample}, mutual k={inventory.realized_mutual_k}, "
                 f"density {inventory.graph_density:.3f})."
@@ -501,7 +502,7 @@ def timeline_sense_inventory_for_concept(
     null_permutations: int = 100,
     seed: int = 13,
 ) -> TimelineSenseInventory | None:
-    """Load sampled document embeddings for one concept and build its timeline inventory."""
+    """Load sampled occurrence embeddings for one concept and build its timeline inventory."""
     lemma_row = connection.execute(
         "SELECT lemma_id FROM lemmas WHERE lemma = ?",
         [concept_id],
@@ -513,8 +514,8 @@ def timeline_sense_inventory_for_concept(
         connection.execute(
             """
             SELECT COUNT(*)
-            FROM lemma_document_embeddings
-            WHERE lemma_id = ?
+            FROM lemma_occurrence_embeddings
+            WHERE lemma_id = ? AND suppressed = false
             """,
             [lemma_id],
         ).fetchone()[0]
@@ -533,22 +534,23 @@ def timeline_sense_inventory_for_concept(
             """
             WITH ordered AS (
                 SELECT
-                    row_number() OVER (ORDER BY e.timestamp, e.document_id) - 1 AS idx,
+                    row_number() OVER (ORDER BY e.timestamp, e.document_id, e.occurrence_id) - 1
+                        AS idx,
+                    e.occurrence_id,
                     e.document_id,
                     e.timestamp,
-                    e.occurrence_count,
                     e.vector
-                FROM lemma_document_embeddings e
-                WHERE e.lemma_id = ?
+                FROM lemma_occurrence_embeddings e
+                WHERE e.lemma_id = ? AND e.suppressed = false
             )
             SELECT
+                o.occurrence_id,
                 o.document_id,
                 o.timestamp,
-                o.occurrence_count,
                 o.vector
             FROM ordered o
             JOIN _tracecc_timeline_sample_indices s USING (idx)
-            ORDER BY o.timestamp, o.document_id
+            ORDER BY o.timestamp, o.document_id, o.occurrence_id
             """,
             [lemma_id],
         ).fetchdf()
@@ -569,18 +571,18 @@ def timeline_sense_inventory_for_concept(
         cluster_result.labels,
         fallback_term=concept_id,
     )
-    representative_document_ids = sorted(
+    representative_occurrence_ids = sorted(
         {
-            example.document_id
+            example.occurrence_id
             for community in preliminary_communities
             for example in community.examples
-            if example.document_id
+            if example.occurrence_id
         }
     )
-    examples = _document_context_examples(
+    examples = _occurrence_context_examples(
         connection,
         lemma_id=lemma_id,
-        document_ids=representative_document_ids,
+        occurrence_ids=representative_occurrence_ids,
         context_words=context_words,
     )
     return _build_clustered_timeline_sense_inventory(
@@ -606,58 +608,51 @@ def _timeline_sample_indices(total_count: int, *, max_sample: int, seed: int) ->
     return sorted(int(value) for value in rng.choice(total_count, size=max_sample, replace=False))
 
 
-def _document_context_examples(
+def _occurrence_context_examples(
     connection: duckdb.DuckDBPyConnection,
     *,
     lemma_id: int,
-    document_ids: list[str],
+    occurrence_ids: list[str],
     context_words: int,
 ) -> dict[str, dict[str, object]]:
-    if not document_ids:
+    if not occurrence_ids:
         return {}
-    documents = pd.DataFrame({"document_id": sorted(set(document_ids))})
-    documents["document_id"] = documents["document_id"].astype(str).astype(object)
-    connection.register("_tracecc_context_documents", documents)
+    occurrences = pd.DataFrame({"occurrence_id": sorted(set(occurrence_ids))})
+    occurrences["occurrence_id"] = occurrences["occurrence_id"].astype(str).astype(object)
+    connection.register("_tracecc_context_occurrences", occurrences)
     try:
         rows = connection.execute(
             """
-            WITH ranked AS (
-                SELECT
-                    o.document_id,
-                    l.lemma,
-                    substring(d.text, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
-                    d.text,
-                    o.char_start,
-                    o.char_end,
-                    row_number() OVER (
-                        PARTITION BY o.document_id
-                        ORDER BY o.timestamp, o.occurrence_id
-                    ) AS rn
-                FROM word_occurrences o
-                JOIN lemmas l USING (lemma_id)
-                JOIN documents d USING (document_id)
-                JOIN _tracecc_context_documents w USING (document_id)
-                WHERE o.lemma_id = ?
-            )
-            SELECT document_id, lemma, matched_text, text, char_start, char_end
-            FROM ranked
-            WHERE rn = 1
-            ORDER BY document_id
+            SELECT
+                o.occurrence_id,
+                o.document_id,
+                l.lemma,
+                substring(d.text, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
+                d.text,
+                o.char_start,
+                o.char_end
+            FROM word_occurrences o
+            JOIN lemmas l USING (lemma_id)
+            JOIN documents d USING (document_id)
+            JOIN _tracecc_context_occurrences w USING (occurrence_id)
+            WHERE o.lemma_id = ?
+            ORDER BY o.occurrence_id
             """,
             [lemma_id],
         ).fetchall()
     finally:
-        connection.unregister("_tracecc_context_documents")
+        connection.unregister("_tracecc_context_occurrences")
 
     examples: dict[str, dict[str, object]] = {}
-    for document_id, lemma, matched_text, text, char_start, char_end in rows:
+    for occurrence_id, document_id, lemma, matched_text, text, char_start, char_end in rows:
         sliced = context_slice(
             str(text),
             TextSpan(int(char_start), int(char_end)),
             token_radius=context_words,
         )
         term = str(matched_text) if matched_text is not None and str(matched_text) else str(lemma)
-        examples[str(document_id)] = {
+        examples[str(occurrence_id)] = {
+            "document_id": str(document_id),
             "term": term,
             "context_text": sliced.text,
             "highlight_start": sliced.target_span.start,
@@ -1624,7 +1619,7 @@ def _timeline_change_score(
 
     working = frame.copy()
     working["timestamp"] = pd.to_datetime(working["timestamp"])
-    weights = _document_sense_weights(working)
+    weights = _occurrence_sense_weights(working)
     binned = _timeline_score_bins(working["timestamp"], ranking_bin=ranking_bin)
     score_labels = _score_cluster_labels(labels)
     counts = _weighted_time_cluster_counts(
@@ -1690,12 +1685,8 @@ def _timeline_change_score(
     )
 
 
-def _document_sense_weights(frame: pd.DataFrame) -> np.ndarray:
-    if "occurrence_count" not in frame.columns:
-        return np.ones(len(frame), dtype=float)
-    counts = pd.to_numeric(frame["occurrence_count"], errors="coerce").fillna(1.0)
-    counts = counts.clip(lower=1.0)
-    return np.sqrt(counts.to_numpy(dtype=float))
+def _occurrence_sense_weights(frame: pd.DataFrame) -> np.ndarray:
+    return np.ones(len(frame), dtype=float)
 
 
 def _normalize_ranking_bin(ranking_bin: str) -> str:
@@ -2013,7 +2004,7 @@ def _timeline_sense_plot_uri(
                 color=color_by_label.get(str(label)),
             )
         axis.legend(loc="upper left", ncol=min(4, max(1, len(smoothed.columns))), fontsize=8)
-    axis.set_ylabel("Smoothed sampled documents")
+    axis.set_ylabel("Smoothed sampled occurrences")
     axis.set_xlabel("Time")
     axis.set_title("Whole-timeline sense mix")
     fig.autofmt_xdate()
@@ -2161,13 +2152,15 @@ def _community_examples(
     examples: list[CommunityExample] = []
     for index in ranked:
         row = members.iloc[int(index)]
+        occurrence_id = str(row.get("occurrence_id", ""))
         document_id = str(row.get("document_id", ""))
-        loaded = context_examples.get(document_id, {}) if context_examples is not None else {}
+        loaded = context_examples.get(occurrence_id, {}) if context_examples is not None else {}
         timestamp = _format_date(_timestamp(row["timestamp"]))
         term = str(loaded.get("term", row.get("term", fallback_term)))
         context_text = str(loaded.get("context_text", row.get("context_text", term)))
         highlight_start = _optional_int(loaded.get("highlight_start", row.get("highlight_start")))
         highlight_end = _optional_int(loaded.get("highlight_end", row.get("highlight_end")))
+        loaded_document_id = str(loaded.get("document_id", document_id))
         examples.append(
             CommunityExample(
                 timestamp=timestamp,
@@ -2175,7 +2168,8 @@ def _community_examples(
                 highlight_start=highlight_start,
                 highlight_end=highlight_end,
                 term=term,
-                document_id=document_id,
+                document_id=loaded_document_id,
+                occurrence_id=occurrence_id,
             )
         )
     return examples

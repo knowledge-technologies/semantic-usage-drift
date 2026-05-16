@@ -3,7 +3,6 @@ from pathlib import Path
 import duckdb
 import numpy as np
 import pandas as pd
-import pytest
 
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
@@ -122,7 +121,7 @@ def test_pipeline_step_state_detects_changed_config() -> None:
     assert step_state_status(connection, step_name="embedding-prefix", config=config) == "missing"
 
 
-def test_default_schema_uses_document_embeddings() -> None:
+def test_default_schema_uses_occurrence_embeddings() -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
 
@@ -137,7 +136,7 @@ def test_default_schema_uses_document_embeddings() -> None:
         "documents",
         "lemmas",
         "word_occurrences",
-        "lemma_document_embeddings",
+        "lemma_occurrence_embeddings",
     }.issubset(tables)
     assert {
         "lemma_document_prefix",
@@ -155,7 +154,7 @@ def test_default_schema_uses_document_embeddings() -> None:
     }.isdisjoint(tables)
 
 
-def test_embedding_stores_one_normalized_vector_per_document(tmp_path: Path) -> None:
+def test_embedding_stores_one_normalized_vector_per_occurrence(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     _ingest_small_corpus(connection, tmp_path)
@@ -170,25 +169,25 @@ def test_embedding_stores_one_normalized_vector_per_document(tmp_path: Path) -> 
 
     rows = connection.execute(
         """
-        SELECT document_id, occurrence_count, vector
-        FROM lemma_document_embeddings
+        SELECT document_id, suppressed, vector
+        FROM lemma_occurrence_embeddings
         WHERE lemma_id = ?
-        ORDER BY document_id
+        ORDER BY document_id, occurrence_id
         """,
         [alpha_id],
     ).fetchall()
 
-    assert [(row[0], int(row[1])) for row in rows] == [
-        ("d1", 1),
-        ("d2", 1),
-        ("d3", 1),
-        ("d4", 1),
+    assert [(row[0], bool(row[1])) for row in rows] == [
+        ("d1", False),
+        ("d2", False),
+        ("d3", False),
+        ("d4", False),
     ]
     assert np.allclose(np.asarray(rows[0][2], dtype=float)[:2], [1.0, 0.0])
     assert np.allclose(np.asarray(rows[2][2], dtype=float)[:2], [0.0, 1.0])
 
 
-def test_document_embeddings_average_multiple_occurrences_in_one_document(
+def test_occurrence_embeddings_keep_multiple_occurrences_in_one_document(
     tmp_path: Path,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -208,12 +207,12 @@ def test_document_embeddings_average_multiple_occurrences_in_one_document(
                 "text": "alpha",
                 "source_file": "test",
             },
-                {
-                    "document_id": "d3",
-                    "timestamp": "2020-01-02",
-                    "text": "later alpha",
-                    "source_file": "test",
-                },
+            {
+                "document_id": "d3",
+                "timestamp": "2020-01-02",
+                "text": "later alpha",
+                "source_file": "test",
+            },
         ]
     ).to_csv(corpus, index=False)
     ingest_corpus(
@@ -234,22 +233,23 @@ def test_document_embeddings_average_multiple_occurrences_in_one_document(
     alpha_id = connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'alpha'").fetchone()[0]
     rows = connection.execute(
         """
-        SELECT document_id, occurrence_count, vector
-        FROM lemma_document_embeddings
+        SELECT document_id, occurrence_id, vector
+        FROM lemma_occurrence_embeddings
         WHERE lemma_id = ?
-        ORDER BY document_id
+        ORDER BY document_id, occurrence_id
         """,
         [alpha_id],
     ).fetchall()
 
-    assert [(str(row[0]), int(row[1])) for row in rows] == [
-        ("d1", 2),
-        ("d2", 1),
-        ("d3", 1),
+    assert [str(row[0]) for row in rows] == [
+        "d1",
+        "d1",
+        "d2",
+        "d3",
     ]
 
 
-def test_document_embedding_small_corpus_generates_contexts(tmp_path: Path) -> None:
+def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     _ingest_small_corpus(connection, tmp_path)
@@ -283,7 +283,7 @@ def test_document_embedding_small_corpus_generates_contexts(tmp_path: Path) -> N
         connection.execute(
             """
             SELECT count(*)
-            FROM lemma_document_embeddings
+            FROM lemma_occurrence_embeddings
             WHERE lemma_id = ?
             """,
             [alpha_id],
@@ -309,7 +309,7 @@ def test_document_embedding_small_corpus_generates_contexts(tmp_path: Path) -> N
     assert "alpha new beta" in set(contexts["snippet"])
 
 
-def test_prefix_embedding_skips_duplicate_target_contexts(tmp_path: Path) -> None:
+def test_prefix_embedding_keeps_duplicate_target_contexts(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "corpus.csv"
@@ -347,25 +347,23 @@ def test_prefix_embedding_skips_duplicate_target_contexts(tmp_path: Path) -> Non
     alpha_id = connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'alpha'").fetchone()[0]
     rows = connection.execute(
         """
-        SELECT document_id, occurrence_count
-        FROM lemma_document_embeddings
+        SELECT document_id
+        FROM lemma_occurrence_embeddings
         WHERE lemma_id = ?
-        ORDER BY document_id
+        ORDER BY document_id, occurrence_id
         """,
         [alpha_id],
     ).fetchall()
 
     assert occurrence_count == 3
-    assert embedded_count == 2
-    assert [context.document_id for context in embedder.contexts] == ["d1", "d3"]
-    assert [(str(row[0]), int(row[1])) for row in rows] == [("d1", 1), ("d3", 1)]
+    assert embedded_count == 3
+    assert {context.document_id for context in embedder.contexts} == {"d1", "d2", "d3"}
+    assert [str(row[0]) for row in rows] == ["d1", "d2", "d3"]
 
 
-def test_prefix_embedding_skips_near_duplicate_target_contexts(
+def test_prefix_embedding_keeps_near_duplicate_target_contexts(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("TRACECC_TEXT_DEDUP_MIN_OCCURRENCES", "2")
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     shared = (
@@ -408,15 +406,13 @@ def test_prefix_embedding_skips_near_duplicate_target_contexts(
     )
 
     assert occurrence_count == 3
-    assert embedded_count == 2
-    assert [context.document_id for context in embedder.contexts] == ["d1", "d3"]
+    assert embedded_count == 3
+    assert [context.document_id for context in embedder.contexts] == ["d1", "d2", "d3"]
 
 
-def test_prefix_embedding_skips_near_duplicate_document_context_groups(
+def test_prefix_embedding_keeps_near_duplicate_document_context_groups(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("TRACECC_TEXT_DEDUP_MIN_OCCURRENCES", "2")
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     text = (
@@ -457,8 +453,8 @@ def test_prefix_embedding_skips_near_duplicate_document_context_groups(
     )
 
     assert occurrence_count == 3
-    assert embedded_count == 2
-    assert {context.document_id for context in embedder.contexts} == {"d2", "d3"}
+    assert embedded_count == 3
+    assert {context.document_id for context in embedder.contexts} == {"d1", "d2", "d3"}
 
 
 def test_target_rule_indexing_removes_exact_duplicate_documents(tmp_path: Path) -> None:
@@ -545,7 +541,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
     assert contexts.iloc[0]["language"] == "sl"
 
 
-def test_document_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: Path) -> None:
+def test_occurrence_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "corpus.csv"
@@ -591,10 +587,10 @@ def test_document_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: Pat
         connection.execute(
             """
             SELECT count(*)
-            FROM lemma_document_embeddings
+            FROM lemma_occurrence_embeddings
             """
         ).fetchone()
-        == (1,)
+        == (2,)
     )
 
 
@@ -661,7 +657,7 @@ def test_prefix_pipeline_ordered_rules_skip_matching_slovene_lemmas(
     ]
 
 
-def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_documents(tmp_path: Path) -> None:
+def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "corpus.csv"
@@ -711,7 +707,7 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_documents(tmp_path: Path
         connection.execute(
             """
             SELECT count(*)
-            FROM lemma_document_embeddings
+            FROM lemma_occurrence_embeddings
             """
         ).fetchone()
         == (2,)

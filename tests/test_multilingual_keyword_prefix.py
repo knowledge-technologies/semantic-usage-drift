@@ -373,7 +373,7 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
 
 
 def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None:
-    from tracecc.inventory import _document_context_examples
+    from tracecc.inventory import _occurrence_context_examples
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -398,6 +398,9 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
             0
         ]
     )
+    occurrence_id = str(
+        connection.execute("SELECT occurrence_id FROM word_occurrences").fetchone()[0]
+    )
 
     contexts = sample_occurrence_contexts(
         connection,
@@ -411,13 +414,13 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     assert contexts.iloc[0]["matched_text"] == "globalno segrevanje"
     assert "globalno segrevanje" in contexts.iloc[0]["snippet"]
 
-    examples = _document_context_examples(
+    examples = _occurrence_context_examples(
         connection,
         lemma_id=lemma_id,
-        document_ids=["d1"],
+        occurrence_ids=[occurrence_id],
         context_words=4,
     )
-    example = examples["d1"]
+    example = examples[occurrence_id]
     assert example["term"] == "globalno segrevanje"
     assert "globalno segrevanje" in str(example["context_text"])
     start = int(example["highlight_start"])
@@ -470,7 +473,7 @@ def test_inventory_snippet_offsets_survive_whitespace() -> None:
     assert "<strong>ZDA</strong>" in _render_example(example)
 
 
-def test_timeline_sense_inventory_uses_document_embeddings() -> None:
+def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
     from tracecc.inventory import (
         render_timeline_sense_inventory_html,
         timeline_sense_inventory_for_concept,
@@ -488,7 +491,7 @@ def test_timeline_sense_inventory_uses_document_embeddings() -> None:
         end = start + len("globalno segrevanje")
         rows.append((document_id, day, text, "{}", "test", f"o{index}", start, end))
         vector = np.asarray([1.0, 0.0] if index % 2 else [0.0, 1.0], dtype=float)
-        embedding_rows.append((1, document_id, day, "fake", 2, 1, vector.tolist()))
+        embedding_rows.append((f"o{index}", 1, document_id, day, "fake", 2, vector.tolist()))
     connection.executemany(
         """
         INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
@@ -513,13 +516,16 @@ def test_timeline_sense_inventory_uses_document_embeddings() -> None:
     )
     connection.executemany(
         """
-        INSERT INTO lemma_document_embeddings (
-            lemma_id, document_id, timestamp, model_name,
-            dimension, occurrence_count, vector
+        INSERT INTO lemma_occurrence_embeddings (
+            occurrence_id, lemma_id, document_id, timestamp, model_name,
+            dimension, vector
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         embedding_rows,
+    )
+    connection.execute(
+        "UPDATE lemma_occurrence_embeddings SET suppressed = true WHERE occurrence_id = 'o6'"
     )
 
     inventory = timeline_sense_inventory_for_concept(
@@ -532,7 +538,7 @@ def test_timeline_sense_inventory_uses_document_embeddings() -> None:
     html = render_timeline_sense_inventory_html(inventory)
 
     assert inventory is not None
-    assert inventory.available_nodes == 6
+    assert inventory.available_nodes == 5
     assert inventory.change_score.nmi_time_sense >= 0.0
     assert inventory.change_score.active_time_bins > 0
     assert inventory.change_score.ranking_bin == "quarter"
@@ -558,40 +564,41 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
     connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
     embedding_rows = []
     for index, day in enumerate(pd.date_range("2020-01-01", periods=40, freq="D"), start=1):
-        embedding_rows.append((1, f"d{index}", day, "fake", 2, 1, [1.0, 0.0]))
+        embedding_rows.append((f"o{index}", 1, f"d{index}", day, "fake", 2, [1.0, 0.0]))
     connection.executemany(
         """
-        INSERT INTO lemma_document_embeddings (
-            lemma_id, document_id, timestamp, model_name,
-            dimension, occurrence_count, vector
+        INSERT INTO lemma_occurrence_embeddings (
+            occurrence_id, lemma_id, document_id, timestamp, model_name,
+            dimension, vector
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         embedding_rows,
     )
 
-    requested_document_ids: list[str] = []
+    requested_occurrence_ids: list[str] = []
 
     def fake_context_examples(
         connection: duckdb.DuckDBPyConnection,
         *,
         lemma_id: int,
-        document_ids: list[str],
+        occurrence_ids: list[str],
         context_words: int,
     ) -> dict[str, dict[str, object]]:
         del connection, lemma_id, context_words
-        requested_document_ids.extend(document_ids)
+        requested_occurrence_ids.extend(occurrence_ids)
         return {
-            document_id: {
+            occurrence_id: {
+                "document_id": occurrence_id.replace("o", "d"),
                 "term": "target",
-                "context_text": f"context for {document_id} target",
-                "highlight_start": len(f"context for {document_id} "),
-                "highlight_end": len(f"context for {document_id} target"),
+                "context_text": f"context for {occurrence_id} target",
+                "highlight_start": len(f"context for {occurrence_id} "),
+                "highlight_end": len(f"context for {occurrence_id} target"),
             }
-            for document_id in document_ids
+            for occurrence_id in occurrence_ids
         }
 
-    monkeypatch.setattr(inventory_module, "_document_context_examples", fake_context_examples)
+    monkeypatch.setattr(inventory_module, "_occurrence_context_examples", fake_context_examples)
 
     result = timeline_sense_inventory_for_concept(
         connection,
@@ -602,8 +609,8 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
     html = render_timeline_sense_inventory_html(result)
 
     assert result is not None
-    assert len(requested_document_ids) <= 10
-    assert len(requested_document_ids) < result.sampled_nodes
+    assert len(requested_occurrence_ids) <= 10
+    assert len(requested_occurrence_ids) < result.sampled_nodes
     assert "context for" in html
 
 
@@ -782,10 +789,10 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
     assert indexed == 3
     assert embedded == 3
     embedded_count = connection.execute(
-        "SELECT count(*) FROM lemma_document_embeddings "
+        "SELECT count(*) FROM lemma_occurrence_embeddings "
     ).fetchone()[0]
 
-    assert embedded_count == 2
+    assert embedded_count == 3
 
 
 def test_script_no_embedding_indexes_without_prefix_rows(
@@ -830,11 +837,11 @@ def test_script_no_embedding_indexes_without_prefix_rows(
     connection = duckdb.connect(str(db_path))
     try:
         occurrence_count = connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
-        document_embedding_count = connection.execute(
-            "SELECT count(*) FROM lemma_document_embeddings"
+        occurrence_embedding_count = connection.execute(
+            "SELECT count(*) FROM lemma_occurrence_embeddings"
         ).fetchone()[0]
         assert occurrence_count == 3
-        assert document_embedding_count == 0
+        assert occurrence_embedding_count == 0
         assert load_step_state(connection, step_name="word-index") is not None
         assert load_step_state(connection, step_name="embedding-prefix") is None
     finally:

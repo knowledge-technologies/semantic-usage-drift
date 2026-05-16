@@ -196,7 +196,7 @@ def run_multilingual_keyword_prefix(
     embedding_dtype: str = "float32",
     show_progress: bool = False,
 ) -> tuple[int, int]:
-    """Index category-level keyword occurrences and build document embeddings."""
+    """Index category-level keyword occurrences and build occurrence embeddings."""
     occurrence_count = materialize_target_rule_occurrences(
         connection,
         rule_set,
