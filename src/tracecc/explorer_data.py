@@ -11,18 +11,12 @@ import pandas as pd
 
 from tracecc.inventory import (
     CommunitySummary,
-    _cluster_occurrences,
-    _occurrence_vectors,
-    _sample_occurrences,
-    _summarize_joint_communities,
-    _target_sample_size,
+    cluster_occurrences,
+    occurrence_vectors,
+    sample_occurrences,
+    summarize_joint_communities,
+    target_sample_size,
 )
-from tracecc.sketch import (
-    DEFAULT_PROTOTYPE_PRECISION,
-    DEFAULT_VECTOR_DIM,
-    quantized_normalized_prefix,
-)
-from tracecc.snippets import _period_occurrences, _score_prototype_occurrences
 
 
 @dataclass(frozen=True)
@@ -70,78 +64,16 @@ def search_terms(
     like = f"%{query.strip().lower()}%"
     frame = connection.execute(
         """
-        WITH concept_totals AS (
-            SELECT concept_id, COUNT(*) AS occurrence_count
-            FROM occurrences
-            GROUP BY concept_id
-        ),
-        target_counts AS (
-            SELECT
-                concept_id,
-                lower(term) AS normalized_term,
-                MIN(term) AS display_term,
-                COUNT(*) AS term_occurrence_count
-            FROM occurrences
-            GROUP BY concept_id, lower(term)
-        ),
-        target_terms AS (
-            SELECT
-                t.concept_id AS concept_id,
-                t.term AS term,
-                COALESCE(tc.term_occurrence_count, 0) AS term_occurrence_count
-            FROM targets t
-            LEFT JOIN target_counts tc
-              ON tc.concept_id = t.concept_id
-             AND tc.normalized_term = lower(t.term)
-        ),
-        target_options AS (
-            SELECT
-                tt.concept_id AS concept_id,
-                MIN(tt.term) AS display_term,
-                COALESCE(MAX(ct.occurrence_count), 0) AS occurrence_count
-            FROM target_terms tt
-            LEFT JOIN concept_totals ct
-              ON ct.concept_id = tt.concept_id
-            WHERE ? = '%%'
-               OR lower(tt.term) LIKE ?
-               OR lower(tt.concept_id) LIKE ?
-            GROUP BY tt.concept_id
-        ),
-        occurrence_only_options AS (
-            SELECT
-                tc.concept_id AS concept_id,
-                MIN(tc.display_term) AS display_term,
-                MAX(ctt.occurrence_count) AS occurrence_count
-            FROM target_counts tc
-            LEFT JOIN concept_totals ctt
-              ON ctt.concept_id = tc.concept_id
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM targets t
-                WHERE t.concept_id = tc.concept_id
-                  AND lower(t.term) = tc.normalized_term
-            )
-              AND (
-                ? = '%%'
-                OR tc.normalized_term LIKE ?
-                OR lower(tc.concept_id) LIKE ?
-              )
-            GROUP BY tc.concept_id
-        ),
-        combined AS (
-            SELECT * FROM target_options
-            UNION ALL
-            SELECT * FROM occurrence_only_options
-        )
-        SELECT
-            concept_id,
-            display_term,
-            occurrence_count
-        FROM combined
-        ORDER BY occurrence_count DESC, display_term, concept_id
+        SELECT l.lemma AS concept_id, l.lemma AS display_term,
+            count(*) FILTER (WHERE e.suppressed = false) AS occurrence_count
+        FROM lemmas l
+        JOIN lemma_occurrence_embeddings e USING (lemma_id)
+        WHERE ? = '%%' OR lower(l.lemma) LIKE ?
+        GROUP BY l.lemma
+        ORDER BY occurrence_count DESC, l.lemma
         LIMIT ?
         """,
-        [like, like, like, like, like, like, limit],
+        [like, like, limit],
     ).fetchdf()
     return [
         {
@@ -164,8 +96,9 @@ def concept_timeline(
     frame = connection.execute(
         """
         SELECT CAST(timestamp AS DATE) AS day, COUNT(*) AS occurrence_count
-        FROM occurrences
-        WHERE concept_id = ?
+        FROM lemma_occurrence_embeddings e
+        JOIN lemmas l USING (lemma_id)
+        WHERE l.lemma = ? AND e.suppressed = false
         GROUP BY day
         ORDER BY day
         """,
@@ -176,63 +109,6 @@ def concept_timeline(
     frame["day"] = pd.to_datetime(frame["day"]).dt.normalize()
     frame["occurrence_count"] = frame["occurrence_count"].astype(int)
     return frame
-
-
-def concept_multiscale_scores(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    concept_id: str,
-) -> pd.DataFrame:
-    """Return timeline-ready drift scores for one concept across support scales."""
-    frame = connection.execute(
-        """
-        SELECT
-            concept_id,
-            window_start,
-            window_end,
-            comparison_start,
-            comparison_end,
-            score,
-            weighted_score,
-            min_support,
-            scale,
-            method
-        FROM drift_scores
-        WHERE concept_id = ?
-        ORDER BY window_start, scale, min_support
-        """,
-        [concept_id],
-    ).fetchdf()
-    if frame.empty:
-        return pd.DataFrame(
-            columns=[
-                "concept_id",
-                "window_start",
-                "window_end",
-                "comparison_start",
-                "comparison_end",
-                "score",
-                "weighted_score",
-                "min_support",
-                "scale",
-                "method",
-            ]
-        )
-    frame["window_start"] = pd.to_datetime(frame["window_start"])
-    frame["window_end"] = pd.to_datetime(frame["window_end"])
-    frame["comparison_start"] = pd.to_datetime(frame["comparison_start"])
-    frame["comparison_end"] = pd.to_datetime(frame["comparison_end"])
-    frame["min_support"] = frame["min_support"].fillna(0).astype(int)
-    if "weighted_score" in frame.columns:
-        frame["weighted_score"] = frame["weighted_score"].astype(float)
-    if "scale" in frame.columns:
-        frame["scale"] = frame["scale"].fillna("").astype(str)
-    methods = cast(pd.Series, frame["method"]).astype(str)
-    frame["timeline_x"] = frame["window_start"].where(
-        ~methods.str.endswith("_adjacent"),
-        frame["comparison_start"],
-    )
-    return frame.sort_values(["timeline_x", "scale", "min_support"]).reset_index(drop=True)
 
 
 def merge_intervals(raw_intervals: list[dict[str, object]] | None) -> list[SelectedInterval]:
@@ -283,8 +159,6 @@ def analyze_manual_selection(
     tiny_fraction: float = 0.02,
     snippet_top: int = 5,
     snippet_context_words: int = 12,
-    vector_dim: int = DEFAULT_VECTOR_DIM,
-    precision: str = DEFAULT_PROTOTYPE_PRECISION,
     seed: int = 13,
 ) -> ManualSenseAnalysis:
     """Analyze manually selected baseline/current interval sets."""
@@ -303,13 +177,13 @@ def analyze_manual_selection(
     if current_vectors.empty:
         raise ValueError("current selection contains no occurrences")
 
-    baseline_target = _target_sample_size(
+    baseline_target = target_sample_size(
         len(baseline_vectors),
         sample_fraction=sample_fraction,
         min_sample=min_sample,
         max_sample=max_sample,
     )
-    current_target = _target_sample_size(
+    current_target = target_sample_size(
         len(current_vectors),
         sample_fraction=sample_fraction,
         min_sample=min_sample,
@@ -324,12 +198,12 @@ def analyze_manual_selection(
     if balanced_nodes <= 0:
         raise ValueError("no occurrences remain after balancing the selected sides")
 
-    baseline_sampled = _sample_occurrences(
+    baseline_sampled = sample_occurrences(
         baseline_vectors,
         sample_size=balanced_nodes,
         seed=seed,
     ).copy()
-    current_sampled = _sample_occurrences(
+    current_sampled = sample_occurrences(
         current_vectors,
         sample_size=balanced_nodes,
         seed=seed + 1,
@@ -338,13 +212,13 @@ def analyze_manual_selection(
     current_sampled["side"] = "current"
     joint = pd.concat([baseline_sampled, current_sampled], ignore_index=True)
 
-    cluster_result = _cluster_occurrences(
+    cluster_result = cluster_occurrences(
         joint,
         mutual_k=mutual_k,
         tiny_fraction=tiny_fraction,
         seed=seed,
     )
-    communities = _summarize_joint_communities(
+    communities = summarize_joint_communities(
         joint,
         cluster_result.labels,
         baseline_total=balanced_nodes,
@@ -358,8 +232,6 @@ def analyze_manual_selection(
         current=current,
         top=snippet_top,
         context_words=snippet_context_words,
-        vector_dim=vector_dim,
-        precision=precision,
     )
 
     return ManualSenseAnalysis(
@@ -398,7 +270,7 @@ def _load_side_vectors(
     intervals: list[SelectedInterval],
 ) -> pd.DataFrame:
     frames = [
-        _occurrence_vectors(
+        occurrence_vectors(
             connection,
             concept_id=concept_id,
             start=interval.start,
@@ -417,104 +289,62 @@ def _manual_snippets(
     current: list[SelectedInterval],
     top: int,
     context_words: int,
-    vector_dim: int,
-    precision: str,
 ) -> pd.DataFrame:
-    baseline_occurrences = _load_occurrence_details(
-        connection,
-        concept_id=concept_id,
-        intervals=baseline,
-    )
-    current_occurrences = _load_occurrence_details(
-        connection,
-        concept_id=concept_id,
-        intervals=current,
-    )
-    if baseline_occurrences.empty or current_occurrences.empty:
-        return pd.DataFrame(
-            columns=[
-                "side",
-                "rank",
-                "timestamp",
-                "term",
-                "snippet",
-                "contribution_score",
-                "occurrence_id",
-                "document_id",
-            ]
-        )
+    baseline_rows = _load_side_vectors(connection, concept_id=concept_id, intervals=baseline)
+    current_rows = _load_side_vectors(connection, concept_id=concept_id, intervals=current)
+    if baseline_rows.empty or current_rows.empty:
+        return pd.DataFrame()
 
-    baseline_sum, baseline_n = _reference_sum_and_count(
-        baseline_occurrences,
-        vector_dim=vector_dim,
-        precision=precision,
-    )
-    current_sum, current_n = _reference_sum_and_count(
-        current_occurrences,
-        vector_dim=vector_dim,
-        precision=precision,
-    )
-    current_rows = _score_prototype_occurrences(
-        current_occurrences,
-        reference_sum=baseline_sum,
-        reference_n=baseline_n,
-        vector_dim=vector_dim,
-        precision=precision,
-        context_words=context_words,
-        top=top,
-    )
-    baseline_rows = _score_prototype_occurrences(
-        baseline_occurrences,
-        reference_sum=current_sum,
-        reference_n=current_n,
-        vector_dim=vector_dim,
-        precision=precision,
-        context_words=context_words,
-        top=top,
-    )
-
-    rows: list[dict[str, object]] = []
-    for side, side_rows in [("baseline", baseline_rows), ("current", current_rows)]:
-        for rank, row in enumerate(side_rows, start=1):
-            rows.append({"side": side, "rank": rank, **row})
-    return pd.DataFrame(rows)
+    baseline_centroid = _normalized_centroid(baseline_rows)
+    current_centroid = _normalized_centroid(current_rows)
+    records: list[dict[str, object]] = []
+    for side, rows, reference in (
+        ("baseline", baseline_rows, current_centroid),
+        ("current", current_rows, baseline_centroid),
+    ):
+        vectors = np.vstack([np.asarray(vector, dtype=float) for vector in rows["vector"]])
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        normalized = vectors / np.maximum(norms, 1e-12)
+        ranked = np.argsort(-(1.0 - (normalized @ reference)))[:top]
+        for rank, index in enumerate(ranked, start=1):
+            row = rows.iloc[int(index)]
+            records.append(
+                {
+                    "side": side,
+                    "rank": rank,
+                    "timestamp": row["timestamp"],
+                    "term": row["term"],
+                    "snippet": _centered_words(
+                        str(row["context_text"]),
+                        str(row["term"]),
+                        radius=context_words,
+                    ),
+                    "contribution_score": float(1.0 - normalized[int(index)] @ reference),
+                    "occurrence_id": row["occurrence_id"],
+                    "document_id": row["document_id"],
+                }
+            )
+    return pd.DataFrame.from_records(records)
 
 
-def _reference_sum_and_count(
-    occurrences: pd.DataFrame,
-    *,
-    vector_dim: int,
-    precision: str,
-) -> tuple[np.ndarray, int]:
-    if occurrences.empty:
-        return np.zeros(vector_dim, dtype=float), 0
-    vectors = [
-        quantized_normalized_prefix(
-            cast(list[float], row["vector"]),
-            vector_dim=vector_dim,
-            precision=precision,
-        )
-        for _index, row in occurrences.iterrows()
-    ]
-    return np.sum(vectors, axis=0), len(vectors)
+def _normalized_centroid(rows: pd.DataFrame) -> np.ndarray:
+    vectors = np.vstack([np.asarray(vector, dtype=float) for vector in rows["vector"]])
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    centroid = np.mean(vectors / np.maximum(norms, 1e-12), axis=0)
+    return centroid / max(float(np.linalg.norm(centroid)), 1e-12)
 
 
-def _load_occurrence_details(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    concept_id: str,
-    intervals: list[SelectedInterval],
-) -> pd.DataFrame:
-    frames = [
-        _period_occurrences(
-            connection,
-            concept_id=concept_id,
-            start=interval.start,
-            end=interval.end,
-        )
-        for interval in intervals
-    ]
-    return _concat_unique_occurrences(frames)
+def _centered_words(text: str, term: str, *, radius: int) -> str:
+    words = text.split()
+    if not words:
+        return term
+    target = next(
+        (index for index, word in enumerate(words) if term.casefold() in word.casefold()),
+        0,
+    )
+    start = max(0, target - radius)
+    end = min(len(words), target + radius + 1)
+    return ("… " if start else "") + " ".join(words[start:end]) + (" …" if end < len(words) else "")
 
 
 def _concat_unique_occurrences(frames: list[pd.DataFrame]) -> pd.DataFrame:
@@ -529,14 +359,3 @@ def _concat_unique_occurrences(frames: list[pd.DataFrame]) -> pd.DataFrame:
             ["timestamp", "occurrence_id"]
         )
     return combined.reset_index(drop=True)
-
-
-def smooth_series(series: pd.Series) -> pd.Series:
-    """Match the report timeline smoothing for compact explorer overlays."""
-    if series.empty:
-        return series
-    window = 5 if len(series) >= 8 else 3
-    return cast(
-        pd.Series,
-        series.astype(float).rolling(window=window, center=True, min_periods=1).mean(),
-    )

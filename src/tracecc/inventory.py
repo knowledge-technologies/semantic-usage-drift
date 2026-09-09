@@ -1,4 +1,4 @@
-"""Leiden sense inventory helpers for event reports."""
+"""Leiden sense inventory helpers for occurrence reports."""
 
 from __future__ import annotations
 
@@ -37,37 +37,6 @@ class CommunitySummary:
     centroid: np.ndarray
     baseline_examples: list[CommunityExample]
     current_examples: list[CommunityExample]
-
-
-@dataclass(frozen=True)
-class SideMetadata:
-    side: str
-    original_start: pd.Timestamp
-    original_end: pd.Timestamp
-    expanded_start: pd.Timestamp
-    expanded_end: pd.Timestamp
-    original_nodes: int
-    expanded_nodes: int
-    target_nodes: int
-    sampled_nodes: int
-    min_display_nodes: int = 0
-    is_sparse: bool = False
-
-
-@dataclass(frozen=True)
-class SenseInventory:
-    concept_id: str
-    baseline: SideMetadata | None
-    current: SideMetadata | None
-    communities: list[CommunitySummary]
-    sample_fraction: float
-    min_sample: int
-    max_sample: int
-    mutual_k: int
-    realized_mutual_k: int
-    graph_density: float
-    tiny_fraction: float
-    has_sparse_current_support: bool = False
 
 
 @dataclass(frozen=True)
@@ -133,7 +102,6 @@ class _ClusterResult:
     resolution: float
 
 
-CURRENT_MIN_SUPPORTING_ITEMS = 50
 MAX_DISPLAY_COMMUNITY_THRESHOLD = 5
 MAX_DISPLAY_SENSES = 10
 TIMELINE_CLUSTER_PALETTE = [
@@ -161,192 +129,6 @@ MIN_RANKING_SUPPORTED_CLUSTERS = 2
 MIN_RANKING_CLUSTER_MASS = 0.05
 
 
-def build_sense_inventory(
-    connection: duckdb.DuckDBPyConnection,
-    period: pd.Series,
-    *,
-    sample_fraction: float = 0.30,
-    min_sample: int = 500,
-    max_sample: int = 2000,
-    mutual_k: int = 20,
-    tiny_fraction: float = 0.02,
-    seed: int = 13,
-) -> SenseInventory | None:
-    """Build a joint Leiden inventory for one resolved event."""
-    if not 0.0 < sample_fraction <= 1.0:
-        raise ValueError("sample_fraction must be between 0 and 1")
-    if min_sample <= 0:
-        raise ValueError("min_sample must be positive")
-    if max_sample < min_sample:
-        raise ValueError("max_sample must be greater than or equal to min_sample")
-    if mutual_k <= 0:
-        raise ValueError("mutual_k must be positive")
-    if not 0.0 <= tiny_fraction < 1.0:
-        raise ValueError("tiny_fraction must be between 0 and 1")
-
-    concept_id = str(period["concept_id"])
-    baseline_start = _timestamp(period["comparison_start"])
-    baseline_end = _timestamp(period["comparison_end"])
-    current_start = _timestamp(period["window_start"])
-    current_end = _timestamp(period["window_end"])
-
-    current_result = _sample_side(
-        connection,
-        concept_id=concept_id,
-        start=current_start,
-        end=current_end,
-        side="current",
-        sample_fraction=sample_fraction,
-        min_sample=min_sample,
-        max_sample=max_sample,
-        seed=seed + 1,
-        min_start=baseline_end,
-        allow_expand=False,
-        min_display_nodes=CURRENT_MIN_SUPPORTING_ITEMS,
-    )
-    current_sampled, current_meta = (
-        current_result if current_result is not None else (pd.DataFrame(), None)
-    )
-
-    baseline_target_nodes = len(current_sampled)
-    baseline_result = _sample_side(
-        connection,
-        concept_id=concept_id,
-        start=baseline_start,
-        end=baseline_end,
-        side="baseline",
-        sample_fraction=sample_fraction,
-        min_sample=min_sample,
-        max_sample=max_sample,
-        seed=seed,
-        max_end=current_start,
-        target_nodes_override=baseline_target_nodes,
-        allow_expand=baseline_target_nodes > 0,
-    )
-
-    if baseline_result is None and current_result is None:
-        return None
-
-    baseline_sampled, baseline_meta = (
-        baseline_result if baseline_result is not None else (pd.DataFrame(), None)
-    )
-
-    baseline_sampled, baseline_meta, current_sampled, current_meta = _rebalance_sampled_sides(
-        baseline_sampled=baseline_sampled,
-        baseline_meta=baseline_meta,
-        current_sampled=current_sampled,
-        current_meta=current_meta,
-        seed=seed,
-    )
-
-    if baseline_sampled.empty and current_sampled.empty:
-        return SenseInventory(
-            concept_id=concept_id,
-            baseline=baseline_meta,
-            current=current_meta,
-            communities=[],
-            sample_fraction=sample_fraction,
-            min_sample=min_sample,
-            max_sample=max_sample,
-            mutual_k=mutual_k,
-            realized_mutual_k=0,
-            graph_density=0.0,
-            tiny_fraction=tiny_fraction,
-            has_sparse_current_support=bool(current_meta and current_meta.is_sparse),
-        )
-
-    if not baseline_sampled.empty:
-        baseline_sampled["side"] = "baseline"
-    if not current_sampled.empty:
-        current_sampled["side"] = "current"
-
-    parts = []
-    if not baseline_sampled.empty:
-        parts.append(baseline_sampled)
-    if not current_sampled.empty:
-        parts.append(current_sampled)
-    joint = pd.concat(parts, ignore_index=True)
-
-    baseline_total = int((joint["side"] == "baseline").sum())
-    current_total = int((joint["side"] == "current").sum())
-
-    cluster_result = _cluster_occurrences(
-        joint,
-        mutual_k=mutual_k,
-        tiny_fraction=tiny_fraction,
-        seed=seed,
-    )
-    communities = _summarize_joint_communities(
-        joint,
-        cluster_result.labels,
-        baseline_total=baseline_total,
-        current_total=current_total,
-    )
-
-    return SenseInventory(
-        concept_id=concept_id,
-        baseline=baseline_meta,
-        current=current_meta,
-        communities=communities,
-        sample_fraction=sample_fraction,
-        min_sample=min_sample,
-        max_sample=max_sample,
-        mutual_k=mutual_k,
-        realized_mutual_k=cluster_result.realized_mutual_k,
-        graph_density=cluster_result.graph_density,
-        tiny_fraction=tiny_fraction,
-        has_sparse_current_support=bool(current_meta and current_meta.is_sparse),
-    )
-
-
-def render_sense_inventory_html(inventory: SenseInventory | None) -> str:
-    if inventory is None:
-        return ""
-
-    notes: list[str] = [
-        (
-            f"Leiden inventory on a mutual k={inventory.realized_mutual_k} cosine graph "
-            f"(cap {inventory.mutual_k}, density {inventory.graph_density:.3f}) "
-            f"with {round(inventory.sample_fraction * 100)}% sampling."
-        ),
-        (
-            f"Tiny communities smaller than {round(inventory.tiny_fraction * 100)}% "
-            "of the sampled side are merged into the nearest larger centroid."
-        ),
-    ]
-    if inventory.has_sparse_current_support and inventory.current is not None:
-        notes.insert(
-            0,
-            (
-                "Sparse supporting data: the current side has "
-                f"{inventory.current.sampled_nodes} items available in the event window, "
-                f"below the target of {inventory.current.min_display_nodes}."
-            ),
-        )
-    if inventory.baseline is not None:
-        notes.append(_side_note(inventory.baseline))
-    if inventory.current is not None:
-        notes.append(_side_note(inventory.current))
-
-    community_rows = "\n".join(_render_community_row(c) for c in inventory.communities)
-    if not community_rows:
-        community_rows = '<p class="inventoryEmpty">No communities were detected.</p>'
-
-    return "\n".join(
-        [
-            '<section class="senseInventory">',
-            "<h4>Sense inventory</h4>",
-            '<div class="senseInventoryIntro">',
-            *[f"<p>{html_escape(note)}</p>" for note in notes],
-            "</div>",
-            '<div class="inventoryPairs">',
-            community_rows,
-            "</div>",
-            "</section>",
-        ]
-    )
-
-
 def build_timeline_sense_inventory(
     frame: pd.DataFrame,
     *,
@@ -363,7 +145,7 @@ def build_timeline_sense_inventory(
         return None
     working = frame.copy()
     working["timestamp"] = pd.to_datetime(working["timestamp"])
-    cluster_result = _cluster_occurrences(
+    cluster_result = cluster_occurrences(
         working,
         mutual_k=mutual_k,
         tiny_fraction=tiny_fraction,
@@ -522,7 +304,7 @@ def timeline_sense_inventory_for_concept(
     )
     if available_nodes == 0:
         return None
-    sample_indices = _timeline_sample_indices(
+    sample_indices = timeline_sample_indices(
         available_nodes,
         max_sample=max_sample,
         seed=seed,
@@ -560,7 +342,7 @@ def timeline_sense_inventory_for_concept(
         return None
     working = frame.copy()
     working["timestamp"] = pd.to_datetime(working["timestamp"])
-    cluster_result = _cluster_occurrences(
+    cluster_result = cluster_occurrences(
         working,
         mutual_k=20,
         tiny_fraction=0.02,
@@ -579,7 +361,7 @@ def timeline_sense_inventory_for_concept(
             if example.occurrence_id
         }
     )
-    examples = _occurrence_context_examples(
+    examples = occurrence_context_examples(
         connection,
         lemma_id=lemma_id,
         occurrence_ids=representative_occurrence_ids,
@@ -599,7 +381,7 @@ def timeline_sense_inventory_for_concept(
     )
 
 
-def _timeline_sample_indices(total_count: int, *, max_sample: int, seed: int) -> list[int]:
+def timeline_sample_indices(total_count: int, *, max_sample: int, seed: int) -> list[int]:
     if max_sample <= 0:
         raise ValueError("max_sample must be positive")
     if total_count <= max_sample:
@@ -608,7 +390,7 @@ def _timeline_sample_indices(total_count: int, *, max_sample: int, seed: int) ->
     return sorted(int(value) for value in rng.choice(total_count, size=max_sample, replace=False))
 
 
-def _occurrence_context_examples(
+def occurrence_context_examples(
     connection: duckdb.DuckDBPyConnection,
     *,
     lemma_id: int,
@@ -661,205 +443,7 @@ def _occurrence_context_examples(
     return examples
 
 
-def _sample_side(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    concept_id: str,
-    start: pd.Timestamp,
-    end: pd.Timestamp,
-    side: str,
-    sample_fraction: float,
-    min_sample: int,
-    max_sample: int,
-    seed: int,
-    max_end: pd.Timestamp | None = None,
-    min_start: pd.Timestamp | None = None,
-    target_nodes_override: int | None = None,
-    allow_expand: bool = True,
-    max_duration: pd.Timedelta | None = None,
-    min_display_nodes: int = 0,
-) -> tuple[pd.DataFrame, SideMetadata] | None:
-    calendar = _concept_calendar(connection, concept_id=concept_id)
-    if calendar.empty:
-        return None
-
-    original_nodes = _interval_count(calendar, start, end)
-    target_nodes = (
-        max(0, target_nodes_override)
-        if target_nodes_override is not None
-        else _target_sample_size(
-            original_nodes,
-            sample_fraction=sample_fraction,
-            min_sample=min_sample,
-            max_sample=max_sample,
-        )
-    )
-    expanded_start = _timestamp(start)
-    expanded_end = _timestamp(end)
-    expanded_nodes = original_nodes
-    if allow_expand and original_nodes < target_nodes:
-        expanded_start, expanded_end, expanded_nodes = _expand_interval(
-            calendar,
-            start=expanded_start,
-            end=expanded_end,
-            target_nodes=target_nodes,
-            max_end=max_end,
-            min_start=min_start,
-            max_duration=max_duration,
-        )
-
-    occurrences = _occurrence_vectors(
-        connection,
-        concept_id=concept_id,
-        start=expanded_start,
-        end=expanded_end,
-    )
-    sample_size = min(target_nodes, len(occurrences))
-    sampled = (
-        _sample_occurrences(occurrences, sample_size=sample_size, seed=seed)
-        if sample_size > 0 and not occurrences.empty
-        else occurrences.iloc[0:0].copy()
-    )
-    sampled_nodes = len(sampled)
-
-    metadata = SideMetadata(
-        side=side,
-        original_start=_timestamp(start),
-        original_end=_timestamp(end),
-        expanded_start=expanded_start,
-        expanded_end=expanded_end,
-        original_nodes=original_nodes,
-        expanded_nodes=expanded_nodes,
-        target_nodes=target_nodes,
-        sampled_nodes=sampled_nodes,
-        min_display_nodes=min_display_nodes,
-        is_sparse=sampled_nodes < min_display_nodes,
-    )
-    return sampled, metadata
-
-
-def _rebalance_sampled_sides(
-    *,
-    baseline_sampled: pd.DataFrame,
-    baseline_meta: SideMetadata | None,
-    current_sampled: pd.DataFrame,
-    current_meta: SideMetadata | None,
-    seed: int,
-) -> tuple[pd.DataFrame, SideMetadata | None, pd.DataFrame, SideMetadata | None]:
-    if baseline_sampled.empty or current_sampled.empty:
-        return baseline_sampled, baseline_meta, current_sampled, current_meta
-
-    balanced_nodes = min(len(baseline_sampled), len(current_sampled))
-    if len(baseline_sampled) > balanced_nodes:
-        baseline_sampled = _sample_occurrences(
-            baseline_sampled,
-            sample_size=balanced_nodes,
-            seed=seed,
-        )
-    if len(current_sampled) > balanced_nodes:
-        current_sampled = _sample_occurrences(
-            current_sampled,
-            sample_size=balanced_nodes,
-            seed=seed + 1,
-        )
-
-    if baseline_meta is not None:
-        baseline_meta = replace(
-            baseline_meta,
-            target_nodes=balanced_nodes,
-            sampled_nodes=balanced_nodes,
-            is_sparse=balanced_nodes < baseline_meta.min_display_nodes,
-        )
-    if current_meta is not None:
-        current_meta = replace(
-            current_meta,
-            target_nodes=balanced_nodes,
-            sampled_nodes=balanced_nodes,
-            is_sparse=balanced_nodes < current_meta.min_display_nodes,
-        )
-
-    return baseline_sampled, baseline_meta, current_sampled, current_meta
-
-
-def _concept_calendar(connection: duckdb.DuckDBPyConnection, *, concept_id: str) -> pd.DataFrame:
-    frame = connection.execute(
-        """
-        SELECT CAST(timestamp AS DATE) AS day, COUNT(*) AS count
-        FROM occurrences
-        WHERE concept_id = ?
-        GROUP BY day
-        ORDER BY day
-        """,
-        [concept_id],
-    ).fetchdf()
-    if frame.empty:
-        return frame
-    frame["day"] = pd.to_datetime(frame["day"]).dt.normalize()
-    frame["count"] = frame["count"].astype(int)
-    frame["cumulative"] = frame["count"].cumsum()
-    return frame
-
-
-def _interval_count(calendar: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp) -> int:
-    if calendar.empty:
-        return 0
-    days = cast(pd.Series, calendar["day"])
-    left = int(days.searchsorted(_timestamp(start), side="left"))
-    right = int(days.searchsorted(_timestamp(end), side="left"))
-    if right <= left:
-        return 0
-    cumulative = cast(pd.Series, calendar["cumulative"])
-    right_total = int(cumulative.iloc[right - 1])
-    left_total = int(cumulative.iloc[left - 1]) if left > 0 else 0
-    return right_total - left_total
-
-
-def _expand_interval(
-    calendar: pd.DataFrame,
-    *,
-    start: pd.Timestamp,
-    end: pd.Timestamp,
-    target_nodes: int,
-    max_end: pd.Timestamp | None = None,
-    min_start: pd.Timestamp | None = None,
-    max_duration: pd.Timedelta | None = None,
-) -> tuple[pd.Timestamp, pd.Timestamp, int]:
-    if calendar.empty:
-        return _timestamp(start), _timestamp(end), 0
-
-    min_day = cast(pd.Timestamp, cast(pd.Series, calendar["day"]).iloc[0])
-    max_day = cast(pd.Timestamp, cast(pd.Series, calendar["day"]).iloc[-1])
-    expanded_start = _timestamp(start).normalize()
-    expanded_end = _timestamp(end).normalize()
-    if expanded_end <= expanded_start:
-        expanded_end = expanded_start + pd.Timedelta(days=1)
-
-    if max_end is not None and expanded_end > max_end:
-        expanded_end = _timestamp(max_end).normalize()
-    if min_start is not None and expanded_start < min_start:
-        expanded_start = _timestamp(min_start).normalize()
-
-    expanded_nodes = _interval_count(calendar, expanded_start, expanded_end)
-    while expanded_nodes < target_nodes:
-        if max_duration is not None and (expanded_end - expanded_start) >= max_duration:
-            break
-        changed = False
-        if expanded_start > min_day and (min_start is None or expanded_start > min_start):
-            expanded_start -= pd.Timedelta(days=1)
-            changed = True
-        if expanded_nodes >= target_nodes:
-            break
-        if expanded_end <= max_day and (max_end is None or expanded_end < max_end):
-            expanded_end += pd.Timedelta(days=1)
-            changed = True
-        if not changed:
-            break
-        expanded_nodes = _interval_count(calendar, expanded_start, expanded_end)
-
-    return expanded_start, expanded_end, expanded_nodes
-
-
-def _occurrence_vectors(
+def occurrence_vectors(
     connection: duckdb.DuckDBPyConnection,
     *,
     concept_id: str,
@@ -868,18 +452,15 @@ def _occurrence_vectors(
 ) -> pd.DataFrame:
     frame = connection.execute(
         """
-        SELECT
-            o.occurrence_id,
-            o.document_id,
-            o.timestamp,
-            o.term,
-            o.context_text,
-            v.vector
-        FROM occurrences o
-        JOIN vectors v USING (occurrence_id)
-        WHERE o.concept_id = ?
-          AND o.timestamp >= ?
-          AND o.timestamp < ?
+        SELECT e.occurrence_id, e.document_id, e.timestamp,
+            substring(d.text, o.char_start + 1, o.char_end - o.char_start) AS term,
+            d.text AS context_text, e.vector
+        FROM lemma_occurrence_embeddings e
+        JOIN word_occurrences o USING (occurrence_id)
+        JOIN lemmas l ON l.lemma_id = e.lemma_id
+        JOIN documents d ON d.document_id = e.document_id
+        WHERE l.lemma = ? AND e.suppressed = false
+          AND e.timestamp >= ? AND e.timestamp < ?
         ORDER BY o.timestamp, o.occurrence_id
         """,
         [concept_id, start, end],
@@ -890,7 +471,7 @@ def _occurrence_vectors(
     return frame
 
 
-def _target_sample_size(
+def target_sample_size(
     original_nodes: int,
     *,
     sample_fraction: float,
@@ -902,7 +483,7 @@ def _target_sample_size(
     return min(max(target, min_sample), max_sample)
 
 
-def _sample_occurrences(
+def sample_occurrences(
     frame: pd.DataFrame,
     *,
     sample_size: int,
@@ -915,7 +496,7 @@ def _sample_occurrences(
     return cast(pd.DataFrame, frame.iloc[indices]).reset_index(drop=True)
 
 
-def _cluster_occurrences(
+def cluster_occurrences(
     frame: pd.DataFrame,
     *,
     mutual_k: int,
@@ -934,7 +515,7 @@ def _cluster_occurrences(
         )
 
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
-    vectors = _normalize_rows(vectors)
+    vectors = normalize_rows(vectors)
 
     max_k = min(_candidate_mutual_k_limit(mutual_k=mutual_k, node_count=len(frame)), len(frame) - 1)
     if max_k <= 0:
@@ -1460,7 +1041,7 @@ def _merge_tiny_communities(
     return merged
 
 
-def _summarize_joint_communities(
+def summarize_joint_communities(
     frame: pd.DataFrame,
     labels: np.ndarray,
     *,
@@ -2145,7 +1726,7 @@ def _community_examples(
     if members.empty:
         return []
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in members["vector"]])
-    vectors = _normalize_rows(vectors)
+    vectors = normalize_rows(vectors)
     centroid = _normalize_vector(centroid)
     scores = vectors @ centroid
     ranked = np.argsort(-scores)[:10]
@@ -2186,40 +1767,6 @@ def _optional_int(value: object) -> int | None:
     return int(cast(Any, value))
 
 
-def _render_community_row(community: CommunitySummary) -> str:
-    left = _render_community_side(
-        label=community.label,
-        size=community.baseline_size,
-        share=community.baseline_share,
-        examples=community.baseline_examples,
-        side="baseline",
-    )
-    right = _render_community_side(
-        label=community.label,
-        size=community.current_size,
-        share=community.current_share,
-        examples=community.current_examples,
-        side="current",
-    )
-    delta = community.current_size - community.baseline_size
-    relation = "\n".join(
-        [
-            '<div class="inventoryRelation">',
-            f"<span>{delta:+d}</span>",
-            "</div>",
-        ]
-    )
-    return "\n".join(
-        [
-            '<div class="inventoryPair">',
-            left,
-            relation,
-            right,
-            "</div>",
-        ]
-    )
-
-
 def _render_example(example: CommunityExample) -> str:
     if example.highlight_start is not None and example.highlight_end is not None:
         snippet = _centered_snippet_at(
@@ -2232,53 +1779,6 @@ def _render_example(example: CommunityExample) -> str:
     return f"{html_escape(example.timestamp)}: {snippet}"
 
 
-def _render_community_side(
-    *,
-    label: str,
-    size: int,
-    share: float,
-    examples: list[CommunityExample],
-    side: str,
-) -> str:
-    if size == 0:
-        return '<div class="inventoryCommunity inventoryCommunityEmpty"></div>'
-    example_lines = "\n".join(
-        f"<li>{_render_example(example)}</li>" for example in examples
-    )
-    return "\n".join(
-        [
-            f'<div class="inventoryCommunity inventoryCommunity{side.capitalize()}">',
-            '<div class="inventoryCommunityHeader">',
-            f'<strong class="inventoryCommunityLabel">{label}</strong>',
-            f'<span class="inventoryCommunitySize">{size} occurrences</span>',
-            "</div>",
-            (
-                f'<div class="inventoryBar inventoryBar{side.capitalize()}">'
-                f'<span style="width: {share * 100:.1f}%"></span></div>'
-            ),
-            f'<div class="inventoryShare">{share * 100:.1f}% of {side} period</div>',
-            '<ul class="inventoryExamples">',
-            example_lines or '<li class="inventoryExampleEmpty">No examples available.</li>',
-            "</ul>",
-            "</div>",
-        ]
-    )
-
-
-def _side_note(side: SideMetadata) -> str:
-    original = f"{_format_date(side.original_start)} to {_format_date(side.original_end)}"
-    expanded = f"{_format_date(side.expanded_start)} to {_format_date(side.expanded_end)}"
-    if original == expanded:
-        return (
-            f"{side.side.capitalize()} side: {side.sampled_nodes} sampled nodes from "
-            f"{side.expanded_nodes} available in {original}."
-        )
-    return (
-        f"{side.side.capitalize()} side: {side.sampled_nodes} sampled nodes from "
-        f"{side.expanded_nodes} available after expanding {original} to {expanded}."
-    )
-
-
 def _community_centroid(vectors: np.ndarray) -> np.ndarray:
     if vectors.size == 0:
         return np.zeros(1, dtype=float)
@@ -2286,7 +1786,7 @@ def _community_centroid(vectors: np.ndarray) -> np.ndarray:
     return _normalize_vector(centroid)
 
 
-def _normalize_rows(vectors: np.ndarray) -> np.ndarray:
+def normalize_rows(vectors: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(vectors, axis=1, keepdims=True)
     norms = np.where(norms == 0.0, 1.0, norms)
     return vectors / norms

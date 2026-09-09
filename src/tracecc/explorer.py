@@ -11,12 +11,9 @@ from tracecc.db import connect
 from tracecc.explorer_data import (
     ManualSenseAnalysis,
     analyze_manual_selection,
-    concept_multiscale_scores,
     concept_timeline,
     search_terms,
-    smooth_series,
 )
-from tracecc.visualize import _normalize_display_weighted_score
 
 
 def run_explorer(
@@ -169,13 +166,6 @@ def run_explorer(
             margin={"l": 40, "r": 20, "t": 30, "b": 40},
             xaxis_title="Date",
             yaxis_title="Occurrences",
-            yaxis2={
-                "title": "Drift score / scaled weighted",
-                "overlaying": "y",
-                "side": "right",
-                "showgrid": False,
-                "rangemode": "tozero",
-            },
             legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0.0},
         )
         if not concept_id:
@@ -184,7 +174,6 @@ def run_explorer(
         connection = connect(db)
         try:
             frame = concept_timeline(connection, concept_id=concept_id)
-            scores = concept_multiscale_scores(connection, concept_id=concept_id)
         finally:
             connection.close()
         if frame.empty:
@@ -199,109 +188,6 @@ def run_explorer(
                 hovertemplate="%{x|%Y-%m-%d}<br>%{y} occurrences<extra></extra>",
             )
         )
-        if not scores.empty:
-            scales = sorted(
-                scale for scale in scores["scale"].fillna("").astype(str).unique() if scale
-            )
-            if scales:
-                colors = {
-                    "30D": "#2563eb",
-                    "6M": "#f97316",
-                    "2Y": "#10b981",
-                }
-                for scale in scales:
-                    scale_frame = cast(
-                        pd.DataFrame,
-                        scores[scores["scale"].astype(str).eq(scale)].sort_values("timeline_x"),
-                    )
-                    weighted = cast(pd.Series, scale_frame.get("weighted_score", scale_frame["score"]))
-                    weighted_scaled = _normalize_display_weighted_score(weighted)
-                    fig.add_trace(
-                        go.Scatter(
-                            x=scale_frame["timeline_x"],
-                            y=smooth_series(weighted_scaled),
-                            mode="lines",
-                            name=f"{scale} weighted (scaled)",
-                            yaxis="y2",
-                            line={"color": colors.get(scale, "#64748b"), "width": 2.4},
-                            opacity=0.78,
-                            hovertemplate=(
-                                "%{x|%Y-%m-%d}<br>"
-                                f"{scale} scaled weighted drift %{{y:.4f}}<extra></extra>"
-                            ),
-                        )
-                    )
-                    fig.add_trace(
-                        go.Scatter(
-                            x=scale_frame["timeline_x"],
-                            y=smooth_series(cast(pd.Series, scale_frame["score"])),
-                            mode="lines",
-                            name=f"{scale} raw",
-                            yaxis="y2",
-                            line={
-                                "color": colors.get(scale, "#64748b"),
-                                "width": 1.4,
-                                "dash": "dash",
-                            },
-                            opacity=0.4,
-                            hovertemplate=(
-                                "%{x|%Y-%m-%d}<br>"
-                                f"{scale} raw drift %{{y:.4f}}<extra></extra>"
-                            ),
-                        )
-                    )
-            else:
-                support_values = sorted(int(value) for value in scores["min_support"].unique())
-                colors = [
-                    "#111827",
-                    "#3b82f6",
-                    "#ef4444",
-                    "#10b981",
-                    "#8b5cf6",
-                    "#f97316",
-                    "#06b6d4",
-                    "#ec4899",
-                ]
-                aggregate = (
-                    scores.groupby("timeline_x", as_index=False)["score"]
-                    .median()
-                    .sort_values("timeline_x")
-                )
-                fig.add_trace(
-                    go.Scatter(
-                        x=aggregate["timeline_x"],
-                        y=smooth_series(cast(pd.Series, aggregate["score"])),
-                        mode="lines",
-                        name="overall drift",
-                        yaxis="y2",
-                        line={"color": colors[0], "width": 3},
-                        opacity=0.82,
-                        hovertemplate="%{x|%Y-%m-%d}<br>overall drift %{y:.4f}<extra></extra>",
-                    )
-                )
-                for index, support in enumerate(support_values):
-                    support_frame = cast(
-                        pd.DataFrame,
-                        scores[scores["min_support"].eq(support)].sort_values("timeline_x"),
-                    )
-                    fig.add_trace(
-                        go.Scatter(
-                            x=support_frame["timeline_x"],
-                            y=smooth_series(cast(pd.Series, support_frame["score"])),
-                            mode="lines",
-                            name=f"support {support}",
-                            yaxis="y2",
-                            line={
-                                "color": colors[(index + 1) % len(colors)],
-                                "width": 1.8,
-                            },
-                            opacity=0.45,
-                            hovertemplate=(
-                                "%{x|%Y-%m-%d}<br>"
-                                f"support {support} drift %{{y:.4f}}<extra></extra>"
-                            ),
-                        )
-                    )
         fig.update_layout(title=f"Occurrence timeline: {concept_id}")
         return fig
 
@@ -396,6 +282,19 @@ def run_explorer(
 
     explorer.index_string = _index_html()
     explorer.run(host=host, port=port, debug=debug)
+
+
+def main() -> None:
+    """Run the explorer as ``python -m tracecc.explorer``."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Explore TRACE senses interactively.")
+    parser.add_argument("--db", type=Path, required=True)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8050)
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args()
+    run_explorer(args.db, host=args.host, port=args.port, debug=args.debug)
 
 
 def _summary_block(result: ManualSenseAnalysis) -> Any:
@@ -572,3 +471,7 @@ def _index_html() -> str:
             "</html>",
         ]
     )
+
+
+if __name__ == "__main__":
+    main()

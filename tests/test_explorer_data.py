@@ -1,0 +1,70 @@
+from __future__ import annotations
+
+import duckdb
+import pandas as pd
+
+from tracecc.db import ensure_schema
+from tracecc.explorer_data import concept_timeline, search_terms
+from tracecc.inventory import occurrence_vectors
+
+
+def _explorer_connection() -> duckdb.DuckDBPyConnection:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'climate')")
+    for index, (timestamp, suppressed) in enumerate(
+        [("2020-01-01", False), ("2020-01-01", True), ("2020-01-02", False)],
+        start=1,
+    ):
+        document_id = f"d{index}"
+        occurrence_id = f"o{index}"
+        text = f"A climate example {index}."
+        connection.execute(
+            """
+            INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
+            VALUES (?, ?, ?, '{}'::JSON, 'test')
+            """,
+            [document_id, timestamp, text],
+        )
+        connection.execute(
+            """
+            INSERT INTO word_occurrences (
+                occurrence_id, lemma_id, document_id, char_start, char_end, timestamp
+            ) VALUES (?, 1, ?, 2, 9, ?)
+            """,
+            [occurrence_id, document_id, timestamp],
+        )
+        connection.execute(
+            """
+            INSERT INTO lemma_occurrence_embeddings (
+                occurrence_id, lemma_id, document_id, timestamp, model_name,
+                dimension, suppressed, vector
+            ) VALUES (?, 1, ?, ?, 'fake', 2, ?, [1.0, 0.0])
+            """,
+            [occurrence_id, document_id, timestamp, suppressed],
+        )
+    return connection
+
+
+def test_explorer_queries_current_occurrence_schema() -> None:
+    connection = _explorer_connection()
+
+    assert search_terms(connection, query="clim") == [
+        {
+            "label": "climate [climate] (2 occurrences)",
+            "value": "climate",
+        }
+    ]
+    timeline = concept_timeline(connection, concept_id="climate")
+    assert timeline["occurrence_count"].tolist() == [1, 1]
+
+    vectors = occurrence_vectors(
+        connection,
+        concept_id="climate",
+        start=timeline.iloc[0]["day"],
+        end=timeline.iloc[-1]["day"] + pd.Timedelta(days=1),
+    )
+    assert vectors["occurrence_id"].tolist() == ["o1", "o3"]
+    assert vectors["term"].tolist() == ["climate", "climate"]
+
+    connection.close()

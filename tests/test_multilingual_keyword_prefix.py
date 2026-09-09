@@ -15,8 +15,8 @@ import pytest
 import tracecc.multilingual_keyword_prefix as ml_core
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
-from tracecc.pipeline_state import load_step_state, stable_config_hash
 from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, sample_occurrence_contexts
+from tracecc.pipeline_state import load_step_state, stable_config_hash
 from tracecc.target_rules import (
     load_target_rules,
     materialize_target_rule_occurrences,
@@ -373,7 +373,7 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
 
 
 def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None:
-    from tracecc.inventory import _occurrence_context_examples
+    from tracecc.inventory import occurrence_context_examples
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -414,7 +414,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     assert contexts.iloc[0]["matched_text"] == "globalno segrevanje"
     assert "globalno segrevanje" in contexts.iloc[0]["snippet"]
 
-    examples = _occurrence_context_examples(
+    examples = occurrence_context_examples(
         connection,
         lemma_id=lemma_id,
         occurrence_ids=[occurrence_id],
@@ -841,7 +841,7 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
             for occurrence_id in occurrence_ids
         }
 
-    monkeypatch.setattr(inventory_module, "_occurrence_context_examples", fake_context_examples)
+    monkeypatch.setattr(inventory_module, "occurrence_context_examples", fake_context_examples)
 
     result = timeline_sense_inventory_for_concept(
         connection,

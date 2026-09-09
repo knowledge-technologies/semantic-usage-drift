@@ -12,10 +12,10 @@ import pandas as pd
 
 from tracecc.inventory import (
     DEFAULT_CPM_RESOLUTION,
-    _cluster_occurrences,
-    _normalize_rows,
-    _occurrence_context_examples,
-    _timeline_sample_indices,
+    cluster_occurrences,
+    normalize_rows,
+    occurrence_context_examples,
+    timeline_sample_indices,
 )
 
 
@@ -133,7 +133,7 @@ def _suppress_duplicate_occurrences_for_concept(
         if len(frame) < min_cluster_size:
             break
 
-        cluster_result = _cluster_occurrences(
+        cluster_result = cluster_occurrences(
             frame,
             mutual_k=20,
             tiny_fraction=0.0,
@@ -195,7 +195,7 @@ def _sample_unsuppressed_occurrences(
     available_nodes = _available_occurrence_count(connection, lemma_id=lemma_id)
     if available_nodes == 0:
         return pd.DataFrame(columns=["occurrence_id", "document_id", "timestamp", "vector"])
-    sample_indices = _timeline_sample_indices(
+    sample_indices = timeline_sample_indices(
         available_nodes,
         max_sample=max_sample,
         seed=seed,
@@ -248,7 +248,7 @@ def _planned_suppressions(
             continue
         members = cast(pd.DataFrame, frame[member_mask]).reset_index(drop=True)
         top_ids = _centroid_nearest_occurrence_ids(members, limit=top_per_cluster)
-        top_contexts = _occurrence_context_examples(
+        top_contexts = occurrence_context_examples(
             connection,
             lemma_id=lemma_id,
             occurrence_ids=top_ids,
@@ -259,7 +259,7 @@ def _planned_suppressions(
             continue
 
         all_ids = [str(value) for value in members["occurrence_id"].tolist()]
-        contexts = _occurrence_context_examples(
+        contexts = occurrence_context_examples(
             connection,
             lemma_id=lemma_id,
             occurrence_ids=all_ids,
@@ -273,8 +273,8 @@ def _planned_suppressions(
 
 def _centroid_nearest_occurrence_ids(members: pd.DataFrame, *, limit: int) -> list[str]:
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in members["vector"]])
-    vectors = _normalize_rows(vectors)
-    centroid = _normalize_rows(vectors.mean(axis=0, keepdims=True))[0]
+    vectors = normalize_rows(vectors)
+    centroid = normalize_rows(vectors.mean(axis=0, keepdims=True))[0]
     scores = vectors @ centroid
     ranked = np.argsort(-scores)[:limit]
     return [str(members.iloc[int(index)]["occurrence_id"]) for index in ranked]
