@@ -12,6 +12,7 @@ build/
 *.duckdb
 *.duckdb.wal
 reports/
+model/**/*.safetensors
 data/*.cleaned.csv
 data/cleaned/
 data/cleaned-duckdb-fast/
