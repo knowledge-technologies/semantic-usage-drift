@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""Build a TRACE-native HTML report for the Slovene 1997 vs 2018 word-usage data."""
+"""Compare contextual senses in the Slovene 1997/2018 word-usage dataset."""
 
 from __future__ import annotations
 
 import argparse
 import csv
+import html
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-import re
 
-import duckdb
-import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz, process
 
@@ -21,20 +20,16 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from tracecc.db import connect  # noqa: E402
-from tracecc.embeddings import embed_occurrences  # noqa: E402
+from tracecc.embeddings import TransformerSpanEmbedder  # noqa: E402
+from tracecc.explorer_data import ManualSenseAnalysis, analyze_manual_selection  # noqa: E402
 from tracecc.ingest import ingest_corpus  # noqa: E402
-from tracecc.progress import progress_iter  # noqa: E402
-from tracecc.sketch import (  # noqa: E402
-    DEFAULT_PROTOTYPE_PRECISION,
-    DEFAULT_VECTOR_DIM,
-    build_prototype_sketches,
-    prototype_metrics,
-    quantized_normalized_prefix,
+from tracecc.occurrence_pipeline import (  # noqa: E402
+    DEFAULT_EMBEDDING_DIM,
+    embed_word_occurrences,
 )
-from tracecc.snippets import extract_evidence_snippets, write_snippet_outputs  # noqa: E402
-from tracecc.targets import load_targets, materialize_occurrences  # noqa: E402
+from tracecc.progress import progress_iter  # noqa: E402
+from tracecc.target_rules import materialize_target_rule_occurrences, rules_from_lines  # noqa: E402
 from tracecc.text import TextSpan  # noqa: E402
-from tracecc.visualize import write_snippet_report  # noqa: E402
 
 YEAR_COLUMNS = {"1997": "sentence 1997", "2018": "sentence 2018"}
 WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
@@ -67,112 +62,67 @@ def main() -> None:
     args = parse_args()
     usage = pd.read_csv(args.usage, sep="\t")
     validate_inputs(usage)
-
     matches, unresolved = collect_matches(
         usage,
         threshold=args.fuzzy_threshold,
         progress=args.progress,
     )
     args.out_dir.mkdir(parents=True, exist_ok=True)
-
     corpus_path = args.out_dir / "corpus.csv"
-    targets_path = args.out_dir / "targets.csv"
+    rules_path = args.out_dir / "target_rules.txt"
     matches_path = args.out_dir / "resolved_matches.tsv"
     unresolved_path = args.out_dir / "unresolved_matches.tsv"
-    db_path = args.out_dir / "trace.duckdb"
-    periods_path = args.out_dir / "full_year_scores.csv"
-    snippets_dir = args.out_dir / "snippets"
     summary_path = args.out_dir / "summary.txt"
-    report_path = args.out_dir / "snippet_report.html"
+    report_path = args.out_dir / "sense_report.html"
+    db_path = args.out_dir / "trace.duckdb"
 
-    corpus, targets = build_trace_inputs(matches)
+    corpus, rule_lines = build_trace_inputs(matches)
     corpus.to_csv(corpus_path, index=False, quoting=csv.QUOTE_MINIMAL)
-    targets.to_csv(targets_path, index=False, quoting=csv.QUOTE_MINIMAL)
+    rules_path.write_text("\n".join(rule_lines) + "\n", encoding="utf-8")
     write_match_audit(matches, matches_path)
     write_unresolved_audit(unresolved, unresolved_path)
 
     if args.prepare_only:
-        summary_path.write_text(
-            summarize_preparation(corpus=corpus, targets=targets, unresolved=unresolved),
-            encoding="utf-8",
+        analyses: list[ManualSenseAnalysis] = []
+    else:
+        run_occurrence_pipeline(
+            db_path=db_path,
+            corpus_path=corpus_path,
+            rule_lines=rule_lines,
+            model=args.model,
+            context_tokens=args.context_tokens,
+            batch_size=args.batch_size,
+            device=args.device,
+            local_files_only=args.local_files_only,
+            max_length=args.max_length,
+            embedding_dim=args.embedding_dim,
+            progress=args.progress,
         )
-        print(f"Wrote {corpus_path}")
-        print(f"Wrote {targets_path}")
-        print(f"Wrote {matches_path}")
-        print(f"Wrote {unresolved_path}")
-        print(f"Wrote {summary_path}")
-        return
-
-    run_trace_pipeline(
-        db_path=db_path,
-        corpus=corpus_path,
-        targets=targets_path,
-        model=args.model,
-        context_tokens=args.context_tokens,
-        batch_size=args.batch_size,
-        device=args.device,
-        local_files_only=args.local_files_only,
-        max_length=args.max_length,
-        vector_dim=args.vector_dim,
-        precision=args.precision,
-        progress=args.progress,
-    )
-
-    connection = connect(db_path)
-    try:
-        periods = build_full_year_periods(
-            connection,
-            vector_dim=args.vector_dim,
-            precision=args.precision,
+        analyses = build_comparisons(
+            db_path,
             min_occurrences=args.min_occurrences,
-        )
-        periods.to_csv(periods_path, index=False)
-        if periods.empty:
-            raise SystemExit(
-                "No concepts met the minimum occurrence threshold in both 1997 and 2018."
-            )
-        snippets = extract_evidence_snippets(
-            connection,
-            periods,
-            top=args.top_snippets,
+            top_snippets=args.top_snippets,
             context_words=args.context_words,
-            vector_dim=args.vector_dim,
-            precision=args.precision,
-            show_progress=args.progress,
         )
-    finally:
-        connection.close()
+        report_path.write_text(render_report(analyses), encoding="utf-8")
 
-    write_snippet_outputs(snippets, snippets_dir)
-    write_snippet_report(
-        snippets_dir / "snippets.csv",
-        report_path,
-        db=db_path,
-        top_periods=1,
-        top_snippets=args.top_snippets,
-        title="TRACE Slovene Word-Usage Report: 1997 vs 2018",
-        timeline_scores=periods_path,
-    )
     summary_path.write_text(
-        summarize_run(
+        summarize(
             corpus=corpus,
-            targets=targets,
-            periods=periods,
-            snippets=snippets,
+            target_count=len(rule_lines) - 1,
             unresolved=unresolved,
-            report_path=report_path,
+            analyses=analyses,
+            report_path=None if args.prepare_only else report_path,
         ),
         encoding="utf-8",
     )
-
     print(f"Wrote {corpus_path}")
-    print(f"Wrote {targets_path}")
+    print(f"Wrote {rules_path}")
     print(f"Wrote {matches_path}")
     print(f"Wrote {unresolved_path}")
-    print(f"Wrote {db_path}")
-    print(f"Wrote {periods_path}")
-    print(f"Wrote {snippets_dir / 'snippets.csv'}")
-    print(f"Wrote {report_path}")
+    if not args.prepare_only:
+        print(f"Wrote {db_path}")
+        print(f"Wrote {report_path}")
     print(f"Wrote {summary_path}")
 
 
@@ -182,34 +132,18 @@ def parse_args() -> argparse.Namespace:
         "--usage",
         type=Path,
         default=ROOT / "data" / "word_usage_annotations_1997_2018.tsv",
-        help="TSV with word, sentence 1997, and sentence 2018 columns.",
     )
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=DEFAULT_OUT_DIR,
-        help="Directory for generated TRACE inputs, database, and report outputs.",
-    )
-    parser.add_argument(
-        "--model",
-        default=str(DEFAULT_LOCAL_MODEL),
-        help="Local or Hugging Face model path/id for target embeddings.",
-    )
+    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--model", default=str(DEFAULT_LOCAL_MODEL))
     parser.add_argument("--context-tokens", type=int, default=64)
     parser.add_argument("--context-words", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--device", default=None)
     parser.add_argument("--max-length", type=int, default=128)
-    parser.add_argument("--vector-dim", type=int, default=DEFAULT_VECTOR_DIM)
-    parser.add_argument("--precision", default=DEFAULT_PROTOTYPE_PRECISION)
+    parser.add_argument("--embedding-dim", type=int, default=DEFAULT_EMBEDDING_DIM)
     parser.add_argument("--top-snippets", type=int, default=5)
     parser.add_argument("--min-occurrences", type=int, default=5)
-    parser.add_argument(
-        "--fuzzy-threshold",
-        type=float,
-        default=0.55,
-        help="Minimum RapidFuzz QRatio score for fallback lemma/form matching.",
-    )
+    parser.add_argument("--fuzzy-threshold", type=float, default=0.55)
     parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--progress", action=argparse.BooleanOptionalAction, default=True)
@@ -217,8 +151,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def validate_inputs(usage: pd.DataFrame) -> None:
-    required = {"id", "word", *YEAR_COLUMNS.values()}
-    missing = sorted(required.difference(usage.columns))
+    missing = sorted({"id", "word", *YEAR_COLUMNS.values()}.difference(usage.columns))
     if missing:
         raise ValueError(f"usage file is missing columns: {', '.join(missing)}")
 
@@ -245,29 +178,21 @@ def collect_matches(
             sentence = str(row_dict[column])
             resolved = find_target_match(sentence, lemma, threshold=threshold)
             if resolved is None:
-                best_match, best_similarity = best_fuzzy_token(sentence, lemma)
+                best_match, similarity = best_fuzzy_token(sentence, lemma)
                 unresolved.append(
                     UnresolvedMatch(
                         row_id=row_dict["id"],
                         lemma=lemma,
                         year=year,
                         sentence=sentence,
-                        best_form=best_match.group() if best_match is not None else None,
-                        best_similarity=best_similarity,
+                        best_form=best_match.group() if best_match else None,
+                        best_similarity=similarity,
                     )
                 )
                 continue
             span, form, similarity = resolved
             matches.append(
-                Match(
-                    row_id=row_dict["id"],
-                    lemma=lemma,
-                    year=year,
-                    sentence=sentence,
-                    span=span,
-                    matched_form=form,
-                    similarity=similarity,
-                )
+                Match(row_dict["id"], lemma, year, sentence, span, form, similarity)
             )
     return matches, unresolved
 
@@ -278,57 +203,49 @@ def find_target_match(
     *,
     threshold: float,
 ) -> tuple[TextSpan, str, float] | None:
-    lemma_lower = lemma.lower()
-    words = list(WORD_RE.finditer(sentence))
-    for match in words:
-        if match.group().lower() == lemma_lower:
-            start, end = match.span()
-            return TextSpan(start, end), match.group(), 1.0
-
-    best_match, best_similarity = best_fuzzy_token(sentence, lemma)
-    if best_match is None or best_similarity < threshold:
+    for match in WORD_RE.finditer(sentence):
+        if match.group().casefold() == lemma.casefold():
+            return TextSpan(*match.span()), match.group(), 1.0
+    best_match, similarity = best_fuzzy_token(sentence, lemma)
+    if best_match is None or similarity < threshold:
         return None
-    start, end = best_match.span()
-    return TextSpan(start, end), best_match.group(), best_similarity
+    return TextSpan(*best_match.span()), best_match.group(), similarity
 
 
 def best_fuzzy_token(sentence: str, lemma: str) -> tuple[re.Match[str] | None, float]:
     words = list(WORD_RE.finditer(sentence))
     if not words:
         return None, 0.0
-    choices = [match.group() for match in words]
     result = process.extractOne(
         lemma,
-        choices,
+        [match.group() for match in words],
         scorer=fuzz.QRatio,
-        processor=lambda text: text.lower().strip(),
+        processor=lambda text: text.casefold().strip(),
     )
     if result is None:
         return None, 0.0
-    _best_word, score, index = result
+    _word, score, index = result
     return words[index], float(score) / 100.0
 
 
-def build_trace_inputs(matches: list[Match]) -> tuple[pd.DataFrame, pd.DataFrame]:
-    rows: list[dict[str, object]] = []
-    counts_by_year: dict[str, int] = {year: 0 for year in YEAR_COLUMNS}
-    totals_by_year: dict[str, int] = {year: 0 for year in YEAR_COLUMNS}
+def build_trace_inputs(matches: list[Match]) -> tuple[pd.DataFrame, list[str]]:
+    totals = {year: sum(match.year == year for match in matches) for year in YEAR_COLUMNS}
+    ordinals = {year: 0 for year in YEAR_COLUMNS}
+    records: list[dict[str, object]] = []
     for match in matches:
-        totals_by_year[match.year] += 1
-
-    for match in matches:
-        ordinal = counts_by_year[match.year]
-        counts_by_year[match.year] += 1
-        text = replace_span_with_marker(match.sentence, match.span, marker_for_lemma(match.lemma))
-        rows.append(
+        ordinal = ordinals[match.year]
+        ordinals[match.year] += 1
+        records.append(
             {
                 "document_id": f"{match.row_id}:{match.year}",
                 "timestamp": synthetic_timestamp(
-                    year=int(match.year),
-                    ordinal=ordinal,
-                    total=totals_by_year[match.year],
+                    year=int(match.year), ordinal=ordinal, total=totals[match.year]
                 ).strftime("%Y-%m-%d"),
-                "text": text,
+                "text": replace_span_with_marker(
+                    match.sentence,
+                    match.span,
+                    marker_for_lemma(match.lemma),
+                ),
                 "lemma": match.lemma,
                 "source_year": match.year,
                 "matched_form": match.matched_form,
@@ -336,18 +253,17 @@ def build_trace_inputs(matches: list[Match]) -> tuple[pd.DataFrame, pd.DataFrame
                 "row_id": match.row_id,
             }
         )
-
-    corpus = pd.DataFrame.from_records(rows).sort_values(["timestamp", "document_id"]).reset_index(
-        drop=True
-    )
-    targets = (
-        pd.DataFrame(
-            [{"concept_id": lemma, "term": marker_for_lemma(lemma)} for lemma in sorted({m.lemma for m in matches})]
-        )
-        .sort_values("concept_id")
-        .reset_index(drop=True)
-    )
-    return corpus, targets
+    corpus = pd.DataFrame.from_records(records).sort_values(
+        ["timestamp", "document_id"]
+    ).reset_index(drop=True)
+    rules = [
+        "-*",
+        *[
+            f"+{marker_for_lemma(lemma)}:concept={lemma}"
+            for lemma in sorted({match.lemma for match in matches})
+        ],
+    ]
+    return corpus, rules
 
 
 def marker_for_lemma(lemma: str) -> str:
@@ -355,15 +271,127 @@ def marker_for_lemma(lemma: str) -> str:
 
 
 def replace_span_with_marker(text: str, span: TextSpan, marker: str) -> str:
-    return f"{text[: span.start]}{marker}{text[span.end :]}"
+    return f"{text[:span.start]}{marker}{text[span.end:]}"
 
 
 def synthetic_timestamp(*, year: int, ordinal: int, total: int) -> pd.Timestamp:
     start = pd.Timestamp(f"{year}-01-01")
     if total <= 1:
         return start
-    day_offset = int(round((ordinal * 364) / max(total - 1, 1)))
-    return start + pd.Timedelta(days=day_offset)
+    return start + pd.Timedelta(days=round((ordinal * 364) / (total - 1)))
+
+
+def run_occurrence_pipeline(
+    *,
+    db_path: Path,
+    corpus_path: Path,
+    rule_lines: list[str],
+    model: str,
+    context_tokens: int,
+    batch_size: int,
+    device: str | None,
+    local_files_only: bool,
+    max_length: int,
+    embedding_dim: int,
+    progress: bool,
+) -> None:
+    connection = connect(db_path)
+    try:
+        ingest_corpus(
+            connection,
+            corpus_path,
+            id_col="document_id",
+            text_col="text",
+            timestamp_col="timestamp",
+            metadata_cols=["lemma", "source_year", "matched_form", "similarity", "row_id"],
+        )
+        materialize_target_rule_occurrences(connection, rules_from_lines(rule_lines))
+        embedder = TransformerSpanEmbedder(
+            model,
+            device=device,
+            local_files_only=local_files_only,
+            max_length=max_length,
+        )
+        embed_word_occurrences(
+            connection,
+            embedder,
+            model_name=model,
+            dimension=embedding_dim,
+            context_tokens=context_tokens,
+            batch_size=batch_size,
+            show_progress=progress,
+        )
+    finally:
+        connection.close()
+
+
+def build_comparisons(
+    db_path: Path,
+    *,
+    min_occurrences: int,
+    top_snippets: int,
+    context_words: int,
+) -> list[ManualSenseAnalysis]:
+    connection = connect(db_path)
+    try:
+        lemmas = connection.execute(
+            """
+            SELECT l.lemma
+            FROM lemma_occurrence_embeddings e
+            JOIN lemmas l USING (lemma_id)
+            GROUP BY l.lemma
+            HAVING count(*) FILTER (WHERE year(e.timestamp) = 1997) >= ?
+               AND count(*) FILTER (WHERE year(e.timestamp) = 2018) >= ?
+            ORDER BY l.lemma
+            """,
+            [min_occurrences, min_occurrences],
+        ).fetchall()
+        return [
+            analyze_manual_selection(
+                connection,
+                concept_id=str(lemma),
+                baseline_periods=[{"start_date": "1997-01-01", "end_date": "1997-12-31"}],
+                current_periods=[{"start_date": "2018-01-01", "end_date": "2018-12-31"}],
+                sample_fraction=1.0,
+                min_sample=1,
+                max_sample=100_000,
+                snippet_top=top_snippets,
+                snippet_context_words=context_words,
+            )
+            for (lemma,) in lemmas
+        ]
+    finally:
+        connection.close()
+
+
+def render_report(analyses: list[ManualSenseAnalysis]) -> str:
+    sections = []
+    for analysis in analyses:
+        communities = "".join(
+            "<li>Sense "
+            f"{html.escape(community.label)}: {community.baseline_size} → "
+            f"{community.current_size} occurrences</li>"
+            for community in analysis.communities
+        )
+        snippets = "".join(
+            f"<li><strong>{html.escape(str(row.side))}</strong> "
+            f"({html.escape(str(row.timestamp))}): {html.escape(str(row.snippet))}</li>"
+            for row in analysis.snippets.itertuples(index=False)
+        )
+        sections.append(
+            f"<section><h2>{html.escape(analysis.concept_id)}</h2>"
+            f"<p>{analysis.baseline.occurrence_count} occurrences in 1997; "
+            f"{analysis.current.occurrence_count} in 2018.</p>"
+            f"<ul>{communities}</ul><h3>Distinctive contexts</h3><ul>{snippets}</ul></section>"
+        )
+    body = "".join(sections) or "<p>No words met the occurrence threshold in both years.</p>"
+    return (
+        "<!doctype html><html lang='en'><meta charset='utf-8'>"
+        "<title>TRACE Slovene Word-Usage Report</title>"
+        "<style>body{font:16px system-ui;max-width:960px;margin:2rem auto;padding:0 1rem}"
+        "section{border-top:1px solid #ddd;margin-top:2rem}</style>"
+        f"<body><h1>Slovene Word Usage: 1997 vs 2018</h1>{body}</body></html>"
+    )
 
 
 def write_match_audit(matches: list[Match], output_path: Path) -> None:
@@ -384,7 +412,7 @@ def write_match_audit(matches: list[Match], output_path: Path) -> None:
     ).to_csv(output_path, sep="\t", index=False)
 
 
-def write_unresolved_audit(unresolved: list[UnresolvedMatch], output_path: Path) -> None:
+def write_unresolved_audit(rows: list[UnresolvedMatch], output_path: Path) -> None:
     pd.DataFrame.from_records(
         [
             {
@@ -395,188 +423,31 @@ def write_unresolved_audit(unresolved: list[UnresolvedMatch], output_path: Path)
                 "best_similarity": row.best_similarity,
                 "sentence": row.sentence,
             }
-            for row in unresolved
+            for row in rows
         ]
     ).to_csv(output_path, sep="\t", index=False)
 
 
-def run_trace_pipeline(
-    *,
-    db_path: Path,
-    corpus: Path,
-    targets: Path,
-    model: str,
-    context_tokens: int,
-    batch_size: int,
-    device: str | None,
-    local_files_only: bool,
-    max_length: int,
-    vector_dim: int,
-    precision: str,
-    progress: bool,
-) -> None:
-    connection = connect(db_path)
-    try:
-        ingest_corpus(
-            connection,
-            corpus,
-            id_col="document_id",
-            text_col="text",
-            timestamp_col="timestamp",
-            metadata_cols=["lemma", "source_year", "matched_form", "similarity", "row_id"],
-        )
-        load_targets(connection, targets)
-        materialize_occurrences(connection, context_tokens=context_tokens, show_progress=progress)
-        embed_occurrences(
-            connection,
-            model_name=model,
-            context_tokens=context_tokens,
-            batch_size=batch_size,
-            device=device,
-            local_files_only=local_files_only,
-            max_length=max_length,
-            show_progress=progress,
-        )
-        build_prototype_sketches(
-            connection,
-            vector_dim=vector_dim,
-            precision=precision,
-            show_progress=progress,
-        )
-    finally:
-        connection.close()
-
-
-def build_full_year_periods(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    vector_dim: int,
-    precision: str,
-    min_occurrences: int,
-) -> pd.DataFrame:
-    rows = connection.execute(
-        """
-        SELECT concept_id, CAST(timestamp AS DATE) AS temporal_unit, vector
-        FROM vectors
-        ORDER BY concept_id, temporal_unit
-        """
-    ).fetchall()
-    concept_year_sums: dict[tuple[str, int], np.ndarray] = {}
-    concept_year_counts: dict[tuple[str, int], int] = {}
-    for concept_id, temporal_unit, vector in rows:
-        year = pd.Timestamp(temporal_unit).year
-        if year not in {1997, 2018}:
-            continue
-        key = (str(concept_id), year)
-        concept_year_sums.setdefault(key, np.zeros(vector_dim, dtype=np.float32))
-        concept_year_sums[key] += quantized_normalized_prefix(
-            vector,
-            vector_dim=vector_dim,
-            precision=precision,
-        )
-        concept_year_counts[key] = concept_year_counts.get(key, 0) + 1
-
-    records: list[dict[str, object]] = []
-    concepts = sorted({concept_id for concept_id, _year in concept_year_sums})
-    for concept_id in concepts:
-        left_n = concept_year_counts.get((concept_id, 1997), 0)
-        right_n = concept_year_counts.get((concept_id, 2018), 0)
-        if left_n < min_occurrences or right_n < min_occurrences:
-            continue
-        metrics = prototype_metrics(
-            concept_year_sums[(concept_id, 1997)],
-            concept_year_sums[(concept_id, 2018)],
-            left_n=left_n,
-            right_n=right_n,
-        )
-        records.append(
-            {
-                "concept_id": concept_id,
-                "window_start": "2018-01-01",
-                "window_end": "2019-01-01",
-                "comparison_start": "1997-01-01",
-                "comparison_end": "1998-01-01",
-                "scale": "1997-2018",
-                "score": float(metrics["score"]),
-                "drift_score": float(metrics["score"]),
-                "source_window_count": 1,
-                "source_score_max": float(metrics["score"]),
-                "source_score_mean": float(metrics["score"]),
-                "source_score_median": float(metrics["score"]),
-                "source_score_prominence": float(metrics["score"]),
-                "left_count": left_n,
-                "right_count": right_n,
-                "apd_left_right": float(metrics["apd_left_right"]),
-                "apd_right_right": float(metrics["apd_right_right"]),
-            }
-        )
-    if not records:
-        return pd.DataFrame(
-            columns=[
-                "concept_id",
-                "window_start",
-                "window_end",
-                "comparison_start",
-                "comparison_end",
-                "scale",
-                "score",
-                "drift_score",
-                "source_window_count",
-                "source_score_max",
-                "source_score_mean",
-                "source_score_median",
-                "source_score_prominence",
-                "left_count",
-                "right_count",
-                "apd_left_right",
-                "apd_right_right",
-            ]
-        )
-    return pd.DataFrame.from_records(records).sort_values(
-        ["score", "concept_id"], ascending=[False, True]
-    ).reset_index(drop=True)
-
-
-def summarize_preparation(
+def summarize(
     *,
     corpus: pd.DataFrame,
-    targets: pd.DataFrame,
+    target_count: int,
     unresolved: list[UnresolvedMatch],
+    analyses: list[ManualSenseAnalysis],
+    report_path: Path | None,
 ) -> str:
-    return "\n".join(
-        [
-            "TRACE Slovene preparation complete",
-            f"documents: {len(corpus)}",
-            f"targets: {len(targets)}",
-            f"unresolved_matches: {len(unresolved)}",
-            "baseline_period: 1997-01-01 to 1998-01-01",
-            "current_period: 2018-01-01 to 2019-01-01",
-        ]
-    )
-
-
-def summarize_run(
-    *,
-    corpus: pd.DataFrame,
-    targets: pd.DataFrame,
-    periods: pd.DataFrame,
-    snippets: pd.DataFrame,
-    unresolved: list[UnresolvedMatch],
-    report_path: Path,
-) -> str:
-    return "\n".join(
-        [
-            "TRACE Slovene word-usage report",
-            f"documents: {len(corpus)}",
-            f"targets: {len(targets)}",
-            f"scored_concepts: {len(periods)}",
-            f"snippet_rows: {len(snippets)}",
-            f"unresolved_matches: {len(unresolved)}",
-            "baseline_period: 1997-01-01 to 1998-01-01",
-            "current_period: 2018-01-01 to 2019-01-01",
-            f"report: {report_path}",
-        ]
-    )
+    lines = [
+        "TRACE Slovene word-usage preparation",
+        f"documents: {len(corpus)}",
+        f"targets: {target_count}",
+        f"unresolved_matches: {len(unresolved)}",
+        f"compared_words: {len(analyses)}",
+        "baseline_period: 1997",
+        "current_period: 2018",
+    ]
+    if report_path is not None:
+        lines.append(f"report: {report_path}")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

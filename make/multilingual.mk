@@ -3,7 +3,7 @@ REMOTE_LOG ?= out/trace-ml-keywords.log
 
 ML_INPUTS := $(wildcard data/ml-kw-match-*.csv)
 ML_CLEANED ?= data/ml-kw-match.duckdb-fast.cleaned.parquet
-ML_DB ?= data/ml_keyword_prefix.duckdb
+ML_DB ?= data/ml_keyword_senses.duckdb
 ML_TARGETS ?= data/ml_kw_targets.txt
 ML_MODEL ?= model/focus-v3-pyramid-06-08-s16-nopsl
 ML_BATCH_SIZE ?= 2048
@@ -13,9 +13,8 @@ ML_EMBED_THREADS ?= $(ML_CLEAN_THREADS)
 ML_INDEX_WORKERS ?= 32
 ML_EMBEDDING_DTYPE ?= bfloat16
 ML_EMBEDDING_DEVICES ?= 0
-ML_REPORT_DIR ?= reports/ml_keyword_prefix
+ML_REPORT_DIR ?= reports/ml_keyword_senses
 ML_SENSE_REPORT ?= $(ML_REPORT_DIR)/sense_report.html
-ML_SNIPPET_REPORT_DIR ?= $(ML_REPORT_DIR)/snippet_report
 ML_SENSE_MAX_SAMPLE ?= 30000
 ML_SENSE_CONTEXT_WORDS ?= 10
 ML_SENSE_RANKING_BIN ?= quarter
@@ -26,9 +25,6 @@ ML_DEDUP_PASSES ?= 3
 ML_DEDUP_CONTEXT_WORDS ?= 10
 ML_DEDUP_TOP_PER_CLUSTER ?= 100
 ML_DEDUP_MIN_CLUSTER_SIZE ?= 20
-ML_WINDOWS ?= 3M,1Y,5Y
-ML_MIN_SUPPORT ?= 10
-ML_HEATMAP_MIN_SUPPORT ?= 10
 
 ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
 ML_EMBED_STAMP := $(STATE_DIR)/ml-embed.stamp
@@ -36,14 +32,14 @@ ML_DEDUP_STAMP := $(STATE_DIR)/ml-dedup.stamp
 ML_REPORT_STAMP := $(STATE_DIR)/ml-report.stamp
 
 ML_INDEX_SOURCES := \
-	scripts/run_multilingual_keyword_prefix.py \
+	scripts/run_multilingual_senses.py \
 	src/tracecc/db.py \
-	src/tracecc/multilingual_keyword_prefix.py \
+	src/tracecc/multilingual_corpus.py \
 	src/tracecc/pipeline_state.py \
 	src/tracecc/target_rules.py \
 	src/tracecc/text.py
 ML_EMBED_SOURCES := \
-	scripts/run_multilingual_keyword_prefix.py \
+	scripts/run_multilingual_senses.py \
 	src/tracecc/embeddings.py \
 	src/tracecc/occurrence_pipeline.py \
 	src/tracecc/pipeline_state.py \
@@ -51,8 +47,7 @@ ML_EMBED_SOURCES := \
 ML_REPORT_SOURCES := \
 	src/tracecc/cli.py \
 	src/tracecc/dedup.py \
-	src/tracecc/inventory.py \
-	src/tracecc/visualize.py
+	src/tracecc/inventory.py
 
 ML_RSYNC_EXCLUDES := \
 	--exclude=.git \
@@ -146,7 +141,7 @@ ml-cleaned: $(ML_CLEANED)
 .PHONY: ml-cleaned
 
 $(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML_INDEX_SOURCES) | $(STATE_DIR)
-> python scripts/run_multilingual_keyword_prefix.py \
+> python scripts/run_multilingual_senses.py \
 >   --input $(ML_CLEANED) \
 >   --db $(ML_DB) \
 >   --targets $(ML_TARGETS) \
@@ -163,7 +158,7 @@ ml-index: $(ML_INDEX_STAMP)
 
 $(ML_EMBED_STAMP): $(ML_INDEX_STAMP) $(ML_DB) $(ML_EMBED_SOURCES) $(STATE_DIR)/ml-embed.params | $(STATE_DIR)
 > TRACECC_DUCKDB_THREADS=$(ML_EMBED_THREADS) \
-> python scripts/run_multilingual_keyword_prefix.py \
+> python scripts/run_multilingual_senses.py \
 >   --input $(ML_CLEANED) \
 >   --db $(ML_DB) \
 >   --targets $(ML_TARGETS) \
@@ -177,9 +172,6 @@ $(ML_EMBED_STAMP): $(ML_INDEX_STAMP) $(ML_DB) $(ML_EMBED_SOURCES) $(STATE_DIR)/m
 
 ml-embed: $(ML_EMBED_STAMP)
 .PHONY: ml-embed
-
-ml-prefix: $(ML_EMBED_STAMP)
-.PHONY: ml-prefix
 
 $(ML_DEDUP_STAMP): $(ML_EMBED_STAMP) $(ML_DB) $(STATE_DIR)/ml-dedup.params $(ML_REPORT_SOURCES) | $(STATE_DIR)
 > python -m tracecc.cli suppress-duplicate-occurrences \
@@ -218,14 +210,6 @@ ml-report-only:
 >   --null-permutations $(ML_SENSE_NULL_PERMUTATIONS) \
 >   --title "$(ML_SENSE_REPORT_TITLE)"
 .PHONY: ml-report-only
-
-ml-snippet-report-only: $(PREPROCESS_CONTAINER_SIF)
-> $(APPTAINER) exec --bind '$(CURDIR)':/work --pwd /work $(PREPROCESS_CONTAINER_SIF) make ml-snippet-report-only-host
-.PHONY: ml-snippet-report-only
-
-ml-snippet-report-only-host:
-> $(MAKE) ml-report-only
-.PHONY: ml-snippet-report-only-host
 
 ml-run: ml-report
 .PHONY: ml-run

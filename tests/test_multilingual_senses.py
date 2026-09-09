@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import tracecc.multilingual_keyword_prefix as ml_core
+import tracecc.multilingual_corpus as ml_core
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, sample_occurrence_contexts
@@ -24,8 +24,8 @@ from tracecc.target_rules import (
     rules_from_lines,
 )
 
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts/run_multilingual_keyword_prefix.py"
-SPEC = importlib.util.spec_from_file_location("run_multilingual_keyword_prefix", SCRIPT_PATH)
+SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts/run_multilingual_senses.py"
+SPEC = importlib.util.spec_from_file_location("run_multilingual_senses", SCRIPT_PATH)
 assert SPEC is not None
 ml_script = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
@@ -39,7 +39,7 @@ assert CLEAN_SPEC.loader is not None
 CLEAN_SPEC.loader.exec_module(ml_clean_script)
 
 
-class PrefixFakeEmbedder:
+class FakeOccurrenceEmbedder:
     def encode(
         self,
         contexts: list[OccurrenceContext],
@@ -262,6 +262,48 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
     )
 
 
+def test_duckdb_native_reingestion_invalidates_changed_document_derivatives(
+    tmp_path: Path,
+) -> None:
+    shard = tmp_path / "ml-kw-match.cleaned.csv"
+    source_row = {
+        "uuid": "d1",
+        "published": "2020-01-01T00:00:00.000Z",
+        "categories": "['climate']",
+        "title": "Climate",
+        "body": "Old body",
+    }
+    _keyword_frame([source_row]).to_csv(shard, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ml_core.ingest_multilingual_csv_native(connection, shard)
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'climate')")
+    connection.execute(
+        """
+        INSERT INTO word_occurrences (
+            occurrence_id, lemma_id, document_id, char_start, char_end, timestamp
+        ) VALUES ('o1', 1, 'd1', 0, 7, '2020-01-01')
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO lemma_occurrence_embeddings (
+            occurrence_id, lemma_id, document_id, timestamp, model_name, dimension, vector
+        ) VALUES ('o1', 1, 'd1', '2020-01-01', 'fake', 2, [1.0, 0.0])
+        """
+    )
+
+    _keyword_frame([{**source_row, "body": "New body"}]).to_csv(shard, index=False)
+    ml_core.ingest_multilingual_csv_native(connection, shard)
+
+    assert connection.execute("SELECT text FROM documents").fetchone()[0] == "Climate\n\nNew body"
+    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0] == 0
+    assert (
+        connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone()[0]
+        == 0
+    )
+
+
 def test_duckdb_native_ingestion_filters_large_published_created_gap(tmp_path: Path) -> None:
     shard = tmp_path / "ml-kw-match.cleaned.csv"
     _keyword_frame(
@@ -338,7 +380,7 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
     ensure_schema(connection)
     ml_core.ingest_multilingual_csv_native(connection, shard)
 
-    count = ml_core.run_multilingual_keyword_prefix(
+    count = ml_core.run_multilingual_occurrence_pipeline(
         connection,
         rule_set=rules_from_lines(
             [
@@ -355,7 +397,7 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
         index_config={"target_rules": "test"},
         embedding_config={"model": "fake"},
         model_name="fake",
-        embedder=PrefixFakeEmbedder(),
+        embedder=FakeOccurrenceEmbedder(),
     )
     indexed = count[0]
 
@@ -982,7 +1024,7 @@ def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: 
     assert "target_rules" in config_v1
 
 
-def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
+def test_tiny_fixture_runs_ingest_index_and_fake_embeddings(tmp_path: Path) -> None:
     shards = []
     for index, category, body in [
         (0, "zda", "ZDA old"),
@@ -1019,13 +1061,13 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
         "embedding_dim": DEFAULT_EMBEDDING_DIM,
         "context_radius": 64,
     }
-    indexed, embedded = ml_core.run_multilingual_keyword_prefix(
+    indexed, embedded = ml_core.run_multilingual_occurrence_pipeline(
         connection,
         rule_set=rule_set,
         index_config=index_config,
         embedding_config=embedding_config,
         model_name="fake",
-        embedder=PrefixFakeEmbedder(),
+        embedder=FakeOccurrenceEmbedder(),
         batch_size=1,
     )
 
@@ -1038,7 +1080,7 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
     assert embedded_count == 3
 
 
-def test_script_no_embedding_indexes_without_prefix_rows(
+def test_script_no_embedding_indexes_without_embedding_rows(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
@@ -1064,7 +1106,7 @@ def test_script_no_embedding_indexes_without_prefix_rows(
         sys,
         "argv",
         [
-            "run_multilingual_keyword_prefix.py",
+            "run_multilingual_senses.py",
             "--input",
             str(cleaned),
             "--targets",
@@ -1086,6 +1128,6 @@ def test_script_no_embedding_indexes_without_prefix_rows(
         assert occurrence_count == 3
         assert occurrence_embedding_count == 0
         assert load_step_state(connection, step_name="word-index") is not None
-        assert load_step_state(connection, step_name="embedding-prefix") is None
+        assert load_step_state(connection, step_name="occurrence-embedding") is None
     finally:
         connection.close()

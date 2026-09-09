@@ -1,4 +1,4 @@
-"""Run the multilingual keyword-match prefix pipeline at category level."""
+"""Build multilingual keyword occurrences and contextual embeddings."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import duckdb
 
-import tracecc.multilingual_keyword_prefix as ml_keyword_prefix
+import tracecc.multilingual_corpus as multilingual_corpus
 from tracecc.db import ensure_schema
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.occurrence_pipeline import (
@@ -22,7 +22,7 @@ from tracecc.target_rules import load_target_rules, materialize_target_rule_occu
 
 DEFAULT_TARGETS = Path("data/ml_kw_targets.txt")
 DEFAULT_INPUT = Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")
-DEFAULT_DB = Path("data/ml_keyword_prefix.duckdb")
+DEFAULT_DB = Path("data/ml_keyword_senses.duckdb")
 DEFAULT_MODEL = Path("model/focus-v3-pyramid-06-08-s16-nopsl")
 
 
@@ -44,7 +44,7 @@ def ingest_multilingual_keyword_shards(
         desc="Ingesting shards",
         unit="shard",
     ):
-        total += ml_keyword_prefix.ingest_multilingual_csv_native(connection, path)
+        total += multilingual_corpus.ingest_multilingual_csv_native(connection, path)
     return total
 
 
@@ -61,7 +61,7 @@ def parse_args() -> argparse.Namespace:
         "--embedding-devices",
         default="",
         help=(
-            "Comma-separated CUDA device ordinals for multi-GPU prefix embedding. "
+            "Comma-separated CUDA device ordinals for multi-GPU occurrence embedding. "
             "Use visible ordinals after CUDA_VISIBLE_DEVICES remapping, e.g. 0,1,2,3,4."
         ),
     )
@@ -72,7 +72,11 @@ def parse_args() -> argparse.Namespace:
         default="float32",
     )
     parser.add_argument("--check-config", action="store_true")
-    parser.add_argument("--keep-db", action="store_true")
+    parser.add_argument(
+        "--rebuild-db",
+        action="store_true",
+        help="Explicitly delete and rebuild the database before ingesting.",
+    )
     parser.add_argument("--no-embedding", action="store_true")
     parser.add_argument("--embedding-only", action="store_true")
     return parser.parse_args()
@@ -96,7 +100,7 @@ def main() -> None:
         raise ValueError("No input shards found")
 
     rule_set = load_target_rules(args.targets)
-    index_config = ml_keyword_prefix.word_index_config(
+    index_config = multilingual_corpus.word_index_config(
         inputs=inputs,
         cleaned_outputs=inputs,
         keep_cleaned=True,
@@ -119,10 +123,10 @@ def main() -> None:
                 f"{step_state_status(connection, step_name='word-index', config=index_config)}"
             )
             print(
-                "embedding-prefix config: "
+                "occurrence-embedding config: "
                 f"{step_state_status(
                     connection,
-                    step_name='embedding-prefix',
+                    step_name='occurrence-embedding',
                     config=embedding_config,
                 )}"
             )
@@ -170,7 +174,7 @@ def main() -> None:
                     batch_size=args.batch_size,
                     show_progress=True,
                 )
-            record_step_state(connection, step_name="embedding-prefix", config=embedding_config)
+            record_step_state(connection, step_name="occurrence-embedding", config=embedding_config)
             print(f"Embedded {embedded_count} occurrences")
         finally:
             connection.close()
@@ -178,31 +182,12 @@ def main() -> None:
 
     cleaned_paths = inputs
 
-    if args.db.exists() and not args.keep_db:
+    if args.db.exists() and args.rebuild_db:
         args.db.unlink()
     args.db.parent.mkdir(parents=True, exist_ok=True)
     connection = duckdb.connect(str(args.db))
     try:
         ensure_schema(connection)
-        if args.keep_db:
-            index_status = step_state_status(
-                connection,
-                step_name="word-index",
-                config=index_config,
-            )
-            embedding_status = step_state_status(
-                connection,
-                step_name="embedding-prefix",
-                config=embedding_config,
-            )
-            if index_status == "changed" or (
-                not args.no_embedding and embedding_status == "changed"
-            ):
-                raise ValueError(
-                    "Existing DB was built with different pipeline settings; "
-                    "rerun without --keep-db to avoid stale occurrences/prefix rows."
-                )
-
         document_count = ingest_multilingual_keyword_shards(connection, cleaned_paths)
         print(f"Ingested {document_count} documents")
 
@@ -250,7 +235,7 @@ def main() -> None:
                 batch_size=args.batch_size,
                 show_progress=True,
             )
-        record_step_state(connection, step_name="embedding-prefix", config=embedding_config)
+        record_step_state(connection, step_name="occurrence-embedding", config=embedding_config)
         print(f"Embedded {embedded_count} occurrences")
 
     finally:

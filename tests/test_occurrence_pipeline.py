@@ -127,7 +127,10 @@ def test_pipeline_step_state_detects_changed_config() -> None:
         )
         == "changed"
     )
-    assert step_state_status(connection, step_name="embedding-prefix", config=config) == "missing"
+    assert (
+        step_state_status(connection, step_name="occurrence-embedding", config=config)
+        == "missing"
+    )
 
 
 def test_default_schema_uses_occurrence_embeddings() -> None:
@@ -360,7 +363,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     assert "alpha new beta" in set(contexts["snippet"])
 
 
-def test_prefix_embedding_keeps_duplicate_target_contexts(tmp_path: Path) -> None:
+def test_occurrence_embedding_keeps_duplicate_target_contexts(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "corpus.csv"
@@ -412,7 +415,7 @@ def test_prefix_embedding_keeps_duplicate_target_contexts(tmp_path: Path) -> Non
     assert [str(row[0]) for row in rows] == ["d1", "d2", "d3"]
 
 
-def test_prefix_embedding_keeps_near_duplicate_target_contexts(
+def test_occurrence_embedding_keeps_near_duplicate_target_contexts(
     tmp_path: Path,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -461,7 +464,7 @@ def test_prefix_embedding_keeps_near_duplicate_target_contexts(
     assert [context.document_id for context in embedder.contexts] == ["d1", "d2", "d3"]
 
 
-def test_prefix_embedding_keeps_near_duplicate_document_context_groups(
+def test_occurrence_embedding_keeps_near_duplicate_document_context_groups(
     tmp_path: Path,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -645,7 +648,7 @@ def test_occurrence_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: P
     )
 
 
-def test_prefix_pipeline_ordered_rules_allow_exact_slovene_override(tmp_path: Path) -> None:
+def test_ordered_rules_allow_exact_slovene_override(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "corpus.csv"
@@ -674,7 +677,7 @@ def test_prefix_pipeline_ordered_rules_allow_exact_slovene_override(tmp_path: Pa
     assert connection.execute("SELECT lemma FROM lemmas").fetchall() == [("val",)]
 
 
-def test_prefix_pipeline_ordered_rules_skip_matching_slovene_lemmas(
+def test_ordered_rules_skip_matching_slovene_lemmas(
     tmp_path: Path,
 ) -> None:
     connection = duckdb.connect(":memory:")

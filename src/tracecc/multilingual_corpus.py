@@ -1,4 +1,4 @@
-"""Multilingual keyword-match prefix pipeline helpers."""
+"""Multilingual keyword corpus ingestion and occurrence-pipeline helpers."""
 
 from __future__ import annotations
 
@@ -120,9 +120,7 @@ def ingest_multilingual_csv_native(
         else ""
     )
     source_file_sql = _sql_literal(str(path))
-    connection.execute(
-        f"""
-        INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
+    document_select = f"""
         SELECT
             uuid AS document_id,
             COALESCE(
@@ -153,9 +151,51 @@ def ingest_multilingual_csv_native(
                 TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
             ) + INTERVAL 6 MONTH
         )
-        {conflict_clause}
-        """
-    )
+    """
+    staging_table = "_tracecc_multilingual_documents_staging"
+    connection.execute(f"DROP TABLE IF EXISTS {staging_table}")
+    connection.execute("BEGIN")
+    try:
+        connection.execute(f"CREATE TEMP TABLE {staging_table} AS {document_select}")
+        if update_existing:
+            connection.execute(
+                f"""
+                DELETE FROM lemma_occurrence_embeddings
+                WHERE document_id IN (
+                    SELECT current.document_id
+                    FROM documents current
+                    JOIN {staging_table} incoming USING (document_id)
+                    WHERE current.text IS DISTINCT FROM incoming.text
+                       OR current.timestamp IS DISTINCT FROM incoming.timestamp
+                )
+                """
+            )
+            connection.execute(
+                f"""
+                DELETE FROM word_occurrences
+                WHERE document_id IN (
+                    SELECT current.document_id
+                    FROM documents current
+                    JOIN {staging_table} incoming USING (document_id)
+                    WHERE current.text IS DISTINCT FROM incoming.text
+                       OR current.timestamp IS DISTINCT FROM incoming.timestamp
+                )
+                """
+            )
+        connection.execute(
+            f"""
+            INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
+            SELECT document_id, timestamp, text, metadata, source_file
+            FROM {staging_table}
+            {conflict_clause}
+            """
+        )
+        connection.execute("COMMIT")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.execute(f"DROP TABLE IF EXISTS {staging_table}")
     return int(
         connection.execute(
             f"SELECT count(*) FROM documents WHERE source_file = {source_file_sql}"
@@ -181,7 +221,7 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def run_multilingual_keyword_prefix(
+def run_multilingual_occurrence_pipeline(
     connection: duckdb.DuckDBPyConnection,
     *,
     rule_set: TargetRuleSet,
@@ -220,5 +260,5 @@ def run_multilingual_keyword_prefix(
         batch_size=batch_size,
         show_progress=show_progress,
     )
-    record_step_state(connection, step_name="embedding-prefix", config=embedding_config)
+    record_step_state(connection, step_name="occurrence-embedding", config=embedding_config)
     return occurrence_count, embedded_count
