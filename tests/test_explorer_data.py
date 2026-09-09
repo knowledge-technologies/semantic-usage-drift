@@ -4,8 +4,9 @@ import duckdb
 import pandas as pd
 
 from tracecc.db import ensure_schema
+from tracecc.explorer import _community_example_text
 from tracecc.explorer_data import concept_timeline, search_terms
-from tracecc.inventory import occurrence_vectors
+from tracecc.inventory import CommunityExample, occurrence_vectors
 
 
 def _explorer_connection() -> duckdb.DuckDBPyConnection:
@@ -68,3 +69,9 @@ def test_explorer_queries_current_occurrence_schema() -> None:
     assert vectors["term"].tolist() == ["climate", "climate"]
 
     connection.close()
+
+
+def test_community_examples_render_structured_context() -> None:
+    example = CommunityExample(timestamp="2020-01-01", context_text="before target after")
+
+    assert _community_example_text(example) == "2020-01-01: before target after"

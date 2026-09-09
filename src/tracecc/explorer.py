@@ -345,7 +345,7 @@ def _community_cards(result: ManualSenseAnalysis) -> list[Any]:
                                     html.H4(f"Baseline {community.baseline_share * 100:.1f}%"),
                                     html.Ul(
                                         [
-                                            html.Li(example.replace("\x01", ""))
+                                            html.Li(_community_example_text(example))
                                             for example in community.baseline_examples
                                         ]
                                         or [html.Li("No examples")],
@@ -357,7 +357,7 @@ def _community_cards(result: ManualSenseAnalysis) -> list[Any]:
                                     html.H4(f"Current {community.current_share * 100:.1f}%"),
                                     html.Ul(
                                         [
-                                            html.Li(example.replace("\x01", ""))
+                                            html.Li(_community_example_text(example))
                                             for example in community.current_examples
                                         ]
                                         or [html.Li("No examples")],
@@ -370,6 +370,12 @@ def _community_cards(result: ManualSenseAnalysis) -> list[Any]:
             )
         )
     return cards
+
+
+def _community_example_text(example: object) -> str:
+    timestamp = str(getattr(example, "timestamp", ""))
+    context = str(getattr(example, "context_text", example)).replace("\x01", "")
+    return f"{timestamp}: {context}" if timestamp else context
 
 
 def _snippet_panels(result: ManualSenseAnalysis) -> list[Any]:
