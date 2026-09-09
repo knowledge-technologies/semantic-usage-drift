@@ -137,6 +137,7 @@ def test_default_schema_uses_occurrence_embeddings() -> None:
         "lemmas",
         "word_occurrences",
         "lemma_occurrence_embeddings",
+        "schema_migrations",
     }.issubset(tables)
     assert {
         "lemma_document_prefix",
@@ -152,6 +153,18 @@ def test_default_schema_uses_occurrence_embeddings() -> None:
         "prototype_atom_d32",
         "prototype_prefix_d32",
     }.isdisjoint(tables)
+
+
+def test_schema_setup_preserves_unrelated_legacy_tables() -> None:
+    connection = duckdb.connect(":memory:")
+    connection.execute("CREATE TABLE drift_scores (value INTEGER)")
+    connection.execute("INSERT INTO drift_scores VALUES (7)")
+
+    ensure_schema(connection)
+    ensure_schema(connection)
+
+    assert connection.execute("SELECT value FROM drift_scores").fetchone() == (7,)
+    assert connection.execute("SELECT version FROM schema_migrations").fetchall() == [(1,)]
 
 
 def test_embedding_stores_one_normalized_vector_per_occurrence(tmp_path: Path) -> None:

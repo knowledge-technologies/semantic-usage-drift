@@ -4,6 +4,8 @@ from pathlib import Path
 
 import duckdb
 
+SCHEMA_VERSION = 1
+
 
 def connect(db_path: Path | str) -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection and ensure the phase-one schema exists."""
@@ -56,31 +58,35 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
     return duplicate_count
 
 
-def _drop_legacy_prefix_tables(connection: duckdb.DuckDBPyConnection) -> None:
-    """Remove obsolete prefix/drift tables from pre-document-vector databases."""
-    for table_name in [
-        "lemma_day_prefix",
-        "lemma_document_prefix",
-        "analysis_runs",
-        "drift_scores",
-        "semantic_shift_auc",
-    ]:
-        connection.execute(f"DROP TABLE IF EXISTS {table_name}")
-    prototype_tables = connection.execute(
-        """
-        SELECT table_name
-        FROM duckdb_tables()
-        WHERE table_name LIKE 'prototype_atom_d%'
-           OR table_name LIKE 'prototype_prefix_d%'
-        """
-    ).fetchall()
-    for (table_name,) in prototype_tables:
-        connection.execute(f"DROP TABLE IF EXISTS {table_name}")
-
-
 def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
-    """Create all durable tables used by the phase-one pipeline."""
-    _drop_legacy_prefix_tables(connection)
+    """Apply additive schema migrations required by the occurrence pipeline."""
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    applied = {
+        int(row[0])
+        for row in connection.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+    if 1 in applied:
+        return
+
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        _apply_schema_v1(connection)
+        connection.execute("INSERT INTO schema_migrations (version) VALUES (1)")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    connection.execute("COMMIT")
+
+
+def _apply_schema_v1(connection: duckdb.DuckDBPyConnection) -> None:
+    """Create the occurrence-embedding schema without removing unrelated tables."""
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS documents (
@@ -143,58 +149,6 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
             config_hash TEXT NOT NULL,
             config_json JSON NOT NULL,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-
-
-def ensure_prototype_schema(connection: duckdb.DuckDBPyConnection, *, vector_dim: int) -> None:
-    """Create additive prototype sketch tables for one embedding prefix width."""
-    if vector_dim <= 0:
-        raise ValueError("vector_dim must be positive")
-
-    atom_table = f"prototype_atom_d{vector_dim}"
-    prefix_table = f"prototype_prefix_d{vector_dim}"
-    connection.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {atom_table} (
-            config_id USMALLINT NOT NULL,
-            concept_id TEXT NOT NULL,
-            segment_key TEXT NOT NULL,
-            atom_start TIMESTAMP NOT NULL,
-            atom_end TIMESTAMP NOT NULL,
-            n UINTEGER NOT NULL,
-            vector_sum FLOAT[{vector_dim}] NOT NULL,
-            vector_dim USMALLINT NOT NULL,
-            precision TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (
-                config_id,
-                concept_id,
-                segment_key,
-                atom_end
-            )
-        )
-        """
-    )
-    connection.execute(
-        f"""
-        CREATE TABLE IF NOT EXISTS {prefix_table} (
-            config_id USMALLINT NOT NULL,
-            concept_id TEXT NOT NULL,
-            segment_key TEXT NOT NULL,
-            atom_end TIMESTAMP NOT NULL,
-            cum_n UBIGINT NOT NULL,
-            cum_vector_sum FLOAT[{vector_dim}] NOT NULL,
-            vector_dim USMALLINT NOT NULL,
-            precision TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (
-                config_id,
-                concept_id,
-                segment_key,
-                atom_end
-            )
         )
         """
     )
