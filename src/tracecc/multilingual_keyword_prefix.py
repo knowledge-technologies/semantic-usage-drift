@@ -10,11 +10,11 @@ from typing import Any
 import duckdb
 
 from tracecc.embeddings import TransformerSpanEmbedder
-from tracecc.pipeline_state import record_step_state
-from tracecc.prefix_pipeline import (
+from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
 )
+from tracecc.pipeline_state import record_step_state
 from tracecc.target_rules import (
     TargetRuleSet,
     materialize_target_rule_occurrences,

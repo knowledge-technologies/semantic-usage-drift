@@ -16,9 +16,11 @@ def connect(db_path: Path | str) -> duckdb.DuckDBPyConnection:
 
 def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
     """Delete exact duplicate article texts, keeping the earliest stable row."""
-    connection.execute(
-        """
-        CREATE OR REPLACE TEMP TABLE _tracecc_duplicate_documents AS
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        connection.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _tracecc_duplicate_documents AS
         SELECT document_id
         FROM (
             SELECT
@@ -30,31 +32,36 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
             FROM documents
         )
         WHERE duplicate_rank > 1
-        """
-    )
-    duplicate_count = int(
-        connection.execute("SELECT count(*) FROM _tracecc_duplicate_documents").fetchone()[0]
-    )
-    if duplicate_count == 0:
+            """
+        )
+        row = connection.execute(
+            "SELECT count(*) FROM _tracecc_duplicate_documents"
+        ).fetchone()
+        duplicate_count = int(row[0]) if row is not None else 0
+        if duplicate_count:
+            connection.execute(
+                """
+                DELETE FROM lemma_occurrence_embeddings
+                WHERE document_id IN (SELECT document_id FROM _tracecc_duplicate_documents)
+                """
+            )
+            connection.execute(
+                """
+                DELETE FROM word_occurrences
+                WHERE document_id IN (SELECT document_id FROM _tracecc_duplicate_documents)
+                """
+            )
+            connection.execute(
+                """
+                DELETE FROM documents
+                WHERE document_id IN (SELECT document_id FROM _tracecc_duplicate_documents)
+                """
+            )
         connection.execute("DROP TABLE IF EXISTS _tracecc_duplicate_documents")
-        return 0
-    connection.execute(
-        """
-        DELETE FROM word_occurrences
-        WHERE document_id IN (
-            SELECT document_id FROM _tracecc_duplicate_documents
-        )
-        """
-    )
-    connection.execute(
-        """
-        DELETE FROM documents
-        WHERE document_id IN (
-            SELECT document_id FROM _tracecc_duplicate_documents
-        )
-        """
-    )
-    connection.execute("DROP TABLE IF EXISTS _tracecc_duplicate_documents")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    connection.execute("COMMIT")
     return duplicate_count
 
 

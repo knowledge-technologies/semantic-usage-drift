@@ -45,7 +45,7 @@ ML_INDEX_SOURCES := \
 ML_EMBED_SOURCES := \
 	scripts/run_multilingual_keyword_prefix.py \
 	src/tracecc/embeddings.py \
-	src/tracecc/prefix_pipeline.py \
+	src/tracecc/occurrence_pipeline.py \
 	src/tracecc/pipeline_state.py \
 	src/tracecc/text.py
 ML_REPORT_SOURCES := \

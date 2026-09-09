@@ -16,7 +16,7 @@ import tracecc.multilingual_keyword_prefix as ml_core
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.pipeline_state import load_step_state, stable_config_hash
-from tracecc.prefix_pipeline import DEFAULT_EMBEDDING_DIM, sample_occurrence_contexts
+from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, sample_occurrence_contexts
 from tracecc.target_rules import (
     load_target_rules,
     materialize_target_rule_occurrences,

@@ -101,7 +101,30 @@ def ingest_corpus(
         source_file=path,
     )
     connection.register("_tracecc_documents", documents)
+    connection.execute("BEGIN TRANSACTION")
     try:
+        connection.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _tracecc_changed_documents AS
+            SELECT d.document_id
+            FROM documents d
+            JOIN _tracecc_documents incoming USING (document_id)
+            WHERE d.text IS DISTINCT FROM incoming.text
+               OR d.timestamp IS DISTINCT FROM incoming.timestamp
+            """
+        )
+        connection.execute(
+            """
+            DELETE FROM lemma_occurrence_embeddings
+            WHERE document_id IN (SELECT document_id FROM _tracecc_changed_documents)
+            """
+        )
+        connection.execute(
+            """
+            DELETE FROM word_occurrences
+            WHERE document_id IN (SELECT document_id FROM _tracecc_changed_documents)
+            """
+        )
         connection.execute(
             """
             INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
@@ -114,6 +137,12 @@ def ingest_corpus(
                 source_file = excluded.source_file
             """
         )
+        connection.execute("DROP TABLE _tracecc_changed_documents")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    else:
+        connection.execute("COMMIT")
     finally:
         connection.unregister("_tracecc_documents")
     return len(documents)

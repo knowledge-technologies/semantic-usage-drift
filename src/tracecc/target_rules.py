@@ -15,7 +15,7 @@ import duckdb
 from tqdm.auto import tqdm
 
 from tracecc.db import deduplicate_documents
-from tracecc.prefix_pipeline import _ensure_lemmas, _upsert_word_occurrences, word_occurrence_id
+from tracecc.occurrence_pipeline import ensure_lemmas, store_word_occurrences, word_occurrence_id
 from tracecc.progress import progress_iter
 from tracecc.text import (
     TextSpan,
@@ -284,8 +284,53 @@ def materialize_target_rule_occurrences(
     index_workers: int = 1,
     show_progress: bool = False,
 ) -> int:
-    """Index target-rule occurrences into the prefix word_occurrences table."""
+    """Reconcile indexed occurrences with a target rule set atomically."""
     deduplicate_documents(connection)
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        connection.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _tracecc_seen_occurrences (
+                occurrence_id TEXT PRIMARY KEY
+            )
+            """
+        )
+        count = _materialize_target_rule_occurrences(
+            connection,
+            rule_set,
+            language=language,
+            chunk_size=chunk_size,
+            index_workers=index_workers,
+            show_progress=show_progress,
+        )
+        connection.execute(
+            """
+            DELETE FROM lemma_occurrence_embeddings
+            WHERE occurrence_id NOT IN (SELECT occurrence_id FROM _tracecc_seen_occurrences)
+            """
+        )
+        connection.execute(
+            """
+            DELETE FROM word_occurrences
+            WHERE occurrence_id NOT IN (SELECT occurrence_id FROM _tracecc_seen_occurrences)
+            """
+        )
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    connection.execute("COMMIT")
+    return count
+
+
+def _materialize_target_rule_occurrences(
+    connection: duckdb.DuckDBPyConnection,
+    rule_set: TargetRuleSet,
+    *,
+    language: str | None,
+    chunk_size: int,
+    index_workers: int,
+    show_progress: bool,
+) -> int:
     fast_index = _build_fast_surface_index(rule_set, language=language)
     if fast_index is not None:
         return _materialize_fast_surface_occurrences(
@@ -340,7 +385,7 @@ def materialize_target_rule_occurrences(
                 )
             }
         )
-        concept_ids = _ensure_lemmas(connection, concepts)
+        concept_ids = ensure_lemmas(connection, concepts)
         records: list[dict[str, object]] = []
         for document_id_value, timestamp, text_value in chunk:
             document_id = str(document_id_value)
@@ -365,7 +410,11 @@ def materialize_target_rule_occurrences(
                     }
                 )
         if records:
-            total += _upsert_word_occurrences(connection, records)
+            total += store_word_occurrences(
+                connection,
+                records,
+                seen_table="_tracecc_seen_occurrences",
+            )
     return total
 
 
@@ -498,7 +547,7 @@ def _materialize_fast_surface_occurrences(
     if total_documents == 0:
         return 0
 
-    concept_ids = _ensure_lemmas(connection, sorted(fast_index.concept_regexes))
+    concept_ids = ensure_lemmas(connection, sorted(fast_index.concept_regexes))
     records: list[dict[str, object]] = []
     total_batches = (total_documents + chunk_size - 1) // chunk_size
     cursor = connection.execute(
@@ -586,7 +635,11 @@ def _materialize_fast_surface_occurrences(
             progress.close()
     if not records:
         return 0
-    return _upsert_word_occurrences(connection, records)
+    return store_word_occurrences(
+        connection,
+        records,
+        seen_table="_tracecc_seen_occurrences",
+    )
 
 
 def _init_fast_surface_worker(
@@ -886,7 +939,7 @@ def _token_infos(text: str, *, language: str | None) -> list[dict[str, object]]:
 
 def _lemma(token: str, *, language: str | None) -> str:
     if language == "sl":
-        from tracecc.prefix_pipeline import slovene_lemma
+        from tracecc.occurrence_pipeline import slovene_lemma
 
         return slovene_lemma(token)
     return normalize_for_match(token).strip()

@@ -73,3 +73,50 @@ def test_ingest_corpus_upserts_documents(tmp_path: Path) -> None:
         "SELECT source_file FROM documents WHERE document_id = 'a'"
     ).fetchone()
     assert source_file == (str(corpus),)
+
+
+def test_reingesting_changed_text_invalidates_derived_rows(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {"document_id": ["a"], "text": ["old"], "timestamp": ["2020-01-01"]}
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'old')")
+    connection.execute(
+        """
+        INSERT INTO word_occurrences
+        (occurrence_id, lemma_id, document_id, char_start, char_end, timestamp)
+        VALUES ('o1', 1, 'a', 0, 3, '2020-01-01')
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO lemma_occurrence_embeddings
+        (occurrence_id, lemma_id, document_id, timestamp, model_name, dimension, vector)
+        VALUES ('o1', 1, 'a', '2020-01-01', 'test', 2, [1.0, 0.0])
+        """
+    )
+    pd.DataFrame(
+        {"document_id": ["a"], "text": ["new"], "timestamp": ["2020-01-01"]}
+    ).to_csv(corpus, index=False)
+
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+
+    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (0,)
+    assert connection.execute(
+        "SELECT count(*) FROM lemma_occurrence_embeddings"
+    ).fetchone() == (0,)

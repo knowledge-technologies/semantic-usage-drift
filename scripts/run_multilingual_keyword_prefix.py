@@ -11,12 +11,12 @@ import duckdb
 import tracecc.multilingual_keyword_prefix as ml_keyword_prefix
 from tracecc.db import ensure_schema
 from tracecc.embeddings import TransformerSpanEmbedder
-from tracecc.pipeline_state import record_step_state, step_state_status
-from tracecc.prefix_pipeline import (
+from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
     embed_word_occurrences_multi_gpu,
 )
+from tracecc.pipeline_state import record_step_state, step_state_status
 from tracecc.progress import progress_iter
 from tracecc.target_rules import load_target_rules, materialize_target_rule_occurrences
 

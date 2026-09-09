@@ -15,6 +15,59 @@ from tracecc.target_rules import (
 )
 
 
+def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1"],
+            "text": ["alpha beta gamma"],
+            "timestamp": ["2020-01-01"],
+        }
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+alpha", "+beta"]),
+    )
+    connection.execute(
+        """
+        INSERT INTO lemma_occurrence_embeddings
+        SELECT occurrence_id, lemma_id, document_id, timestamp, 'test', 2, false, [1.0, 0.0], now()
+        FROM word_occurrences
+        """
+    )
+
+    materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+beta", "+gamma"]),
+    )
+
+    indexed = connection.execute(
+        """
+        SELECT l.lemma
+        FROM word_occurrences o JOIN lemmas l USING (lemma_id)
+        ORDER BY l.lemma
+        """
+    ).fetchall()
+    embedded = connection.execute(
+        """
+        SELECT l.lemma
+        FROM lemma_occurrence_embeddings e JOIN lemmas l USING (lemma_id)
+        ORDER BY l.lemma
+        """
+    ).fetchall()
+    assert indexed == [("beta",), ("gamma",)]
+    assert embedded == [("beta",)]
+
+
 def test_target_rules_parse_includes_options_and_comments(tmp_path: Path) -> None:
     variants = tmp_path / "usa.txt"
     variants.write_text("USA\nU.S.A.\nUnited States\n", encoding="utf-8")

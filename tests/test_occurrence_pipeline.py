@@ -8,8 +8,7 @@ import pytest
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.ingest import ingest_corpus
-from tracecc.pipeline_state import record_step_state, stable_config_hash, step_state_status
-from tracecc.prefix_pipeline import (
+from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
     index_mwe_occurrences,
@@ -18,6 +17,7 @@ from tracecc.prefix_pipeline import (
     sample_occurrence_contexts,
     slovene_lemma,
 )
+from tracecc.pipeline_state import record_step_state, stable_config_hash, step_state_status
 from tracecc.target_rules import (
     materialize_target_rule_occurrences,
     rules_from_lines,
