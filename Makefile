@@ -30,10 +30,10 @@ help:
 >   '  make ml-cleaned     clean multilingual shards into one Parquet file' \
 >   '  make ml-index       ingest and index existing cleaned Parquet into DuckDB' \
 >   '  make ml-embed       embed existing indexed DuckDB occurrences' \
->   '  make ml-run         ingest, index, embed, sense report from cleaned Parquet' \
+>   '  make ml-dedup       suppress near-duplicate occurrence embeddings' \
+>   '  make ml-report      generate a sense report from deduplicated embeddings' \
+>   '  make ml-run         clean, ingest, index, embed, deduplicate, and report' \
 >   '  make ml-report-only regenerate sense report from existing DuckDB' \
->   '  make ml-snippet-report-only' \
->   '                      compatibility alias for the multilingual sense report' \
 >   '' \
 >   'Common parameters:' \
 >   '  ML_SENSE_RANKING_BIN=quarter ML_SENSE_MAX_SAMPLE=30000' \

@@ -1,5 +1,5 @@
 # Multilingual keyword-match target rules.
-# Use with: scripts/run_multilingual_keyword_prefix.py --targets data/ml_kw_targets.txt
+# Use with: scripts/run_multilingual_senses.py --targets data/ml_kw_targets.txt
 #
 # Grammar:
 #   # starts a comment.

@@ -39,8 +39,8 @@ From: python:3.12
         apptainer build trace-preprocess.sif preprocess.container.def
 
     Run from a host project/data directory with GPU enabled:
-        apptainer run --nv --bind /home/marko/work/TRACE:/work trace-preprocess.sif
+        apptainer run --nv --bind /path/to/TRACE:/work trace-preprocess.sif
 
     The runscript performs DuckDB fast cleanup into one combined cleaned Parquet file,
     ingests it into DuckDB, indexes target-rule occurrences, embeds occurrences,
-    computes 3M/1Y/5Y AUC rankings, and writes heatmaps plus an HTML report.
+    suppresses near-duplicate contexts, and writes a whole-timeline sense report.

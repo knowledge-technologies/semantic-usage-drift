@@ -12,7 +12,7 @@ from tracecc.ingest import ingest_corpus
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_MAX_LENGTH = 128
 
-app = typer.Typer(help="Diachronic concept change detection pipeline.")
+app = typer.Typer(help="Multilingual contextual-sense analysis pipeline.")
 
 
 @app.callback()
