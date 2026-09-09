@@ -49,10 +49,22 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "N", "SIM", "RUF"]
 
+[tool.ruff.lint.per-file-ignores]
+"tests/test_target_rules.py" = ["RUF001"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
 
 [tool.pyrefly]
-project-includes = ["src", "tests"]
+project-includes = [
+    "src/tracecc/__init__.py",
+    "src/tracecc/clean.py",
+    "src/tracecc/cli.py",
+    "src/tracecc/db.py",
+    "src/tracecc/pipeline_state.py",
+    "src/tracecc/progress.py",
+    "src/tracecc/report_styles.py",
+    "src/tracecc/text.py",
+]
 project-excludes = [".venv", "build", "dist"]

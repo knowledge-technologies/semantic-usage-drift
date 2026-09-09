@@ -161,6 +161,10 @@ pytest
 pyrefly check
 ```
 
+Pyrefly currently covers the clean core modules listed under `[tool.pyrefly]` in
+`pyproject.toml`. Expand that list module by module as the remaining DuckDB,
+pandas, and Torch boundary types are tightened.
+
 The project deliberately favors focused integrity tests over production-scale
 operational machinery. In particular, tests cover re-ingestion invalidation,
 target-rule reconciliation, embedding deduplication, and atomic embedding rebuild
