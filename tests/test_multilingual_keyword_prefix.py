@@ -16,7 +16,7 @@ import tracecc.multilingual_keyword_prefix as ml_core
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.pipeline_state import load_step_state, stable_config_hash
-from tracecc.prefix_pipeline import DEFAULT_PREFIX_DIM, sample_occurrence_contexts
+from tracecc.prefix_pipeline import DEFAULT_EMBEDDING_DIM, sample_occurrence_contexts
 from tracecc.target_rules import (
     load_target_rules,
     materialize_target_rule_occurrences,
@@ -46,7 +46,7 @@ class PrefixFakeEmbedder:
     ) -> tuple[list[list[float]], list[str | None]]:
         vectors: list[list[float]] = []
         for context in contexts:
-            vector = np.zeros(DEFAULT_PREFIX_DIM, dtype=float)
+            vector = np.zeros(DEFAULT_EMBEDDING_DIM, dtype=float)
             vector[0 if context.concept_id == "1" else 1] = 1.0
             vectors.append(vector.tolist())
         return vectors, [None] * len(contexts)
@@ -1016,7 +1016,7 @@ def test_tiny_fixture_runs_ingest_index_and_fake_prefix(tmp_path: Path) -> None:
     )
     embedding_config = {
         "model": "fake",
-        "prefix_dim": DEFAULT_PREFIX_DIM,
+        "embedding_dim": DEFAULT_EMBEDDING_DIM,
         "context_radius": 64,
     }
     indexed, embedded = ml_core.run_multilingual_keyword_prefix(

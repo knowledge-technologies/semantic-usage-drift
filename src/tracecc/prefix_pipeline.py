@@ -10,10 +10,7 @@ import queue
 import re
 import tempfile
 import traceback
-import uuid
-from bisect import bisect_left
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
 from functools import lru_cache
 from typing import Protocol, cast
 
@@ -23,7 +20,6 @@ import pandas as pd
 
 from tracecc.embeddings import OccurrenceContext, l2_normalize
 from tracecc.progress import progress_iter, progress_message
-from tracecc.sketch import parse_window_spec
 from tracecc.text import (
     TextSpan,
     context_slice,
@@ -32,32 +28,20 @@ from tracecc.text import (
 )
 
 WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
-DEFAULT_PREFIX_DIM = 32
-DEFAULT_DOCUMENT_EMBEDDING_DIM = DEFAULT_PREFIX_DIM
+DEFAULT_EMBEDDING_DIM = 32
+# Removed with the remaining legacy prefix-analysis implementation below.
+DEFAULT_PREFIX_DIM = DEFAULT_EMBEDDING_DIM
 _EMBEDDING_CANDIDATE_TABLE_PREFIX = "_tracecc_embedding_candidates"
+_EMBEDDING_STAGING_TABLE = "_tracecc_occurrence_embeddings_staging"
 
 
-class PrefixEmbedder(Protocol):
+class OccurrenceEmbedder(Protocol):
     """Embed occurrence contexts without requiring a concrete model class."""
 
     def encode(
         self,
-        contexts: Sequence[OccurrenceContext],
+        contexts: list[OccurrenceContext],
     ) -> tuple[list[list[float]], list[str | None]]: ...
-
-
-@dataclass(frozen=True)
-class WindowAggregate:
-    """Count and vector sum reconstructed from prefix rows."""
-
-    n: int
-    vector_sum: np.ndarray
-
-    @property
-    def mean(self) -> np.ndarray:
-        if self.n == 0:
-            return self.vector_sum.copy()
-        return self.vector_sum / float(self.n)
 
 
 def simple_lemma(token: str) -> str:
@@ -151,34 +135,12 @@ def index_mwe_occurrences(
     )
 
 
-def embed_word_occurrences_to_prefix(
+def embed_word_occurrences(
     connection: duckdb.DuckDBPyConnection,
-    embedder: PrefixEmbedder,
+    embedder: OccurrenceEmbedder,
     *,
     model_name: str,
-    dimension: int = DEFAULT_PREFIX_DIM,
-    context_tokens: int = 64,
-    batch_size: int = 256,
-    show_progress: bool = False,
-) -> int:
-    """Compatibility wrapper for the occurrence-level embedding writer."""
-    return embed_word_occurrences_to_documents(
-        connection,
-        embedder,
-        model_name=model_name,
-        dimension=dimension,
-        context_tokens=context_tokens,
-        batch_size=batch_size,
-        show_progress=show_progress,
-    )
-
-
-def embed_word_occurrences_to_documents(
-    connection: duckdb.DuckDBPyConnection,
-    embedder: PrefixEmbedder,
-    *,
-    model_name: str,
-    dimension: int = DEFAULT_DOCUMENT_EMBEDDING_DIM,
+    dimension: int = DEFAULT_EMBEDDING_DIM,
     context_tokens: int = 64,
     batch_size: int = 256,
     show_progress: bool = False,
@@ -188,8 +150,8 @@ def embed_word_occurrences_to_documents(
         raise ValueError("dimension must be positive")
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
-    connection.execute("DELETE FROM lemma_occurrence_embeddings")
     candidate_table = _embedding_candidate_table_name("single")
+    _create_embedding_staging_table(connection)
     total_occurrences = _materialize_embedding_candidates(
         connection,
         table_name=candidate_table,
@@ -200,6 +162,12 @@ def embed_word_occurrences_to_documents(
     )
     if total_occurrences == 0:
         connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
+        _replace_occurrence_embeddings(
+            connection,
+            expected_count=0,
+            model_name=model_name,
+            dimension=dimension,
+        )
         return 0
     total_batches = (total_occurrences + batch_size - 1) // batch_size
 
@@ -209,7 +177,7 @@ def embed_word_occurrences_to_documents(
             range(total_batches),
             enabled=show_progress,
             total=total_batches,
-            desc="Embedding prefix batches",
+            desc="Embedding occurrences",
             unit="batch",
         ):
             rows = connection.execute(
@@ -236,7 +204,7 @@ def embed_word_occurrences_to_documents(
             for context, vector, failure in zip(batch, vectors, failures, strict=True):
                 if failure is not None:
                     continue
-                normalized = _normalized_prefix(vector, dimension=dimension)
+                normalized = _normalized_embedding(vector, dimension=dimension)
                 records.append(
                     {
                         "occurrence_id": str(context.occurrence_id),
@@ -249,43 +217,30 @@ def embed_word_occurrences_to_documents(
                     }
                 )
                 embedded_count += 1
-            _insert_occurrence_embeddings(connection, records)
+            _insert_occurrence_embeddings(
+                connection,
+                records,
+                table_name=_EMBEDDING_STAGING_TABLE,
+            )
+        _replace_occurrence_embeddings(
+            connection,
+            expected_count=embedded_count,
+            model_name=model_name,
+            dimension=dimension,
+        )
         return embedded_count
     finally:
         connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
+        connection.execute(f"DROP TABLE IF EXISTS {_EMBEDDING_STAGING_TABLE}")
 
 
-def embed_word_occurrences_to_prefix_multi_gpu(
+def embed_word_occurrences_multi_gpu(
     db_path: str,
     *,
     model_name: str,
     devices: Sequence[str],
     dtype: str = "float32",
-    dimension: int = DEFAULT_PREFIX_DIM,
-    context_tokens: int = 64,
-    batch_size: int = 256,
-    show_progress: bool = False,
-) -> int:
-    """Compatibility wrapper for multi-process occurrence-level embedding."""
-    return embed_word_occurrences_to_documents_multi_gpu(
-        db_path,
-        model_name=model_name,
-        devices=devices,
-        dtype=dtype,
-        dimension=dimension,
-        context_tokens=context_tokens,
-        batch_size=batch_size,
-        show_progress=show_progress,
-    )
-
-
-def embed_word_occurrences_to_documents_multi_gpu(
-    db_path: str,
-    *,
-    model_name: str,
-    devices: Sequence[str],
-    dtype: str = "float32",
-    dimension: int = DEFAULT_DOCUMENT_EMBEDDING_DIM,
+    dimension: int = DEFAULT_EMBEDDING_DIM,
     context_tokens: int = 64,
     batch_size: int = 256,
     show_progress: bool = False,
@@ -302,7 +257,7 @@ def embed_word_occurrences_to_documents_multi_gpu(
     candidate_table = _embedding_candidate_table_name("single")
     connection = duckdb.connect(db_path)
     try:
-        connection.execute("DELETE FROM lemma_occurrence_embeddings")
+        _create_embedding_staging_table(connection)
         total_occurrences = _materialize_embedding_candidates(
             connection,
             table_name=candidate_table,
@@ -317,6 +272,12 @@ def embed_word_occurrences_to_documents_multi_gpu(
         cleanup_connection = duckdb.connect(db_path)
         try:
             cleanup_connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
+            _replace_occurrence_embeddings(
+                cleanup_connection,
+                expected_count=0,
+                model_name=model_name,
+                dimension=dimension,
+            )
         finally:
             cleanup_connection.close()
         return 0
@@ -356,7 +317,7 @@ def embed_word_occurrences_to_documents_multi_gpu(
             range(total_occurrences),
             enabled=show_progress,
             total=total_occurrences,
-            desc=f"Embedding prefix occurrences ({len(processes)} GPUs)",
+            desc=f"Embedding occurrences ({len(processes)} GPUs)",
             unit="occurrence",
         )
         progress_iterator = iter(progress)
@@ -398,35 +359,24 @@ def embed_word_occurrences_to_documents_multi_gpu(
 
         connection = duckdb.connect(db_path)
         try:
-            _insert_occurrence_embedding_parquets(connection, parquet_paths)
+            _insert_occurrence_embedding_parquets(
+                connection,
+                parquet_paths,
+                table_name=_EMBEDDING_STAGING_TABLE,
+            )
+            _replace_occurrence_embeddings(
+                connection,
+                expected_count=embedded_count,
+                model_name=model_name,
+                dimension=dimension,
+            )
             connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
         finally:
             connection.close()
     return embedded_count
 
 
-def reconstruct_window(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    lemma_id: int,
-    start: pd.Timestamp | str,
-    end: pd.Timestamp | str,
-    dimension: int = DEFAULT_PREFIX_DIM,
-) -> WindowAggregate:
-    """Reconstruct a half-open day window from cumulative prefix rows."""
-    rows = _prefix_rows_for_lemma(
-        connection,
-        lemma_id=lemma_id,
-    )
-    return _window_from_prefix_rows(
-        rows,
-        start=pd.Timestamp(start),
-        end=pd.Timestamp(end),
-        dimension=dimension,
-    )
-
-
-def create_analysis_run(
+def _removed_create_analysis_run(
     connection: duckdb.DuckDBPyConnection,
     *,
     window_size: str,
@@ -682,7 +632,7 @@ def export_prefix_auc_frame(
             dimension=dimension,
         )
         auc = connection.execute(
-            """
+            f"""
             SELECT
                 l.lemma_id,
                 l.lemma,
@@ -1143,7 +1093,7 @@ def _embed_word_occurrence_gpu_worker(
                 for context, vector, failure in zip(batch, vectors, failures, strict=True):
                     if failure is not None:
                         continue
-                    normalized = _normalized_prefix(vector, dimension=dimension)
+                    normalized = _normalized_embedding(vector, dimension=dimension)
                     records.append(
                         {
                             "occurrence_id": str(context.occurrence_id),
@@ -1172,7 +1122,7 @@ def _embed_word_occurrence_gpu_worker(
         result_queue.put(("error", worker_index, traceback.format_exc()))
 
 
-def _normalized_prefix(vector: Iterable[float], *, dimension: int) -> np.ndarray:
+def _normalized_embedding(vector: Iterable[float], *, dimension: int) -> np.ndarray:
     array = np.asarray(list(vector), dtype=float)
     if len(array) < dimension:
         raise ValueError(f"vector has dimension {len(array)}, expected at least {dimension}")
@@ -1182,6 +1132,8 @@ def _normalized_prefix(vector: Iterable[float], *, dimension: int) -> np.ndarray
 def _insert_occurrence_embeddings(
     connection: duckdb.DuckDBPyConnection,
     records: list[dict[str, object]],
+    *,
+    table_name: str = "lemma_occurrence_embeddings",
 ) -> None:
     if not records:
         return
@@ -1191,8 +1143,8 @@ def _insert_occurrence_embeddings(
     connection.register("_tracecc_lemma_occurrence_embeddings", frame)
     try:
         connection.execute(
-            """
-            INSERT INTO lemma_occurrence_embeddings (
+            f"""
+            INSERT INTO {table_name} (
                 occurrence_id,
                 lemma_id,
                 document_id,
@@ -1227,11 +1179,13 @@ def _insert_occurrence_embeddings(
 def _insert_occurrence_embedding_parquets(
     connection: duckdb.DuckDBPyConnection,
     parquet_paths: Sequence[str],
+    *,
+    table_name: str = "lemma_occurrence_embeddings",
 ) -> None:
     for parquet_path in parquet_paths:
         connection.execute(
-            """
-            INSERT INTO lemma_occurrence_embeddings (
+            f"""
+            INSERT INTO {table_name} (
                 occurrence_id,
                 lemma_id,
                 document_id,
@@ -1260,6 +1214,69 @@ def _insert_occurrence_embedding_parquets(
             """,
             [parquet_path],
         )
+
+
+def _create_embedding_staging_table(connection: duckdb.DuckDBPyConnection) -> None:
+    connection.execute(f"DROP TABLE IF EXISTS {_EMBEDDING_STAGING_TABLE}")
+    connection.execute(
+        f"""
+        CREATE TABLE {_EMBEDDING_STAGING_TABLE} (
+            occurrence_id TEXT PRIMARY KEY,
+            lemma_id BIGINT NOT NULL,
+            document_id TEXT NOT NULL,
+            timestamp TIMESTAMP NOT NULL,
+            model_name TEXT NOT NULL,
+            dimension INTEGER NOT NULL,
+            suppressed BOOLEAN NOT NULL DEFAULT false,
+            vector FLOAT[] NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+
+
+def _replace_occurrence_embeddings(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    expected_count: int,
+    model_name: str,
+    dimension: int,
+) -> None:
+    row = connection.execute(
+        f"""
+        SELECT count(*), count(DISTINCT model_name), count(DISTINCT dimension)
+        FROM {_EMBEDDING_STAGING_TABLE}
+        """
+    ).fetchone()
+    if row is None or tuple(int(value) for value in row) != (
+        expected_count,
+        int(expected_count > 0),
+        int(expected_count > 0),
+    ):
+        raise RuntimeError("occurrence embedding staging validation failed")
+    if expected_count:
+        metadata = connection.execute(
+            f"""
+            SELECT min(model_name), min(dimension)
+            FROM {_EMBEDDING_STAGING_TABLE}
+            """
+        ).fetchone()
+        if metadata != (model_name, dimension):
+            raise RuntimeError("occurrence embedding staging metadata does not match the run")
+
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        connection.execute("DELETE FROM lemma_occurrence_embeddings")
+        connection.execute(
+            f"""
+            INSERT INTO lemma_occurrence_embeddings
+            SELECT * FROM {_EMBEDDING_STAGING_TABLE}
+            """
+        )
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    connection.execute("COMMIT")
 
 
 def _merge_batch_prefix(

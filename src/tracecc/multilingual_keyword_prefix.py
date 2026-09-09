@@ -12,8 +12,8 @@ import duckdb
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.pipeline_state import record_step_state
 from tracecc.prefix_pipeline import (
-    DEFAULT_PREFIX_DIM,
-    embed_word_occurrences_to_documents,
+    DEFAULT_EMBEDDING_DIM,
+    embed_word_occurrences,
 )
 from tracecc.target_rules import (
     TargetRuleSet,
@@ -189,7 +189,7 @@ def run_multilingual_keyword_prefix(
     embedding_config: Mapping[str, Any],
     model_name: str,
     embedder: Any | None = None,
-    prefix_dim: int = DEFAULT_PREFIX_DIM,
+    embedding_dim: int = DEFAULT_EMBEDDING_DIM,
     context_radius: int = 64,
     batch_size: int = 16,
     index_workers: int = 1,
@@ -211,11 +211,11 @@ def run_multilingual_keyword_prefix(
             local_files_only=True,
             dtype=embedding_dtype,
         )
-    embedded_count = embed_word_occurrences_to_documents(
+    embedded_count = embed_word_occurrences(
         connection,
         embedder,
         model_name=model_name,
-        dimension=prefix_dim,
+        dimension=embedding_dim,
         context_tokens=context_radius,
         batch_size=batch_size,
         show_progress=show_progress,

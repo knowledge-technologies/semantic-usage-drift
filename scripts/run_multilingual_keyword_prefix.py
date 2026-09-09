@@ -13,9 +13,9 @@ from tracecc.db import ensure_schema
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.pipeline_state import record_step_state, step_state_status
 from tracecc.prefix_pipeline import (
-    DEFAULT_PREFIX_DIM,
-    embed_word_occurrences_to_prefix,
-    embed_word_occurrences_to_prefix_multi_gpu,
+    DEFAULT_EMBEDDING_DIM,
+    embed_word_occurrences,
+    embed_word_occurrences_multi_gpu,
 )
 from tracecc.progress import progress_iter
 from tracecc.target_rules import load_target_rules, materialize_target_rule_occurrences
@@ -54,7 +54,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--targets", type=Path, default=DEFAULT_TARGETS)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL)
-    parser.add_argument("--prefix-dim", type=int, default=DEFAULT_PREFIX_DIM)
+    parser.add_argument("--embedding-dim", type=int, default=DEFAULT_EMBEDDING_DIM)
     parser.add_argument("--context-radius", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument(
@@ -104,7 +104,7 @@ def main() -> None:
     )
     embedding_config = {
         "model": str(args.model),
-        "prefix_dim": args.prefix_dim,
+        "embedding_dim": args.embedding_dim,
         "context_radius": args.context_radius,
         "embedding_dtype": args.embedding_dtype,
         "embedding_devices": embedding_devices(args.embedding_devices),
@@ -142,12 +142,12 @@ def main() -> None:
             devices = embedding_devices(args.embedding_devices)
             if len(devices) > 1:
                 connection.close()
-                embedded_count = embed_word_occurrences_to_prefix_multi_gpu(
+                embedded_count = embed_word_occurrences_multi_gpu(
                     str(args.db),
                     model_name=str(args.model),
                     devices=devices,
                     dtype=args.embedding_dtype,
-                    dimension=args.prefix_dim,
+                    dimension=args.embedding_dim,
                     context_tokens=args.context_radius,
                     batch_size=args.batch_size,
                     show_progress=True,
@@ -161,17 +161,17 @@ def main() -> None:
                     local_files_only=True,
                     dtype=args.embedding_dtype,
                 )
-                embedded_count = embed_word_occurrences_to_prefix(
+                embedded_count = embed_word_occurrences(
                     connection,
                     embedder,
                     model_name=str(args.model),
-                    dimension=args.prefix_dim,
+                    dimension=args.embedding_dim,
                     context_tokens=args.context_radius,
                     batch_size=args.batch_size,
                     show_progress=True,
                 )
             record_step_state(connection, step_name="embedding-prefix", config=embedding_config)
-            print(f"Embedded {embedded_count} occurrences into lemma_document_prefix")
+            print(f"Embedded {embedded_count} occurrences")
         finally:
             connection.close()
         return
@@ -222,12 +222,12 @@ def main() -> None:
         devices = embedding_devices(args.embedding_devices)
         if len(devices) > 1:
             connection.close()
-            embedded_count = embed_word_occurrences_to_prefix_multi_gpu(
+            embedded_count = embed_word_occurrences_multi_gpu(
                 str(args.db),
                 model_name=str(args.model),
                 devices=devices,
                 dtype=args.embedding_dtype,
-                dimension=args.prefix_dim,
+                dimension=args.embedding_dim,
                 context_tokens=args.context_radius,
                 batch_size=args.batch_size,
                 show_progress=True,
@@ -241,17 +241,17 @@ def main() -> None:
                 local_files_only=True,
                 dtype=args.embedding_dtype,
             )
-            embedded_count = embed_word_occurrences_to_prefix(
+            embedded_count = embed_word_occurrences(
                 connection,
                 embedder,
                 model_name=str(args.model),
-                dimension=args.prefix_dim,
+                dimension=args.embedding_dim,
                 context_tokens=args.context_radius,
                 batch_size=args.batch_size,
                 show_progress=True,
             )
         record_step_state(connection, step_name="embedding-prefix", config=embedding_config)
-        print(f"Embedded {embedded_count} occurrences into lemma_document_prefix")
+        print(f"Embedded {embedded_count} occurrences")
 
     finally:
         connection.close()

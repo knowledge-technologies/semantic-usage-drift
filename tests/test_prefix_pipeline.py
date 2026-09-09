@@ -3,14 +3,15 @@ from pathlib import Path
 import duckdb
 import numpy as np
 import pandas as pd
+import pytest
 
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.ingest import ingest_corpus
 from tracecc.pipeline_state import record_step_state, stable_config_hash, step_state_status
 from tracecc.prefix_pipeline import (
-    DEFAULT_PREFIX_DIM,
-    embed_word_occurrences_to_prefix,
+    DEFAULT_EMBEDDING_DIM,
+    embed_word_occurrences,
     index_mwe_occurrences,
     index_word_occurrences,
     iter_word_spans,
@@ -24,14 +25,14 @@ from tracecc.target_rules import (
 )
 
 
-class PrefixFakeEmbedder:
+class FakeOccurrenceEmbedder:
     def encode(
         self,
         contexts: list[OccurrenceContext],
     ) -> tuple[list[list[float]], list[str | None]]:
         vectors: list[list[float]] = []
         for context in contexts:
-            vector = np.zeros(DEFAULT_PREFIX_DIM, dtype=float)
+            vector = np.zeros(DEFAULT_EMBEDDING_DIM, dtype=float)
             if "new" in context.text:
                 vector[1] = 1.0
             else:
@@ -40,7 +41,7 @@ class PrefixFakeEmbedder:
         return vectors, [None] * len(contexts)
 
 
-class CountingPrefixFakeEmbedder(PrefixFakeEmbedder):
+class CountingOccurrenceEmbedder(FakeOccurrenceEmbedder):
     def __init__(self) -> None:
         self.contexts: list[OccurrenceContext] = []
 
@@ -50,6 +51,14 @@ class CountingPrefixFakeEmbedder(PrefixFakeEmbedder):
     ) -> tuple[list[list[float]], list[str | None]]:
         self.contexts.extend(contexts)
         return super().encode(contexts)
+
+
+class FailingOccurrenceEmbedder:
+    def encode(
+        self,
+        contexts: list[OccurrenceContext],
+    ) -> tuple[list[list[float]], list[str | None]]:
+        raise RuntimeError("simulated embedding failure")
 
 
 def _ingest_small_corpus(connection: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
@@ -172,9 +181,9 @@ def test_embedding_stores_one_normalized_vector_per_occurrence(tmp_path: Path) -
     ensure_schema(connection)
     _ingest_small_corpus(connection, tmp_path)
     index_word_occurrences(connection)
-    embed_word_occurrences_to_prefix(
+    embed_word_occurrences(
         connection,
-        PrefixFakeEmbedder(),
+        FakeOccurrenceEmbedder(),
         model_name="fake",
         batch_size=2,
     )
@@ -198,6 +207,35 @@ def test_embedding_stores_one_normalized_vector_per_occurrence(tmp_path: Path) -
     ]
     assert np.allclose(np.asarray(rows[0][2], dtype=float)[:2], [1.0, 0.0])
     assert np.allclose(np.asarray(rows[2][2], dtype=float)[:2], [0.0, 1.0])
+
+
+def test_failed_embedding_rebuild_preserves_previous_vectors(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _ingest_small_corpus(connection, tmp_path)
+    index_word_occurrences(connection)
+    embed_word_occurrences(
+        connection,
+        FakeOccurrenceEmbedder(),
+        model_name="working",
+        batch_size=2,
+    )
+    before = connection.execute(
+        "SELECT occurrence_id, model_name, vector FROM lemma_occurrence_embeddings ORDER BY 1"
+    ).fetchall()
+
+    with pytest.raises(RuntimeError, match="simulated embedding failure"):
+        embed_word_occurrences(
+            connection,
+            FailingOccurrenceEmbedder(),
+            model_name="broken",
+            batch_size=2,
+        )
+
+    after = connection.execute(
+        "SELECT occurrence_id, model_name, vector FROM lemma_occurrence_embeddings ORDER BY 1"
+    ).fetchall()
+    assert after == before
 
 
 def test_occurrence_embeddings_keep_multiple_occurrences_in_one_document(
@@ -237,9 +275,9 @@ def test_occurrence_embeddings_keep_multiple_occurrences_in_one_document(
     )
     index_word_occurrences(connection)
 
-    embed_word_occurrences_to_prefix(
+    embed_word_occurrences(
         connection,
-        PrefixFakeEmbedder(),
+        FakeOccurrenceEmbedder(),
         model_name="fake",
         batch_size=2,
     )
@@ -268,15 +306,15 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     _ingest_small_corpus(connection, tmp_path)
 
     occurrence_count = index_word_occurrences(connection, chunk_size=2)
-    embedded_count = embed_word_occurrences_to_prefix(
+    embedded_count = embed_word_occurrences(
         connection,
-        PrefixFakeEmbedder(),
+        FakeOccurrenceEmbedder(),
         model_name="fake",
         batch_size=4,
     )
-    repeated_count = embed_word_occurrences_to_prefix(
+    repeated_count = embed_word_occurrences(
         connection,
-        PrefixFakeEmbedder(),
+        FakeOccurrenceEmbedder(),
         model_name="fake",
         batch_size=4,
     )
@@ -348,9 +386,9 @@ def test_prefix_embedding_keeps_duplicate_target_contexts(tmp_path: Path) -> Non
         connection,
         rules_from_lines(["-*", "+alpha:concept=alpha"]),
     )
-    embedder = CountingPrefixFakeEmbedder()
+    embedder = CountingOccurrenceEmbedder()
 
-    embedded_count = embed_word_occurrences_to_prefix(
+    embedded_count = embed_word_occurrences(
         connection,
         embedder,
         model_name="fake",
@@ -408,9 +446,9 @@ def test_prefix_embedding_keeps_near_duplicate_target_contexts(
         connection,
         rules_from_lines(["-*", "+alpha:concept=alpha"]),
     )
-    embedder = CountingPrefixFakeEmbedder()
+    embedder = CountingOccurrenceEmbedder()
 
-    embedded_count = embed_word_occurrences_to_prefix(
+    embedded_count = embed_word_occurrences(
         connection,
         embedder,
         model_name="fake",
@@ -455,9 +493,9 @@ def test_prefix_embedding_keeps_near_duplicate_document_context_groups(
         connection,
         rules_from_lines(["-*", "+alpha:concept=alpha"]),
     )
-    embedder = CountingPrefixFakeEmbedder()
+    embedder = CountingOccurrenceEmbedder()
 
-    embedded_count = embed_word_occurrences_to_prefix(
+    embedded_count = embed_word_occurrences(
         connection,
         embedder,
         model_name="fake",
@@ -581,9 +619,9 @@ def test_occurrence_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: P
         rules_from_lines(["-*", "+val:match=lemma"]),
         language="sl",
     )
-    embedded_count = embed_word_occurrences_to_prefix(
+    embedded_count = embed_word_occurrences(
         connection,
-        PrefixFakeEmbedder(),
+        FakeOccurrenceEmbedder(),
         model_name="fake",
         batch_size=2,
     )
@@ -693,9 +731,9 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
     )
 
     occurrence_count = index_mwe_occurrences(connection, terms=["socialno varstvo"])
-    embedded_count = embed_word_occurrences_to_prefix(
+    embedded_count = embed_word_occurrences(
         connection,
-        PrefixFakeEmbedder(),
+        FakeOccurrenceEmbedder(),
         model_name="fake",
         batch_size=2,
     )
