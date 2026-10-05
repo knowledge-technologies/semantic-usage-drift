@@ -11,6 +11,31 @@ from tracecc.dedup import (
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
 
 
+def test_concept_occurrences_preserve_order_across_document_batches() -> None:
+    with duckdb.connect(":memory:") as connection:
+        connection.execute(
+            "CREATE TABLE documents AS SELECT i::VARCHAR AS document_id, "
+            "'before target after' AS body FROM range(1001) AS t(i)"
+        )
+        connection.execute(
+            "CREATE TEMP TABLE _tracecc_reconciled_occurrences AS "
+            "SELECT i * 2 + j AS occurrence_row_id, 1 AS lemma_id, "
+            "i::VARCHAR AS document_id, TIMESTAMP '2020-01-01' AS timestamp, "
+            "7 AS char_start, 13 AS char_end "
+            "FROM range(1001) AS t(i) CROSS JOIN range(2) AS u(j)"
+        )
+
+        rows = list(_iter_concept_occurrences(connection, 1))
+        expected = [
+            (document_id, int(document_id) * 2 + j)
+            for document_id in sorted(str(i) for i in range(1001))
+            for j in range(2)
+        ]
+        assert [(row.document_id, row.occurrence_row_id) for row in rows] == expected
+        assert all(row.text == "before target after" for row in rows)
+        assert all(row.context_span == TextSpan(7, 13) for row in rows)
+
+
 @pytest.mark.parametrize(
     "body",
     [

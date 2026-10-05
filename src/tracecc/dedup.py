@@ -301,7 +301,7 @@ def reconcile_staged_occurrences(
 def _iter_concept_occurrences(
     connection: duckdb.DuckDBPyConnection, lemma_id: int
 ) -> Iterator[OccurrenceForDedup]:
-    """Read each body once and retain only occurrence-sized context windows."""
+    """Read bodies in bounded batches and retain occurrence-sized context windows."""
     cursor = connection.execute(
         """
         WITH grouped AS (
@@ -320,35 +320,36 @@ def _iter_concept_occurrences(
         """,
         [lemma_id],
     )
-    while (document := cursor.fetchone()) is not None:
-        document_id, timestamp, body, occurrences = document
-        starts: list[int] = []
-        ends: list[int] = []
-        for token in WORD_PATTERN.finditer(body):
-            starts.append(token.start())
-            ends.append(token.end())
-        for occurrence in occurrences:
-            char_start, char_end = occurrence["char_start"], occurrence["char_end"]
-            first = bisect_right(ends, char_start)
-            stop = bisect_left(starts, char_end)
-            if not starts:
-                window_start, window_end = 0, len(body)
-            elif first >= stop:
-                window_start = max(char_start - 256, 0)
-                window_end = min(char_end + 256, len(body))
-            else:
-                window_start = starts[max(first - CONTEXT_WORDS, 0)]
-                window_end = ends[min(stop + CONTEXT_WORDS, len(ends)) - 1]
-            yield OccurrenceForDedup(
-                occurrence_row_id=occurrence["occurrence_row_id"],
-                lemma_id=lemma_id,
-                document_id=document_id,
-                timestamp=timestamp,
-                char_start=char_start,
-                char_end=char_end,
-                text=body[window_start:window_end],
-                context_span=TextSpan(char_start - window_start, char_end - window_start),
-            )
+    while documents := cursor.fetchmany(1000):
+        for document in documents:
+            document_id, timestamp, body, occurrences = document
+            starts: list[int] = []
+            ends: list[int] = []
+            for token in WORD_PATTERN.finditer(body):
+                starts.append(token.start())
+                ends.append(token.end())
+            for occurrence in occurrences:
+                char_start, char_end = occurrence["char_start"], occurrence["char_end"]
+                first = bisect_right(ends, char_start)
+                stop = bisect_left(starts, char_end)
+                if not starts:
+                    window_start, window_end = 0, len(body)
+                elif first >= stop:
+                    window_start = max(char_start - 256, 0)
+                    window_end = min(char_end + 256, len(body))
+                else:
+                    window_start = starts[max(first - CONTEXT_WORDS, 0)]
+                    window_end = ends[min(stop + CONTEXT_WORDS, len(ends)) - 1]
+                yield OccurrenceForDedup(
+                    occurrence_row_id=occurrence["occurrence_row_id"],
+                    lemma_id=lemma_id,
+                    document_id=document_id,
+                    timestamp=timestamp,
+                    char_start=char_start,
+                    char_end=char_end,
+                    text=body[window_start:window_end],
+                    context_span=TextSpan(char_start - window_start, char_end - window_start),
+                )
 
 
 def classify_occurrences(rows: Iterable[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:
