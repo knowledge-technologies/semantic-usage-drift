@@ -7,11 +7,18 @@ import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
+from functools import lru_cache
 from typing import Literal, cast
 
 from tracecc.lexical import slovene_lemma
-from tracecc.rules import MatchMode, TargetRule, TargetRuleError, TargetRuleSet
+from tracecc.rules import (
+    MatchMode,
+    TargetRule,
+    TargetRuleError,
+    TargetRuleSet,
+    target_words,
+    unescape_target,
+)
 from tracecc.text import (
     TextSpan,
     normalize_for_match,
@@ -33,23 +40,45 @@ class ResolvedOccurrence:
     order: int
 
 
-def _surface_target_regex(normalized_target: str) -> str:
-    if normalized_target.isalnum() or normalized_target == "_":
+def _surface_target_regex(target: str) -> str:
+    """Compile a normalized or case-sensitive target into a whole-word regex.
+
+    `*` matches zero or more word characters and `?` exactly one; neither crosses
+    whitespace or hyphens. A single-word target treats a hyphen as part of the
+    word, so `SAD` does not match inside `SAD-u`.
+    """
+    words = target_words(target)
+
+    def word_character(token: tuple[str, str]) -> bool:
+        kind, value = token
+        return kind != "literal" or value.isalnum() or value == "_"
+
+    def word_regex(word: list[tuple[str, str]]) -> str:
+        if all(kind == "any" for kind, _ in word):
+            # A word made only of `*` must still match at least one character.
+            return r"\w+"
+        return "".join(
+            re.escape(value) if kind == "literal" else (r"\w*" if kind == "any" else r"\w")
+            for kind, value in word
+        )
+
+    # Hyphen-aware boundaries apply to alphanumeric words (wildcards count as
+    # alphanumeric) and to the bare "_", exactly as for literal targets before.
+    hyphenated_word = len(words) == 1 and (
+        all(kind != "literal" or value.isalnum() for kind, value in words[0])
+        or words[0] == [("literal", "_")]
+    )
+    boundary = r"[\w-]" if hyphenated_word else r"\w"
+    pattern = r"\s+".join(word_regex(word) for word in words)
+    first_kind, first_value = words[0][0]
+    if first_kind == "literal" and word_character(words[0][0]):
         # Consume the first literal before checking the preceding character so
         # Python's regex search can skip ahead to candidate starting letters.
-        return (
-            re.escape(normalized_target[0])
-            + r"(?<![\w-].)"
-            + re.escape(normalized_target[1:])
-            + r"(?![\w-])"
-        )
-    if len(normalized_target.split()) > 1:
-        escaped = r"\s+".join(re.escape(part) for part in normalized_target.split())
-    else:
-        escaped = re.escape(normalized_target)
-    if normalized_target[0].isalnum() or normalized_target[0] == "_":
-        escaped = escaped[0] + r"(?<!\w.)" + escaped[1:]
-    return escaped + r"(?!\w)"
+        head = re.escape(first_value)
+        pattern = head + rf"(?<!{boundary}.)" + pattern[len(head):]
+    elif first_kind != "literal":
+        pattern = rf"(?<!{boundary})" + pattern
+    return pattern + rf"(?!{boundary})"
 
 
 def _token_infos(
@@ -170,7 +199,28 @@ def _deny_matching_decisions(
 
 
 def _matches(pattern: str, value: str) -> bool:
-    return fnmatchcase(value, pattern) if "*" in pattern else value == pattern
+    return _value_regex(pattern).fullmatch(value) is not None
+
+
+@lru_cache(maxsize=4096)
+def _value_regex(pattern: str) -> re.Pattern[str]:
+    """Match a whole token, lemma or term; `*` and `?` keep their fnmatch meaning."""
+    parts: list[str] = []
+    index = 0
+    while index < len(pattern):
+        character = pattern[index]
+        if character == "\\" and index + 1 < len(pattern):
+            parts.append(re.escape(pattern[index + 1]))
+            index += 2
+            continue
+        if character == "*":
+            parts.append(".*")
+        elif character == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(character))
+        index += 1
+    return re.compile("".join(parts), re.DOTALL)
 
 
 def _concepts_for_categories(
@@ -306,7 +356,7 @@ class CompiledMatcher:
             rule = instruction
             concept_hint = rule.concept_id
             if concept_hint is None and rule.action == "allow" and not rule.is_glob:
-                concept_hint = rule.normalized_target
+                concept_hint = rule.literal_target
             if selected is not None and concept_hint is not None and concept_hint not in selected:
                 continue
             if rule.action == "deny" and not decisions:
@@ -366,47 +416,71 @@ def compile_matcher(rule_set: TargetRuleSet, *, language: str | None = None) -> 
         groups: dict[tuple[str, bool], list[TargetRule]] = {}
         retained = []
         for rule in pending:
-            if concept_id is not None and (rule.concept_id or rule.normalized_target) != concept_id:
+            if concept_id is not None and (rule.concept_id or rule.literal_target) != concept_id:
                 retained.append(rule)
                 continue
             groups.setdefault(
-                (rule.concept_id or rule.normalized_target, rule.case_sensitive), []
+                (rule.concept_id or rule.literal_target, rule.case_sensitive), []
             ).append(rule)
         for (concept, sensitive), rules in groups.items():
             # Equal variants keep the metadata of the last allow rule.
             unique = {rule.match_target: rule for rule in rules}
-            ordered = sorted(
-                unique.values(), key=lambda rule: (-len(rule.match_target), rule.match_target)
-            )
-            parts = [_surface_target_regex(rule.match_target) for rule in ordered]
-            rules_by_text: dict[str, TargetRule] = {}
-            for rule in ordered:
-                # Flexible whitespace can make distinct targets equivalent.
-                # Preserve the first branch of the longest-first alternation.
-                rules_by_text.setdefault(" ".join(rule.match_target.split()), rule)
-            instructions.append(
-                SurfaceAllow(
-                    concept,
-                    sensitive,
-                    re.compile("(?:" + "|".join(parts) + ")"),
-                    tuple(ordered),
-                    rules_by_text,
+            literals = [rule for rule in unique.values() if not rule.is_glob]
+            if literals:
+                ordered = sorted(
+                    literals, key=lambda rule: (-len(rule.match_target), rule.match_target)
                 )
-            )
+                parts = [_surface_target_regex(rule.match_target) for rule in ordered]
+                rules_by_text: dict[str, TargetRule] = {}
+                for rule in ordered:
+                    # Flexible whitespace can make distinct targets equivalent.
+                    # Preserve the first branch of the longest-first alternation.
+                    rules_by_text.setdefault(
+                        " ".join(unescape_target(rule.match_target).split()), rule
+                    )
+                instructions.append(
+                    SurfaceAllow(
+                        concept,
+                        sensitive,
+                        re.compile("(?:" + "|".join(parts) + ")"),
+                        tuple(ordered),
+                        rules_by_text,
+                    )
+                )
+            # A wildcard can match more or less text than its pattern length, so
+            # it gets its own search instead of a branch in the longest-first
+            # alternation; nested spans are resolved afterwards.
+            for rule in unique.values():
+                if rule.is_glob:
+                    instructions.append(
+                        SurfaceAllow(
+                            concept,
+                            sensitive,
+                            re.compile(_surface_target_regex(rule.match_target)),
+                            (rule,),
+                            {},
+                        )
+                    )
         pending[:] = retained
 
     for rule in rule_set.rules:
-        if rule.match_mode == "surface" and not rule.is_glob and rule.action == "allow":
+        if (
+            rule.match_mode == "surface"
+            and rule.action == "allow"
+            and (not rule.is_glob or rule.concept_id is not None)
+        ):
             pending.append(rule)
             continue
         # Rules for another explicit concept commute. Keep its token rules
         # from splitting an unrelated concept's longest-first alternation.
         concept_hint = rule.concept_id
         if concept_hint is None and rule.action == "allow" and not rule.is_glob:
-            concept_hint = rule.normalized_target
+            concept_hint = rule.literal_target
         flush(concept_hint)
         instructions.append(rule)
-        if rule.match_mode == "surface" and not rule.is_glob:
+        # The bare `*` keeps its word-by-word meaning; other surface denies,
+        # including wildcard denies, are found by regex.
+        if rule.match_mode == "surface" and rule.match_target != "*":
             denies[rule.order] = re.compile(_surface_target_regex(rule.match_target))
     flush()
     return CompiledMatcher(tuple(instructions), denies, language)

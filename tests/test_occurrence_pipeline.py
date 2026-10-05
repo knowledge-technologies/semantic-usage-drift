@@ -1483,3 +1483,25 @@ def test_rule_edit_preserves_unchanged_spans_and_embeds_only_new_occurrences(
     materialize_target_rule_occurrences(connection, rules_from_lines(["-*", "+NATO:concept=nato"]))
     assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone() == (1,)
     assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=5) == 0
+
+
+def test_mwe_terms_with_rule_syntax_characters_match_literally(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "terms.csv"
+    pd.DataFrame({
+        "document_id": ["doc"],
+        "text": ["Vprašanje kdo? zakaj je ostalo, {in tako} naprej."],
+        "timestamp": ["2020-01-01"],
+    }).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+    )
+
+    assert index_mwe_occurrences(connection, terms=["kdo? zakaj", "{in tako}"]) == 2
+    assert sorted(
+        row[0]
+        for row in connection.execute(
+            "SELECT l.lemma FROM word_occurrences JOIN lemmas l USING (lemma_id)"
+        ).fetchall()
+    ) == ["kdo? zakaj", "{in tako}"]

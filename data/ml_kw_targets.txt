@@ -13,6 +13,12 @@
 #       exact source-case matching for surface rules.
 #     scope=span|document selects whether a deny rule removes only matching
 #       spans (default) or all matches for concept=<id> in a document.
+#   Braces list several forms on one line: +tesl{a,e,om} expands to tesla,
+#     tesle and teslom, in that order, with the line's options. An empty
+#     option is the bare stem: SAD{,-u} is SAD and SAD-u.
+#   Wildcards match within a word: * is zero or more letters or digits, ? is
+#     exactly one; neither crosses a space or hyphen. Avoid a leading wildcard,
+#     which is slow. Prefix \ to match \ { } , ? [ ] * literally.
 
 -*
 
@@ -21,23 +27,9 @@
 +U.S.A.:concept=zda,case=sensitive
 +united states:concept=zda
 +united states of america:concept=zda
-+ZDA:concept=zda,case=sensitive
-+ZDA-ja:concept=zda,case=sensitive
-+ZDA-ju:concept=zda,case=sensitive
-+SAD:concept=zda,case=sensitive
-+SAD-u:concept=zda,case=sensitive
-+SAD-a:concept=zda,case=sensitive
-+SAD-om:concept=zda,case=sensitive
-+SAD-i:concept=zda,case=sensitive
-+SAD-h:concept=zda,case=sensitive
-+SAD-e:concept=zda,case=sensitive
-+САД:concept=zda,case=sensitive
-+САД-а:concept=zda,case=sensitive
-+САД-у:concept=zda,case=sensitive
-+САД-е:concept=zda,case=sensitive
-+САД-ом:concept=zda,case=sensitive
-+САД-и:concept=zda,case=sensitive
-+САД-х:concept=zda,case=sensitive
++ZDA{,-ja,-ju}:concept=zda,case=sensitive
++SAD{,-u,-a,-om,-i,-h,-e}:concept=zda,case=sensitive
++САД{,-а,-у,-е,-ом,-и,-х}:concept=zda,case=sensitive
 -NOVI SAD:concept=zda,case=sensitive
 -НОВИ САД:concept=zda,case=sensitive
 +združene države amerike:concept=zda
@@ -49,18 +41,8 @@
 +соединетите американски држави:concept=zda
 
 # nato
-+NATO-m:concept=nato,case=sensitive
-+NATO:concept=nato,case=sensitive
-+NATA:concept=nato,case=sensitive
-+NATU:concept=nato,case=sensitive
-+NATOM:concept=nato,case=sensitive
-+NATE:concept=nato,case=sensitive
-+НАТО:concept=nato,case=sensitive
-+НАТА:concept=nato,case=sensitive
-+НАТУ:concept=nato,case=sensitive
-+НАТОМ:concept=nato,case=sensitive
-+НАТО-m:concept=nato,case=sensitive
-+НАТЕ:concept=nato,case=sensitive
++NAT{O-m,O,A,U,OM,E}:concept=nato,case=sensitive
++НАТ{О,А,У,ОМ,О-м,Е}:concept=nato,case=sensitive
 +north atlantic treaty organization:concept=nato
 +severnoatlantska zveza:concept=nato
 +severnoatlantske zveze:concept=nato
@@ -74,23 +56,10 @@
 +северно атлантскиот сојуз:concept=nato
 
 # tesla
-+tesla:concept=tesla
-+tesle:concept=tesla
-+tesli:concept=tesla
-+teslo:concept=tesla
-+teslu:concept=tesla
-+teslom:concept=tesla
-+тесла:concept=tesla
-+тесле:concept=tesla
-+тесли:concept=tesla
-+тесло:concept=tesla
-+теслу:concept=tesla
-+теслом:concept=tesla
-+тесљa:concept=tesla
++tesl{a,e,i,o,u,om}:concept=tesla
++тесл{а,е,и,о,у,ом}:concept=tesla
 +тесља:concept=tesla
-+теслата:concept=tesla
-+теслава:concept=tesla
-+теслана:concept=tesla
++тесл{ата,ава,ана}:concept=tesla
 -Nikola Tesla:concept=tesla,scope=document
 -Nikola Tesli:concept=tesla,scope=document
 -Nikole Tesle:concept=tesla,scope=document
@@ -106,27 +75,15 @@
 -Николом Теслом:concept=tesla,scope=document
 -Н. Тесла:concept=tesla,scope=document
 -Tesla Electric Company:concept=tesla,scope=document
--N. Tesla:concept=tesla,scope=document
--N. Tesle:concept=tesla,scope=document
--N. Tesli:concept=tesla,scope=document
--N. Teslu:concept=tesla,scope=document
--N. Teslo:concept=tesla,scope=document
--N. Teslom:concept=tesla,scope=document
--Tesla Banka:concept=tesla,scope=document
--Tesla Banke:concept=tesla,scope=document
--Tesla Banci:concept=tesla,scope=document
--Tesla Banku:concept=tesla,scope=document
--Tesla Bankom:concept=tesla,scope=document
+-N. Tesl{a,e,i,u,o,om}:concept=tesla,scope=document
+-Tesla Ban{ka,ke,ci,ku,kom}:concept=tesla,scope=document
 -Teslina Banka:concept=tesla,scope=document
 -Tesline Banke:concept=tesla,scope=document
 -Teslini Banci:concept=tesla,scope=document
 -Teslinu Banku:concept=tesla,scope=document
 -Teslinom Bankom:concept=tesla,scope=document
 -Тесла банци:concept=tesla,scope=document
--Kino Tesla:concept=tesla,scope=document
--Kina Tesla:concept=tesla,scope=document
--Kinu Tesla:concept=tesla,scope=document
--Kinom Tesla:concept=tesla,scope=document
+-Kin{o,a,u,om} Tesla:concept=tesla,scope=document
 -Kino Tesle:concept=tesla,scope=document
 -Kina Tesle:concept=tesla,scope=document
 -Kinu Tesli:concept=tesla,scope=document
@@ -136,28 +93,16 @@
 -Tesli Fabrici Sijalica:concept=tesla,scope=document
 -Teslu Fabriku Sijalica:concept=tesla,scope=document
 -Teslom Fabrikom Sijalica:concept=tesla,scope=document
--Tesla Fabrike Sijalica:concept=tesla,scope=document
--Tesla Fabrici Sijalica:concept=tesla,scope=document
--Tesla Fabriku Sijalica:concept=tesla,scope=document
--Tesla Fabrikom Sijalica:concept=tesla,scope=document
+-Tesla Fabri{ke,ci,ku,kom} Sijalica:concept=tesla,scope=document
 -Fabrika Sijalica Tesla:concept=tesla,scope=document
 -Fabrike Sijalica Tesle:concept=tesla,scope=document
 -Fabrici Sijalica Tesli:concept=tesla,scope=document
 -Fabriku Sijalica Teslu:concept=tesla,scope=document
 -Fabrikom Sijalica Teslom:concept=tesla,scope=document
 -Fabrika Sijalica Tesle:concept=tesla,scope=document
--Fabrike Sijalica Tesla:concept=tesla,scope=document
--Fabrici Sijalica Tesla:concept=tesla,scope=document
--Fabriku Sijalica Tesla:concept=tesla,scope=document
--Fabrikom Sijalica Tesla:concept=tesla,scope=document
--Mötley Crüe:concept=tesla,scope=document
--Mötley Crüeja:concept=tesla,scope=document
--Mötley Crüeju:concept=tesla,scope=document
--Mötley Crüejem:concept=tesla,scope=document
--Motley Crue:concept=tesla,scope=document
--Motley Crueja:concept=tesla,scope=document
--Motley Crueju:concept=tesla,scope=document
--Motley Cruejem:concept=tesla,scope=document
+-Fabri{ke,ci,ku,kom} Sijalica Tesla:concept=tesla,scope=document
+-Mötley Crüe{,ja,ju,jem}:concept=tesla,scope=document
+-Motley Crue{,ja,ju,jem}:concept=tesla,scope=document
 -АеродромНикола Тесла:concept=tesla,scope=document
 -Аеродром Тесла:concept=tesla,scope=document
 -Ericsson Nikola:concept=tesla,scope=document
@@ -169,23 +114,9 @@
 
 
 # ikea
-+ikea:concept=ikea
-+ikee:concept=ikea
-+ikei:concept=ikea
-+ikeo:concept=ikea
-+ikeu:concept=ikea
-+ikeom:concept=ikea
-+икеа:concept=ikea
-+икее:concept=ikea
-+икеи:concept=ikea
-+икео:concept=ikea
-+икеу:concept=ikea
-+икеом:concept=ikea
-+икеја:concept=ikea
-+икеата:concept=ikea
-+икеава:concept=ikea
-+икеана:concept=ikea
-+икејa:concept=ikea
++ike{a,e,i,o,u,om}:concept=ikea
++ике{а,е,и,о,у,ом}:concept=ikea
++ике{ја,ата,ава,ана}:concept=ikea
 -tina turner:concept=ikea,scope=document
 -ike turner:concept=ikea,scope=document
 -ike tarner:concept=ikea,scope=document
@@ -195,31 +126,10 @@
 -Ikea Laurence Fishburne:concept=ikea,scope=document
 
 # volkswagen
-+volkswagen:concept=volkswagen
-+volkswagna:concept=volkswagen
-+volkswagnu:concept=volkswagen
-+volkswagnom:concept=volkswagen
-+volkswagni:concept=volkswagen
-+volkswagnih:concept=volkswagen
-+volkswagne:concept=volkswagen
-#+VW:concept=volkswagen,case=sensitive
-#+VW-a:concept=volkswagen,case=sensitive
-#+VW-u:concept=volkswagen,case=sensitive
-#+VW-om:concept=volkswagen,case=sensitive
-#+VW-i:concept=volkswagen,case=sensitive
-#+VW-h:concept=volkswagen,case=sensitive
-#+VW-e:concept=volkswagen,case=sensitive
-+volkswagena:concept=volkswagen
-+volkswagenu:concept=volkswagen
-+volkswagenom:concept=volkswagen
-+volkswagene:concept=volkswagen
-+фолксваген:concept=volkswagen
-+фолксвагена:concept=volkswagen
-+фолксвагену:concept=volkswagen
-+фолксвагеном:concept=volkswagen
-+фолксвагене:concept=volkswagen
-+фолксвагенот:concept=volkswagen
-+фолксвагени:concept=volkswagen
++volkswag{en,na,nu,nom,ni,nih,ne}:concept=volkswagen
+#+VW{,-a,-u,-om,-i,-h,-e}:concept=volkswagen,case=sensitive
++volkswagen{a,u,om,e}:concept=volkswagen
++фолксваген{,а,у,ом,е,от,и}:concept=volkswagen
 
 # global_warming
 +globalno segrevanje:concept=global_warming

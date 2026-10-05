@@ -190,6 +190,40 @@ Each rule has the form
 Rules can include files; see the comments and multilingual examples in
 `data/ml_kw_targets.txt`.
 
+Ending lists in braces list several forms of a word on one line. They expand
+when the file is loaded into one literal rule per form, in place and with the
+line's options:
+
+```text
++tesl{a,e,i,o,u,om}:concept=tesla
++SAD{,-u,-a,-om}:concept=zda,case=sensitive
+```
+
+An empty option stands for the bare stem, so `SAD{,-u}` expands to `SAD` and
+`SAD-u`. Several lists on one line expand to every combination; a line that
+expands to more than 100 targets warns, and more than 10,000 is an error.
+Converting explicit forms to ending lists does not change rule hashes, so it does
+not trigger re-indexing or re-embedding.
+
+Wildcards match within words: `*` matches zero or more letters or digits and `?`
+exactly one. Neither crosses a space or a hyphen, and they may appear in any word
+of a phrase:
+
+```text
++tesl*:concept=tesla                          # Tesla, Tesle, Teslom, teslametri, ...
+-teslin*:concept=tesla                        # but not the possessive adjective
++nikol? tesl?:concept=nikola_tesla            # Nikola Tesla, Nikole Tesle, ...
+```
+
+A word consisting only of `*` matches at least one character. Wildcard rules keep
+the last-matching-rule-wins order, so forms can be layered as above. A target that
+starts with a wildcard (`*esla`) works but warns: it cannot skip ahead to candidate
+letters, and in a benchmark one such rule added about 70% to matching time.
+Character classes `[...]` are not supported and are rejected instead of being
+matched as literal text. Prefix `\` to match `\ { } , ? [ ] *` literally, for
+example `+what\?`. In open-vocabulary rules such as `+*:match=lemma`, and in
+concept-less denies, wildcards are matched against whole tokens.
+
 Nested variants of the same concept count as one occurrence: `United States of
 America` takes precedence over `United States` inside that phrase. Standalone
 shorter variants and overlapping matches for different concepts are retained.

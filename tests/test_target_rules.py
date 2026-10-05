@@ -16,6 +16,12 @@ from tracecc.matcher import (
     compile_matcher,
 )
 from tracecc.pipeline_state import record_step_state
+from tracecc.rules import (
+    EXPANSION_LIMIT,
+    TargetRuleWarning,
+    concept_rule_hashes,
+    escape_target,
+)
 from tracecc.target_rules import (
     TargetRuleError,
     load_target_rules,
@@ -958,3 +964,220 @@ def test_unrelated_token_rule_does_not_split_overlapping_surface_variants(extra_
     ])
     assert compile_matcher(baseline).resolve(text) == []
     assert compile_matcher(mixed).resolve(text) == []
+
+
+def _targets(rule_set) -> list[tuple[str, str, str | None]]:
+    return [(rule.action, rule.raw_target, rule.concept_id) for rule in rule_set.rules]
+
+
+def test_ending_lists_expand_to_literal_rules_in_place() -> None:
+    rule_set = rules_from_lines(
+        [
+            "-*",
+            "+tesl{a,e,om}:concept=tesla",
+            "+SAD{,-u}:concept=zda,case=sensitive",
+            "-teslin{a,e}:concept=tesla",
+        ]
+    )
+
+    assert _targets(rule_set) == [
+        ("deny", "*", None),
+        ("allow", "tesla", "tesla"),
+        ("allow", "tesle", "tesla"),
+        ("allow", "teslom", "tesla"),
+        ("allow", "SAD", "zda"),
+        ("allow", "SAD-u", "zda"),
+        ("deny", "teslina", "tesla"),
+        ("deny", "tesline", "tesla"),
+    ]
+    assert [rule.order for rule in rule_set.rules] == list(range(8))
+    assert [rule.line_number for rule in rule_set.rules] == [1, 2, 2, 2, 3, 3, 4, 4]
+    assert all(rule.case_sensitive for rule in rule_set.rules[4:6])
+
+
+def test_ending_lists_match_and_hash_like_explicit_rules() -> None:
+    braced = rules_from_lines(["-*", "+tesl{a,e,om}:concept=tesla", "+globaln{o,ega} segrevanje"])
+    explicit = rules_from_lines(
+        [
+            "-*",
+            "+tesla:concept=tesla",
+            "+tesle:concept=tesla",
+            "+teslom:concept=tesla",
+            "+globalno segrevanje",
+            "+globalnega segrevanje",
+        ]
+    )
+    text = "Tesla, Tesle in Teslom; globalno segrevanje ter globalnega segrevanje."
+
+    def spans(rule_set):
+        return [
+            (item.concept_id, item.span) for item in compile_matcher(rule_set).resolve(text)
+        ]
+
+    assert spans(braced) == spans(explicit)
+    assert len(spans(braced)) == 5
+    # Converting a rule file to ending lists must not trigger re-indexing.
+    assert concept_rule_hashes(braced) == concept_rule_hashes(explicit)
+
+
+def test_ending_lists_expand_every_combination_and_drop_duplicates() -> None:
+    rule_set = rules_from_lines(["+{a,b}{x,y}", "+t{a,a,e}"])
+
+    assert [rule.raw_target for rule in rule_set.rules] == ["ax", "ay", "bx", "by", "ta", "te"]
+
+
+def test_ending_lists_expand_in_included_files(tmp_path: Path) -> None:
+    (tmp_path / "forms.txt").write_text("tesl{a,e}\nikea\n", encoding="utf-8")
+    targets = tmp_path / "targets.txt"
+    targets.write_text("-*\n+@forms.txt:concept=tesla\n", encoding="utf-8")
+
+    rule_set = load_target_rules(targets)
+
+    assert [rule.raw_target for rule in rule_set.rules] == ["*", "tesla", "tesle", "ikea"]
+    assert {rule.concept_id for rule in rule_set.rules[1:]} == {"tesla"}
+
+
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ("+tesl[aeo]:concept=t", "character classes"),
+        ("+tesl{a,[eo]}:concept=t", "character classes"),
+        ("+tesl{a,e:concept=t", "not closed"),
+        ("+tesla}:concept=t", "no matching"),
+        ("+tesl{a,{e,o}}:concept=t", "cannot be nested"),
+        ("+tesl{}:concept=t", "is empty"),
+        ("+tesla\\:concept=t", "must not end"),
+        ("+tes\\la:concept=t", "not a supported escape"),
+        ("+tes\\-la:concept=t", "not a supported escape"),
+    ],
+)
+def test_unsupported_wildcard_syntax_is_rejected(line: str, message: str) -> None:
+    with pytest.raises(TargetRuleError, match=message) as error:
+        rules_from_lines(["-*", line])
+
+    assert "<memory>:2:" in str(error.value)
+
+
+def test_rule_file_errors_name_the_original_line(tmp_path: Path) -> None:
+    targets = tmp_path / "targets.txt"
+    targets.write_text("-*\n+tesla:concept=tesla\n\n+tesl[ae]:concept=tesla\n", encoding="utf-8")
+
+    with pytest.raises(TargetRuleError, match=r"targets\.txt:4: character classes"):
+        load_target_rules(targets)
+
+
+def test_large_expansions_warn_and_runaway_expansions_fail() -> None:
+    ten = "{" + ",".join("abcdefghij") + "}"
+
+    with pytest.warns(TargetRuleWarning, match="expand to 1000 targets"):
+        rule_set = rules_from_lines([f"+{ten}{ten}{ten}"])
+    assert len(rule_set.rules) == 1000
+
+    with pytest.raises(TargetRuleError, match=f"the limit is {EXPANSION_LIMIT}"):
+        rules_from_lines([f"+{ten}{ten}{ten}{ten}{ten}"])
+
+
+def test_escaped_characters_match_literally() -> None:
+    literal = "what? {braces}, [x]"
+    rule_set = rules_from_lines([f"+{escape_target(literal)}:concept=q"])
+
+    assert [rule.literal_target for rule in rule_set.rules] == [literal]
+    assert not rule_set.rules[0].is_glob
+    assert _matched(
+        [f"+{escape_target(literal)}:concept=q"], f"Ask: {literal} now; what! no"
+    ) == [("q", literal)]
+    assert rules_from_lines(["+a\\,b{c\\,d,e}"]).rules[0].raw_target == "a,bc,d"
+    star = rules_from_lines(["+5\\*:concept=q"])
+    assert not star.rules[0].is_glob
+    assert _matched(["+5\\*:concept=q"], "5* and 55") == [("q", "5*")]
+
+
+def _matched(lines: list[str], text: str) -> list[tuple[str, str]]:
+    return [
+        (item.concept_id, item.matched_term)
+        for item in compile_matcher(rules_from_lines(lines)).resolve(text)
+    ]
+
+
+def test_wildcards_match_whole_words_without_crossing_hyphens_or_spaces() -> None:
+    text = "Tesla, Tesle, Teslom, tesl, Tesla-Motors, Teslin izum in teslametri."
+
+    assert _matched(["-*", "+tesl*:concept=tesla"], text) == [
+        ("tesla", "Tesla"),
+        ("tesla", "Tesle"),
+        ("tesla", "Teslom"),
+        ("tesla", "tesl"),
+        ("tesla", "Teslin"),
+        ("tesla", "teslametri"),
+    ]
+    assert _matched(["-*", "+tesl?:concept=tesla"], text) == [
+        ("tesla", "Tesla"),
+        ("tesla", "Tesle"),
+    ]
+    assert _matched(["-*", "+tesl??:concept=tesla"], text) == [
+        ("tesla", "Teslom"),
+        ("tesla", "Teslin"),
+    ]
+    # A word made only of '*' still needs at least one character.
+    assert _matched(["-*", "+*:concept=any"], "a b-c") == [("any", "a")]
+
+
+def test_wildcards_work_in_any_word_of_a_phrase() -> None:
+    text = "Nikola Tesla in Nikole Tesle, ne pa Nikola  Teslametri ali Nikolai Tesla."
+
+    assert _matched(["-*", "+nikol? tesl?:concept=person"], text) == [
+        ("person", "Nikola Tesla"),
+        ("person", "Nikole Tesle"),
+    ]
+    assert _matched(["-*", "+nikol* tesl*:concept=person"], text) == [
+        ("person", "Nikola Tesla"),
+        ("person", "Nikole Tesle"),
+        ("person", "Nikola  Teslametri"),
+        ("person", "Nikolai Tesla"),
+    ]
+
+
+def test_layered_wildcards_follow_rule_order() -> None:
+    text = "Tesla in Tesle ter Teslo; Teslin izum, Teslina banka, teslametri in Teslarji."
+    rules = [
+        "-*",
+        "+tesl*:concept=tesla",
+        "-teslin*:concept=tesla",
+        "+teslina:concept=tesla",
+        "-teslamet*:concept=tesla",
+    ]
+
+    assert [term for _, term in _matched(rules, text)] == [
+        "Tesla",
+        "Tesle",
+        "Teslo",
+        "Teslina",
+        "Teslarji",
+    ]
+
+
+def test_wildcard_document_deny_and_token_rule_wildcards() -> None:
+    text = "Nikolom Teslom je bil izumitelj. Tesla prodaja avtomobile."
+
+    assert _matched(
+        ["-*", "+tesl*:concept=tesla", "-nikol* tesl*:concept=tesla,scope=document"], text
+    ) == []
+    # Concept-less denies in open-vocabulary rules match whole tokens.
+    assert _matched(["+*:match=lemma", "-t?e"], "the tie toe tree") == [("tree", "tree")]
+
+
+def test_leading_wildcards_warn_about_speed() -> None:
+    with pytest.warns(TargetRuleWarning, match="starts with a wildcard"):
+        rule_set = rules_from_lines(["-*", "+*esla:concept=tesla"])
+
+    matcher = compile_matcher(rule_set)
+    assert [item.matched_term for item in matcher.resolve("Tesla in Ljubljana")] == ["Tesla"]
+
+
+def test_only_wildcard_rules_change_rule_hashes() -> None:
+    literal = rules_from_lines(["-*", "+tesla:concept=tesla"])
+    wildcard = rules_from_lines(["-*", "+tesl*:concept=tesla"])
+
+    assert "wildcards" not in literal.rules[0].as_config()
+    assert "wildcards" not in literal.rules[1].as_config()
+    assert wildcard.rules[1].as_config()["wildcards"] == "word-regex-v1"

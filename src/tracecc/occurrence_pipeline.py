@@ -29,7 +29,7 @@ from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.lexical import simple_lemma, slovene_lemma
 from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.progress import progress_iter, progress_message
-from tracecc.rules import rules_from_lines
+from tracecc.rules import escape_target, rules_from_lines
 from tracecc.text import (
     TextSpan,
     context_slice,
@@ -107,7 +107,8 @@ def index_mwe_occurrences(
         return 0
     return run_occurrence_indexing_pipeline(
         connection,
-        rules_from_lines([f"+{term}:concept={term}" for term in normalized_terms]),
+        # Terms are literal phrases, so braces or '?' must not act as rule syntax.
+        rules_from_lines([f"+{escape_target(term)}:concept={term}" for term in normalized_terms]),
         chunk_size=chunk_size,
     ).indexed_occurrences
 

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 from typing import Literal, cast
 
@@ -15,9 +18,20 @@ RuleAction = Literal["allow", "deny"]
 MatchMode = Literal["surface", "lemma"]
 DenyScope = Literal["span", "document"]
 
+# One line expanding past these sizes is probably an unintended cartesian product.
+EXPANSION_WARNING_THRESHOLD = 100
+EXPANSION_LIMIT = 10_000
+_ESCAPABLE_TARGET_CHARACTERS = frozenset("\\{},?[]*")
+# Characters that remain meaningful after expansion and so stay escaped.
+_WILDCARD_ESCAPES = frozenset("\\*?")
+
 
 class TargetRuleError(ValueError):
     """Raised when target rules are invalid."""
+
+
+class TargetRuleWarning(UserWarning):
+    """Raised for valid target rules that are likely to be mistakes."""
 
 
 @dataclass(frozen=True)
@@ -41,7 +55,15 @@ class TargetRule:
 
     @property
     def is_glob(self) -> bool:
-        return "*" in self.match_target
+        """Whether the target contains an unescaped `*` or `?` wildcard."""
+        return any(
+            kind != "literal" for word in target_words(self.match_target) for kind, _ in word
+        )
+
+    @property
+    def literal_target(self) -> str:
+        """The normalized target with escapes removed, used as a concept name."""
+        return unescape_target(self.normalized_target)
 
     @property
     def is_phrase(self) -> bool:
@@ -56,7 +78,7 @@ class TargetRule:
         return surface
 
     def as_config(self) -> dict[str, object]:
-        return {
+        config: dict[str, object] = {
             "action": self.action,
             "raw_target": self.raw_target,
             "target": self.normalized_target,
@@ -66,6 +88,11 @@ class TargetRule:
             "deny_scope": self.deny_scope,
             "order": self.order,
         }
+        # Wildcards now match whole words by regex. The bare `*` keeps its meaning,
+        # so only other wildcard rules are re-indexed after this change.
+        if self.is_glob and self.match_target != "*":
+            config["wildcards"] = "word-regex-v1"
+        return config
 
 
 @dataclass(frozen=True)
@@ -155,6 +182,20 @@ def parse_rule_line(
     normalized = normalize_for_match(raw_target).strip()
     if not normalized:
         raise TargetRuleError(f"{source}:{line_number}: target must not be empty")
+    words = target_words(normalized)
+    if (
+        match_mode == "surface"
+        and concept_id is not None
+        and normalized != "*"
+        and words[0][0][0] != "literal"
+    ):
+        warnings.warn(
+            f"{source}:{line_number}: {raw_target!r} starts with a wildcard, so every "
+            "position of every document must be tried; start with a literal letter "
+            "when possible",
+            TargetRuleWarning,
+            stacklevel=4,
+        )
     return TargetRule(
         action="allow" if sign == "+" else "deny",
         raw_target=raw_target,
@@ -206,6 +247,159 @@ def _strip_rule_comment(line: str) -> str:
     return line.split("#", 1)[0].strip()
 
 
+def target_words(target: str) -> list[list[tuple[str, str]]]:
+    """Split a target into words of ("literal", char), ("any", "") or ("one", "") tokens.
+
+    `*` matches any number of word characters and `?` exactly one; a preceding
+    backslash makes either literal.
+    """
+    words: list[list[tuple[str, str]]] = []
+    current: list[tuple[str, str]] = []
+    index = 0
+    while index < len(target):
+        character = target[index]
+        if character == "\\" and index + 1 < len(target):
+            current.append(("literal", target[index + 1]))
+            index += 2
+            continue
+        index += 1
+        if character.isspace():
+            if current:
+                words.append(current)
+                current = []
+        elif character == "*":
+            current.append(("any", ""))
+        elif character == "?":
+            current.append(("one", ""))
+        else:
+            current.append(("literal", character))
+    if current:
+        words.append(current)
+    return words
+
+
+def unescape_target(target: str) -> str:
+    """Remove escape backslashes, keeping the characters they protect."""
+    characters: list[str] = []
+    index = 0
+    while index < len(target):
+        if target[index] == "\\" and index + 1 < len(target):
+            index += 1
+        characters.append(target[index])
+        index += 1
+    return "".join(characters)
+
+
+def escape_target(target: str) -> str:
+    """Escape characters that ending-list expansion would otherwise interpret."""
+    return "".join(
+        f"\\{character}" if character in _ESCAPABLE_TARGET_CHARACTERS else character
+        for character in target
+    )
+
+
+def expand_rule_line(line: str, *, source: Path, line_number: int) -> list[str]:
+    """Expand `{a,b}` ending lists in one signed rule into literal rule lines.
+
+    Every expanded rule keeps the line's sign and options. Escaped `\\`, `*` and
+    `?` stay escaped so that later stages keep them literal. Unsupported syntax
+    is rejected here instead of silently matching as literal text.
+    """
+    stripped = _strip_rule_comment(line)
+    if not stripped or stripped[0] not in {"+", "-"}:
+        # Let parse_rule_line report the malformed rule.
+        return [stripped]
+    target, options_text = _split_rule_options(stripped[1:].strip())
+    targets = _expand_target(target, source=source, line_number=line_number)
+    suffix = f":{options_text}" if options_text else ""
+    return [f"{stripped[0]}{expanded}{suffix}" for expanded in targets]
+
+
+def _expand_target(target: str, *, source: Path, line_number: int) -> list[str]:
+    location = f"{source}:{line_number}"
+    segments: list[list[str]] = []
+    literal: list[str] = []
+    index = 0
+
+    def read_escape(position: int) -> str:
+        if position + 1 >= len(target):
+            raise TargetRuleError(f"{location}: target must not end with '\\'")
+        escaped = target[position + 1]
+        if escaped not in _ESCAPABLE_TARGET_CHARACTERS:
+            raise TargetRuleError(
+                f"{location}: '\\{escaped}' is not a supported escape; "
+                "only \\ { } , ? [ ] * can be escaped"
+            )
+        return f"\\{escaped}" if escaped in _WILDCARD_ESCAPES else escaped
+
+    def unsupported() -> TargetRuleError:
+        return TargetRuleError(
+            f"{location}: character classes '[...]' are not supported; "
+            "list the forms with {...} or use '?'"
+        )
+
+    while index < len(target):
+        character = target[index]
+        if character == "\\":
+            literal.append(read_escape(index))
+            index += 2
+            continue
+        if character in "[]":
+            raise unsupported()
+        if character == "}":
+            raise TargetRuleError(f"{location}: '}}' has no matching '{{'")
+        if character != "{":
+            literal.append(character)
+            index += 1
+            continue
+
+        segments.append(["".join(literal)])
+        literal = []
+        options: list[str] = []
+        current: list[str] = []
+        index += 1
+        while True:
+            if index >= len(target):
+                raise TargetRuleError(f"{location}: '{{' is not closed")
+            character = target[index]
+            if character == "\\":
+                current.append(read_escape(index))
+                index += 2
+                continue
+            index += 1
+            if character == "{":
+                raise TargetRuleError(f"{location}: ending lists cannot be nested")
+            if character in "[]":
+                raise unsupported()
+            if character == ",":
+                options.append("".join(current))
+                current = []
+            elif character == "}":
+                options.append("".join(current))
+                break
+            else:
+                current.append(character)
+        if options == [""]:
+            raise TargetRuleError(f"{location}: ending list '{{}}' is empty")
+        segments.append(options)
+    segments.append(["".join(literal)])
+
+    count = math.prod(len(segment) for segment in segments)
+    if count > EXPANSION_LIMIT:
+        raise TargetRuleError(
+            f"{location}: ending lists expand to {count} targets; "
+            f"the limit is {EXPANSION_LIMIT}"
+        )
+    if count > EXPANSION_WARNING_THRESHOLD:
+        warnings.warn(
+            f"{location}: ending lists expand to {count} targets",
+            TargetRuleWarning,
+            stacklevel=4,
+        )
+    # Duplicate forms add nothing; keep the first occurrence's position.
+    return list(dict.fromkeys("".join(parts) for parts in product(*segments)))
+
+
 def target_rules_config(rule_set: TargetRuleSet) -> dict[str, object]:
     """Return stable target-rule config data."""
     return {
@@ -224,14 +418,7 @@ def rules_from_lines(lines: Sequence[str]) -> TargetRuleSet:
             continue
         if stripped[1:].lstrip().startswith("@"):
             raise TargetRuleError("in-memory rules do not support includes")
-        builder.rules.append(
-            parse_rule_line(
-                stripped,
-                order=len(builder.rules),
-                source=source,
-                line_number=line_number,
-            )
-        )
+        builder.add_line(stripped, source=source, line_number=line_number)
     return TargetRuleSet(tuple(builder.rules), {})
 
 
@@ -240,6 +427,17 @@ class _RuleBuilder:
         self.rules: list[TargetRule] = []
         self.file_hashes: dict[str, str] = {}
         self._loading: set[Path] = set()
+
+    def add_line(self, line: str, *, source: Path, line_number: int) -> None:
+        for expanded in expand_rule_line(line, source=source, line_number=line_number):
+            self.rules.append(
+                parse_rule_line(
+                    expanded,
+                    order=len(self.rules),
+                    source=source,
+                    line_number=line_number,
+                )
+            )
 
     def load(self, path: Path) -> None:
         if path in self._loading:
@@ -261,14 +459,7 @@ class _RuleBuilder:
                 ):
                     self._expand_include(stripped, source=path, line_number=line_number)
                     continue
-                self.rules.append(
-                    parse_rule_line(
-                        stripped,
-                        order=len(self.rules),
-                        source=path,
-                        line_number=line_number,
-                    )
-                )
+                self.add_line(stripped, source=path, line_number=line_number)
         finally:
             self._loading.remove(path)
 
@@ -305,13 +496,10 @@ class _RuleBuilder:
                         f"{include_path}:{child_line_number}: "
                         "nested includes are not supported in plain target files"
                     )
-                self.rules.append(
-                    parse_rule_line(
-                        f"{sign}{child}{suffix}",
-                        order=len(self.rules),
-                        source=include_path,
-                        line_number=child_line_number,
-                    )
+                self.add_line(
+                    f"{sign}{child}{suffix}",
+                    source=include_path,
+                    line_number=child_line_number,
                 )
         finally:
             self._loading.remove(include_path)
@@ -338,7 +526,7 @@ def concept_rule_configs(rule_set: TargetRuleSet) -> dict[str, dict[str, object]
             continue
         if rule.concept_id is None and rule.is_glob:
             return None
-        concepts.add(rule.concept_id or rule.normalized_target)
+        concepts.add(rule.concept_id or rule.literal_target)
     configs = {}
     for concept in sorted(concepts):
         relevant = []
@@ -349,7 +537,7 @@ def concept_rule_configs(rule_set: TargetRuleSet) -> dict[str, dict[str, object]
                 or (
                     rule.action == "allow"
                     and rule.concept_id is None
-                    and rule.normalized_target == concept
+                    and rule.literal_target == concept
                 )
             )
             if affects:
