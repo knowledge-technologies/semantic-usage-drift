@@ -8,6 +8,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import pairwise
 
 import duckdb
@@ -443,8 +444,16 @@ def _feature_signature(features: Iterable[str]) -> tuple[int, ...]:
     values = set(features)
     if not values:
         return (MAX_HASH16,) * HASHES_PER_FEATURE
-    return tuple(min(xxhash.xxh64_intdigest(value, seed=seed) for value in values)
-                 & MAX_HASH16 for seed in range(HASHES_PER_FEATURE))
+    hashes = [_feature_hashes(value) for value in values]
+    # Take full-width minima before truncating, preserving existing signatures.
+    return tuple(min(column) & MAX_HASH16 for column in zip(*hashes, strict=True))
+
+
+@lru_cache(maxsize=65536)
+def _feature_hashes(value: str) -> tuple[int, ...]:
+    """Reuse seeded hashes across contexts with a bounded, process-local cache."""
+    return tuple(xxhash.xxh64_intdigest(value, seed=seed)
+                 for seed in range(HASHES_PER_FEATURE))
 
 
 def _loose_keys(
