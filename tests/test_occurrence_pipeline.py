@@ -308,6 +308,41 @@ def test_tokenless_ocr_fragments_do_not_abort_window_assignment(control: str) ->
     ]
 
 
+def test_dense_document_assigns_every_target_to_a_shared_window() -> None:
+    tokenizer = FakeWindowTokenizer()
+    body = " ".join(f"word{index}" for index in range(1200))
+    matches = list(re.finditer(r"\S+", body))
+    rows = [
+        (
+            index + 1,
+            "document",
+            1,
+            pd.Timestamp("2020-01-01"),
+            match.start(),
+            match.end(),
+            "document title",
+            body,
+        )
+        for index, match in enumerate(matches)
+    ]
+
+    records, window_count = _token_window_records_for_document(
+        rows,
+        tokenizer=tokenizer,
+        max_length=12,
+        stride=5,
+        first_window_id=1,
+    )
+
+    assert len(records) == len(rows)
+    assert window_count < len(rows) // 2
+    for index, record in enumerate(records):
+        assert record[1] == index + 1
+        assert [record[5][token_id] for token_id in record[8]] == [
+            tokenizer.token_ids[f"word{index}"]
+        ]
+
+
 def test_occurrence_embedding_encodes_each_occupied_window_once(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)

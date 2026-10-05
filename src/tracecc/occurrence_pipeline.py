@@ -10,8 +10,10 @@ import queue
 import re
 import tempfile
 import traceback
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Sequence
 from functools import lru_cache
+from heapq import heappop, heappush
 from typing import Any, Protocol, cast
 
 import duckdb
@@ -737,6 +739,8 @@ def _token_window_records_for_document(
     )
     body_ids = [int(value) for value in encoded["input_ids"]]
     offsets = [(int(start), int(end)) for start, end in encoded["offset_mapping"]]
+    offset_starts = [start for start, _end in offsets]
+    offset_ends = [end for _start, end in offsets]
     title_ids = [
         int(value)
         for value in tokenizer(
@@ -828,23 +832,44 @@ def _token_window_records_for_document(
 
     target_rows: list[tuple[tuple[object, ...], list[int]]] = []
     for row in rows:
+        char_start, char_end = int(row[4]), int(row[5])
+        token_start = bisect_right(offset_ends, char_start)
+        token_end = bisect_left(offset_starts, char_end)
         token_ids = [
             index
-            for index, (start, end) in enumerate(offsets)
-            if start < int(row[5]) and end > int(row[4])
+            for index in range(token_start, token_end)
+            if offsets[index][0] < char_end and offsets[index][1] > char_start
         ]
         if not token_ids:
             raise RuntimeError(f"occurrence {row[0]} did not map to tokenizer subtokens")
         target_rows.append((row, token_ids))
 
-    occupied_specs = {
-        spec
-        for spec in window_specs
-        if any(
-            spec[0] <= int(row[4]) and int(row[5]) <= spec[1]
-            for row, _token_ids in target_rows
-        )
-    }
+    sorted_specs = sorted(set(window_specs))
+    active_specs: set[tuple[int, int, int, int, str]] = set()
+    expiring_specs: list[tuple[int, tuple[int, int, int, int, str]]] = []
+    candidate_specs: list[list[tuple[int, int, int, int, str]]] = [
+        [] for _ in target_rows
+    ]
+    next_spec = 0
+    for row_index in sorted(
+        range(len(target_rows)),
+        key=lambda index: (int(target_rows[index][0][4]), int(target_rows[index][0][5])),
+    ):
+        row, _token_ids = target_rows[row_index]
+        char_start, char_end = int(row[4]), int(row[5])
+        while next_spec < len(sorted_specs) and sorted_specs[next_spec][0] <= char_start:
+            spec = sorted_specs[next_spec]
+            active_specs.add(spec)
+            heappush(expiring_specs, (spec[1], spec))
+            next_spec += 1
+        while expiring_specs and expiring_specs[0][0] <= char_start:
+            _end, expired = heappop(expiring_specs)
+            active_specs.remove(expired)
+        candidate_specs[row_index] = [
+            spec for spec in active_specs if spec[1] >= char_end
+        ]
+
+    occupied_specs = {spec for candidates in candidate_specs for spec in candidates}
     prepared: dict[
         tuple[int, int, int, int, str],
         tuple[list[int], list[int], list[int], list[int]],
@@ -899,14 +924,14 @@ def _token_window_records_for_document(
         tuple[tuple[object, ...], tuple[int, int, int, int, str], list[int]]
     ] = []
     selected_windows: set[tuple[int, int, int, int, str]] = set()
-    for row, occurrence_token_ids in target_rows:
+    for (row, occurrence_token_ids), row_specs in zip(
+        target_rows, candidate_specs, strict=True
+    ):
         candidates: list[
             tuple[float, int, tuple[int, int, int, int, str]]
         ] = []
-        for spec in occupied_specs:
-            char_start, char_end, token_start, _token_end, placement = spec
-            if char_start > int(row[4]) or int(row[5]) > char_end:
-                continue
+        for spec in row_specs:
+            _char_start, _char_end, token_start, _token_end, placement = spec
             body_positions = prepared[spec][3]
             local_target_ids = [
                 body_positions[index - token_start] for index in occurrence_token_ids
