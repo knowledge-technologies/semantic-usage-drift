@@ -7,19 +7,25 @@ import pandas as pd
 import pytest
 
 from tracecc.db import ensure_schema
-from tracecc.embeddings import OccurrenceContext
+from tracecc.embeddings import DEFAULT_MAX_LENGTH, OccurrenceContext
 from tracecc.ingest import ingest_corpus
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
     _token_window_records_for_document,
     embed_word_occurrences,
+    embed_word_occurrences_multi_gpu,
     index_mwe_occurrences,
     index_word_occurrences,
     iter_word_spans,
     sample_occurrence_contexts,
     slovene_lemma,
 )
-from tracecc.pipeline_state import record_step_state, stable_config_hash, step_state_status
+from tracecc.pipeline_state import (
+    load_step_state,
+    record_step_state,
+    stable_config_hash,
+    step_state_status,
+)
 from tracecc.target_rules import (
     materialize_target_rule_occurrences,
     rules_from_lines,
@@ -1195,6 +1201,65 @@ def test_mwe_occurrences_can_be_filtered_with_target_rules(
 
     assert occurrence_count == 1
     assert connection.execute("SELECT lemma FROM lemmas").fetchall() == [("socialno varstvo",)]
+
+
+@pytest.mark.parametrize("prepared_windows", [False, True])
+def test_embedding_device_changes_reuse_vectors_including_legacy_cache(
+    tmp_path, monkeypatch, prepared_windows,
+):
+    db_path = tmp_path / "devices.duckdb"
+    connection = duckdb.connect(str(db_path))
+    ensure_schema(connection)
+    _ingest_small_corpus(connection, tmp_path)
+    materialize_target_rule_occurrences(connection, rules_from_lines(["-*", "+alpha"]))
+    embedder = CountingWindowEmbedder() if prepared_windows else CountingOccurrenceEmbedder()
+    if prepared_windows:
+        embedder.max_length = DEFAULT_MAX_LENGTH
+    config = {"model": "fake", "embedding_devices": ["cuda:0"]}
+    assert embed_word_occurrences(
+        connection, embedder, model_name="fake", embedding_config=config,
+    ) > 0
+    vectors = connection.execute(
+        "SELECT * FROM lemma_occurrence_embeddings ORDER BY occurrence_row_id"
+    ).fetchall()
+    state = load_step_state(connection, step_name="occurrence-embedding-cache")
+    assert state is not None
+    assert "embedding_devices" not in state.config["pipeline_config"]
+    # Simulate a database written before devices were excluded from the cache.
+    legacy_config = state.config
+    legacy_config["pipeline_config"]["embedding_devices"] = ["cuda:0"]
+    record_step_state(connection, step_name="occurrence-embedding-cache", config=legacy_config)
+    record_step_state(connection, step_name="occurrence-embedding", config=config)
+    revised = {"model": "fake", "embedding_devices": ["cuda:0", "cuda:1"]}
+    assert step_state_status(
+        connection, step_name="occurrence-embedding", config=revised,
+        ignored_keys=("embedding_devices",),
+    ) == "current"
+    assert step_state_status(
+        connection, step_name="occurrence-embedding", config={"model": "different"},
+        ignored_keys=("embedding_devices",),
+    ) == "changed"
+    assert embed_word_occurrences(
+        connection, embedder, model_name="fake", embedding_config=revised,
+    ) == 0
+    assert connection.execute(
+        "SELECT * FROM lemma_occurrence_embeddings ORDER BY occurrence_row_id"
+    ).fetchall() == vectors
+    if prepared_windows:
+        from transformers import AutoTokenizer
+
+        monkeypatch.setattr(AutoTokenizer, "from_pretrained", lambda *a, **kw: embedder.tokenizer)
+        connection.close()
+        # Switch execution paths as well as GPU count; no GPU work is needed.
+        assert embed_word_occurrences_multi_gpu(
+            str(db_path), model_name="fake", devices=["cuda:0", "cuda:1"],
+            embedding_config=revised,
+        ) == 0
+        connection = duckdb.connect(str(db_path))
+        assert connection.execute(
+            "SELECT * FROM lemma_occurrence_embeddings ORDER BY occurrence_row_id"
+        ).fetchall() == vectors
+    connection.close()
 
 
 @pytest.mark.parametrize("prepared_windows", [False, True])

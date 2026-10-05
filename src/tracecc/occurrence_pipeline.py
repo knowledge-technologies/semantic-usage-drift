@@ -139,7 +139,7 @@ def embed_word_occurrences(
         "max_length": int(getattr(embedder, "max_length", DEFAULT_MAX_LENGTH)),
         "dtype": str(getattr(embedder, "dtype", "float32")),
         "prepared_windows": hasattr(embedder, "encode_token_windows"),
-        "pipeline_config": dict(embedding_config or {}),
+        "pipeline_config": _embedding_recipe_config(embedding_config or {}),
     }
     retain_existing = _prepare_embedding_selection(
         connection, cache_config, model_name, dimension, force=force
@@ -329,7 +329,7 @@ def embed_word_occurrences_multi_gpu(
             "max_length": DEFAULT_MAX_LENGTH,
             "dtype": dtype,
             "prepared_windows": True,
-            "pipeline_config": dict(embedding_config or {}),
+            "pipeline_config": _embedding_recipe_config(embedding_config or {}),
         }
         retain_existing = _prepare_embedding_selection(
             connection, cache_config, model_name, dimension, force=force
@@ -1511,6 +1511,11 @@ def _replace_occurrence_embeddings(
     connection.execute("COMMIT")
 
 
+def _embedding_recipe_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Exclude device scheduling from settings that determine vector reuse."""
+    return {key: value for key, value in config.items() if key != "embedding_devices"}
+
+
 def _prepare_embedding_selection(
     connection: duckdb.DuckDBPyConnection,
     config: Mapping[str, Any],
@@ -1521,7 +1526,14 @@ def _prepare_embedding_selection(
 ) -> bool:
     """Select only missing vectors when the full embedding recipe is unchanged."""
     previous = load_step_state(connection, step_name="occurrence-embedding-cache")
-    retain = not force and previous is not None and previous.config == dict(config)
+    previous_config = dict(previous.config) if previous is not None else None
+    if previous_config is not None:
+        # Older cache states included the GPU list. Ignore it during migration
+        # too, so changing devices does not require a one-time full rebuild.
+        previous_config["pipeline_config"] = _embedding_recipe_config(
+            previous_config.get("pipeline_config", {})
+        )
+    retain = not force and previous_config is not None and previous_config == dict(config)
     connection.execute(
         """
         CREATE OR REPLACE TEMP TABLE _tracecc_embedding_selection AS

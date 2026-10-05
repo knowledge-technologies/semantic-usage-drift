@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -82,9 +82,14 @@ def step_state_status(
     *,
     step_name: str,
     config: Mapping[str, Any],
+    ignored_keys: Sequence[str] = (),
 ) -> str:
     """Return current, changed, or missing for a stored step config."""
     stored = load_step_state(connection, step_name=step_name)
     if stored is None:
         return "missing"
+    if ignored_keys:
+        old = {key: value for key, value in stored.config.items() if key not in ignored_keys}
+        new = {key: value for key, value in config.items() if key not in ignored_keys}
+        return "current" if old == new else "changed"
     return "current" if stored.config_hash == stable_config_hash(config) else "changed"

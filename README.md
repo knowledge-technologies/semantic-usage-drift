@@ -163,6 +163,8 @@ Ordinary runs preserve the database and reconcile changes. Use `--rebuild-db`
 only when you explicitly want to delete and reconstruct the complete database.
 Embedding runs reuse existing vectors when the model and context-window settings
 are unchanged, and encode only missing or incompatible canonical occurrences.
+Changing the GPU list or switching between one and multiple GPUs preserves cached
+vectors, including caches written before device selection was excluded.
 Changing the embedding settings rebuilds all vectors. Use `--rebuild-embeddings` to
 refresh everything explicitly, for example after replacing model weights at the
 same path. Updates are prepared and

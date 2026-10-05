@@ -132,7 +132,6 @@ def main() -> None:
         "window_boundaries": "single-regex-whitespace-aligned",
         "window_assignment": "nearest_target_center",
         "embedding_dtype": args.embedding_dtype,
-        "embedding_devices": embedding_devices(args.embedding_devices),
     }
 
     if args.check_config:
@@ -150,6 +149,7 @@ def main() -> None:
                         connection,
                         step_name='occurrence-embedding',
                         config=embedding_config,
+                        ignored_keys=('embedding_devices',),
                     )
                 }"
             )
