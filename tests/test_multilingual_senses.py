@@ -1052,6 +1052,65 @@ def test_dominant_change_type_requires_null_significance() -> None:
     )
 
 
+@pytest.mark.parametrize("effect", [0.0, 1e-6, 0.01])
+def test_disabled_null_permutations_require_minimum_change_effect(effect: float) -> None:
+    from tracecc.inventory import _dominant_change_type, _timeline_null_stats
+
+    null = _timeline_null_stats(
+        time_bins=np.array([0, 0, 1, 1]),
+        cluster_labels=np.array([0, 1, 0, 1]),
+        weights=np.ones(4),
+        null_permutations=0,
+        seed=7,
+    )
+    assert (
+        _dominant_change_type(
+            early_late_jsd=effect,
+            max_emergence=effect,
+            max_cluster_concentration=effect,
+            null=null,
+        )
+        == "weak temporal dependence"
+    )
+
+
+def test_zero_variance_null_selects_largest_excess_above_effect_floor() -> None:
+    from dataclasses import replace
+
+    from tracecc.inventory import _dominant_change_type, _TimelineNullDiagnostics
+
+    null = _TimelineNullDiagnostics(
+        nmi_mean=0.0,
+        nmi_std=0.0,
+        jsd_mean=0.0,
+        jsd_std=0.0,
+        emergence_mean=0.0,
+        emergence_std=0.0,
+        concentration_mean=0.0,
+        concentration_std=0.0,
+    )
+    assert (
+        _dominant_change_type(
+            early_late_jsd=0.02,
+            max_emergence=0.4,
+            max_cluster_concentration=0.1,
+            null=null,
+        )
+        == "sense emergence"
+    )
+    # A constant, nonzero permutation null still requires excess over its mean.
+    null = replace(null, jsd_mean=0.2)
+    assert (
+        _dominant_change_type(
+            early_late_jsd=0.200001,
+            max_emergence=0.0,
+            max_cluster_concentration=0.0,
+            null=null,
+        )
+        == "weak temporal dependence"
+    )
+
+
 def test_score_band_labels() -> None:
     from tracecc.inventory import score_band
 

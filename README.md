@@ -71,7 +71,11 @@ The core package lives under `src/tracecc`:
   It then selects representative contexts and measures how strongly the resulting
   sense distribution depends on calendar time. Ranking
   uses a reliability-gated, permutation-corrected normalized mutual-information
-  score, with additional emergence and early-versus-late diagnostics.
+  score, with additional emergence and early-versus-late diagnostics. Change-type
+  labels require a diagnostic at least two null standard deviations above its
+  mean. If null variance is zero (including `--null-permutations 0`), they instead
+  require an excess greater than 0.01 and describe effect size rather than
+  statistical significance.
 - `explorer_data.py` implements balanced baseline/current period comparisons, and
   `explorer.py` presents them through the standalone Dash application.
 - `pipeline_state.py` records stable hashes of input and model configuration so a

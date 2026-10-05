@@ -166,6 +166,7 @@ MIN_RANKING_NON_DOMINANT_MASS = 0.10
 MIN_RANKING_SUPPORTED_CLUSTERS = 2
 MIN_RANKING_CLUSTER_MASS = 0.05
 MIN_DIAGNOSTIC_Z = 2.0
+MIN_DIAGNOSTIC_EFFECT = 0.01
 SCORE_BAND_VERY_LOW = 0.01
 SCORE_BAND_LOW = 0.05
 SCORE_BAND_MEDIUM = 0.15
@@ -344,7 +345,9 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
             change_score.dominant_change_type,
             "Temporal diagnostic with the largest advantage over its time-shuffle null "
             "(z >= 2), among supported senses (>= 5% of occurrences): early-late "
-            "redistribution, sense emergence, or temporal concentration.",
+            "redistribution, sense emergence, or temporal concentration. When null "
+            "variance is zero (including disabled permutations), the excess must exceed "
+            "0.01; this fallback is descriptive, not a significance test.",
         ),
     ]
     status = (
@@ -1697,7 +1700,7 @@ def _entropy(probabilities: np.ndarray) -> float:
 def _diagnostic_z(value: float, mean: float, std: float) -> float:
     if std > 0.0:
         return (value - mean) / std
-    return float("inf") if value > mean else 0.0
+    return float("inf") if value - mean > MIN_DIAGNOSTIC_EFFECT else 0.0
 
 
 def _dominant_change_type(
@@ -1717,8 +1720,11 @@ def _dominant_change_type(
             null.concentration_std,
         ),
     ]
-    scored = [(_diagnostic_z(value, mean, std), label) for label, value, mean, std in diagnostics]
-    best_z, best_label = max(scored, key=lambda item: item[0])
+    scored = [
+        (_diagnostic_z(value, mean, std), value - mean, label)
+        for label, value, mean, std in diagnostics
+    ]
+    best_z, _, best_label = max(scored, key=lambda item: (item[0], item[1]))
     return best_label if best_z >= MIN_DIAGNOSTIC_Z else "weak temporal dependence"
 
 
