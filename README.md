@@ -124,6 +124,7 @@ Important defaults can be overridden on the command line or in `.config.mk`:
 ```make
 ML_MODEL = /path/to/local/model
 ML_INDEX_WORKERS = 1
+ML_RESTRICT_TO_CATEGORIES = 0
 ML_EMBEDDING_DEVICES = 0,1
 ML_BATCH_SIZE = 512
 ML_SENSE_MAX_SAMPLE = 50000
@@ -133,6 +134,13 @@ ML_SENSE_RANKING_BIN = quarter
 Indexing defaults to one worker and runs in the main process. This avoids sending
 every document body to a process pool. If indexing is still a bottleneck, compare
 two to four workers on your corpus before increasing `ML_INDEX_WORKERS` further.
+
+Category filtering is disabled by default, so concept IDs need not match dataset
+labels. Enable it with `ML_RESTRICT_TO_CATEGORIES=1` or the runner's
+`--restrict-to-categories` option. Categories must be a list of strings (native, JSON,
+or a Python list literal such as `['zda']`); labels match concept IDs exactly.
+Missing, empty, or unmatched lists select no concepts. Malformed values raise an
+error. Changing this option triggers occurrence re-indexing.
 
 Generated state defaults to:
 

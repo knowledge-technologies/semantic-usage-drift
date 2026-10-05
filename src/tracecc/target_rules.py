@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
@@ -36,6 +38,7 @@ _WORKER_CONCEPT_REGEXES: dict[str, list[tuple[re.Pattern[str], bool]]] = {}
 _WORKER_DENY_REGEXES: dict[str, list[tuple[re.Pattern[str], bool]]] = {}
 _WORKER_DOCUMENT_DENY_REGEXES: dict[str, list[tuple[re.Pattern[str], bool]]] = {}
 _WORKER_CONCEPT_IDS: dict[str, int] = {}
+_WORKER_RESTRICT_TO_CATEGORIES = False
 
 RuleAction = Literal["allow", "deny"]
 MatchMode = Literal["surface", "lemma"]
@@ -304,6 +307,7 @@ def materialize_target_rule_occurrences(
     language: str | None = None,
     chunk_size: int = 10000,
     index_workers: int = 1,
+    restrict_to_categories: bool = False,
     show_progress: bool = False,
 ) -> int:
     """Reconcile indexed occurrences with a target rule set atomically."""
@@ -314,6 +318,7 @@ def materialize_target_rule_occurrences(
             "target_rules": target_rules_config(rule_set),
             "language": language,
             "document_sections": "body_only",
+            "restrict_to_categories": restrict_to_categories,
         }
         if step_state_status(
             connection, step_name="target-occurrences", config=index_config
@@ -326,6 +331,7 @@ def materialize_target_rule_occurrences(
             language=language,
             chunk_size=chunk_size,
             index_workers=index_workers,
+            restrict_to_categories=restrict_to_categories,
             show_progress=show_progress,
         )
         reconcile_staged_occurrences(connection)
@@ -346,6 +352,7 @@ def _materialize_target_rule_occurrences(
     language: str | None,
     chunk_size: int,
     index_workers: int,
+    restrict_to_categories: bool,
     show_progress: bool,
 ) -> int:
     fast_index = _build_fast_surface_index(rule_set, language=language)
@@ -355,6 +362,7 @@ def _materialize_target_rule_occurrences(
             fast_index,
             chunk_size=chunk_size,
             index_workers=index_workers,
+            restrict_to_categories=restrict_to_categories,
             show_progress=show_progress,
         )
 
@@ -385,7 +393,7 @@ def _materialize_target_rule_occurrences(
     ):
         chunk = connection.execute(
             """
-            SELECT d.document_id, d.timestamp, d.body
+            SELECT d.document_id, d.timestamp, d.body, d.metadata->>'categories'
             FROM _tracecc_index_ids i
             JOIN documents d USING (document_id)
             WHERE i.rn > ? AND i.rn <= ?
@@ -394,26 +402,26 @@ def _materialize_target_rule_occurrences(
         ).fetchall()
         if not chunk:
             break
-        concepts = sorted(
-            {
-                occurrence.concept_id
-                for _document_id, _timestamp, text in chunk
-                for occurrence in resolve_text_occurrences(
-                    str(text),
-                    rule_set,
-                    language=language,
-                )
-            }
-        )
+        resolved_chunk: list[tuple[str, object, list[ResolvedOccurrence]]] = []
+        for document_id_value, timestamp, text_value, categories in chunk:
+            selected = _parse_categories(categories) if restrict_to_categories else None
+            occurrences = (
+                resolve_text_occurrences(str(text_value), rule_set, language=language)
+                if selected is None or selected
+                else []
+            )
+            if selected is not None:
+                occurrences = [item for item in occurrences if item.concept_id in selected]
+            resolved_chunk.append((str(document_id_value), timestamp, occurrences))
+        concepts = sorted({
+            occurrence.concept_id
+            for _, _, occurrences in resolved_chunk
+            for occurrence in occurrences
+        })
         concept_ids = ensure_lemmas(connection, concepts)
         records: list[dict[str, object]] = []
-        for document_id_value, timestamp, text_value in chunk:
-            document_id = str(document_id_value)
-            for occurrence in resolve_text_occurrences(
-                str(text_value),
-                rule_set,
-                language=language,
-            ):
+        for document_id, timestamp, occurrences in resolved_chunk:
+            for occurrence in occurrences:
                 lemma_id = concept_ids[occurrence.concept_id]
                 records.append(
                     {
@@ -555,6 +563,7 @@ def _materialize_fast_surface_occurrences(
     *,
     chunk_size: int,
     index_workers: int,
+    restrict_to_categories: bool,
     show_progress: bool,
 ) -> int:
     if chunk_size <= 0:
@@ -600,6 +609,7 @@ def _materialize_fast_surface_occurrences(
                         deny_regexes=fast_index.deny_regexes,
                         document_deny_regexes=fast_index.document_deny_regexes,
                         concept_ids=concept_ids,
+                        restrict_to_categories=restrict_to_categories,
                     )
                 )
                 if progress is not None:
@@ -639,6 +649,7 @@ def _materialize_fast_surface_occurrences(
                         for concept, patterns in fast_index.document_deny_regexes.items()
                     },
                     dict(concept_ids),
+                    restrict_to_categories,
                 ),
             ) as executor:
                 for _batch_index in range(total_batches):
@@ -665,11 +676,13 @@ def _init_fast_surface_worker(
     deny_patterns: Mapping[str, Sequence[tuple[str, bool]]],
     document_deny_patterns: Mapping[str, Sequence[tuple[str, bool]]],
     concept_ids: Mapping[str, int],
+    restrict_to_categories: bool,
 ) -> None:
     global _WORKER_CONCEPT_REGEXES
     global _WORKER_DENY_REGEXES
     global _WORKER_DOCUMENT_DENY_REGEXES
     global _WORKER_CONCEPT_IDS
+    global _WORKER_RESTRICT_TO_CATEGORIES
     _WORKER_CONCEPT_REGEXES = {
         concept: [
             (re.compile(pattern, re.UNICODE), case_sensitive)
@@ -692,6 +705,7 @@ def _init_fast_surface_worker(
         for concept, patterns in document_deny_patterns.items()
     }
     _WORKER_CONCEPT_IDS = dict(concept_ids)
+    _WORKER_RESTRICT_TO_CATEGORIES = restrict_to_categories
 
 
 def _fast_surface_records_for_worker_chunk(
@@ -703,6 +717,7 @@ def _fast_surface_records_for_worker_chunk(
         deny_regexes=_WORKER_DENY_REGEXES,
         document_deny_regexes=_WORKER_DOCUMENT_DENY_REGEXES,
         concept_ids=_WORKER_CONCEPT_IDS,
+        restrict_to_categories=_WORKER_RESTRICT_TO_CATEGORIES,
     )
 
 
@@ -713,6 +728,7 @@ def _fast_surface_records_for_chunk(
     deny_regexes: Mapping[str, Sequence[tuple[re.Pattern[str], bool]]],
     document_deny_regexes: Mapping[str, Sequence[tuple[re.Pattern[str], bool]]],
     concept_ids: Mapping[str, int],
+    restrict_to_categories: bool = False,
 ) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     for document_id_value, timestamp, text_value, categories_value in chunk:
@@ -730,10 +746,12 @@ def _fast_surface_records_for_chunk(
             return normalized_text
 
         seen_spans: set[tuple[str, int, int]] = set()
-        for concept_id in _concepts_for_categories(
-            categories_value,
-            concepts=concept_regexes.keys(),
-        ):
+        concepts = (
+            _concepts_for_categories(categories_value, concepts=concept_regexes.keys())
+            if restrict_to_categories
+            else concept_regexes.keys()
+        )
+        for concept_id in concepts:
             matches = (
                 (match, case_sensitive)
                 for regex, case_sensitive in concept_regexes[concept_id]
@@ -845,14 +863,27 @@ def _concepts_for_categories(
     *,
     concepts: Iterable[str],
 ) -> list[str]:
-    concept_list = list(concepts)
+    selected = _parse_categories(categories)
+    return [concept for concept in concepts if concept in selected]
+
+
+def _parse_categories(categories: object) -> set[str]:
+    """Read native, JSON, or Python-literal lists of exact category labels."""
     if categories is None:
-        return concept_list
-    category_text = str(categories)
-    if not category_text:
-        return concept_list
-    selected = [concept for concept in concept_list if concept in category_text]
-    return selected if selected else concept_list
+        return set()
+    if isinstance(categories, str):
+        if not categories.strip():
+            return set()
+        try:
+            categories = json.loads(categories)
+        except json.JSONDecodeError:
+            try:
+                categories = ast.literal_eval(categories)
+            except (ValueError, SyntaxError) as exc:
+                raise TargetRuleError("categories must be a list of strings") from exc
+    if not isinstance(categories, list) or any(not isinstance(item, str) for item in categories):
+        raise TargetRuleError("categories must be a list of strings")
+    return set(categories)
 
 
 def rules_from_lines(lines: Sequence[str]) -> TargetRuleSet:

@@ -1159,6 +1159,15 @@ def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: 
     assert stable_config_hash(config_v1) != stable_config_hash(config_v2)
     assert stable_config_hash(config_v2) != stable_config_hash(config_v3)
     assert "target_rules" in config_v1
+    config_filtered = ml_core.word_index_config(
+        inputs=[raw],
+        cleaned_outputs=[tmp_path / "cleaned.csv"],
+        keep_cleaned=False,
+        rule_set=load_target_rules(targets),
+        restrict_to_categories=True,
+    )
+    assert config_v3["restrict_to_categories"] is False
+    assert stable_config_hash(config_v3) != stable_config_hash(config_filtered)
 
 
 def test_tiny_fixture_runs_ingest_index_and_fake_embeddings(tmp_path: Path) -> None:

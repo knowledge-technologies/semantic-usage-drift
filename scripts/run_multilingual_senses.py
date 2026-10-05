@@ -73,6 +73,11 @@ def parse_args() -> argparse.Namespace:
         help="Indexing workers; 1 runs in the main process and avoids copying document bodies.",
     )
     parser.add_argument(
+        "--restrict-to-categories",
+        action="store_true",
+        help="Only index concepts whose IDs exactly match labels in the document categories list.",
+    )
+    parser.add_argument(
         "--embedding-dtype",
         choices=["float32", "float16", "bfloat16"],
         default="float32",
@@ -111,6 +116,7 @@ def main() -> None:
         cleaned_outputs=inputs,
         keep_cleaned=True,
         rule_set=rule_set,
+        restrict_to_categories=args.restrict_to_categories,
     )
     embedding_config = {
         "model": str(args.model),
@@ -206,9 +212,10 @@ def main() -> None:
             show_progress=True,
             rule_set=rule_set,
             index_workers=args.index_workers,
+            restrict_to_categories=args.restrict_to_categories,
         )
         record_step_state(connection, step_name="word-index", config=index_config)
-        print(f"Indexed {occurrence_count} category-level keyword occurrences")
+        print(f"Indexed {occurrence_count} keyword occurrences")
 
         if args.no_embedding:
             print("Skipped embedding because --no-embedding was set")

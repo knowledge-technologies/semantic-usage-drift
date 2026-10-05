@@ -40,6 +40,7 @@ def word_index_config(
     cleaned_outputs: Sequence[Path],
     keep_cleaned: bool,
     rule_set: TargetRuleSet,
+    restrict_to_categories: bool = False,
 ) -> dict[str, Any]:
     """Build the word-index state config for rerun checks."""
     return {
@@ -48,6 +49,7 @@ def word_index_config(
         "keep_cleaned": keep_cleaned,
         "target_rules": target_rules_config(rule_set),
         "language": "multilingual",
+        "restrict_to_categories": restrict_to_categories,
     }
 
 
@@ -255,6 +257,7 @@ def run_multilingual_occurrence_pipeline(
     context_radius: int = 64,
     batch_size: int = 16,
     index_workers: int = 1,
+    restrict_to_categories: bool = False,
     embedding_dtype: str = "float32",
     show_progress: bool = False,
 ) -> tuple[int, int]:
@@ -263,6 +266,7 @@ def run_multilingual_occurrence_pipeline(
         connection,
         rule_set,
         index_workers=index_workers,
+        restrict_to_categories=restrict_to_categories,
         show_progress=show_progress,
     )
     record_step_state(connection, step_name="word-index", config=index_config)

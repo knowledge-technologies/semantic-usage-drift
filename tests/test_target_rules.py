@@ -12,6 +12,7 @@ from tracecc.pipeline_state import record_step_state
 from tracecc.target_rules import (
     TargetRuleError,
     _build_fast_surface_index,
+    _concepts_for_categories,
     _fast_surface_records_for_chunk,
     _iter_phrase_spans,
     _surface_target_regex,
@@ -89,11 +90,12 @@ def test_fast_surface_unselected_insensitive_concept_does_not_normalize(monkeypa
 
     monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", unexpected_normalization)
     records = _fast_surface_records_for_chunk(
-        [("d1", None, "Tesla warming", "tesla")],
+        [("d1", None, "Tesla warming", "['tesla']")],
         concept_regexes=index.concept_regexes,
         deny_regexes=index.deny_regexes,
         document_deny_regexes=index.document_deny_regexes,
         concept_ids={"tesla": 1, "climate": 2},
+        restrict_to_categories=True,
     )
     assert records == [{
         "lemma_id": 1, "document_id": "d1", "char_start": 0, "char_end": 5, "timestamp": None,
@@ -204,6 +206,89 @@ def test_longest_variant_policy_reindexes_legacy_occurrences(tmp_path: Path) -> 
     assert connection.execute("SELECT char_start, char_end FROM word_occurrences").fetchall() == [
         (0, len(text)),
     ]
+
+
+@pytest.mark.parametrize("categories,expected", [
+    (["zda", "nato"], ["zda", "nato"]),
+    ("['zda']", ["zda"]),
+    ('["zda", "nato", "zda"]', ["zda", "nato"]),
+    ("['zda_extra']", []),
+    ("['ZDA']", []),
+    ("['unknown']", []),
+    ("[]", []),
+    ("", []),
+    (None, []),
+])
+def test_category_selection_requires_exact_list_membership(categories, expected) -> None:
+    assert _concepts_for_categories(categories, concepts=["z", "zda", "nato"]) == expected
+
+
+@pytest.mark.parametrize("categories", [
+    "zda", '"zda"', "['zda'", '{"zda": true}', "[1]", ["zda", 1], "('zda',)",
+])
+def test_category_selection_rejects_malformed_lists(categories) -> None:
+    with pytest.raises(TargetRuleError, match="categories must be a list of strings"):
+        _concepts_for_categories(categories, concepts=["zda"])
+
+
+@pytest.mark.parametrize("language,index_workers", [(None, 1), (None, 2), ("sl", 1)])
+def test_category_filter_is_opt_in_and_changes_trigger_reindexing(
+    tmp_path: Path, language: str | None, index_workers: int
+) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame({
+        "document_id": ["exact", "substring", "multiple", "empty", "missing"],
+        "text": [f"Document {index} Tesla NATO world" for index in range(5)],
+        "timestamp": ["2020-01-01"] * 5,
+        "categories": ["['zda']", "['zda_extra']", '["nato", "zda"]', "[]", None],
+    }).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp",
+        metadata_cols=["categories"],
+    )
+    # Native JSON arrays and serialized list literals follow the same policy.
+    connection.execute("""
+        UPDATE documents SET metadata = '{"categories":["nato","zda"]}'::JSON
+        WHERE document_id = 'multiple'
+    """)
+    rules = rules_from_lines([
+        "+Tesla:concept=zda", "+NATO:concept=nato,case=sensitive", "+world:concept=z",
+    ])
+    options = {"language": language, "index_workers": index_workers}
+    materialize_target_rule_occurrences(connection, rules, **options)
+    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (15,)
+
+    materialize_target_rule_occurrences(connection, rules, restrict_to_categories=True, **options)
+    rows = connection.execute("""
+        SELECT o.document_id, l.lemma FROM word_occurrences o JOIN lemmas l USING (lemma_id)
+        ORDER BY o.document_id, l.lemma
+    """).fetchall()
+    assert rows == [("exact", "zda"), ("multiple", "nato"), ("multiple", "zda")]
+
+    materialize_target_rule_occurrences(connection, rules, restrict_to_categories=False, **options)
+    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (15,)
+
+
+def test_disabled_category_filter_ignores_malformed_metadata(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame({
+        "document_id": ["d1"], "text": ["Tesla"], "timestamp": ["2020-01-01"],
+        "categories": ["not a category list"],
+    }).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp",
+        metadata_cols=["categories"],
+    )
+    rules = rules_from_lines(["+Tesla:concept=zda"])
+    materialize_target_rule_occurrences(connection, rules)
+    with pytest.raises(TargetRuleError, match="categories must be a list of strings"):
+        materialize_target_rule_occurrences(connection, rules, restrict_to_categories=True)
+    # Failed filtering rolls back and retains the previous occurrence set.
+    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (1,)
 
 
 def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path) -> None:

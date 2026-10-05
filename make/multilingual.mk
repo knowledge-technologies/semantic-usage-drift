@@ -11,6 +11,7 @@ ML_CONTEXT_RADIUS ?= 64
 ML_CLEAN_THREADS ?= 32
 ML_EMBED_THREADS ?= $(ML_CLEAN_THREADS)
 ML_INDEX_WORKERS ?= 1
+ML_RESTRICT_TO_CATEGORIES ?= 0
 ML_EMBEDDING_DTYPE ?= bfloat16
 ML_EMBEDDING_DEVICES ?= 0
 ML_REPORT_DIR ?= reports/ml_keyword_senses
@@ -71,6 +72,7 @@ $(STATE_DIR)/ml-index.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > ML_DB=$(ML_DB)
 > ML_TARGETS=$(ML_TARGETS)
 > ML_INDEX_WORKERS=$(ML_INDEX_WORKERS)
+> ML_RESTRICT_TO_CATEGORIES=$(ML_RESTRICT_TO_CATEGORIES)
 > ML_CONTEXT_RADIUS=$(ML_CONTEXT_RADIUS))
 
 $(STATE_DIR)/ml-embed.params: Makefile make/multilingual.mk | $(STATE_DIR)
@@ -134,6 +136,7 @@ $(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML
 >   --model $(ML_MODEL) \
 >   --batch-size $(ML_BATCH_SIZE) \
 >   --index-workers $(ML_INDEX_WORKERS) \
+>   $(if $(filter 1,$(ML_RESTRICT_TO_CATEGORIES)),--restrict-to-categories,) \
 >   --embedding-dtype $(ML_EMBEDDING_DTYPE) \
 >   --no-embedding \
 >   --context-radius $(ML_CONTEXT_RADIUS)
