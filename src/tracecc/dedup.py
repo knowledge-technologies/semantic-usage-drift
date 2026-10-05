@@ -1,350 +1,426 @@
-"""Occurrence-level duplicate suppression helpers."""
+"""Fast, pre-embedding OCR near-duplicate detection."""
 
 from __future__ import annotations
 
 import re
+import unicodedata
+from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import cast
+from itertools import pairwise
 
 import duckdb
 import numpy as np
 import pandas as pd
+import xxhash
+from rapidfuzz import fuzz
 
-from tracecc.inventory import (
-    DEFAULT_CPM_RESOLUTION,
-    cluster_occurrences,
-    normalize_rows,
-    occurrence_context_examples,
-    timeline_sample_indices,
-)
+from tracecc.pipeline_state import record_step_state, stable_config_hash
+from tracecc.text import TextSpan, context_slice
+
+CONTEXT_WORDS = 10
+HASHES_PER_FEATURE = 6
+SIGNATURE_BYTES = 24
+MAX_HASH16 = (1 << 16) - 1
+RAPIDFUZZ_THRESHOLD = 80.0
+DEDUP_CONFIG: dict[str, object] = {
+    "context_words": CONTEXT_WORDS,
+    "normalization": "nfkc-soft-hyphen-line-dehyphenate-unicode-alnum-v1",
+    "left_right": True,
+    "token_bigram_hashes_per_side": HASHES_PER_FEATURE,
+    "character_fivegram_hashes_per_side": HASHES_PER_FEATURE,
+    "stored_hash_bits": 16,
+    "candidate_rule": "strict-3-either-side-or-loose-2-both-sides",
+    "rapidfuzz_threshold": RAPIDFUZZ_THRESHOLD,
+    "canonical_order": [
+        "timestamp",
+        "document_id",
+        "char_start",
+        "char_end",
+        "occurrence_row_id",
+    ],
+}
 
 
 @dataclass(frozen=True)
-class ConceptDedupResult:
-    concept_id: str
-    available_nodes: int
-    sampled_nodes: int
-    suppressed: int
-    passes_run: int
-    dry_run: bool = False
+class DeduplicationResult:
+    occurrences: int
+    canonical: int
+    duplicates: int
+    affected_concepts: int
 
 
 @dataclass(frozen=True)
-class DedupResult:
-    concepts: tuple[ConceptDedupResult, ...]
+class OccurrenceForDedup:
+    occurrence_row_id: int
+    lemma_id: int
+    document_id: str
+    timestamp: object
+    char_start: int
+    char_end: int
+    text: str
 
-    @property
-    def suppressed(self) -> int:
-        return sum(concept.suppressed for concept in self.concepts)
+
+@dataclass(frozen=True)
+class ClassifiedOccurrence:
+    row: OccurrenceForDedup
+    left_minhash: bytes | None
+    right_minhash: bytes | None
+    duplicate_of: int | None
 
 
-def suppress_duplicate_occurrences(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    concept_id: str | None = None,
-    max_sample: int = 30000,
-    passes: int = 3,
-    context_words: int = 10,
-    top_per_cluster: int = 100,
-    min_cluster_size: int = 20,
-    dry_run: bool = False,
-    seed: int = 13,
-) -> DedupResult:
-    if max_sample <= 0:
-        raise ValueError("max_sample must be positive")
-    if passes <= 0:
-        raise ValueError("passes must be positive")
-    if context_words < 0:
-        raise ValueError("context_words must be non-negative")
-    if top_per_cluster <= 0:
-        raise ValueError("top_per_cluster must be positive")
-    if min_cluster_size <= 1:
-        raise ValueError("min_cluster_size must be greater than 1")
-
-    concepts = _dedup_concepts(connection, concept_id=concept_id)
-    results = [
-        _suppress_duplicate_occurrences_for_concept(
-            connection,
-            lemma_id=lemma_id,
-            concept_id=lemma,
-            max_sample=max_sample,
-            passes=passes,
-            context_words=context_words,
-            top_per_cluster=top_per_cluster,
-            min_cluster_size=min_cluster_size,
-            dry_run=dry_run,
-            seed=seed,
+def create_occurrence_staging_table(connection: duckdb.DuckDBPyConnection) -> None:
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_occurrence_staging (
+            lemma_id BIGINT NOT NULL,
+            document_id TEXT NOT NULL,
+            char_start INTEGER NOT NULL,
+            char_end INTEGER NOT NULL,
+            timestamp TIMESTAMP NOT NULL
         )
-        for lemma_id, lemma in concepts
-    ]
-    return DedupResult(tuple(results))
-
-
-def _dedup_concepts(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    concept_id: str | None,
-) -> list[tuple[int, str]]:
-    parameters: list[object] = []
-    concept_filter = ""
-    if concept_id is not None:
-        concept_filter = "AND l.lemma = ?"
-        parameters.append(concept_id)
-    rows = connection.execute(
-        f"""
-        SELECT e.lemma_id, l.lemma
-        FROM lemma_occurrence_embeddings e
-        JOIN lemmas l USING (lemma_id)
-        WHERE e.suppressed = false
-        {concept_filter}
-        GROUP BY e.lemma_id, l.lemma
-        ORDER BY COUNT(*) DESC, l.lemma
-        """,
-        parameters,
-    ).fetchall()
-    return [(int(row[0]), str(row[1])) for row in rows]
-
-
-def _suppress_duplicate_occurrences_for_concept(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    lemma_id: int,
-    concept_id: str,
-    max_sample: int,
-    passes: int,
-    context_words: int,
-    top_per_cluster: int,
-    min_cluster_size: int,
-    dry_run: bool,
-    seed: int,
-) -> ConceptDedupResult:
-    total_suppressed = 0
-    max_sampled_nodes = 0
-    initial_available = _available_occurrence_count(connection, lemma_id=lemma_id)
-    passes_run = 0
-    for pass_index in range(passes):
-        frame = _sample_unsuppressed_occurrences(
-            connection,
-            lemma_id=lemma_id,
-            max_sample=max_sample,
-            seed=seed + pass_index,
-        )
-        max_sampled_nodes = max(max_sampled_nodes, len(frame))
-        if len(frame) < min_cluster_size:
-            break
-
-        cluster_result = cluster_occurrences(
-            frame,
-            mutual_k=20,
-            tiny_fraction=0.0,
-            seed=seed + pass_index,
-            resolution=DEFAULT_CPM_RESOLUTION,
-        )
-        planned = _planned_suppressions(
-            connection,
-            lemma_id=lemma_id,
-            frame=frame,
-            labels=cluster_result.labels,
-            context_words=context_words,
-            top_per_cluster=top_per_cluster,
-            min_cluster_size=min_cluster_size,
-        )
-        passes_run += 1
-        if not planned:
-            break
-
-        total_suppressed += len(planned)
-        if dry_run:
-            break
-        _mark_suppressed(connection, planned)
-
-    return ConceptDedupResult(
-        concept_id=concept_id,
-        available_nodes=initial_available,
-        sampled_nodes=max_sampled_nodes,
-        suppressed=total_suppressed,
-        passes_run=passes_run,
-        dry_run=dry_run,
+        """
     )
 
 
-def _available_occurrence_count(
+def stage_occurrences(
     connection: duckdb.DuckDBPyConnection,
-    *,
-    lemma_id: int,
+    records: list[dict[str, object]],
 ) -> int:
-    return int(
+    """Append newly extracted occurrences to the current transaction's staging table."""
+    if not records:
+        return 0
+    frame = pd.DataFrame.from_records(records)
+    frame["document_id"] = frame["document_id"].astype(str).astype(object)
+    connection.register("_tracecc_occurrence_batch", frame)
+    try:
         connection.execute(
             """
-            SELECT COUNT(*)
-            FROM lemma_occurrence_embeddings
-            WHERE lemma_id = ? AND suppressed = false
+            INSERT INTO _tracecc_occurrence_staging
+            SELECT lemma_id, document_id, char_start, char_end, timestamp
+            FROM _tracecc_occurrence_batch
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_occurrence_batch")
+    return len(records)
+
+
+def reconcile_staged_occurrences(
+    connection: duckdb.DuckDBPyConnection,
+) -> DeduplicationResult:
+    """Classify a complete snapshot; the caller owns the write transaction."""
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_reconciled_occurrences AS
+        WITH added AS (
+            SELECT
+                nextval('occurrence_row_id_sequence') AS occurrence_row_id,
+                lemma_id, document_id, char_start, char_end, timestamp
+            FROM _tracecc_occurrence_staging
+            ORDER BY timestamp, document_id, lemma_id, char_start, char_end
+        )
+        SELECT occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp
+        FROM word_occurrences
+        WHERE document_id NOT IN (
+            SELECT document_id FROM documents WHERE occurrences_indexed = false
+        )
+        UNION ALL
+        SELECT * FROM added
+        """
+    )
+    total = int(connection.execute(
+        "SELECT count(*) FROM _tracecc_reconciled_occurrences"
+    ).fetchone()[0])
+    existing_concepts = _concept_ids(connection, "word_occurrences")
+    staged_concepts = _concept_ids(connection, "_tracecc_reconciled_occurrences")
+    concept_names = {
+        int(lemma_id): str(lemma)
+        for lemma_id, lemma in connection.execute(
+            "SELECT lemma_id, lemma FROM lemmas"
+        ).fetchall()
+    }
+    changed_concepts = {
+        int(row[0])
+        for row in connection.execute(
+            """
+            SELECT lemma_id FROM _tracecc_occurrence_staging
+            UNION
+            SELECT o.lemma_id
+            FROM word_occurrences o
+            JOIN documents d USING (document_id)
+            WHERE d.occurrences_indexed = false
+            UNION
+            SELECT duplicate.lemma_id
+            FROM word_occurrences duplicate
+            LEFT JOIN word_occurrences canonical
+              ON canonical.occurrence_row_id = duplicate.duplicate_of
+            WHERE duplicate.duplicate_of IS NOT NULL
+              AND canonical.occurrence_row_id IS NULL
+            """
+        ).fetchall()
+    }
+    config_hash = stable_config_hash(DEDUP_CONFIG)
+    states = {
+        str(name): str(value)
+        for name, value in connection.execute(
+            "SELECT step_name, config_hash FROM pipeline_step_state WHERE step_name LIKE 'dedup:%'"
+        ).fetchall()
+    }
+    changed_concepts.update(
+        lemma_id
+        for lemma_id in staged_concepts
+        if states.get(f"dedup:{concept_names[lemma_id]}") != config_hash
+    )
+
+    classified: list[ClassifiedOccurrence] = []
+    for lemma_id in sorted(changed_concepts & staged_concepts):
+        rows = connection.execute(
+            """
+            SELECT r.occurrence_row_id, r.lemma_id, r.document_id, r.timestamp,
+                   r.char_start, r.char_end, d.body
+            FROM _tracecc_reconciled_occurrences r
+            JOIN documents d USING (document_id)
+            WHERE r.lemma_id = ?
+            ORDER BY r.timestamp, r.document_id, r.char_start, r.char_end,
+                     r.occurrence_row_id
             """,
             [lemma_id],
-        ).fetchone()[0]
-    )
+        ).fetchall()
+        classified.extend(classify_occurrences([_row_to_occurrence(row) for row in rows]))
 
+    if changed_concepts:
+        changed = pd.DataFrame({"lemma_id": sorted(changed_concepts)})
+        connection.register("_tracecc_changed_concepts", changed)
+        try:
+            connection.execute(
+                "DELETE FROM word_occurrences WHERE lemma_id IN "
+                "(SELECT lemma_id FROM _tracecc_changed_concepts)"
+            )
+        finally:
+            connection.unregister("_tracecc_changed_concepts")
 
-def _sample_unsuppressed_occurrences(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    lemma_id: int,
-    max_sample: int,
-    seed: int,
-) -> pd.DataFrame:
-    available_nodes = _available_occurrence_count(connection, lemma_id=lemma_id)
-    if available_nodes == 0:
-        return pd.DataFrame(columns=["occurrence_id", "document_id", "timestamp", "vector"])
-    sample_indices = timeline_sample_indices(
-        available_nodes,
-        max_sample=max_sample,
-        seed=seed,
-    )
-    sample_frame = pd.DataFrame({"idx": sample_indices})
-    connection.register("_tracecc_dedup_sample_indices", sample_frame)
-    try:
-        return cast(
-            pd.DataFrame,
+    if classified:
+        frame = pd.DataFrame.from_records([
+            {
+                "occurrence_row_id": item.row.occurrence_row_id,
+                "lemma_id": item.row.lemma_id,
+                "document_id": item.row.document_id,
+                "char_start": item.row.char_start,
+                "char_end": item.row.char_end,
+                "timestamp": item.row.timestamp,
+                "left_minhash": item.left_minhash,
+                "right_minhash": item.right_minhash,
+                "duplicate_of": item.duplicate_of,
+            }
+            for item in classified
+        ])
+        connection.register("_tracecc_classified_occurrences", frame)
+        try:
             connection.execute(
                 """
-                WITH ordered AS (
-                    SELECT
-                        row_number() OVER (
-                            ORDER BY e.timestamp, e.document_id, e.occurrence_id
-                        ) - 1 AS idx,
-                        e.occurrence_id,
-                        e.document_id,
-                        e.timestamp,
-                        e.vector
-                    FROM lemma_occurrence_embeddings e
-                    WHERE e.lemma_id = ? AND e.suppressed = false
-                )
-                SELECT o.occurrence_id, o.document_id, o.timestamp, o.vector
-                FROM ordered o
-                JOIN _tracecc_dedup_sample_indices s USING (idx)
-                ORDER BY o.timestamp, o.document_id, o.occurrence_id
-                """,
-                [lemma_id],
-            ).fetchdf(),
-        )
-    finally:
-        connection.unregister("_tracecc_dedup_sample_indices")
-
-
-def _planned_suppressions(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    lemma_id: int,
-    frame: pd.DataFrame,
-    labels: np.ndarray,
-    context_words: int,
-    top_per_cluster: int,
-    min_cluster_size: int,
-) -> list[str]:
-    planned: set[str] = set()
-    for label in sorted(np.unique(labels)):
-        member_mask = labels == label
-        if int(member_mask.sum()) < min_cluster_size:
-            continue
-        members = cast(pd.DataFrame, frame[member_mask]).reset_index(drop=True)
-        top_ids = _centroid_nearest_occurrence_ids(members, limit=top_per_cluster)
-        top_contexts = occurrence_context_examples(
-            connection,
-            lemma_id=lemma_id,
-            occurrence_ids=top_ids,
-            context_words=context_words,
-        )
-        repeated_keys = _repeated_context_keys(top_contexts)
-        if not repeated_keys:
-            continue
-
-        all_ids = [str(value) for value in members["occurrence_id"].tolist()]
-        contexts = occurrence_context_examples(
-            connection,
-            lemma_id=lemma_id,
-            occurrence_ids=all_ids,
-            context_words=context_words,
-        )
-        planned.update(
-            _duplicates_from_contexts(members, contexts, allowed_keys=repeated_keys)
-        )
-    return sorted(planned)
-
-
-def _centroid_nearest_occurrence_ids(members: pd.DataFrame, *, limit: int) -> list[str]:
-    vectors = np.vstack([np.asarray(vector, dtype=float) for vector in members["vector"]])
-    vectors = normalize_rows(vectors)
-    centroid = normalize_rows(vectors.mean(axis=0, keepdims=True))[0]
-    scores = vectors @ centroid
-    ranked = np.argsort(-scores)[:limit]
-    return [str(members.iloc[int(index)]["occurrence_id"]) for index in ranked]
-
-
-def _repeated_context_keys(contexts: dict[str, dict[str, object]]) -> set[str]:
-    counts: dict[str, int] = {}
-    for context in contexts.values():
-        key = _normalize_context_text(str(context.get("context_text", "")))
-        if not key:
-            continue
-        counts[key] = counts.get(key, 0) + 1
-    return {key for key, count in counts.items() if count > 1}
-
-
-def _duplicates_from_contexts(
-    members: pd.DataFrame,
-    contexts: dict[str, dict[str, object]],
-    *,
-    allowed_keys: set[str],
-) -> list[str]:
-    rows_by_occurrence_id = {
-        str(row["occurrence_id"]): row for row in members.to_dict("records")
-    }
-    groups: dict[str, list[dict[str, object]]] = {}
-    for occurrence_id, context in contexts.items():
-        key = _normalize_context_text(str(context.get("context_text", "")))
-        if key not in allowed_keys:
-            continue
-        row = rows_by_occurrence_id.get(occurrence_id)
-        if row is None:
-            continue
-        groups.setdefault(key, []).append(row)
-
-    suppressed: list[str] = []
-    for rows in groups.values():
-        if len(rows) <= 1:
-            continue
-        rows.sort(
-            key=lambda row: (
-                pd.Timestamp(row["timestamp"]),
-                str(row["document_id"]),
-                str(row["occurrence_id"]),
+                INSERT INTO word_occurrences (
+                    occurrence_row_id, lemma_id, document_id, char_start, char_end,
+                    timestamp, left_minhash, right_minhash, duplicate_of
+                ) SELECT occurrence_row_id, lemma_id, document_id, char_start, char_end,
+                         timestamp, left_minhash, right_minhash, duplicate_of
+                  FROM _tracecc_classified_occurrences
+                """
             )
+        finally:
+            connection.unregister("_tracecc_classified_occurrences")
+
+    # Existing vectors survive only when the same row remains canonical.
+    connection.execute(
+        """
+        DELETE FROM lemma_occurrence_embeddings e
+        WHERE NOT EXISTS (
+            SELECT 1 FROM word_occurrences o
+            WHERE o.occurrence_row_id = e.occurrence_row_id
+              AND o.duplicate_of IS NULL
         )
-        suppressed.extend(str(row["occurrence_id"]) for row in rows[1:])
-    return suppressed
-
-
-def _normalize_context_text(text: str) -> str:
-    normalized = re.sub(r"[^\w\s]", "", text.lower())
-    normalized = re.sub(r"\s+", " ", normalized).strip()
-    return normalized
-
-
-def _mark_suppressed(
-    connection: duckdb.DuckDBPyConnection,
-    occurrence_ids: list[str],
-) -> None:
-    frame = pd.DataFrame({"occurrence_id": sorted(set(occurrence_ids))})
-    connection.register("_tracecc_suppressed_occurrences", frame)
-    try:
+        """
+    )
+    for lemma_id in sorted(changed_concepts & staged_concepts):
+        record_step_state(
+            connection,
+            step_name=f"dedup:{concept_names[lemma_id]}",
+            config=DEDUP_CONFIG,
+        )
+    for lemma_id in sorted(existing_concepts - staged_concepts):
         connection.execute(
-            """
-            UPDATE lemma_occurrence_embeddings
-            SET suppressed = true
-            WHERE occurrence_id IN (
-                SELECT occurrence_id FROM _tracecc_suppressed_occurrences
-            )
-            """
+            "DELETE FROM pipeline_step_state WHERE step_name = ?",
+            [f"dedup:{concept_names[lemma_id]}"],
         )
-    finally:
-        connection.unregister("_tracecc_suppressed_occurrences")
+
+    connection.execute(
+        "UPDATE documents SET occurrences_indexed = true WHERE occurrences_indexed = false"
+    )
+
+    invalid_references = int(connection.execute(
+        """
+        SELECT count(*)
+        FROM word_occurrences duplicate
+        LEFT JOIN word_occurrences canonical
+          ON canonical.occurrence_row_id = duplicate.duplicate_of
+        WHERE duplicate.duplicate_of IS NOT NULL
+          AND (canonical.occurrence_row_id IS NULL
+               OR canonical.duplicate_of IS NOT NULL
+               OR canonical.lemma_id <> duplicate.lemma_id
+               OR canonical.timestamp > duplicate.timestamp
+               OR (canonical.timestamp = duplicate.timestamp
+                   AND canonical.document_id > duplicate.document_id))
+        """
+    ).fetchone()[0])
+    duplicate_embeddings = int(connection.execute(
+        """
+        SELECT count(*)
+        FROM lemma_occurrence_embeddings e
+        JOIN word_occurrences o USING (occurrence_row_id)
+        WHERE o.duplicate_of IS NOT NULL
+        """
+    ).fetchone()[0])
+    if invalid_references or duplicate_embeddings:
+        raise RuntimeError("occurrence deduplication validation failed")
+
+    canonical = int(connection.execute(
+        "SELECT count(*) FROM word_occurrences WHERE duplicate_of IS NULL"
+    ).fetchone()[0])
+    duplicates = int(connection.execute(
+        "SELECT count(*) FROM word_occurrences WHERE duplicate_of IS NOT NULL"
+    ).fetchone()[0])
+    return DeduplicationResult(total, canonical, duplicates, len(changed_concepts))
+
+
+def classify_occurrences(rows: list[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:
+    """Classify timestamp-ordered rows against canonical rows only."""
+    sidecar: dict[tuple[int, int, int, int, int], list[int]] = defaultdict(list)
+    signatures: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+    texts: dict[int, str] = {}
+    ids: dict[int, int] = {}
+    result: list[ClassifiedOccurrence] = []
+    for index, row in enumerate(rows):
+        sliced = context_slice(
+            row.text, TextSpan(row.char_start, row.char_end), token_radius=CONTEXT_WORDS
+        )
+        left = normalize_ocr_side(sliced.text[: sliced.target_span.start])
+        right = normalize_ocr_side(sliced.text[sliced.target_span.end :])
+        normalized = f"{left} target {right}".strip()
+        left_signature, right_signature = side_signature(left), side_signature(right)
+        loose: dict[tuple[int, int], set[int]] = {}
+        for side, signature in enumerate((left_signature, right_signature)):
+            for family in range(2):
+                matches: set[int] = set()
+                for key in _loose_keys(signature, side=side, family=family):
+                    matches.update(sidecar.get(key, ()))
+                loose[(side, family)] = matches
+        candidates: set[int] = set()
+        for family in range(2):
+            left_candidates, right_candidates = loose[(0, family)], loose[(1, family)]
+            for candidate in left_candidates | right_candidates:
+                candidate_left, candidate_right = signatures[candidate]
+                if (candidate in left_candidates & right_candidates
+                    or _strict_match(left_signature, candidate_left, family)
+                    or _strict_match(right_signature, candidate_right, family)):
+                    candidates.add(candidate)
+        verified = [candidate for candidate in candidates
+                    if _verified_score(normalized, texts[candidate]) >= RAPIDFUZZ_THRESHOLD]
+        if verified:
+            canonical = min(verified)
+            result.append(ClassifiedOccurrence(row, None, None, ids[canonical]))
+            continue
+        signatures[index] = (left_signature, right_signature)
+        texts[index], ids[index] = normalized, row.occurrence_row_id
+        result.append(ClassifiedOccurrence(
+            row, pack_signature(left_signature), pack_signature(right_signature), None
+        ))
+        for side, signature in enumerate((left_signature, right_signature)):
+            for family in range(2):
+                for key in _loose_keys(signature, side=side, family=family):
+                    sidecar[key].append(index)
+    return result
+
+
+def normalize_ocr_side(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text).replace("\u00ad", "")
+    normalized = re.sub(r"-\s*\n\s*", "", normalized).casefold()
+    normalized = "".join(
+        character if unicodedata.category(character)[:1] in {"L", "N"} else " "
+        for character in normalized
+    )
+    return re.sub(r"\s+", " ", normalized).strip()
+
+
+def side_signature(text: str) -> tuple[int, ...]:
+    return _feature_signature(_token_bigrams(text)) + _feature_signature(_fivegrams(text))
+
+
+def pack_signature(signature: tuple[int, ...]) -> bytes:
+    packed = np.asarray(signature, dtype="<u2").tobytes()
+    if len(packed) != SIGNATURE_BYTES:
+        raise RuntimeError("invalid packed MinHash signature length")
+    return packed
+
+
+def _token_bigrams(text: str) -> set[str]:
+    tokens = text.split()
+    return set(tokens) if len(tokens) < 2 else {
+        f"w\x1f{left}\x1f{right}" for left, right in pairwise(tokens)
+    }
+
+
+def _fivegrams(text: str) -> set[str]:
+    if len(text) < 5:
+        return {f"c\x1f{text}"} if text else set()
+    return {f"c\x1f{text[index:index + 5]}" for index in range(len(text) - 4)}
+
+
+def _feature_signature(features: Iterable[str]) -> tuple[int, ...]:
+    values = set(features)
+    if not values:
+        return (MAX_HASH16,) * HASHES_PER_FEATURE
+    return tuple(min(xxhash.xxh64_intdigest(value, seed=seed) for value in values)
+                 & MAX_HASH16 for seed in range(HASHES_PER_FEATURE))
+
+
+def _loose_keys(
+    signature: tuple[int, ...], *, side: int, family: int
+) -> Iterable[tuple[int, int, int, int, int]]:
+    start = family * HASHES_PER_FEATURE
+    for band in range(HASHES_PER_FEATURE // 2):
+        offset = start + band * 2
+        first, second = signature[offset : offset + 2]
+        if (first, second) != (MAX_HASH16, MAX_HASH16):
+            yield side, family, band, first, second
+
+
+def _strict_match(left: tuple[int, ...], right: tuple[int, ...], family: int) -> bool:
+    start = family * HASHES_PER_FEATURE
+    for band in range(HASHES_PER_FEATURE // 3):
+        offset = start + band * 3
+        values = left[offset : offset + 3]
+        if values != (MAX_HASH16,) * 3 and values == right[offset : offset + 3]:
+            return True
+    return False
+
+
+def _verified_score(left: str, right: str) -> float:
+    if left == right:
+        return 100.0
+    total = len(left) + len(right)
+    maximum = 100.0 if total == 0 else 200.0 * min(len(left), len(right)) / total
+    if maximum < RAPIDFUZZ_THRESHOLD:
+        return 0.0
+    return float(fuzz.ratio(left, right, score_cutoff=RAPIDFUZZ_THRESHOLD))
+
+
+def _concept_ids(connection: duckdb.DuckDBPyConnection, table: str) -> set[int]:
+    return {int(row[0]) for row in connection.execute(
+        f"SELECT DISTINCT lemma_id FROM {table}"
+    ).fetchall()}
+
+
+def _row_to_occurrence(row: tuple[object, ...]) -> OccurrenceForDedup:
+    return OccurrenceForDedup(
+        int(row[0]), int(row[1]), str(row[2]), row[3], int(row[4]), int(row[5]), str(row[6])
+    )

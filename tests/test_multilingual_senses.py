@@ -134,9 +134,7 @@ def test_default_target_file_skips_short_vw_acronym() -> None:
 
 
 def test_default_multilingual_input_is_combined_cleaned_parquet() -> None:
-    assert ml_script.default_input_paths() == [
-        Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")
-    ]
+    assert ml_script.default_input_paths() == [Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")]
 
 
 def test_embedding_devices_normalizes_cuda_ordinals() -> None:
@@ -248,7 +246,8 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
     assert ml_core.ingest_multilingual_csv_native(connection, shard) == 1
     row = connection.execute(
         """
-        SELECT document_id, timestamp, text, metadata->>'media_name', metadata->>'categories'
+        SELECT document_id, timestamp, title, body,
+               metadata->>'media_name', metadata->>'categories'
         FROM documents
         """
     ).fetchone()
@@ -256,7 +255,8 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
     assert row == (
         "d1",
         pd.Timestamp("2024-05-22T05:17:33.877").to_pydatetime(),
-        "Volkswagen\n\nBody",
+        "Volkswagen",
+        "Body",
         "Delo",
         "['volkswagen']",
     )
@@ -281,27 +281,29 @@ def test_duckdb_native_reingestion_invalidates_changed_document_derivatives(
     connection.execute(
         """
         INSERT INTO word_occurrences (
-            occurrence_id, lemma_id, document_id, char_start, char_end, timestamp
-        ) VALUES ('o1', 1, 'd1', 0, 7, '2020-01-01')
+            occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp,
+            left_minhash, right_minhash
+        ) VALUES (1, 1, 'd1', 0, 7, '2020-01-01',
+                  from_hex(repeat('00', 24)), from_hex(repeat('00', 24)))
         """
     )
     connection.execute(
         """
         INSERT INTO lemma_occurrence_embeddings (
-            occurrence_id, lemma_id, document_id, timestamp, model_name, dimension, vector
-        ) VALUES ('o1', 1, 'd1', '2020-01-01', 'fake', 2, [1.0, 0.0])
+            occurrence_row_id, lemma_id, document_id, timestamp, model_name, dimension, vector
+        ) VALUES (1, 1, 'd1', '2020-01-01', 'fake', 2, [1.0, 0.0])
         """
     )
 
     _keyword_frame([{**source_row, "body": "New body"}]).to_csv(shard, index=False)
     ml_core.ingest_multilingual_csv_native(connection, shard)
 
-    assert connection.execute("SELECT text FROM documents").fetchone()[0] == "Climate\n\nNew body"
-    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0] == 0
-    assert (
-        connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone()[0]
-        == 0
+    assert connection.execute("SELECT title, body FROM documents").fetchone() == (
+        "Climate",
+        "New body",
     )
+    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0] == 0
+    assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone()[0] == 0
 
 
 def test_duckdb_native_ingestion_filters_large_published_created_gap(tmp_path: Path) -> None:
@@ -351,8 +353,9 @@ def test_duckdb_native_ingestion_accepts_parquet(tmp_path: Path) -> None:
     ensure_schema(connection)
 
     assert ml_core.ingest_multilingual_csv_native(connection, shard) == 1
-    assert connection.execute("SELECT text FROM documents").fetchone()[0] == (
-        "Prihaja Carlos Ghosn\n\nRenault-Nissan v ZDA."
+    assert connection.execute("SELECT title, body FROM documents").fetchone() == (
+        "Prihaja Carlos Ghosn",
+        "Renault-Nissan v ZDA.",
     )
 
 
@@ -410,8 +413,8 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
         ORDER BY l.lemma
         """
     ).fetchall()
-    assert indexed == 7
-    assert rows == [("global_warming", 2), ("zda", 5)]
+    assert indexed == 6
+    assert rows == [("global_warming", 2), ("zda", 4)]
 
 
 def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None:
@@ -421,7 +424,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     ensure_schema(connection)
     connection.execute(
         """
-        INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
+        INSERT INTO documents (document_id, timestamp, body, metadata, source_file)
         VALUES (
             'd1',
             '2020-01-01',
@@ -441,7 +444,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
         ]
     )
     occurrence_id = str(
-        connection.execute("SELECT occurrence_id FROM word_occurrences").fetchone()[0]
+        connection.execute("SELECT occurrence_row_id FROM word_occurrences").fetchone()[0]
     )
 
     contexts = sample_occurrence_contexts(
@@ -495,7 +498,9 @@ def test_inventory_snippet_renders_exact_span() -> None:
     )
 
     assert _render_example(example) == (
-        "2006-11-09: odnose z Rusijo. <strong>ZDA</strong> pa namerava sporočiti, da"
+        '<span class="exampleTimestamp">2006-11-09</span>'
+        "odnose z Rusijo. "
+        '<strong class="exampleTerm">ZDA</strong> pa namerava sporočiti, da'
     )
 
 
@@ -512,7 +517,10 @@ def test_inventory_snippet_offsets_survive_whitespace() -> None:
         term="USA",
     )
 
-    assert "<strong>ZDA</strong>" in _render_example(example)
+    rendered = _render_example(example)
+
+    assert '<strong class="exampleTerm">ZDA</strong>' in rendered
+    assert '<span class="exampleTimestamp">2006-11-09</span>' in rendered
 
 
 def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
@@ -531,12 +539,12 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
         text = f"Dokument omenja globalno segrevanje {index}."
         start = text.index("globalno")
         end = start + len("globalno segrevanje")
-        rows.append((document_id, day, text, "{}", "test", f"o{index}", start, end))
+        rows.append((document_id, day, text, "{}", "test", index, start, end))
         vector = np.asarray([1.0, 0.0] if index % 2 else [0.0, 1.0], dtype=float)
-        embedding_rows.append((f"o{index}", 1, document_id, day, "fake", 2, vector.tolist()))
+        embedding_rows.append((index, 1, document_id, day, "fake", 2, vector.tolist()))
     connection.executemany(
         """
-        INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
+        INSERT INTO documents (document_id, timestamp, body, metadata, source_file)
         VALUES (?, ?, ?, ?::JSON, ?)
         """,
         [
@@ -547,9 +555,11 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
     connection.executemany(
         """
         INSERT INTO word_occurrences (
-            occurrence_id, lemma_id, document_id, char_start, char_end, timestamp
+            occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp,
+            left_minhash, right_minhash
         )
-        VALUES (?, 1, ?, ?, ?, ?)
+        VALUES (?, 1, ?, ?, ?, ?, from_hex(repeat('00', 24)),
+                from_hex(repeat('00', 24)))
         """,
         [
             (occurrence_id, document_id, start, end, day)
@@ -559,16 +569,14 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
     connection.executemany(
         """
         INSERT INTO lemma_occurrence_embeddings (
-            occurrence_id, lemma_id, document_id, timestamp, model_name,
+            occurrence_row_id, lemma_id, document_id, timestamp, model_name,
             dimension, vector
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         embedding_rows,
     )
-    connection.execute(
-        "UPDATE lemma_occurrence_embeddings SET suppressed = true WHERE occurrence_id = 'o6'"
-    )
+    connection.execute("DELETE FROM lemma_occurrence_embeddings WHERE occurrence_row_id = 6")
 
     inventory = timeline_sense_inventory_for_concept(
         connection,
@@ -586,253 +594,13 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
     assert inventory.change_score.ranking_bin == "quarter"
     assert not inventory.change_score.eligible
     assert "Whole-timeline sense mix" in html
-    assert "Ranking score:" in html
+    assert "Context geometry" in html
+    assert "First two PCs explain" in html
+    assert 'alt="PCA of contextual occurrences and yearly frame paths for global_warming"' in html
+    assert 'class="chipGrid"' in html
     assert "quarter bins" in html
     assert "Ineligible for ranking gates" in html
     assert "globalno segrevanje" in html
-
-
-def _insert_dedup_occurrence(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    occurrence_id: str,
-    lemma_id: int,
-    document_id: str,
-    timestamp: str,
-    lemma_text: str,
-    vector: list[float],
-    text: str | None = None,
-) -> None:
-    document_text = text or f"Before {lemma_text} after."
-    char_start = document_text.index(lemma_text)
-    char_end = char_start + len(lemma_text)
-    connection.execute(
-        """
-        INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
-        VALUES (?, ?, ?, '{}'::JSON, 'test')
-        """,
-        [document_id, timestamp, document_text],
-    )
-    connection.execute(
-        """
-        INSERT INTO word_occurrences (
-            occurrence_id, lemma_id, document_id, char_start, char_end, timestamp
-        )
-        VALUES (?, ?, ?, ?, ?, ?)
-        """,
-        [occurrence_id, lemma_id, document_id, char_start, char_end, timestamp],
-    )
-    connection.execute(
-        """
-        INSERT INTO lemma_occurrence_embeddings (
-            occurrence_id, lemma_id, document_id, timestamp, model_name,
-            dimension, vector
-        )
-        VALUES (?, ?, ?, ?, 'fake', 2, ?)
-        """,
-        [occurrence_id, lemma_id, document_id, timestamp, vector],
-    )
-
-
-def test_suppress_duplicate_occurrences_marks_duplicate_contexts() -> None:
-    from tracecc.dedup import suppress_duplicate_occurrences
-
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
-    for index in range(1, 4):
-        _insert_dedup_occurrence(
-            connection,
-            occurrence_id=f"o{index}",
-            lemma_id=1,
-            document_id=f"d{index}",
-            timestamp=f"2020-01-0{index}",
-            lemma_text="target",
-            vector=[1.0, 0.0],
-        )
-
-    result = suppress_duplicate_occurrences(
-        connection,
-        min_cluster_size=2,
-        top_per_cluster=3,
-        max_sample=10,
-    )
-    rows = connection.execute(
-        """
-        SELECT occurrence_id, suppressed
-        FROM lemma_occurrence_embeddings
-        ORDER BY occurrence_id
-        """
-    ).fetchall()
-
-    assert result.suppressed == 2
-    assert rows == [("o1", False), ("o2", True), ("o3", True)]
-
-
-def test_suppress_duplicate_occurrences_does_not_compare_across_concepts() -> None:
-    from tracecc.dedup import suppress_duplicate_occurrences
-
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'alpha'), (2, 'beta')")
-    _insert_dedup_occurrence(
-        connection,
-        occurrence_id="o1",
-        lemma_id=1,
-        document_id="d1",
-        timestamp="2020-01-01",
-        lemma_text="target",
-        vector=[1.0, 0.0],
-        text="Before target after.",
-    )
-    _insert_dedup_occurrence(
-        connection,
-        occurrence_id="o2",
-        lemma_id=2,
-        document_id="d2",
-        timestamp="2020-01-02",
-        lemma_text="target",
-        vector=[1.0, 0.0],
-        text="Before target after.",
-    )
-
-    result = suppress_duplicate_occurrences(
-        connection,
-        min_cluster_size=2,
-        top_per_cluster=2,
-        max_sample=10,
-    )
-    suppressed = connection.execute(
-        "SELECT COUNT(*) FROM lemma_occurrence_embeddings WHERE suppressed = true"
-    ).fetchone()[0]
-
-    assert result.suppressed == 0
-    assert suppressed == 0
-
-
-def test_suppress_duplicate_occurrences_dry_run_does_not_mutate_db(
-    tmp_path: Path,
-) -> None:
-    from typer.testing import CliRunner
-
-    from tracecc.cli import app
-
-    db_path = tmp_path / "dedup.duckdb"
-    connection = duckdb.connect(str(db_path))
-    ensure_schema(connection)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
-    for index in range(1, 4):
-        _insert_dedup_occurrence(
-            connection,
-            occurrence_id=f"o{index}",
-            lemma_id=1,
-            document_id=f"d{index}",
-            timestamp=f"2020-01-0{index}",
-            lemma_text="target",
-            vector=[1.0, 0.0],
-        )
-    connection.close()
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "suppress-duplicate-occurrences",
-            "--db",
-            str(db_path),
-            "--min-cluster-size",
-            "2",
-            "--top-per-cluster",
-            "3",
-            "--dry-run",
-        ],
-    )
-    connection = duckdb.connect(str(db_path))
-    suppressed = connection.execute(
-        "SELECT COUNT(*) FROM lemma_occurrence_embeddings WHERE suppressed = true"
-    ).fetchone()[0]
-    connection.close()
-
-    assert result.exit_code == 0
-    assert "Would suppress 2 duplicate occurrences" in result.stdout
-    assert suppressed == 0
-
-
-def test_dedup_reduces_timeline_sense_inventory_available_nodes() -> None:
-    from tracecc.dedup import suppress_duplicate_occurrences
-    from tracecc.inventory import timeline_sense_inventory_for_concept
-
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
-    for index in range(1, 4):
-        _insert_dedup_occurrence(
-            connection,
-            occurrence_id=f"o{index}",
-            lemma_id=1,
-            document_id=f"d{index}",
-            timestamp=f"2020-01-0{index}",
-            lemma_text="target",
-            vector=[1.0, 0.0],
-        )
-
-    before = timeline_sense_inventory_for_concept(connection, concept_id="target", max_sample=10)
-    suppress_duplicate_occurrences(
-        connection,
-        min_cluster_size=2,
-        top_per_cluster=3,
-        max_sample=10,
-    )
-    after = timeline_sense_inventory_for_concept(connection, concept_id="target", max_sample=10)
-
-    assert before is not None
-    assert after is not None
-    assert before.available_nodes == 3
-    assert after.available_nodes == 1
-
-
-def test_sense_report_does_not_mutate_suppressed(tmp_path: Path) -> None:
-    from typer.testing import CliRunner
-
-    from tracecc.cli import app
-
-    db_path = tmp_path / "report.duckdb"
-    out_path = tmp_path / "report.html"
-    connection = duckdb.connect(str(db_path))
-    ensure_schema(connection)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
-    for index in range(1, 4):
-        _insert_dedup_occurrence(
-            connection,
-            occurrence_id=f"o{index}",
-            lemma_id=1,
-            document_id=f"d{index}",
-            timestamp=f"2020-01-0{index}",
-            lemma_text="target",
-            vector=[1.0, 0.0],
-        )
-    connection.close()
-
-    result = CliRunner().invoke(
-        app,
-        [
-            "sense-report",
-            "--db",
-            str(db_path),
-            "--out",
-            str(out_path),
-            "--max-sample",
-            "10",
-        ],
-    )
-    connection = duckdb.connect(str(db_path))
-    suppressed = connection.execute(
-        "SELECT COUNT(*) FROM lemma_occurrence_embeddings WHERE suppressed = true"
-    ).fetchone()[0]
-    connection.close()
-
-    assert result.exit_code == 0
-    assert suppressed == 0
-    assert out_path.exists()
 
 
 def test_timeline_sense_inventory_fetches_only_representative_contexts(
@@ -849,11 +617,11 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
     connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
     embedding_rows = []
     for index, day in enumerate(pd.date_range("2020-01-01", periods=40, freq="D"), start=1):
-        embedding_rows.append((f"o{index}", 1, f"d{index}", day, "fake", 2, [1.0, 0.0]))
+        embedding_rows.append((index, 1, f"d{index}", day, "fake", 2, [1.0, 0.0]))
     connection.executemany(
         """
         INSERT INTO lemma_occurrence_embeddings (
-            occurrence_id, lemma_id, document_id, timestamp, model_name,
+            occurrence_row_id, lemma_id, document_id, timestamp, model_name,
             dimension, vector
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -874,7 +642,7 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
         requested_occurrence_ids.extend(occurrence_ids)
         return {
             occurrence_id: {
-                "document_id": occurrence_id.replace("o", "d"),
+                "document_id": f"d{occurrence_id}",
                 "term": "target",
                 "context_text": f"context for {occurrence_id} target",
                 "highlight_start": len(f"context for {occurrence_id} "),
@@ -894,9 +662,61 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
     html = render_timeline_sense_inventory_html(result)
 
     assert result is not None
-    assert len(requested_occurrence_ids) <= 10
+    assert len(requested_occurrence_ids) <= 15
     assert len(requested_occurrence_ids) < result.sampled_nodes
     assert "context for" in html
+
+
+def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None:
+    from tracecc.inventory import (
+        GeometryEndpointExample,
+        TimelineCommunitySummary,
+        _community_examples,
+        _geometry_endpoint_selections,
+        _render_geometry_endpoint_examples,
+    )
+
+    rows = []
+    for year, vector in [(2007, [1.0, 0.0, 0.0]), (2024, [0.0, 1.0, 0.0])]:
+        for index in range(300):
+            rows.append({
+                "occurrence_id": str(len(rows) + 1),
+                "document_id": f"{year}-{index}",
+                "timestamp": pd.Timestamp(f"{year}-06-01"),
+                "vector": vector,
+                "term": "target",
+                "context_text": f"{year} discusses target in context",
+                "language": "sl" if year == 2007 else "sr",
+            })
+    frame = pd.DataFrame(rows)
+    labels = np.zeros(len(frame), dtype=int)
+    community = TimelineCommunitySummary(
+        label="S1", raw_label=0, size=len(frame), share=1.0,
+        color="#2563eb", plot_uri="", examples=[],
+    )
+
+    selections = _geometry_endpoint_selections(frame, labels, [community])
+    endpoint_examples = [
+        GeometryEndpointExample(
+            frame_label=selection.frame_label,
+            color=selection.color,
+            position=selection.position,
+            year=selection.year,
+            example=_community_examples(
+                frame.iloc[[selection.row_index]],
+                np.asarray(frame.iloc[selection.row_index]["vector"]),
+            )[0],
+        )
+        for selection in selections
+    ]
+    html = _render_geometry_endpoint_examples(endpoint_examples)
+
+    assert [(item.position, item.year) for item in selections] == [
+        ("First", 2007), ("Last", 2024)
+    ]
+    assert "First · 2007 · sl" in html
+    assert "Last · 2024 · sr" in html
+    assert "2007 discusses" in html and "2024 discusses" in html
 
 
 def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
@@ -909,28 +729,154 @@ def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
     assert set(_timeline_score_bins(timestamps, ranking_bin="year")) == {"2020"}
 
 
-def test_local_gap_weights_preserve_local_similarity_contrast() -> None:
-    import torch
+def test_unweighted_mutual_graph_keeps_only_reciprocal_neighbors() -> None:
+    from tracecc.inventory import _build_unweighted_mutual_graph
 
-    from tracecc.inventory import _local_gap_directed_weights
-
-    values = torch.tensor(
+    neighbors = np.asarray(
         [
-            [0.99, 0.98, 0.97],
-            [0.99, 0.95, 0.90],
-        ],
-        dtype=torch.float32,
+            [1, 2],
+            [0, 2],
+            [1, 3],
+            [2, 1],
+        ]
     )
 
-    weights = _local_gap_directed_weights(
-        values,
-        alpha=0.25,
-        beta=1.0,
-        quality_gamma=0.5,
+    edges, density = _build_unweighted_mutual_graph(neighbors)
+
+    assert set(edges) == {(0, 1), (1, 2), (2, 3)}
+    assert density == pytest.approx(0.5)
+
+
+def test_edge_consensus_weights_square_partition_agreement() -> None:
+    from tracecc.inventory import _edge_consensus_weights
+
+    edges = [(0, 1), (1, 2), (2, 3)]
+    partitions = [
+        np.asarray([0, 0, 1, 1]),
+        np.asarray([4, 4, 7, 7]),
+        np.asarray([2, 3, 3, 3]),
+    ]
+
+    weights = _edge_consensus_weights(edges, partitions, exponent=2.0)
+
+    assert weights == pytest.approx([(2 / 3) ** 2, (1 / 3) ** 2, 1.0])
+
+
+def test_average_linkage_merge_is_invariant_to_community_labels() -> None:
+    from tracecc.inventory import (
+        _merge_leiden_communities_average_linkage,
+        _normalized_mutual_information,
     )
 
-    assert torch.all(weights[:, :-1] > weights[:, 1:])
-    assert weights[1, 0] / weights[1, 1] > weights[0, 0] / weights[0, 1]
+    vectors = np.asarray(
+        [
+            [1.0, 0.0],
+            [0.9, 0.1],
+            [0.8, 0.2],
+            [0.0, 1.0],
+            [0.1, 0.9],
+            [0.2, 0.8],
+            [0.95, 0.05],
+            [0.85, 0.15],
+            [0.05, 0.95],
+            [0.15, 0.85],
+        ]
+    )
+    labels = np.asarray([10, 10, 10, 20, 20, 20, 30, 30, 40, 40])
+    renamed = np.asarray([7, 7, 7, 3, 3, 3, 99, 99, 4, 4])
+
+    attached = _merge_leiden_communities_average_linkage(
+        vectors,
+        labels,
+        tiny_fraction=0.3,
+    )
+    attached_renamed = _merge_leiden_communities_average_linkage(
+        vectors,
+        renamed,
+        tiny_fraction=0.3,
+    )
+
+    assert _normalized_mutual_information(attached, attached_renamed) == pytest.approx(1.0)
+    assert attached[6] == attached[0]
+    assert attached[8] == attached[3]
+
+
+def test_average_linkage_stops_before_supported_cores_merge() -> None:
+    from tracecc.inventory import _merge_leiden_communities_average_linkage
+
+    vectors = np.asarray(
+        [
+            [1.0, 0.0],
+            [1.0, 0.01],
+            [1.0, -0.01],
+            [0.99, 0.1],
+            [0.99, 0.11],
+            [0.99, 0.09],
+            [-1.0, 0.0],
+            [-0.99, 0.1],
+        ]
+    )
+    labels = np.asarray([10, 10, 10, 20, 20, 20, 30, 40])
+
+    merged = _merge_leiden_communities_average_linkage(
+        vectors,
+        labels,
+        tiny_fraction=0.3,
+    )
+
+    assert merged[0] != merged[3]
+    assert merged[6] != merged[0]
+    assert merged[6] != merged[3]
+
+
+def test_framing_vectors_remove_frequent_target_form_offsets() -> None:
+    from tracecc.inventory import _framing_vectors, normalize_rows
+
+    rng = np.random.default_rng(7)
+    rows = []
+    for term, form_offset in (
+        ("form-a", np.array([3.0, 0.0, 0.0, 0.0])),
+        ("form-b", np.array([0.0, 3.0, 0.0, 0.0])),
+    ):
+        for index in range(120):
+            semantic_signal = np.array([0.0, 0.0, 1.0 if index % 2 else -1.0, 0.2 * rng.normal()])
+            rows.append({"term": term, "vector": form_offset + semantic_signal})
+    frame = pd.DataFrame(rows)
+
+    original = normalize_rows(
+        np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
+    )
+    transformed = _framing_vectors(frame)
+    terms = frame["term"].to_numpy()
+    original_form_gap = np.linalg.norm(
+        original[terms == "form-a"].mean(axis=0) - original[terms == "form-b"].mean(axis=0)
+    )
+    transformed_form_gap = np.linalg.norm(
+        transformed[terms == "form-a"].mean(axis=0) - transformed[terms == "form-b"].mean(axis=0)
+    )
+
+    assert transformed.dtype == np.float32
+    assert np.isfinite(transformed).all()
+    assert np.allclose(np.linalg.norm(transformed, axis=1), 1.0)
+    assert transformed_form_gap < original_form_gap * 0.05
+
+
+def test_framing_vectors_require_target_forms() -> None:
+    from tracecc.inventory import _framing_vectors
+
+    with pytest.raises(ValueError, match="term column"):
+        _framing_vectors(pd.DataFrame({"vector": [[1.0, 0.0], [0.0, 1.0]]}))
+
+
+def test_partition_nmi_ignores_label_names_and_detects_disagreement() -> None:
+    from tracecc.inventory import _normalized_mutual_information
+
+    partition = np.array([0, 0, 1, 1, 2, 2])
+    relabeled = np.array([7, 7, 3, 3, 9, 9])
+    crossed = np.array([0, 1, 0, 1, 0, 1])
+
+    assert _normalized_mutual_information(partition, relabeled) == pytest.approx(1.0)
+    assert _normalized_mutual_information(partition, crossed) == pytest.approx(0.0)
 
 
 def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
@@ -987,6 +933,109 @@ def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
     assert stable.change_score.eligible
     assert changed.change_score.nmi_time_sense > stable.change_score.nmi_time_sense
     assert changed.change_score.score > stable.change_score.score
+
+
+def test_early_late_diagnostics_split_by_occurrence_mass() -> None:
+    from tracecc.inventory import _early_late_jsd, _max_emergence
+
+    counts = np.array(
+        [
+            [400.0, 0.0],
+            [400.0, 0.0],
+            [0.0, 25.0],
+            [0.0, 25.0],
+            [0.0, 25.0],
+            [0.0, 25.0],
+            [0.0, 25.0],
+            [0.0, 25.0],
+            [0.0, 25.0],
+            [0.0, 25.0],
+        ]
+    )
+
+    assert _max_emergence(counts) > 0.99
+    assert _early_late_jsd(counts) > 0.68
+
+
+def test_max_cluster_concentration_ignores_unsupported_clusters() -> None:
+    from tracecc.inventory import _max_cluster_concentration
+
+    unsupported = np.array(
+        [
+            [4.0, 24.0],
+            [0.0, 24.0],
+            [0.0, 24.0],
+            [0.0, 24.0],
+            [0.0, 24.0],
+        ]
+    )
+
+    assert _max_cluster_concentration(unsupported) == 0.0
+
+    supported = unsupported.copy()
+    supported[:, 0] = 0.0
+    supported[0, 0] = 62.5
+
+    assert _max_cluster_concentration(supported) > 0.9
+
+
+def test_dominant_change_type_requires_null_significance() -> None:
+    from tracecc.inventory import _dominant_change_type, _TimelineNullDiagnostics
+
+    weak_null = _TimelineNullDiagnostics(
+        nmi_mean=0.0,
+        nmi_std=0.0,
+        jsd_mean=0.30,
+        jsd_std=0.20,
+        emergence_mean=0.20,
+        emergence_std=0.10,
+        concentration_mean=0.10,
+        concentration_std=0.05,
+    )
+    assert (
+        _dominant_change_type(
+            early_late_jsd=0.31,
+            max_emergence=0.21,
+            max_cluster_concentration=0.11,
+            null=weak_null,
+        )
+        == "weak temporal dependence"
+    )
+
+    strong_null = _TimelineNullDiagnostics(
+        nmi_mean=0.0,
+        nmi_std=0.0,
+        jsd_mean=0.01,
+        jsd_std=0.02,
+        emergence_mean=0.01,
+        emergence_std=0.02,
+        concentration_mean=0.01,
+        concentration_std=0.02,
+    )
+    assert (
+        _dominant_change_type(
+            early_late_jsd=0.50,
+            max_emergence=0.02,
+            max_cluster_concentration=0.02,
+            null=strong_null,
+        )
+        == "early-late redistribution"
+    )
+
+
+def test_score_band_labels() -> None:
+    from tracecc.inventory import score_band
+
+    assert score_band(0.0) == "very low"
+    assert score_band(0.009) == "very low"
+    assert score_band(0.01) == "low"
+    assert score_band(0.049) == "low"
+    assert score_band(0.05) == "medium"
+    assert score_band(0.149) == "medium"
+    assert score_band(0.15) == "high"
+    assert score_band(0.299) == "high"
+    assert score_band(0.30) == "very high"
+    assert score_band(0.50) == "very high"
 
 
 def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: Path) -> None:
@@ -1047,9 +1096,7 @@ def test_tiny_fixture_runs_ingest_index_and_fake_embeddings(tmp_path: Path) -> N
     ensure_schema(connection)
 
     assert ml_script.ingest_multilingual_keyword_shards(connection, shards) == 2
-    rule_set = rules_from_lines(
-        ["-*", "+zda:concept=zda", "+NATO:concept=nato,case=sensitive"]
-    )
+    rule_set = rules_from_lines(["-*", "+zda:concept=zda", "+NATO:concept=nato,case=sensitive"])
     index_config = ml_core.word_index_config(
         inputs=shards,
         cleaned_outputs=shards,
@@ -1071,13 +1118,13 @@ def test_tiny_fixture_runs_ingest_index_and_fake_embeddings(tmp_path: Path) -> N
         batch_size=1,
     )
 
-    assert indexed == 3
-    assert embedded == 3
+    assert indexed == 2
+    assert embedded == 2
     embedded_count = connection.execute(
         "SELECT count(*) FROM lemma_occurrence_embeddings "
     ).fetchone()[0]
 
-    assert embedded_count == 3
+    assert embedded_count == 2
 
 
 def test_script_no_embedding_indexes_without_embedding_rows(
@@ -1125,7 +1172,7 @@ def test_script_no_embedding_indexes_without_embedding_rows(
         occurrence_embedding_count = connection.execute(
             "SELECT count(*) FROM lemma_occurrence_embeddings"
         ).fetchone()[0]
-        assert occurrence_count == 3
+        assert occurrence_count == 2
         assert occurrence_embedding_count == 0
         assert load_step_state(connection, step_name="word-index") is not None
         assert load_step_state(connection, step_name="occurrence-embedding") is None

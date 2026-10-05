@@ -10,9 +10,10 @@ import duckdb
 
 import tracecc.multilingual_corpus as multilingual_corpus
 from tracecc.db import ensure_schema
-from tracecc.embeddings import TransformerSpanEmbedder
+from tracecc.embeddings import DEFAULT_MAX_LENGTH, TransformerSpanEmbedder
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
+    TITLE_PREFIX_MAX_TOKENS,
     embed_word_occurrences,
     embed_word_occurrences_multi_gpu,
 )
@@ -109,7 +110,11 @@ def main() -> None:
     embedding_config = {
         "model": str(args.model),
         "embedding_dim": args.embedding_dim,
-        "context_radius": args.context_radius,
+        "window_max_tokens": DEFAULT_MAX_LENGTH,
+        "window_stride_tokens": args.context_radius,
+        "boundary_title_tokens": TITLE_PREFIX_MAX_TOKENS,
+        "window_boundaries": "single-regex-whitespace-aligned",
+        "window_assignment": "nearest_target_center",
         "embedding_dtype": args.embedding_dtype,
         "embedding_devices": embedding_devices(args.embedding_devices),
     }

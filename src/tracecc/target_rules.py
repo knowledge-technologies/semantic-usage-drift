@@ -15,7 +15,13 @@ import duckdb
 from tqdm.auto import tqdm
 
 from tracecc.db import deduplicate_documents
-from tracecc.occurrence_pipeline import ensure_lemmas, store_word_occurrences, word_occurrence_id
+from tracecc.dedup import (
+    create_occurrence_staging_table,
+    reconcile_staged_occurrences,
+    stage_occurrences,
+)
+from tracecc.occurrence_pipeline import ensure_lemmas
+from tracecc.pipeline_state import record_step_state, step_state_status
 from tracecc.progress import progress_iter
 from tracecc.text import (
     TextSpan,
@@ -288,13 +294,16 @@ def materialize_target_rule_occurrences(
     deduplicate_documents(connection)
     connection.execute("BEGIN TRANSACTION")
     try:
-        connection.execute(
-            """
-            CREATE OR REPLACE TEMP TABLE _tracecc_seen_occurrences (
-                occurrence_id TEXT PRIMARY KEY
-            )
-            """
-        )
+        index_config = {
+            "target_rules": rule_set.as_config(),
+            "language": language,
+            "document_sections": "body_only",
+        }
+        if step_state_status(
+            connection, step_name="target-occurrences", config=index_config
+        ) != "current":
+            connection.execute("UPDATE documents SET occurrences_indexed = false")
+        create_occurrence_staging_table(connection)
         count = _materialize_target_rule_occurrences(
             connection,
             rule_set,
@@ -303,17 +312,9 @@ def materialize_target_rule_occurrences(
             index_workers=index_workers,
             show_progress=show_progress,
         )
-        connection.execute(
-            """
-            DELETE FROM lemma_occurrence_embeddings
-            WHERE occurrence_id NOT IN (SELECT occurrence_id FROM _tracecc_seen_occurrences)
-            """
-        )
-        connection.execute(
-            """
-            DELETE FROM word_occurrences
-            WHERE occurrence_id NOT IN (SELECT occurrence_id FROM _tracecc_seen_occurrences)
-            """
+        reconcile_staged_occurrences(connection)
+        record_step_state(
+            connection, step_name="target-occurrences", config=index_config
         )
     except Exception:
         connection.execute("ROLLBACK")
@@ -344,7 +345,9 @@ def _materialize_target_rule_occurrences(
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
 
-    total_documents = int(connection.execute("SELECT count(*) FROM documents").fetchone()[0])
+    total_documents = int(connection.execute(
+        "SELECT count(*) FROM documents WHERE occurrences_indexed = false"
+    ).fetchone()[0])
     if total_documents == 0:
         return 0
 
@@ -353,6 +356,7 @@ def _materialize_target_rule_occurrences(
         CREATE OR REPLACE TEMP TABLE _tracecc_index_ids AS
         SELECT row_number() OVER () AS rn, document_id
         FROM documents
+        WHERE occurrences_indexed = false
         """
     )
     total = 0
@@ -365,7 +369,7 @@ def _materialize_target_rule_occurrences(
     ):
         chunk = connection.execute(
             """
-            SELECT d.document_id, d.timestamp, d.text
+            SELECT d.document_id, d.timestamp, d.body
             FROM _tracecc_index_ids i
             JOIN documents d USING (document_id)
             WHERE i.rn > ? AND i.rn <= ?
@@ -397,11 +401,6 @@ def _materialize_target_rule_occurrences(
                 lemma_id = concept_ids[occurrence.concept_id]
                 records.append(
                     {
-                        "occurrence_id": word_occurrence_id(
-                            document_id=document_id,
-                            lemma_id=lemma_id,
-                            span=occurrence.span,
-                        ),
                         "lemma_id": lemma_id,
                         "document_id": document_id,
                         "char_start": occurrence.span.start,
@@ -410,11 +409,7 @@ def _materialize_target_rule_occurrences(
                     }
                 )
         if records:
-            total += store_word_occurrences(
-                connection,
-                records,
-                seen_table="_tracecc_seen_occurrences",
-            )
+            total += stage_occurrences(connection, records)
     return total
 
 
@@ -543,7 +538,9 @@ def _materialize_fast_surface_occurrences(
     if index_workers <= 0:
         raise ValueError("index_workers must be positive")
 
-    total_documents = int(connection.execute("SELECT count(*) FROM documents").fetchone()[0])
+    total_documents = int(connection.execute(
+        "SELECT count(*) FROM documents WHERE occurrences_indexed = false"
+    ).fetchone()[0])
     if total_documents == 0:
         return 0
 
@@ -552,8 +549,9 @@ def _materialize_fast_surface_occurrences(
     total_batches = (total_documents + chunk_size - 1) // chunk_size
     cursor = connection.execute(
         """
-        SELECT document_id, timestamp, text, metadata->>'categories' AS categories
+        SELECT document_id, timestamp, body, metadata->>'categories' AS categories
         FROM documents
+        WHERE occurrences_indexed = false
         """
     )
     progress = (
@@ -635,11 +633,7 @@ def _materialize_fast_surface_occurrences(
             progress.close()
     if not records:
         return 0
-    return store_word_occurrences(
-        connection,
-        records,
-        seen_table="_tracecc_seen_occurrences",
-    )
+    return stage_occurrences(connection, records)
 
 
 def _init_fast_surface_worker(
@@ -739,11 +733,6 @@ def _fast_surface_records_for_chunk(
                     lemma_id = concept_ids[concept_id]
                     records.append(
                         {
-                            "occurrence_id": word_occurrence_id(
-                                document_id=document_id,
-                                lemma_id=lemma_id,
-                                span=span,
-                            ),
                             "lemma_id": lemma_id,
                             "document_id": document_id,
                             "char_start": span.start,

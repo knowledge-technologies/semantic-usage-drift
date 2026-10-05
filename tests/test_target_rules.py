@@ -40,8 +40,10 @@ def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path
     connection.execute(
         """
         INSERT INTO lemma_occurrence_embeddings
-        SELECT occurrence_id, lemma_id, document_id, timestamp, 'test', 2, false, [1.0, 0.0], now()
+        SELECT occurrence_row_id, lemma_id, document_id, timestamp,
+               'test', 2, [1.0, 0.0], now()
         FROM word_occurrences
+        WHERE duplicate_of IS NULL
         """
     )
 
@@ -65,7 +67,7 @@ def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path
         """
     ).fetchall()
     assert indexed == [("beta",), ("gamma",)]
-    assert embedded == [("beta",)]
+    assert embedded == []
 
 
 def test_target_rules_parse_includes_options_and_comments(tmp_path: Path) -> None:
@@ -365,7 +367,7 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
             o.char_start,
             o.char_end,
             o.timestamp,
-            d.text[o.char_start + 1:o.char_end] AS matched_text
+            d.body[o.char_start + 1:o.char_end] AS matched_text
         FROM word_occurrences o
         JOIN lemmas l USING (lemma_id)
         JOIN documents d USING (document_id)
@@ -459,7 +461,7 @@ def test_fast_surface_index_applies_scoped_phrase_denies(tmp_path: Path) -> None
 
     rows = connection.execute(
         """
-        SELECT d.document_id, d.text[o.char_start + 1:o.char_end] AS matched_text
+        SELECT d.document_id, d.body[o.char_start + 1:o.char_end] AS matched_text
         FROM word_occurrences o
         JOIN lemmas l USING (lemma_id)
         JOIN documents d USING (document_id)
@@ -504,7 +506,7 @@ def test_fast_surface_index_applies_document_scope_denies(tmp_path: Path) -> Non
 
     rows = connection.execute(
         """
-        SELECT d.document_id, d.text[o.char_start + 1:o.char_end] AS matched_text
+        SELECT d.document_id, d.body[o.char_start + 1:o.char_end] AS matched_text
         FROM word_occurrences o
         JOIN lemmas l USING (lemma_id)
         JOIN documents d USING (document_id)
@@ -552,7 +554,7 @@ def test_fast_surface_index_accepts_token_denies(tmp_path: Path) -> None:
 
     rows = connection.execute(
         """
-        SELECT d.document_id, d.text[o.char_start + 1:o.char_end] AS matched_text
+        SELECT d.document_id, d.body[o.char_start + 1:o.char_end] AS matched_text
         FROM word_occurrences o
         JOIN lemmas l USING (lemma_id)
         JOIN documents d USING (document_id)

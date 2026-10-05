@@ -44,13 +44,14 @@ def normalize_documents(
         {
             "document_id": frame[id_col].astype(str).astype(object),
             "timestamp": pd.to_datetime(frame[timestamp_col], utc=False, errors="coerce"),
-            "text": frame[text_col].astype(str).astype(object),
+            "title": pd.Series([None] * len(frame), dtype=object),
+            "body": frame[text_col].astype(str).astype(object),
             "source_file": pd.Series([str(source_file)] * len(frame), dtype=object),
         }
     )
     if normalized["document_id"].isna().any():
         raise IngestError("Document ids must not be null")
-    if normalized["text"].isna().any():
+    if normalized["body"].isna().any():
         raise IngestError("Document text must not be null")
     if normalized["timestamp"].isna().any():
         raise IngestError("Timestamps must be parseable")
@@ -77,7 +78,16 @@ def normalize_documents(
 
     return cast(
         pd.DataFrame,
-        normalized.loc[:, ["document_id", "timestamp", "text", "metadata", "source_file"]].copy(),
+        normalized.loc[
+            :, [
+                "document_id",
+                "timestamp",
+                "title",
+                "body",
+                "metadata",
+                "source_file",
+            ]
+        ].copy(),
     )
 
 
@@ -109,8 +119,16 @@ def ingest_corpus(
             SELECT d.document_id
             FROM documents d
             JOIN _tracecc_documents incoming USING (document_id)
-            WHERE d.text IS DISTINCT FROM incoming.text
+            WHERE d.title IS DISTINCT FROM incoming.title
+               OR d.body IS DISTINCT FROM incoming.body
                OR d.timestamp IS DISTINCT FROM incoming.timestamp
+               OR d.metadata IS DISTINCT FROM incoming.metadata::JSON
+            """
+        )
+        connection.execute(
+            """
+            UPDATE documents SET occurrences_indexed = false
+            WHERE document_id IN (SELECT document_id FROM _tracecc_changed_documents)
             """
         )
         connection.execute(
@@ -127,12 +145,15 @@ def ingest_corpus(
         )
         connection.execute(
             """
-            INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
-            SELECT document_id, timestamp, text, metadata::JSON, source_file
+            INSERT INTO documents (
+                document_id, timestamp, title, body, metadata, source_file
+            )
+            SELECT document_id, timestamp, title, body, metadata::JSON, source_file
             FROM _tracecc_documents
             ON CONFLICT (document_id) DO UPDATE SET
                 timestamp = excluded.timestamp,
-                text = excluded.text,
+                title = excluded.title,
+                body = excluded.body,
                 metadata = excluded.metadata,
                 source_file = excluded.source_file
             """

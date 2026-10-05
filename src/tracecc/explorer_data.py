@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 from tracecc.inventory import (
+    DEFAULT_MUTUAL_K,
     CommunitySummary,
     cluster_occurrences,
     occurrence_vectors,
@@ -65,7 +66,7 @@ def search_terms(
     frame = connection.execute(
         """
         SELECT l.lemma AS concept_id, l.lemma AS display_term,
-            count(*) FILTER (WHERE e.suppressed = false) AS occurrence_count
+            count(*) AS occurrence_count
         FROM lemmas l
         JOIN lemma_occurrence_embeddings e USING (lemma_id)
         WHERE ? = '%%' OR lower(l.lemma) LIKE ?
@@ -98,7 +99,7 @@ def concept_timeline(
         SELECT CAST(timestamp AS DATE) AS day, COUNT(*) AS occurrence_count
         FROM lemma_occurrence_embeddings e
         JOIN lemmas l USING (lemma_id)
-        WHERE l.lemma = ? AND e.suppressed = false
+        WHERE l.lemma = ?
         GROUP BY day
         ORDER BY day
         """,
@@ -155,7 +156,7 @@ def analyze_manual_selection(
     sample_fraction: float = 0.30,
     min_sample: int = 500,
     max_sample: int = 2000,
-    mutual_k: int = 20,
+    mutual_k: int = DEFAULT_MUTUAL_K,
     tiny_fraction: float = 0.02,
     snippet_top: int = 5,
     snippet_context_words: int = 12,
@@ -218,6 +219,7 @@ def analyze_manual_selection(
         tiny_fraction=tiny_fraction,
         seed=seed,
     )
+    joint["vector"] = list(cluster_result.vectors)
     communities = summarize_joint_communities(
         joint,
         cluster_result.labels,

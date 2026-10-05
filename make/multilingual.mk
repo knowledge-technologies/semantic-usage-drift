@@ -15,24 +15,18 @@ ML_EMBEDDING_DTYPE ?= bfloat16
 ML_EMBEDDING_DEVICES ?= 0
 ML_REPORT_DIR ?= reports/ml_keyword_senses
 ML_SENSE_REPORT ?= $(ML_REPORT_DIR)/sense_report.html
-ML_SENSE_MAX_SAMPLE ?= 30000
+ML_SENSE_MAX_SAMPLE ?= 50000
 ML_SENSE_CONTEXT_WORDS ?= 10
 ML_SENSE_RANKING_BIN ?= quarter
 ML_SENSE_NULL_PERMUTATIONS ?= 100
 ML_SENSE_REPORT_TITLE ?= Whole-Timeline Multilingual Sense Report
-ML_DEDUP_MAX_SAMPLE ?= 30000
-ML_DEDUP_PASSES ?= 3
-ML_DEDUP_CONTEXT_WORDS ?= 10
-ML_DEDUP_TOP_PER_CLUSTER ?= 100
-ML_DEDUP_MIN_CLUSTER_SIZE ?= 20
-
 ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
 ML_EMBED_STAMP := $(STATE_DIR)/ml-embed.stamp
-ML_DEDUP_STAMP := $(STATE_DIR)/ml-dedup.stamp
 ML_REPORT_STAMP := $(STATE_DIR)/ml-report.stamp
 
 ML_INDEX_SOURCES := \
 	scripts/run_multilingual_senses.py \
+	src/tracecc/dedup.py \
 	src/tracecc/db.py \
 	src/tracecc/multilingual_corpus.py \
 	src/tracecc/pipeline_state.py \
@@ -96,14 +90,6 @@ $(STATE_DIR)/ml-report.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > ML_SENSE_RANKING_BIN=$(ML_SENSE_RANKING_BIN)
 > ML_SENSE_NULL_PERMUTATIONS=$(ML_SENSE_NULL_PERMUTATIONS)
 > ML_SENSE_REPORT_TITLE=$(ML_SENSE_REPORT_TITLE))
-
-$(STATE_DIR)/ml-dedup.params: Makefile make/multilingual.mk | $(STATE_DIR)
-> $(call write_param_file,ML_DB=$(ML_DB)
-> ML_DEDUP_MAX_SAMPLE=$(ML_DEDUP_MAX_SAMPLE)
-> ML_DEDUP_PASSES=$(ML_DEDUP_PASSES)
-> ML_DEDUP_CONTEXT_WORDS=$(ML_DEDUP_CONTEXT_WORDS)
-> ML_DEDUP_TOP_PER_CLUSTER=$(ML_DEDUP_TOP_PER_CLUSTER)
-> ML_DEDUP_MIN_CLUSTER_SIZE=$(ML_DEDUP_MIN_CLUSTER_SIZE))
 
 prepare-remote-dir:
 > $(SSH) $(REMOTE_HOST) "mkdir -p $(REMOTE_DIR)"
@@ -173,20 +159,7 @@ $(ML_EMBED_STAMP): $(ML_INDEX_STAMP) $(ML_DB) $(ML_EMBED_SOURCES) $(STATE_DIR)/m
 ml-embed: $(ML_EMBED_STAMP)
 .PHONY: ml-embed
 
-$(ML_DEDUP_STAMP): $(ML_EMBED_STAMP) $(ML_DB) $(STATE_DIR)/ml-dedup.params $(ML_REPORT_SOURCES) | $(STATE_DIR)
-> python -m tracecc.cli suppress-duplicate-occurrences \
->   --db $(ML_DB) \
->   --max-sample $(ML_DEDUP_MAX_SAMPLE) \
->   --passes $(ML_DEDUP_PASSES) \
->   --context-words $(ML_DEDUP_CONTEXT_WORDS) \
->   --top-per-cluster $(ML_DEDUP_TOP_PER_CLUSTER) \
->   --min-cluster-size $(ML_DEDUP_MIN_CLUSTER_SIZE)
-> touch $@
-
-ml-dedup: $(ML_DEDUP_STAMP)
-.PHONY: ml-dedup
-
-$(ML_REPORT_STAMP): $(ML_DEDUP_STAMP) $(ML_DB) $(STATE_DIR)/ml-report.params $(ML_REPORT_SOURCES) | $(STATE_DIR)
+$(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(ML_DB) $(STATE_DIR)/ml-report.params $(ML_REPORT_SOURCES) | $(STATE_DIR)
 > python -m tracecc.cli sense-report \
 >   --db $(ML_DB) \
 >   --out $(ML_SENSE_REPORT) \

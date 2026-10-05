@@ -14,6 +14,77 @@ oriented:
 The older social-services, PELT segmentation, prototype-sketch, AUC, and heatmap
 workflow has been removed.
 
+## Python architecture
+
+The maintained Python code is organized around this data flow:
+
+```text
+CSV/Parquet documents
+  -> OCR and Unicode cleanup
+  -> DuckDB document storage
+  -> target-rule occurrence indexing
+  -> OCR-aware occurrence deduplication
+  -> contextual target-span embeddings of canonical occurrences
+  -> Leiden sense clustering and temporal-change reports
+```
+
+The core package lives under `src/tracecc`:
+
+- `clean.py` and `text.py` normalize scraped text and remove likely OCR artifacts
+  while preserving the source offsets needed to locate target spans.
+- `db.py` and `ingest.py` manage the DuckDB schema and CSV/Parquet ingestion.
+  The database stores document titles and bodies separately, canonical concepts,
+  body-relative occurrence offsets, occurrence embeddings, and pipeline
+  configuration hashes. Re-ingesting changed text or timestamps invalidates the
+  affected derived rows.
+- `target_rules.py` resolves ordered surface, lemma, case-sensitive, multiword,
+  glob, span-deny, and document-deny rules into canonical concept occurrences.
+  Only article bodies are searched; titles cannot create occurrences or affect
+  deduplication or frequency counts. Exact duplicate documents are removed before
+  occurrence indexing.
+- `embeddings.py` tokenizes each complete article body once, then derives
+  overlapping windows of at most 128 model tokens with an approximately 64-token
+  stride adjusted to whitespace-word boundaries. Windows without a target are
+  discarded. Each occurrence uses the retained window that puts its target closest
+  to the model-input center, and every selected window is encoded only once even
+  when it contains several targets. To give boundary targets useful
+  context, up to 32 title tokens are prepended to the opening boundary window
+  and appended to the final partial body window; titles remain context only. The
+  final-layer subtokens overlapping each target are averaged and L2-normalized.
+- `occurrence_pipeline.py` coordinates occurrence indexing and embedding batches,
+  including multi-GPU workers and staging-table validation before atomically
+  replacing live embeddings.
+- `dedup.py` builds a temporary per-concept MinHash sidecar, verifies candidates
+  with RapidFuzz, and assigns duplicate occurrences to the oldest canonical row
+  before any embeddings are produced.
+- `inventory.py` prepares framing vectors by removing frequent target-form
+  centroids and applying partial PCA whitening, constructs an unweighted
+  reciprocal nearest-neighbor graph, and stabilizes Leiden with edge consensus:
+  edges are reweighted by the squared fraction of initial runs that place their
+  endpoints together, followed by a multi-run medoid partition. Independent,
+  fully converged Leiden seeds run in parallel worker processes. It then computes
+  Leiden microcommunity centroids and merges them by exact cosine average-linkage,
+  stopping before a merge would combine two
+  supported Leiden cores. Ambiguous residual communities remain separate, and
+  deterministic ordering makes the result independent of Leiden's numeric labels.
+  It then selects representative contexts and measures how strongly the resulting
+  sense distribution depends on calendar time. Ranking
+  uses a reliability-gated, permutation-corrected normalized mutual-information
+  score, with additional emergence and early-versus-late diagnostics.
+- `explorer_data.py` implements balanced baseline/current period comparisons, and
+  `explorer.py` presents them through the standalone Dash application.
+- `pipeline_state.py` records stable hashes of input and model configuration so a
+  run can report whether an indexing or embedding stage is current.
+- `cli.py` provides the installed `tracecc` commands. Full multilingual indexing
+  and embedding orchestration lives in `scripts/run_multilingual_senses.py`, not
+  in a single general CLI command.
+
+Supporting Python programs under `scripts/` provide high-throughput DuckDB and
+Polars cleaners, cleaning audits, and output comparisons. The
+`slovene-demo/trace_word_usage_report.py` program fuzzy-matches inflected forms in
+the 1997/2018 Slovene word-usage dataset, runs the same occurrence pipeline, and
+writes an HTML comparison report.
+
 ## Setup
 
 TRACE requires Python 3.12 or newer. Install the project and its dependencies with
@@ -39,7 +110,6 @@ rules in `data/ml_kw_targets.txt`.
 make ml-cleaned  # combine and clean source shards
 make ml-index    # ingest documents and resolve target occurrences
 make ml-embed    # produce contextual occurrence embeddings
-make ml-dedup    # mark near-duplicate embeddings as suppressed
 make ml-report   # write the HTML sense report
 make ml-run      # run all of the above
 ```
@@ -50,7 +120,7 @@ Important defaults can be overridden on the command line or in `.config.mk`:
 ML_MODEL = /path/to/local/model
 ML_EMBEDDING_DEVICES = 0,1
 ML_BATCH_SIZE = 512
-ML_SENSE_MAX_SAMPLE = 30000
+ML_SENSE_MAX_SAMPLE = 50000
 ML_SENSE_RANKING_BIN = quarter
 ```
 
@@ -91,29 +161,38 @@ Each rule has the form
 Rules can include files; see the comments and multilingual examples in
 `data/ml_kw_targets.txt`.
 
-Changing the rule set reconciles occurrences transactionally. Occurrences that
-still resolve to the same identifiers retain their embeddings, removed matches
-lose their dependent embeddings first, and newly added matches remain ready for
-the next embedding run. Re-ingesting changed document text or timestamps
-invalidates derived rows for those documents; unchanged documents keep theirs.
+New and changed documents are marked for occurrence indexing during ingestion.
+Their complete occurrence sets are extracted and classified in one transaction;
+new numeric `occurrence_row_id` values are assigned directly, without matching or
+hashing document/span tuples. Each affected concept is deduplicated before commit.
+Unchanged documents are not reprocessed, and removed or newly duplicate rows lose
+their embeddings while unchanged canonical rows retain them.
 
-## CLI and schema migrations
+## CLI and database schema
 
 The general CLI supports corpus preparation, schema management, report generation,
-and deduplication:
+and report generation:
 
 ```bash
 tracecc init-db --db trace.duckdb
-tracecc migrate-db --db trace.duckdb
 tracecc clean-corpus raw.parquet cleaned.parquet --text-col body
 tracecc ingest corpus.parquet --db trace.duckdb \
   --id-col document_id --text-col text --timestamp-col timestamp
-tracecc suppress-duplicate-occurrences --db trace.duckdb
 tracecc sense-report --db trace.duckdb --out reports/sense_report.html
 ```
 
-Schema migrations are additive and versioned in the `schema_migrations` table.
-Opening a connection never drops legacy or unrelated durable tables.
+Occurrence deduplication runs during target indexing, before embedding. The target
+itself is excluded and the left and right contexts are normalized separately for
+OCR noise (Unicode NFKC, soft-hyphen removal, line-break dehyphenation, casefolding,
+and Unicode letter/number filtering). Each side stores a 24-byte signature: six
+16-bit token-bigram MinHashes plus six 16-bit character-fivegram MinHashes. The
+temporary sidecar uses strict three-value or paired two-value bands to generate
+candidates, and RapidFuzz verifies them at 80% similarity. Only canonical rows
+retain signatures; duplicate rows store `duplicate_of`, pointing directly to the
+oldest verified canonical `occurrence_row_id`, and never receive an embedding row.
+
+The project is pre-release and does not maintain schema compatibility. Rebuild an
+older database when the schema changes; unrelated durable tables are not dropped.
 
 ## Interactive explorer
 

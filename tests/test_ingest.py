@@ -93,15 +93,17 @@ def test_reingesting_changed_text_invalidates_derived_rows(tmp_path: Path) -> No
     connection.execute(
         """
         INSERT INTO word_occurrences
-        (occurrence_id, lemma_id, document_id, char_start, char_end, timestamp)
-        VALUES ('o1', 1, 'a', 0, 3, '2020-01-01')
+        (occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp,
+         left_minhash, right_minhash)
+        VALUES (1, 1, 'a', 0, 3, '2020-01-01', from_hex(repeat('00', 24)),
+                from_hex(repeat('00', 24)))
         """
     )
     connection.execute(
         """
         INSERT INTO lemma_occurrence_embeddings
-        (occurrence_id, lemma_id, document_id, timestamp, model_name, dimension, vector)
-        VALUES ('o1', 1, 'a', '2020-01-01', 'test', 2, [1.0, 0.0])
+        (occurrence_row_id, lemma_id, document_id, timestamp, model_name, dimension, vector)
+        VALUES (1, 1, 'a', '2020-01-01', 'test', 2, [1.0, 0.0])
         """
     )
     pd.DataFrame(

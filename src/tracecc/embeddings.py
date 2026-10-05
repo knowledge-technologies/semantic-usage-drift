@@ -45,6 +45,21 @@ class OccurrenceContext:
 
 
 @dataclass(frozen=True)
+class TokenWindowContext:
+    """One occurrence assigned to a shared, already-tokenized model window."""
+
+    occurrence_id: str
+    document_id: str
+    concept_id: str
+    timestamp: object
+    window_id: int
+    input_ids: list[int]
+    attention_mask: list[int]
+    target_token_ids: list[int]
+    token_type_ids: list[int] | None = None
+
+
+@dataclass(frozen=True)
 class CenteredTokenSlice:
     """Tokenizer output sliced around a target span and padded to max length."""
 
@@ -287,6 +302,67 @@ class TransformerSpanEmbedder:
             context_index = context_indexes[row_index]
             pooled = hidden_states[row_index, token_slice.target_token_ids, :].mean(axis=0)
             vectors[context_index] = l2_normalize(pooled).tolist()
+        return vectors, failures
+
+    def encode_token_windows(
+        self,
+        contexts: Sequence[TokenWindowContext],
+    ) -> tuple[list[list[float]], list[str | None]]:
+        """Encode each shared token window once and pool all assigned targets."""
+        if not contexts:
+            return [], []
+
+        windows: dict[int, TokenWindowContext] = {}
+        for context in contexts:
+            existing = windows.setdefault(context.window_id, context)
+            if (
+                existing.input_ids != context.input_ids
+                or existing.attention_mask != context.attention_mask
+                or existing.token_type_ids != context.token_type_ids
+            ):
+                raise ValueError(f"inconsistent prepared window {context.window_id}")
+
+        ordered_windows = list(windows.values())
+        model_inputs = {
+            "input_ids": torch.tensor(
+                [window.input_ids for window in ordered_windows],
+                dtype=torch.long,
+                device=self.device,
+            ),
+            "attention_mask": torch.tensor(
+                [window.attention_mask for window in ordered_windows],
+                dtype=torch.long,
+                device=self.device,
+            ),
+        }
+        if ordered_windows[0].token_type_ids is not None:
+            model_inputs["token_type_ids"] = torch.tensor(
+                [window.token_type_ids for window in ordered_windows],
+                dtype=torch.long,
+                device=self.device,
+            )
+
+        with torch.inference_mode():
+            if self.device == "cuda" and self.torch_dtype is not None:
+                with torch.autocast(device_type="cuda", dtype=self.torch_dtype):
+                    output = self.model(**model_inputs)
+            else:
+                output = self.model(**model_inputs)
+        hidden = output.last_hidden_state.float().cpu().numpy()
+        window_rows = {window.window_id: index for index, window in enumerate(ordered_windows)}
+
+        vectors: list[list[float]] = []
+        failures: list[str | None] = []
+        for context in contexts:
+            if not context.target_token_ids:
+                vectors.append([])
+                failures.append("target span did not map to tokenizer subtokens")
+                continue
+            pooled = hidden[
+                window_rows[context.window_id], context.target_token_ids, :
+            ].mean(axis=0)
+            vectors.append(l2_normalize(pooled).tolist())
+            failures.append(None)
         return vectors, failures
 
 

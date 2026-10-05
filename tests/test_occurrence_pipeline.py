@@ -10,6 +10,7 @@ from tracecc.embeddings import OccurrenceContext
 from tracecc.ingest import ingest_corpus
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
+    _token_window_records_for_document,
     embed_word_occurrences,
     index_mwe_occurrences,
     index_word_occurrences,
@@ -59,6 +60,243 @@ class FailingOccurrenceEmbedder:
         contexts: list[OccurrenceContext],
     ) -> tuple[list[list[float]], list[str | None]]:
         raise RuntimeError("simulated embedding failure")
+
+
+class FakeWindowTokenizer:
+    """Small BERT-shaped tokenizer for testing shared-window layout."""
+
+    pad_token_id = 0
+
+    def __init__(self) -> None:
+        self.token_ids: dict[str, int] = {}
+
+    def __call__(self, text: str, **kwargs: object) -> dict[str, object]:
+        ids: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        cursor = 0
+        for word in text.split():
+            start = text.index(word, cursor)
+            end = start + len(word)
+            cursor = end
+            ids.append(self.token_ids.setdefault(word, 1000 + len(self.token_ids)))
+            offsets.append((start, end))
+        result: dict[str, object] = {"input_ids": ids}
+        if kwargs.get("return_offsets_mapping"):
+            result["offset_mapping"] = offsets
+        return result
+
+    def num_special_tokens_to_add(self, *, pair: bool) -> int:
+        return 3 if pair else 2
+
+    def build_inputs_with_special_tokens(
+        self,
+        first_ids: list[int],
+        second_ids: list[int] | None = None,
+    ) -> list[int]:
+        if second_ids is None:
+            return [101, *first_ids, 102]
+        return [101, *first_ids, 102, *second_ids, 102]
+
+    def get_special_tokens_mask(
+        self,
+        first_ids: list[int],
+        second_ids: list[int] | None = None,
+        *,
+        already_has_special_tokens: bool,
+    ) -> list[int]:
+        if already_has_special_tokens:
+            assert second_ids is None
+            return [int(token in {101, 102}) for token in first_ids]
+        if second_ids is None:
+            return [1, *([0] * len(first_ids)), 1]
+        return [1, *([0] * len(first_ids)), 1, *([0] * len(second_ids)), 1]
+
+    def create_token_type_ids_from_sequences(
+        self,
+        first_ids: list[int],
+        second_ids: list[int] | None = None,
+    ) -> list[int]:
+        if second_ids is None:
+            return [0] * (len(first_ids) + 2)
+        return [0] * (len(first_ids) + 2) + [1] * (len(second_ids) + 1)
+
+
+class CountingWindowEmbedder:
+    max_length = 12
+
+    def __init__(self) -> None:
+        self.tokenizer = FakeWindowTokenizer()
+        self.encoded_window_ids: list[int] = []
+
+    def encode_token_windows(self, contexts):  # type: ignore[no-untyped-def]
+        self.encoded_window_ids.extend(sorted({context.window_id for context in contexts}))
+        vectors = []
+        for context in contexts:
+            vector = np.zeros(DEFAULT_EMBEDDING_DIM, dtype=float)
+            vector[int(context.occurrence_id) % DEFAULT_EMBEDDING_DIM] = 1.0
+            vectors.append(vector.tolist())
+        return vectors, [None] * len(contexts)
+
+
+class SplitWordTokenizer(FakeWindowTokenizer):
+    """Tokenizer that represents every whitespace word with two subtokens."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_piece_ids: set[int] = set()
+
+    def __call__(self, text: str, **kwargs: object) -> dict[str, object]:
+        ids: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        cursor = 0
+        for word in text.split():
+            start = text.index(word, cursor)
+            end = start + len(word)
+            cursor = end
+            first_id = self.token_ids.setdefault(word, 2000 + (2 * len(self.token_ids)))
+            middle = start + max(1, len(word) // 2)
+            ids.extend([first_id, first_id + 1])
+            offsets.extend([(start, middle), (middle, end)])
+            self.first_piece_ids.add(first_id)
+        result: dict[str, object] = {"input_ids": ids}
+        if kwargs.get("return_offsets_mapping"):
+            result["offset_mapping"] = offsets
+        return result
+
+
+def _window_test_row(
+    occurrence_id: int,
+    *,
+    token_index: int,
+    title: str,
+    body: str,
+) -> tuple[object, ...]:
+    words = body.split()
+    char_start = sum(len(word) + 1 for word in words[:token_index])
+    char_end = char_start + len(words[token_index])
+    return (
+        occurrence_id,
+        "document",
+        1,
+        pd.Timestamp("2020-01-01"),
+        char_start,
+        char_end,
+        title,
+        body,
+    )
+
+
+def test_shared_windows_put_title_before_start_and_after_end_targets() -> None:
+    tokenizer = FakeWindowTokenizer()
+    body = " ".join(f"body{index}" for index in range(13))
+    rows = [
+        _window_test_row(1, token_index=0, title="title first", body=body),
+        _window_test_row(2, token_index=12, title="title first", body=body),
+    ]
+
+    records, window_count = _token_window_records_for_document(
+        rows,
+        tokenizer=tokenizer,
+        max_length=12,
+        stride=5,
+        first_window_id=10,
+    )
+
+    title_ids = {tokenizer.token_ids["title"], tokenizer.token_ids["first"]}
+    start_input, start_target = records[0][5], records[0][8]
+    end_input, end_target = records[1][5], records[1][8]
+    assert window_count == 2
+    assert max(index for index, token in enumerate(start_input) if token in title_ids) < min(
+        start_target
+    )
+    assert min(index for index, token in enumerate(end_input) if token in title_ids) > max(
+        end_target
+    )
+    assert len(start_input) == len(end_input) == 12
+
+
+def test_nearby_occurrences_share_one_prepared_window() -> None:
+    tokenizer = FakeWindowTokenizer()
+    body = " ".join(f"word{index}" for index in range(15))
+    rows = [
+        _window_test_row(1, token_index=0, title="article title", body=body),
+        _window_test_row(2, token_index=1, title="article title", body=body),
+    ]
+
+    records, window_count = _token_window_records_for_document(
+        rows,
+        tokenizer=tokenizer,
+        max_length=12,
+        stride=5,
+        first_window_id=20,
+    )
+
+    assert window_count == 1
+    assert records[0][0] == records[1][0] == 20
+    assert records[0][5] == records[1][5]
+    assert records[0][8] != records[1][8]
+
+
+def test_shared_window_boundaries_do_not_split_whitespace_words() -> None:
+    tokenizer = SplitWordTokenizer()
+    body = " ".join(f"token{index}" for index in range(12))
+    rows = [_window_test_row(1, token_index=7, title="", body=body)]
+
+    records, window_count = _token_window_records_for_document(
+        rows,
+        tokenizer=tokenizer,
+        max_length=12,
+        stride=5,
+        first_window_id=1,
+    )
+
+    input_ids = records[0][5]
+    attended = sum(records[0][6])
+    assert window_count == 1
+    assert input_ids[1] in tokenizer.first_piece_ids
+    assert input_ids[attended - 2] not in tokenizer.first_piece_ids
+    assert len(records[0][8]) == 2
+
+
+def test_occurrence_embedding_encodes_each_occupied_window_once(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "window-corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1"],
+            "text": ["alpha beta one two three four five six seven eight nine"],
+            "timestamp": ["2020-01-01"],
+        }
+    ).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection,
+        corpus,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+    )
+    connection.execute("UPDATE documents SET title = 'A useful headline'")
+    materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(["-*", "+alpha", "+beta"]),
+    )
+    embedder = CountingWindowEmbedder()
+
+    embedded_count = embed_word_occurrences(
+        connection,
+        embedder,
+        model_name="fake-window",
+        dimension=DEFAULT_EMBEDDING_DIM,
+        context_tokens=5,
+        batch_size=2,
+    )
+
+    assert embedded_count == 2
+    assert len(embedder.encoded_window_ids) == 1
+    assert connection.execute(
+        "SELECT count(*) FROM lemma_occurrence_embeddings"
+    ).fetchone() == (2,)
 
 
 def _ingest_small_corpus(connection: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
@@ -149,7 +387,6 @@ def test_default_schema_uses_occurrence_embeddings() -> None:
         "lemmas",
         "word_occurrences",
         "lemma_occurrence_embeddings",
-        "schema_migrations",
     }.issubset(tables)
     assert {
         "lemma_document_prefix",
@@ -176,7 +413,6 @@ def test_schema_setup_preserves_unrelated_legacy_tables() -> None:
     ensure_schema(connection)
 
     assert connection.execute("SELECT value FROM drift_scores").fetchone() == (7,)
-    assert connection.execute("SELECT version FROM schema_migrations").fetchall() == [(1,)]
 
 
 def test_embedding_stores_one_normalized_vector_per_occurrence(tmp_path: Path) -> None:
@@ -194,22 +430,17 @@ def test_embedding_stores_one_normalized_vector_per_occurrence(tmp_path: Path) -
 
     rows = connection.execute(
         """
-        SELECT document_id, suppressed, vector
+        SELECT document_id, vector
         FROM lemma_occurrence_embeddings
         WHERE lemma_id = ?
-        ORDER BY document_id, occurrence_id
+        ORDER BY document_id, occurrence_row_id
         """,
         [alpha_id],
     ).fetchall()
 
-    assert [(row[0], bool(row[1])) for row in rows] == [
-        ("d1", False),
-        ("d2", False),
-        ("d3", False),
-        ("d4", False),
-    ]
-    assert np.allclose(np.asarray(rows[0][2], dtype=float)[:2], [1.0, 0.0])
-    assert np.allclose(np.asarray(rows[2][2], dtype=float)[:2], [0.0, 1.0])
+    assert [row[0] for row in rows] == ["d1", "d3", "d4"]
+    assert np.allclose(np.asarray(rows[0][1], dtype=float)[:2], [1.0, 0.0])
+    assert np.allclose(np.asarray(rows[1][1], dtype=float)[:2], [0.0, 1.0])
 
 
 def test_failed_embedding_rebuild_preserves_previous_vectors(tmp_path: Path) -> None:
@@ -224,7 +455,7 @@ def test_failed_embedding_rebuild_preserves_previous_vectors(tmp_path: Path) -> 
         batch_size=2,
     )
     before = connection.execute(
-        "SELECT occurrence_id, model_name, vector FROM lemma_occurrence_embeddings ORDER BY 1"
+        "SELECT occurrence_row_id, model_name, vector FROM lemma_occurrence_embeddings ORDER BY 1"
     ).fetchall()
 
     with pytest.raises(RuntimeError, match="simulated embedding failure"):
@@ -236,7 +467,7 @@ def test_failed_embedding_rebuild_preserves_previous_vectors(tmp_path: Path) -> 
         )
 
     after = connection.execute(
-        "SELECT occurrence_id, model_name, vector FROM lemma_occurrence_embeddings ORDER BY 1"
+        "SELECT occurrence_row_id, model_name, vector FROM lemma_occurrence_embeddings ORDER BY 1"
     ).fetchall()
     assert after == before
 
@@ -287,10 +518,10 @@ def test_occurrence_embeddings_keep_multiple_occurrences_in_one_document(
     alpha_id = connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'alpha'").fetchone()[0]
     rows = connection.execute(
         """
-        SELECT document_id, occurrence_id, vector
+        SELECT document_id, occurrence_row_id, vector
         FROM lemma_occurrence_embeddings
         WHERE lemma_id = ?
-        ORDER BY document_id, occurrence_id
+        ORDER BY document_id, occurrence_row_id
         """,
         [alpha_id],
     ).fetchall()
@@ -331,8 +562,8 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     )
 
     assert occurrence_count == 14
-    assert embedded_count == 14
-    assert repeated_count == 14
+    assert embedded_count == 9
+    assert repeated_count == 9
     assert (
         connection.execute(
             """
@@ -342,7 +573,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
             """,
             [alpha_id],
         ).fetchone()
-        == (4,)
+        == (3,)
     )
     tables = {
         str(row[0])
@@ -363,7 +594,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     assert "alpha new beta" in set(contexts["snippet"])
 
 
-def test_occurrence_embedding_keeps_duplicate_target_contexts(tmp_path: Path) -> None:
+def test_occurrence_embedding_uses_only_canonical_target_contexts(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "corpus.csv"
@@ -404,18 +635,18 @@ def test_occurrence_embedding_keeps_duplicate_target_contexts(tmp_path: Path) ->
         SELECT document_id
         FROM lemma_occurrence_embeddings
         WHERE lemma_id = ?
-        ORDER BY document_id, occurrence_id
+        ORDER BY document_id, occurrence_row_id
         """,
         [alpha_id],
     ).fetchall()
 
     assert occurrence_count == 3
-    assert embedded_count == 3
-    assert {context.document_id for context in embedder.contexts} == {"d1", "d2", "d3"}
-    assert [str(row[0]) for row in rows] == ["d1", "d2", "d3"]
+    assert embedded_count == 2
+    assert {context.document_id for context in embedder.contexts} == {"d1", "d3"}
+    assert [str(row[0]) for row in rows] == ["d1", "d3"]
 
 
-def test_occurrence_embedding_keeps_near_duplicate_target_contexts(
+def test_occurrence_embedding_drops_near_duplicate_target_contexts(
     tmp_path: Path,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -460,11 +691,11 @@ def test_occurrence_embedding_keeps_near_duplicate_target_contexts(
     )
 
     assert occurrence_count == 3
-    assert embedded_count == 3
-    assert [context.document_id for context in embedder.contexts] == ["d1", "d2", "d3"]
+    assert embedded_count == 2
+    assert {context.document_id for context in embedder.contexts} == {"d1", "d3"}
 
 
-def test_occurrence_embedding_keeps_near_duplicate_document_context_groups(
+def test_occurrence_embedding_drops_near_duplicate_document_context_groups(
     tmp_path: Path,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -507,8 +738,74 @@ def test_occurrence_embedding_keeps_near_duplicate_document_context_groups(
     )
 
     assert occurrence_count == 3
-    assert embedded_count == 3
-    assert {context.document_id for context in embedder.contexts} == {"d1", "d2", "d3"}
+    assert embedded_count == 2
+    assert {context.document_id for context in embedder.contexts} == {"d1", "d3"}
+
+    occurrence_rows = connection.execute(
+        """
+        SELECT occurrence_row_id, document_id, duplicate_of,
+               octet_length(left_minhash), octet_length(right_minhash)
+        FROM word_occurrences
+        ORDER BY timestamp, document_id
+        """
+    ).fetchall()
+    canonical_id = int(occurrence_rows[0][0])
+    assert occurrence_rows == [
+        (canonical_id, "d1", None, 24, 24),
+        (int(occurrence_rows[1][0]), "d2", canonical_id, None, None),
+        (int(occurrence_rows[2][0]), "d3", None, 24, 24),
+    ]
+    assert connection.execute(
+        """
+        SELECT count(*)
+        FROM lemma_occurrence_embeddings e
+        JOIN word_occurrences o USING (occurrence_row_id)
+        WHERE o.duplicate_of IS NOT NULL
+        """
+    ).fetchone() == (0,)
+
+
+def test_reindex_preserves_ids_and_promotes_a_late_older_canonical(tmp_path: Path) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "corpus.csv"
+    text = (
+        "carbon dioxide is the most important greenhouse gas alpha causes global "
+        "warming and raises atmospheric temperature in recent decades"
+    )
+    pd.DataFrame({
+        "document_id": ["later"],
+        "text": [text],
+        "timestamp": ["2020-01-02"],
+    }).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+    )
+    rules = rules_from_lines(["-*", "+alpha:concept=alpha"])
+    materialize_target_rule_occurrences(connection, rules)
+    later_id = int(connection.execute(
+        "SELECT occurrence_row_id FROM word_occurrences"
+    ).fetchone()[0])
+    materialize_target_rule_occurrences(connection, rules)
+    assert connection.execute(
+        "SELECT occurrence_row_id FROM word_occurrences"
+    ).fetchone() == (later_id,)
+
+    pd.DataFrame({
+        "document_id": ["older"],
+        "text": [text.replace("dioxide", "diox1de")],
+        "timestamp": ["2020-01-01"],
+    }).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+    )
+    materialize_target_rule_occurrences(connection, rules)
+    rows = connection.execute(
+        "SELECT occurrence_row_id, document_id, duplicate_of FROM word_occurrences "
+        "ORDER BY timestamp"
+    ).fetchall()
+    older_id = int(rows[0][0])
+    assert rows == [(older_id, "older", None), (later_id, "later", older_id)]
 
 
 def test_target_rule_indexing_removes_exact_duplicate_documents(tmp_path: Path) -> None:

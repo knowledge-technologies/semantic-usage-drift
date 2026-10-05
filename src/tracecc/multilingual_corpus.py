@@ -112,7 +112,8 @@ def ingest_multilingual_csv_native(
         """
         ON CONFLICT (document_id) DO UPDATE SET
             timestamp = excluded.timestamp,
-            text = excluded.text,
+            title = excluded.title,
+            body = excluded.body,
             metadata = excluded.metadata,
             source_file = excluded.source_file
         """
@@ -127,7 +128,8 @@ def ingest_multilingual_csv_native(
                 TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
                 TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
             ) AS timestamp,
-            COALESCE(title, '') || '\n\n' || COALESCE(body, '') AS text,
+            COALESCE(title, '') AS title,
+            COALESCE(body, '') AS body,
             json_object(
                 'created', created,
                 'categories', categories,
@@ -160,13 +162,29 @@ def ingest_multilingual_csv_native(
         if update_existing:
             connection.execute(
                 f"""
+                UPDATE documents SET occurrences_indexed = false
+                WHERE document_id IN (
+                    SELECT current.document_id
+                    FROM documents current
+                    JOIN {staging_table} incoming USING (document_id)
+                    WHERE current.title IS DISTINCT FROM incoming.title
+                       OR current.body IS DISTINCT FROM incoming.body
+                       OR current.timestamp IS DISTINCT FROM incoming.timestamp
+                       OR current.metadata IS DISTINCT FROM incoming.metadata
+                )
+                """
+            )
+            connection.execute(
+                f"""
                 DELETE FROM lemma_occurrence_embeddings
                 WHERE document_id IN (
                     SELECT current.document_id
                     FROM documents current
                     JOIN {staging_table} incoming USING (document_id)
-                    WHERE current.text IS DISTINCT FROM incoming.text
+                    WHERE current.title IS DISTINCT FROM incoming.title
+                       OR current.body IS DISTINCT FROM incoming.body
                        OR current.timestamp IS DISTINCT FROM incoming.timestamp
+                       OR current.metadata IS DISTINCT FROM incoming.metadata
                 )
                 """
             )
@@ -177,15 +195,19 @@ def ingest_multilingual_csv_native(
                     SELECT current.document_id
                     FROM documents current
                     JOIN {staging_table} incoming USING (document_id)
-                    WHERE current.text IS DISTINCT FROM incoming.text
+                    WHERE current.title IS DISTINCT FROM incoming.title
+                       OR current.body IS DISTINCT FROM incoming.body
                        OR current.timestamp IS DISTINCT FROM incoming.timestamp
+                       OR current.metadata IS DISTINCT FROM incoming.metadata
                 )
                 """
             )
         connection.execute(
             f"""
-            INSERT INTO documents (document_id, timestamp, text, metadata, source_file)
-            SELECT document_id, timestamp, text, metadata, source_file
+            INSERT INTO documents (
+                document_id, timestamp, title, body, metadata, source_file
+            )
+            SELECT document_id, timestamp, title, body, metadata, source_file
             FROM {staging_table}
             {conflict_clause}
             """

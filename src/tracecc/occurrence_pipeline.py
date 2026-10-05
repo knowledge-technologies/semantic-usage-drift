@@ -12,13 +12,18 @@ import tempfile
 import traceback
 from collections.abc import Iterable, Sequence
 from functools import lru_cache
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 import duckdb
 import numpy as np
 import pandas as pd
 
-from tracecc.embeddings import OccurrenceContext, l2_normalize
+from tracecc.embeddings import (
+    DEFAULT_MAX_LENGTH,
+    OccurrenceContext,
+    TokenWindowContext,
+    l2_normalize,
+)
 from tracecc.progress import progress_iter, progress_message
 from tracecc.text import (
     TextSpan,
@@ -31,6 +36,7 @@ WORD_TOKEN_PATTERN = re.compile(r"\b[\w]+\b", re.UNICODE)
 DEFAULT_EMBEDDING_DIM = 32
 _EMBEDDING_CANDIDATE_TABLE_PREFIX = "_tracecc_embedding_candidates"
 _EMBEDDING_STAGING_TABLE = "_tracecc_occurrence_embeddings_staging"
+TITLE_PREFIX_MAX_TOKENS = 32
 
 
 class OccurrenceEmbedder(Protocol):
@@ -80,12 +86,6 @@ def iter_word_spans(
         if not lemma:
             continue
         yield lemma, TextSpan(match.start(), match.end())
-
-
-def word_occurrence_id(*, document_id: str, lemma_id: int, span: TextSpan) -> str:
-    """Build a stable id for one indexed word occurrence."""
-    raw = f"{document_id}\0{lemma_id}\0{span.start}\0{span.end}"
-    return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
 def index_word_occurrences(
@@ -150,6 +150,66 @@ def embed_word_occurrences(
         raise ValueError("batch_size must be positive")
     candidate_table = _embedding_candidate_table_name("single")
     _create_embedding_staging_table(connection)
+    tokenizer = getattr(embedder, "tokenizer", None)
+    if tokenizer is not None and hasattr(embedder, "encode_token_windows"):
+        try:
+            total_occurrences, total_windows = _materialize_token_window_candidates(
+                connection,
+                table_name=candidate_table,
+                tokenizer=tokenizer,
+                max_length=int(getattr(embedder, "max_length", DEFAULT_MAX_LENGTH)),
+                stride=context_tokens,
+                chunk_size=max(batch_size * 4, 1000),
+                temporary=True,
+                show_progress=show_progress,
+            )
+            embedded_count = 0
+            for first_window in progress_iter(
+                range(1, total_windows + 1, batch_size),
+                enabled=show_progress,
+                total=(total_windows + batch_size - 1) // batch_size,
+                desc="Embedding shared token windows",
+                unit="batch",
+            ):
+                rows = connection.execute(
+                    f"""
+                    SELECT window_id, occurrence_id, document_id, lemma_id, timestamp,
+                           input_ids, attention_mask, token_type_ids, target_token_ids
+                    FROM {candidate_table}
+                    WHERE window_id >= ? AND window_id < ?
+                    ORDER BY window_id, occurrence_id
+                    """,
+                    [first_window, first_window + batch_size],
+                ).fetchall()
+                contexts = _token_window_contexts_from_rows(rows)
+                vectors, failures = _encode_token_window_batch(embedder, contexts)
+                records = _embedding_records(
+                    contexts,
+                    vectors,
+                    failures,
+                    model_name=model_name,
+                    dimension=dimension,
+                )
+                _insert_occurrence_embeddings(
+                    connection,
+                    records,
+                    table_name=_EMBEDDING_STAGING_TABLE,
+                )
+                embedded_count += len(records)
+            if embedded_count != total_occurrences:
+                raise RuntimeError(
+                    f"embedded {embedded_count} of {total_occurrences} occurrences"
+                )
+            _replace_occurrence_embeddings(
+                connection,
+                expected_count=embedded_count,
+                model_name=model_name,
+                dimension=dimension,
+            )
+            return embedded_count
+        finally:
+            connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
+            connection.execute(f"DROP TABLE IF EXISTS {_EMBEDDING_STAGING_TABLE}")
     total_occurrences = _materialize_embedding_candidates(
         connection,
         table_name=candidate_table,
@@ -201,7 +261,9 @@ def embed_word_occurrences(
             records: list[dict[str, object]] = []
             for context, vector, failure in zip(batch, vectors, failures, strict=True):
                 if failure is not None:
-                    continue
+                    raise RuntimeError(
+                        f"embedding failed for occurrence {context.occurrence_id}: {failure}"
+                    )
                 normalized = _normalized_embedding(vector, dimension=dimension)
                 records.append(
                     {
@@ -255,11 +317,20 @@ def embed_word_occurrences_multi_gpu(
     candidate_table = _embedding_candidate_table_name("single")
     connection = duckdb.connect(db_path)
     try:
+        from transformers import AutoTokenizer
+
         _create_embedding_staging_table(connection)
-        total_occurrences = _materialize_embedding_candidates(
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_name,
+            use_fast=True,
+            local_files_only=True,
+        )
+        total_occurrences, total_windows = _materialize_token_window_candidates(
             connection,
             table_name=candidate_table,
-            context_tokens=context_tokens,
+            tokenizer=tokenizer,
+            max_length=DEFAULT_MAX_LENGTH,
+            stride=context_tokens,
             chunk_size=max(batch_size * 4, 1000),
             temporary=False,
             show_progress=show_progress,
@@ -312,11 +383,11 @@ def embed_word_occurrences_multi_gpu(
 
         completed = 0
         progress = progress_iter(
-            range(total_occurrences),
+            range(total_windows),
             enabled=show_progress,
-            total=total_occurrences,
-            desc=f"Embedding occurrences ({len(processes)} GPUs)",
-            unit="occurrence",
+            total=total_windows,
+            desc=f"Embedding shared token windows ({len(processes)} GPUs)",
+            unit="window",
         )
         progress_iterator = iter(progress)
         try:
@@ -389,25 +460,26 @@ def sample_occurrence_contexts(
     rows = connection.execute(
         """
         SELECT
-            o.occurrence_id,
+            o.occurrence_row_id AS occurrence_id,
             o.lemma_id,
             l.lemma,
-            substring(d.text, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
+            substring(d.body, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
             o.document_id,
             o.timestamp,
             o.char_start,
             o.char_end,
-            d.metadata->>'title' AS title,
+            coalesce(d.title, d.metadata->>'title') AS title,
             d.metadata->>'media_name' AS media_name,
             d.metadata->>'language' AS language,
-            d.text
+            d.body AS text
         FROM word_occurrences o
         JOIN lemmas l USING (lemma_id)
         JOIN documents d USING (document_id)
         WHERE o.lemma_id = ?
+          AND o.duplicate_of IS NULL
           AND o.timestamp >= ?
           AND o.timestamp < ?
-        ORDER BY o.timestamp, o.occurrence_id
+        ORDER BY o.timestamp, o.occurrence_row_id
         LIMIT ?
         """,
         [lemma_id, pd.Timestamp(start), pd.Timestamp(end), limit],
@@ -492,56 +564,6 @@ def ensure_lemmas(connection: duckdb.DuckDBPyConnection, lemmas: Sequence[str]) 
     return mapping
 
 
-def store_word_occurrences(
-    connection: duckdb.DuckDBPyConnection,
-    records: list[dict[str, object]],
-    *,
-    seen_table: str | None = None,
-) -> int:
-    frame = pd.DataFrame.from_records(records)
-    for column in ["occurrence_id", "document_id"]:
-        frame[column] = frame[column].astype(str).astype(object)
-    connection.register("_tracecc_word_occurrences", frame)
-    try:
-        connection.execute(
-            """
-            INSERT INTO word_occurrences (
-                occurrence_id,
-                lemma_id,
-                document_id,
-                char_start,
-                char_end,
-                timestamp
-            )
-            SELECT
-                occurrence_id,
-                lemma_id,
-                document_id,
-                char_start,
-                char_end,
-                timestamp
-            FROM _tracecc_word_occurrences
-            ON CONFLICT (occurrence_id) DO UPDATE SET
-                lemma_id = excluded.lemma_id,
-                document_id = excluded.document_id,
-                char_start = excluded.char_start,
-                char_end = excluded.char_end,
-                timestamp = excluded.timestamp
-            """
-        )
-        if seen_table is not None:
-            connection.execute(
-                f"""
-                INSERT INTO {seen_table}
-                SELECT occurrence_id FROM _tracecc_word_occurrences
-                ON CONFLICT DO NOTHING
-                """
-            )
-    finally:
-        connection.unregister("_tracecc_word_occurrences")
-    return len(records)
-
-
 def _embedding_candidate_table_name(run_id: str) -> str:
     digest = hashlib.sha1(run_id.encode("utf-8")).hexdigest()[:16]
     return f"{_EMBEDDING_CANDIDATE_TABLE_PREFIX}_{digest}"
@@ -558,6 +580,371 @@ def _configure_duckdb_threads(connection: duckdb.DuckDBPyConnection) -> None:
     if thread_count <= 0:
         raise ValueError("TRACECC_DUCKDB_THREADS must be positive")
     connection.execute(f"SET threads = {thread_count}")
+
+
+def _materialize_token_window_candidates(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    table_name: str,
+    tokenizer: Any,
+    max_length: int,
+    stride: int,
+    chunk_size: int,
+    temporary: bool,
+    show_progress: bool,
+) -> tuple[int, int]:
+    """Assign canonical occurrences to occupied overlapping model-token windows."""
+    if max_length <= 4:
+        raise ValueError("max_length must leave room for model content tokens")
+    if stride <= 0:
+        raise ValueError("window stride must be positive")
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    table_kind = "TEMP TABLE" if temporary else "TABLE"
+    connection.execute(f"DROP TABLE IF EXISTS {table_name}")
+    connection.execute(
+        f"""
+        CREATE {table_kind} {table_name} (
+            window_id BIGINT NOT NULL,
+            occurrence_id BIGINT NOT NULL,
+            document_id TEXT NOT NULL,
+            lemma_id BIGINT NOT NULL,
+            timestamp TIMESTAMP NOT NULL,
+            input_ids INTEGER[] NOT NULL,
+            attention_mask INTEGER[] NOT NULL,
+            token_type_ids INTEGER[] NOT NULL,
+            target_token_ids INTEGER[] NOT NULL
+        )
+        """
+    )
+    total_occurrences = int(connection.execute(
+        "SELECT count(*) FROM word_occurrences WHERE duplicate_of IS NULL"
+    ).fetchone()[0])
+    if total_occurrences == 0:
+        return 0, 0
+
+    progress_message("Assigning occurrences to shared token windows", enabled=show_progress)
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_embedding_document_ids AS
+        SELECT row_number() OVER (ORDER BY document_id) AS rn, document_id
+        FROM (
+            SELECT DISTINCT document_id
+            FROM word_occurrences
+            WHERE duplicate_of IS NULL
+        )
+        """
+    )
+    document_count = int(connection.execute(
+        "SELECT count(*) FROM _tracecc_embedding_document_ids"
+    ).fetchone()[0])
+    pending_rows: list[tuple[object, ...]] = []
+    current_document: str | None = None
+    document_rows: list[tuple[object, ...]] = []
+    next_window_id = 1
+    window_count = 0
+
+    def flush_document() -> None:
+        nonlocal next_window_id, window_count
+        if not document_rows:
+            return
+        records, used_windows = _token_window_records_for_document(
+            document_rows,
+            tokenizer=tokenizer,
+            max_length=max_length,
+            stride=stride,
+            first_window_id=next_window_id,
+        )
+        pending_rows.extend(records)
+        next_window_id += used_windows
+        window_count += used_windows
+
+    def flush_records() -> None:
+        if not pending_rows:
+            return
+        frame = pd.DataFrame.from_records(
+            pending_rows,
+            columns=[
+                "window_id",
+                "occurrence_id",
+                "document_id",
+                "lemma_id",
+                "timestamp",
+                "input_ids",
+                "attention_mask",
+                "token_type_ids",
+                "target_token_ids",
+            ],
+        )
+        connection.register("_tracecc_token_window_batch", frame)
+        try:
+            connection.execute(
+                f"INSERT INTO {table_name} SELECT * FROM _tracecc_token_window_batch"
+            )
+        finally:
+            connection.unregister("_tracecc_token_window_batch")
+            pending_rows.clear()
+
+    document_chunk_size = max(1, min(chunk_size, 1000))
+    for start in range(0, document_count, document_chunk_size):
+        rows = connection.execute(
+            """
+            SELECT o.occurrence_row_id, o.document_id, o.lemma_id, o.timestamp,
+                   o.char_start, o.char_end, d.title, d.body
+            FROM _tracecc_embedding_document_ids i
+            JOIN documents d USING (document_id)
+            JOIN word_occurrences o USING (document_id)
+            WHERE i.rn > ? AND i.rn <= ?
+              AND o.duplicate_of IS NULL
+            ORDER BY o.document_id, o.char_start, o.char_end, o.occurrence_row_id
+            """,
+            [start, start + document_chunk_size],
+        ).fetchall()
+        for row in rows:
+            document_id = str(row[1])
+            if current_document is not None and document_id != current_document:
+                flush_document()
+                document_rows.clear()
+                if len(pending_rows) >= chunk_size:
+                    flush_records()
+            current_document = document_id
+            document_rows.append(row)
+    flush_document()
+    flush_records()
+    connection.execute("DROP TABLE _tracecc_embedding_document_ids")
+    return total_occurrences, window_count
+
+
+def _token_window_records_for_document(
+    rows: Sequence[tuple[object, ...]],
+    *,
+    tokenizer: Any,
+    max_length: int,
+    stride: int,
+    first_window_id: int,
+) -> tuple[list[tuple[object, ...]], int]:
+    """Build target-bearing, whitespace-aligned windows for one document."""
+    document_id = str(rows[0][1])
+    title = "" if rows[0][6] is None else str(rows[0][6])
+    body = str(rows[0][7])
+    word_matches = list(re.finditer(r"\S+", body))
+    encoded = tokenizer(
+        body,
+        add_special_tokens=False,
+        padding=False,
+        truncation=False,
+        return_offsets_mapping=True,
+    )
+    body_ids = [int(value) for value in encoded["input_ids"]]
+    offsets = [(int(start), int(end)) for start, end in encoded["offset_mapping"]]
+    title_ids = [
+        int(value)
+        for value in tokenizer(
+            title,
+            add_special_tokens=False,
+            padding=False,
+            truncation=False,
+        )["input_ids"]
+    ][-TITLE_PREFIX_MAX_TOKENS:]
+    pair_specials = int(tokenizer.num_special_tokens_to_add(pair=True))
+    single_specials = int(tokenizer.num_special_tokens_to_add(pair=False))
+    regular_capacity = max_length - single_specials
+    first_body_capacity = max_length - pair_specials - len(title_ids)
+    if regular_capacity <= 0 or (title_ids and first_body_capacity <= 0):
+        raise ValueError("max_length does not leave room for body tokens")
+
+    word_token_ranges: list[tuple[int, int]] = []
+    token_cursor = 0
+    for word in word_matches:
+        while token_cursor < len(offsets) and offsets[token_cursor][1] <= word.start():
+            token_cursor += 1
+        word_token_start = token_cursor
+        while token_cursor < len(offsets) and offsets[token_cursor][0] < word.end():
+            if offsets[token_cursor][1] > word.start():
+                token_cursor += 1
+            else:
+                break
+        if word_token_start == token_cursor:
+            raise RuntimeError(
+                f"whitespace token did not map to tokenizer subtokens in document {document_id}"
+            )
+        word_token_ranges.append((word_token_start, token_cursor))
+
+    # (char_start, char_end, token_start, token_end, placement)
+    window_specs: list[tuple[int, int, int, int, str]] = []
+
+    def body_window_specs(capacity: int) -> list[tuple[int, int, int, int, str]]:
+        specs: list[tuple[int, int, int, int, str]] = []
+        word_start = 0
+        while word_start < len(word_matches):
+            token_start = word_token_ranges[word_start][0]
+            word_end = word_start
+            while (
+                word_end < len(word_matches)
+                and word_token_ranges[word_end][1] - token_start <= capacity
+            ):
+                word_end += 1
+            if word_end == word_start:
+                # An OCR fragment longer than the complete model window cannot be
+                # included without violating the whitespace-boundary invariant.
+                word_start += 1
+                continue
+            specs.append(
+                (
+                    word_matches[word_start].start(),
+                    word_matches[word_end - 1].end(),
+                    token_start,
+                    word_token_ranges[word_end - 1][1],
+                    "body",
+                )
+            )
+            if word_end == len(word_matches):
+                break
+            desired_token_start = token_start + stride
+            next_word_start = word_start + 1
+            while (
+                next_word_start < word_end
+                and word_token_ranges[next_word_start][0] < desired_token_start
+            ):
+                next_word_start += 1
+            if next_word_start > word_start + 1:
+                next_word_start -= 1
+            word_start = next_word_start
+        return specs
+
+    regular_specs = body_window_specs(regular_capacity)
+    window_specs.extend(regular_specs)
+    if title_ids and word_matches:
+        first_specs = body_window_specs(first_body_capacity)
+        if first_specs:
+            window_specs.append((*first_specs[0][:4], "title_first"))
+        suffix_body_capacity = max_length - pair_specials - 1
+        if suffix_body_capacity > 0:
+            suffix_specs = body_window_specs(suffix_body_capacity)
+            if suffix_specs:
+                window_specs.append((*suffix_specs[-1][:4], "title_last"))
+
+    target_rows: list[tuple[tuple[object, ...], list[int]]] = []
+    for row in rows:
+        token_ids = [
+            index
+            for index, (start, end) in enumerate(offsets)
+            if start < int(row[5]) and end > int(row[4])
+        ]
+        if not token_ids:
+            raise RuntimeError(f"occurrence {row[0]} did not map to tokenizer subtokens")
+        target_rows.append((row, token_ids))
+
+    occupied_specs = {
+        spec
+        for spec in window_specs
+        if any(
+            spec[0] <= int(row[4]) and int(row[5]) <= spec[1]
+            for row, _token_ids in target_rows
+        )
+    }
+    prepared: dict[
+        tuple[int, int, int, int, str],
+        tuple[list[int], list[int], list[int], list[int]],
+    ] = {}
+    for spec in sorted(occupied_specs):
+        _char_start, _char_end, start, end, placement = spec
+        content_ids = body_ids[start:end]
+        if placement == "title_first":
+            first_ids = title_ids
+            second_ids = content_ids
+            body_content_offset = len(title_ids)
+        elif placement == "title_last":
+            suffix_room = max_length - pair_specials - len(content_ids)
+            suffix_title_ids = title_ids[-suffix_room:]
+            first_ids = content_ids
+            second_ids = suffix_title_ids
+            body_content_offset = 0
+        else:
+            first_ids = content_ids
+            second_ids = None
+            body_content_offset = 0
+        input_ids = [
+            int(value)
+            for value in tokenizer.build_inputs_with_special_tokens(first_ids, second_ids)
+        ]
+        special_mask = [
+            int(value)
+            for value in tokenizer.get_special_tokens_mask(
+                input_ids,
+                already_has_special_tokens=True,
+            )
+        ]
+        token_type_ids = [
+            int(value)
+            for value in tokenizer.create_token_type_ids_from_sequences(first_ids, second_ids)
+        ]
+        content_positions = [index for index, special in enumerate(special_mask) if not special]
+        body_positions = content_positions[
+            body_content_offset : body_content_offset + len(content_ids)
+        ]
+        attention_mask = [1] * len(input_ids)
+        pad_length = max_length - len(input_ids)
+        if pad_length < 0:
+            raise RuntimeError(f"prepared window exceeds max length for document {document_id}")
+        pad_token_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
+        input_ids.extend([pad_token_id] * pad_length)
+        attention_mask.extend([0] * pad_length)
+        token_type_ids.extend([0] * pad_length)
+        prepared[spec] = (input_ids, attention_mask, token_type_ids, body_positions)
+
+    assignments: list[
+        tuple[tuple[object, ...], tuple[int, int, int, int, str], list[int]]
+    ] = []
+    selected_windows: set[tuple[int, int, int, int, str]] = set()
+    for row, occurrence_token_ids in target_rows:
+        candidates: list[
+            tuple[float, int, tuple[int, int, int, int, str]]
+        ] = []
+        for spec in occupied_specs:
+            char_start, char_end, token_start, _token_end, placement = spec
+            if char_start > int(row[4]) or int(row[5]) > char_end:
+                continue
+            body_positions = prepared[spec][3]
+            local_target_ids = [
+                body_positions[index - token_start] for index in occurrence_token_ids
+            ]
+            target_center = float(np.mean(local_target_ids))
+            title_priority = 0 if placement != "body" else 1
+            candidates.append(
+                (abs(target_center - (max_length / 2.0)), title_priority, spec)
+            )
+        if not candidates:
+            raise RuntimeError(
+                f"occurrence {row[0]} does not fit a whitespace-aligned token window"
+            )
+        _distance, _title_priority, selected = min(candidates)
+        selected_windows.add(selected)
+        assignments.append((row, selected, occurrence_token_ids))
+
+    window_ids = {
+        key: first_window_id + index for index, key in enumerate(sorted(selected_windows))
+    }
+
+    records: list[tuple[object, ...]] = []
+    for row, key, occurrence_token_ids in assignments:
+        start = key[2]
+        input_ids, attention_mask, token_type_ids, body_positions = prepared[key]
+        local_target_ids = [body_positions[index - start] for index in occurrence_token_ids]
+        records.append(
+            (
+                window_ids[key],
+                int(row[0]),
+                document_id,
+                int(row[2]),
+                row[3],
+                input_ids,
+                attention_mask,
+                token_type_ids,
+                local_target_ids,
+            )
+        )
+    return records, len(selected_windows)
 
 
 def _materialize_embedding_candidates(
@@ -580,16 +967,17 @@ def _materialize_embedding_candidates(
         CREATE {table_kind} {table_name} AS
         WITH tokenized AS (
             SELECT
-                o.occurrence_id,
+                o.occurrence_row_id AS occurrence_id,
                 o.document_id,
                 o.lemma_id,
                 o.timestamp,
-                substring(d.text, 1, o.char_start) AS left_text,
-                substring(d.text, o.char_start + 1, o.char_end - o.char_start)
+                substring(d.body, 1, o.char_start) AS left_text,
+                substring(d.body, o.char_start + 1, o.char_end - o.char_start)
                     AS target_text,
-                substring(d.text, o.char_end + 1) AS right_text
+                substring(d.body, o.char_end + 1) AS right_text
             FROM word_occurrences o
             JOIN documents d USING (document_id)
+            WHERE o.duplicate_of IS NULL
         ),
         context_parts AS (
             SELECT
@@ -664,16 +1052,17 @@ def _load_word_contexts(
     rows = connection.execute(
         """
         SELECT
-            o.occurrence_id,
+            o.occurrence_row_id AS occurrence_id,
             o.document_id,
             o.lemma_id,
             o.timestamp,
-            d.text,
+            d.body,
             o.char_start,
             o.char_end
         FROM word_occurrences o
         JOIN documents d USING (document_id)
-        ORDER BY o.occurrence_id
+        WHERE o.duplicate_of IS NULL
+        ORDER BY o.occurrence_row_id
         LIMIT ?
         OFFSET ?
         """,
@@ -736,6 +1125,96 @@ def _candidate_contexts_from_rows(
     return contexts
 
 
+def _token_window_contexts_from_rows(
+    rows: Sequence[tuple[object, ...]],
+) -> list[TokenWindowContext]:
+    contexts: list[TokenWindowContext] = []
+    for (
+        window_id,
+        occurrence_id,
+        document_id,
+        lemma_id,
+        timestamp,
+        input_ids,
+        attention_mask,
+        token_type_ids,
+        target_token_ids,
+    ) in rows:
+        contexts.append(
+            TokenWindowContext(
+                occurrence_id=str(occurrence_id),
+                document_id=str(document_id),
+                concept_id=str(int(lemma_id)),
+                timestamp=timestamp,
+                window_id=int(window_id),
+                input_ids=[int(value) for value in input_ids],
+                attention_mask=[int(value) for value in attention_mask],
+                token_type_ids=[int(value) for value in token_type_ids],
+                target_token_ids=[int(value) for value in target_token_ids],
+            )
+        )
+    return contexts
+
+
+def _token_window_batches(
+    rows: Iterable[tuple[object, ...]],
+    *,
+    batch_windows: int,
+) -> Iterable[list[tuple[object, ...]]]:
+    """Yield assignment rows without splitting a shared window across batches."""
+    batch: list[tuple[object, ...]] = []
+    window_ids: set[int] = set()
+    for row in rows:
+        window_id = int(row[0])
+        if batch and window_id not in window_ids and len(window_ids) >= batch_windows:
+            yield batch
+            batch = []
+            window_ids = set()
+        batch.append(row)
+        window_ids.add(window_id)
+    if batch:
+        yield batch
+
+
+def _encode_token_window_batch(
+    embedder: Any,
+    contexts: list[TokenWindowContext],
+) -> tuple[list[list[float]], list[str | None]]:
+    method = getattr(embedder, "encode_token_windows", None)
+    if method is None:
+        raise TypeError("embedder does not support prepared token windows")
+    return method(contexts)
+
+
+def _embedding_records(
+    contexts: Sequence[TokenWindowContext],
+    vectors: Sequence[Sequence[float]],
+    failures: Sequence[str | None],
+    *,
+    model_name: str,
+    dimension: int,
+) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = []
+    for context, vector, failure in zip(contexts, vectors, failures, strict=True):
+        if failure is not None:
+            raise RuntimeError(
+                f"embedding failed for occurrence {context.occurrence_id}: {failure}"
+            )
+        normalized = _normalized_embedding(vector, dimension=dimension)
+        records.append(
+            {
+                "occurrence_id": context.occurrence_id,
+                "lemma_id": int(context.concept_id),
+                "document_id": context.document_id,
+                "timestamp": pd.Timestamp(context.timestamp),
+                "model_name": model_name,
+                "dimension": dimension,
+                "vector": normalized.astype(float).tolist(),
+            }
+        )
+    return records
+
+
 def _cuda_device_name(device: str) -> str:
     if device.startswith("cuda") or device == "cpu":
         return device
@@ -776,7 +1255,6 @@ def _embed_word_occurrence_gpu_worker(
 
         connection = duckdb.connect(db_path, read_only=True)
         try:
-            _ = context_tokens
             embedder = TransformerSpanEmbedder(
                 model_name,
                 device=device,
@@ -786,43 +1264,41 @@ def _embed_word_occurrence_gpu_worker(
             cursor = connection.execute(
                 f"""
                 SELECT
+                    window_id,
                     occurrence_id,
                     document_id,
                     lemma_id,
                     timestamp,
-                    context_text,
-                    target_start,
-                    target_end
+                    input_ids,
+                    attention_mask,
+                    token_type_ids,
+                    target_token_ids
                 FROM {candidate_table}
-                WHERE hash(occurrence_id) % ? = ?
+                WHERE hash(window_id) % ? = ?
+                ORDER BY window_id, occurrence_id
                 """,
                 [worker_count, worker_index],
             )
             embedded_count = 0
             batch_index = 0
-            while True:
-                rows = cursor.fetchmany(batch_size)
-                if not rows:
-                    break
-                batch = _candidate_contexts_from_rows(rows)
-                vectors, failures = embedder.encode(batch)
-                records: list[dict[str, object]] = []
-                for context, vector, failure in zip(batch, vectors, failures, strict=True):
-                    if failure is not None:
-                        continue
-                    normalized = _normalized_embedding(vector, dimension=dimension)
-                    records.append(
-                        {
-                            "occurrence_id": str(context.occurrence_id),
-                            "lemma_id": int(context.concept_id),
-                            "document_id": str(context.document_id),
-                            "timestamp": pd.Timestamp(context.timestamp),
-                            "model_name": model_name,
-                            "dimension": dimension,
-                            "vector": normalized.astype(float).tolist(),
-                        }
-                    )
-                    embedded_count += 1
+            def cursor_rows() -> Iterable[tuple[object, ...]]:
+                while True:
+                    fetched = cursor.fetchmany(max(batch_size * 4, 1000))
+                    if not fetched:
+                        return
+                    yield from fetched
+
+            for rows in _token_window_batches(cursor_rows(), batch_windows=batch_size):
+                batch = _token_window_contexts_from_rows(rows)
+                vectors, failures = embedder.encode_token_windows(batch)
+                records = _embedding_records(
+                    batch,
+                    vectors,
+                    failures,
+                    model_name=model_name,
+                    dimension=dimension,
+                )
+                embedded_count += len(records)
                 if records:
                     output_path = os.path.join(
                         output_dir,
@@ -831,7 +1307,7 @@ def _embed_word_occurrence_gpu_worker(
                     pd.DataFrame.from_records(records).to_parquet(output_path, index=False)
                     result_queue.put(("file", len(records), output_path))
                     batch_index += 1
-                progress_queue.put(len(rows))
+                progress_queue.put(len({context.window_id for context in batch}))
             result_queue.put(("done", worker_index, embedded_count))
         finally:
             connection.close()
@@ -862,7 +1338,7 @@ def _insert_occurrence_embeddings(
         connection.execute(
             f"""
             INSERT INTO {table_name} (
-                occurrence_id,
+                occurrence_row_id,
                 lemma_id,
                 document_id,
                 timestamp,
@@ -879,13 +1355,12 @@ def _insert_occurrence_embeddings(
                 dimension,
                 vector
             FROM _tracecc_lemma_occurrence_embeddings
-            ON CONFLICT (occurrence_id) DO UPDATE SET
+            ON CONFLICT (occurrence_row_id) DO UPDATE SET
                 lemma_id = excluded.lemma_id,
                 document_id = excluded.document_id,
                 timestamp = excluded.timestamp,
                 model_name = excluded.model_name,
                 dimension = excluded.dimension,
-                suppressed = false,
                 vector = excluded.vector
             """
         )
@@ -903,7 +1378,7 @@ def _insert_occurrence_embedding_parquets(
         connection.execute(
             f"""
             INSERT INTO {table_name} (
-                occurrence_id,
+                occurrence_row_id,
                 lemma_id,
                 document_id,
                 timestamp,
@@ -920,13 +1395,12 @@ def _insert_occurrence_embedding_parquets(
                 dimension,
                 vector
             FROM read_parquet(?)
-            ON CONFLICT (occurrence_id) DO UPDATE SET
+            ON CONFLICT (occurrence_row_id) DO UPDATE SET
                 lemma_id = excluded.lemma_id,
                 document_id = excluded.document_id,
                 timestamp = excluded.timestamp,
                 model_name = excluded.model_name,
                 dimension = excluded.dimension,
-                suppressed = false,
                 vector = excluded.vector
             """,
             [parquet_path],
@@ -938,13 +1412,12 @@ def _create_embedding_staging_table(connection: duckdb.DuckDBPyConnection) -> No
     connection.execute(
         f"""
         CREATE TABLE {_EMBEDDING_STAGING_TABLE} (
-            occurrence_id TEXT PRIMARY KEY,
+            occurrence_row_id BIGINT PRIMARY KEY,
             lemma_id BIGINT NOT NULL,
             document_id TEXT NOT NULL,
             timestamp TIMESTAMP NOT NULL,
             model_name TEXT NOT NULL,
             dimension INTEGER NOT NULL,
-            suppressed BOOLEAN NOT NULL DEFAULT false,
             vector FLOAT[] NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )

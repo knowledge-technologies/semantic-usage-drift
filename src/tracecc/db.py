@@ -4,8 +4,6 @@ from pathlib import Path
 
 import duckdb
 
-SCHEMA_VERSION = 1
-
 
 def connect(db_path: Path | str) -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection and ensure the phase-one schema exists."""
@@ -26,7 +24,7 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
             SELECT
                 document_id,
                 row_number() OVER (
-                    PARTITION BY text
+                    PARTITION BY title, body
                     ORDER BY timestamp, document_id
                 ) AS duplicate_rank
             FROM documents
@@ -66,42 +64,59 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
 
 
 def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
-    """Apply additive schema migrations required by the occurrence pipeline."""
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS schema_migrations (
-            version INTEGER PRIMARY KEY,
-            applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    applied = {
-        int(row[0])
-        for row in connection.execute("SELECT version FROM schema_migrations").fetchall()
+    """Create the current pre-release schema, rejecting obsolete layouts."""
+    document_columns = {
+        str(row[0])
+        for row in connection.execute(
+            """
+            SELECT column_name FROM duckdb_columns()
+            WHERE table_name = 'documents'
+            """
+        ).fetchall()
     }
-    if 1 in applied:
-        return
-
+    if document_columns and not {"title", "body"}.issubset(document_columns):
+        raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
+    columns = {
+        str(row[0])
+        for row in connection.execute(
+            """
+            SELECT column_name FROM duckdb_columns()
+            WHERE table_name = 'word_occurrences'
+            """
+        ).fetchall()
+    }
+    if columns and "occurrence_row_id" not in columns:
+        raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
     connection.execute("BEGIN TRANSACTION")
     try:
-        _apply_schema_v1(connection)
-        connection.execute("INSERT INTO schema_migrations (version) VALUES (1)")
+        next_occurrence_id = 1
+        if columns:
+            next_occurrence_id = int(connection.execute(
+                "SELECT coalesce(max(occurrence_row_id), 0) + 1 FROM word_occurrences"
+            ).fetchone()[0])
+        connection.execute(
+            "CREATE SEQUENCE IF NOT EXISTS occurrence_row_id_sequence "
+            f"START {next_occurrence_id}"
+        )
+        _create_schema(connection)
     except Exception:
         connection.execute("ROLLBACK")
         raise
     connection.execute("COMMIT")
 
 
-def _apply_schema_v1(connection: duckdb.DuckDBPyConnection) -> None:
-    """Create the occurrence-embedding schema without removing unrelated tables."""
+def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
+    """Create the transactional occurrence-deduplication schema."""
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS documents (
             document_id TEXT PRIMARY KEY,
             timestamp TIMESTAMP NOT NULL,
-            text TEXT NOT NULL,
+            title TEXT,
+            body TEXT NOT NULL,
             metadata JSON,
             source_file TEXT NOT NULL,
+            occurrences_indexed BOOLEAN NOT NULL DEFAULT false,
             ingested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """
@@ -118,12 +133,29 @@ def _apply_schema_v1(connection: duckdb.DuckDBPyConnection) -> None:
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS word_occurrences (
-            occurrence_id TEXT PRIMARY KEY,
+            occurrence_row_id BIGINT PRIMARY KEY
+                DEFAULT nextval('occurrence_row_id_sequence'),
             lemma_id BIGINT NOT NULL,
             document_id TEXT NOT NULL,
             char_start INTEGER NOT NULL,
             char_end INTEGER NOT NULL,
             timestamp TIMESTAMP NOT NULL,
+            left_minhash BLOB,
+            right_minhash BLOB,
+            duplicate_of BIGINT,
+            CHECK (char_start >= 0 AND char_end > char_start),
+            CHECK (
+                (duplicate_of IS NULL
+                    AND left_minhash IS NOT NULL
+                    AND right_minhash IS NOT NULL
+                    AND octet_length(left_minhash) = 24
+                    AND octet_length(right_minhash) = 24)
+                OR
+                (duplicate_of IS NOT NULL
+                    AND duplicate_of <> occurrence_row_id
+                    AND left_minhash IS NULL
+                    AND right_minhash IS NULL)
+            ),
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """
@@ -131,13 +163,12 @@ def _apply_schema_v1(connection: duckdb.DuckDBPyConnection) -> None:
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS lemma_occurrence_embeddings (
-            occurrence_id TEXT PRIMARY KEY,
+            occurrence_row_id BIGINT PRIMARY KEY,
             lemma_id BIGINT NOT NULL,
             document_id TEXT NOT NULL,
             timestamp TIMESTAMP NOT NULL,
             model_name TEXT NOT NULL,
             dimension INTEGER NOT NULL,
-            suppressed BOOLEAN NOT NULL DEFAULT false,
             vector FLOAT[] NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
