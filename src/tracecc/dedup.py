@@ -124,10 +124,16 @@ def reconcile_staged_occurrences(
         CREATE OR REPLACE TEMP TABLE _tracecc_reconciled_occurrences AS
         WITH added AS (
             SELECT
-                nextval('occurrence_row_id_sequence') AS occurrence_row_id,
-                lemma_id, document_id, char_start, char_end, timestamp
-            FROM _tracecc_occurrence_staging
-            ORDER BY timestamp, document_id, lemma_id, char_start, char_end
+                coalesce(o.occurrence_row_id, nextval('occurrence_row_id_sequence'))
+                    AS occurrence_row_id,
+                s.lemma_id, s.document_id, s.char_start, s.char_end, s.timestamp
+            FROM _tracecc_occurrence_staging s
+            LEFT JOIN word_occurrences o
+              ON o.lemma_id = s.lemma_id
+             AND o.document_id = s.document_id
+             AND o.char_start = s.char_start
+             AND o.char_end = s.char_end
+            ORDER BY s.timestamp, s.document_id, s.lemma_id, s.char_start, s.char_end
         )
         SELECT occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp
         FROM word_occurrences

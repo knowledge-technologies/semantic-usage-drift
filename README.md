@@ -193,12 +193,15 @@ America` takes precedence over `United States` inside that phrase. Standalone
 shorter variants and overlapping matches for different concepts are retained.
 
 New and changed documents are marked for occurrence indexing during ingestion.
-Their complete occurrence sets are extracted and classified in one transaction;
-new numeric `occurrence_row_id` values are assigned directly, without matching or
-hashing document/span tuples. Each affected concept is deduplicated before commit.
+Their complete occurrence sets are extracted and classified in one transaction.
+Reconciliation reuses an existing `occurrence_row_id` when concept, document and
+span are unchanged, and assigns a new ID otherwise. Ingestion clears occurrences
+and vectors for changed documents, so their updated contexts are embedded again.
+Each affected concept is deduplicated before commit.
 Rule hashes ignore comments, file paths and absolute positions of other concepts'
 rules. Editing Tesla's rules reprocesses Tesla across the corpus and retains NATO's
-occurrence IDs and vectors. New or changed documents are searched for all concepts.
+occurrence IDs and vectors. Unchanged Tesla spans also retain their IDs and vectors
+when they remain canonical. New or changed documents are searched for all concepts.
 Removed or newly duplicate rows lose their embeddings. Global denies affect every
 concept; changing language or category restriction rebuilds the index. Open
 vocabulary allows such as `+*:match=lemma` use a full rebuild when their rules

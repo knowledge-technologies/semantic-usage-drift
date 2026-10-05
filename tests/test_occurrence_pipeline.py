@@ -1198,7 +1198,48 @@ def test_mwe_occurrences_can_be_filtered_with_target_rules(
 
 
 @pytest.mark.parametrize("prepared_windows", [False, True])
-def test_rule_edit_preserves_other_concept_vectors_and_embeds_only_changed_concept(
+def test_rule_deny_promotes_duplicate_with_existing_id_and_new_embedding(
+    tmp_path, prepared_windows,
+):
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "duplicates.csv"
+    text = " ".join([*(f"before{i}" for i in range(12)), "Tesla",
+                     *(f"after{i}" for i in range(20))])
+    pd.DataFrame({
+        "document_id": ["early", "late"],
+        "text": [text + " blocked", text],
+        "timestamp": ["2020-01-01", "2020-01-02"],
+    }).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+    )
+    materialize_target_rule_occurrences(
+        connection, rules_from_lines(["-*", "+Tesla:concept=tesla"])
+    )
+    early_id, late_id = [row[0] for row in connection.execute(
+        "SELECT occurrence_row_id FROM word_occurrences ORDER BY timestamp"
+    ).fetchall()]
+    assert connection.execute(
+        "SELECT duplicate_of FROM word_occurrences WHERE occurrence_row_id = ?", [late_id]
+    ).fetchone() == (early_id,)
+    embedder = CountingWindowEmbedder() if prepared_windows else CountingOccurrenceEmbedder()
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 1
+    materialize_target_rule_occurrences(connection, rules_from_lines([
+        "-*", "+Tesla:concept=tesla", "-blocked:concept=tesla,scope=document",
+    ]))
+    assert connection.execute(
+        "SELECT occurrence_row_id, duplicate_of FROM word_occurrences"
+    ).fetchall() == [(late_id, None)]
+    assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone() == (0,)
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 1
+    assert connection.execute(
+        "SELECT occurrence_row_id FROM lemma_occurrence_embeddings"
+    ).fetchall() == [(late_id,)]
+
+
+@pytest.mark.parametrize("prepared_windows", [False, True])
+def test_rule_edit_preserves_unchanged_spans_and_embeds_only_new_occurrences(
     tmp_path,
     prepared_windows,
 ):
@@ -1223,6 +1264,15 @@ def test_rule_edit_preserves_other_concept_vectors_and_embeds_only_changed_conce
         SELECT e.* FROM lemma_occurrence_embeddings e JOIN lemmas l USING (lemma_id)
         WHERE l.lemma = 'nato'
     """).fetchall()
+    unchanged_tesla = connection.execute("""
+        SELECT e.* FROM lemma_occurrence_embeddings e
+        JOIN word_occurrences o USING (occurrence_row_id)
+        JOIN lemmas l ON l.lemma_id = o.lemma_id
+        WHERE l.lemma = 'tesla' AND o.char_start = 0
+    """).fetchall()
+    old_motors_id = connection.execute("""
+        SELECT occurrence_row_id FROM word_occurrences WHERE char_start = 6
+    """).fetchone()[0]
     # A comment-only/unchanged run performs neither matching nor embedding.
     assert materialize_target_rule_occurrences(connection, rules) == 0
     assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 0
@@ -1242,7 +1292,17 @@ def test_rule_edit_preserves_other_concept_vectors_and_embeds_only_changed_conce
     """).fetchall()
         == nato
     )
-    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 2
+    assert connection.execute("""
+        SELECT e.* FROM lemma_occurrence_embeddings e
+        JOIN word_occurrences o USING (occurrence_row_id)
+        JOIN lemmas l ON l.lemma_id = o.lemma_id
+        WHERE l.lemma = 'tesla' AND o.char_start = 0
+    """).fetchall() == unchanged_tesla
+    assert connection.execute(
+        "SELECT count(*) FROM lemma_occurrence_embeddings WHERE occurrence_row_id = ?",
+        [old_motors_id],
+    ).fetchone() == (0,)
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 1
     assert (
         connection.execute("""
         SELECT e.* FROM lemma_occurrence_embeddings e JOIN lemmas l USING (lemma_id)
@@ -1251,11 +1311,25 @@ def test_rule_edit_preserves_other_concept_vectors_and_embeds_only_changed_conce
         == nato
     )
     assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone() == (3,)
+    # A deny edit removes one span without invalidating the surviving vector.
+    denied = rules_from_lines([
+        "-*", "+Tesla:concept=tesla", "+Tesla Motors:concept=tesla",
+        "-Tesla Motors:concept=tesla", "+NATO:concept=nato",
+    ])
+    materialize_target_rule_occurrences(connection, denied)
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 0
+    assert connection.execute("""
+        SELECT e.* FROM lemma_occurrence_embeddings e
+        JOIN word_occurrences o USING (occurrence_row_id)
+        JOIN lemmas l ON l.lemma_id = o.lemma_id
+        WHERE l.lemma = 'tesla' AND o.char_start = 0
+    """).fetchall() == unchanged_tesla
+    assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone() == (2,)
     # Changing the embedding recipe rebuilds every canonical occurrence.
-    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=5) == 3
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=5) == 2
     assert embed_word_occurrences(
         connection, embedder, model_name="fake", context_tokens=5, force=True,
-    ) == 3
+    ) == 2
     # Removing a concept removes its vectors and leaves the other concept intact.
     materialize_target_rule_occurrences(connection, rules_from_lines(["-*", "+NATO:concept=nato"]))
     assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone() == (1,)
