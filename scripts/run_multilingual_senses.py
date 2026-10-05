@@ -9,17 +9,18 @@ from pathlib import Path
 import duckdb
 
 import tracecc.multilingual_corpus as multilingual_corpus
-from tracecc.db import deduplicate_documents, ensure_schema
+from tracecc.db import ensure_schema
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, TransformerSpanEmbedder
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
     TITLE_PREFIX_MAX_TOKENS,
     embed_word_occurrences,
     embed_word_occurrences_multi_gpu,
+    run_occurrence_indexing_pipeline,
 )
 from tracecc.pipeline_state import record_step_state, step_state_status
 from tracecc.progress import progress_iter
-from tracecc.target_rules import load_target_rules, materialize_target_rule_occurrences
+from tracecc.target_rules import load_target_rules
 
 DEFAULT_TARGETS = Path("data/ml_kw_targets.txt")
 DEFAULT_INPUT = Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")
@@ -217,10 +218,7 @@ def main() -> None:
         ensure_schema(connection)
         document_count = ingest_multilingual_keyword_shards(connection, cleaned_paths)
         print(f"Ingested {document_count} documents")
-        removed = deduplicate_documents(connection)
-        print(f"Removed {removed} exact duplicate documents")
-
-        occurrence_count = materialize_target_rule_occurrences(
+        indexed = run_occurrence_indexing_pipeline(
             connection,
             show_progress=True,
             rule_set=rule_set,
@@ -228,7 +226,8 @@ def main() -> None:
             restrict_to_categories=args.restrict_to_categories,
         )
         record_step_state(connection, step_name="word-index", config=index_config)
-        print(f"Indexed {occurrence_count} keyword occurrences")
+        print(f"Removed {indexed.removed_documents} exact duplicate documents")
+        print(f"Indexed {indexed.indexed_occurrences} keyword occurrences")
 
         if args.no_embedding:
             print("Skipped embedding because --no-embedding was set")

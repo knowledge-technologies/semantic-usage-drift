@@ -213,6 +213,21 @@ Surface rules keep their compiled regex searches when lemma/glob rules are added
 when a language is set. The matcher shares one lazy normalization per document and
 retains ordered allow/deny behaviour, including a later allow overriding a deny.
 
+For the standard document-deduplication and indexing workflow, use the shared
+entry point used by both multilingual pipelines:
+
+```python
+from tracecc.occurrence_pipeline import run_occurrence_indexing_pipeline
+
+result = run_occurrence_indexing_pipeline(connection, rule_set)
+print(result.removed_documents, result.indexed_occurrences)
+```
+
+It deletes exact duplicate documents, keeping the earliest article, then indexes
+the remaining corpus. The two steps commit independently. Direct calls to
+`materialize_target_rule_occurrences`, `index_word_occurrences`, or
+`index_mwe_occurrences` retain documents and only deduplicate occurrence contexts.
+
 ## CLI and database schema
 
 The general CLI supports corpus preparation, schema management, report generation,

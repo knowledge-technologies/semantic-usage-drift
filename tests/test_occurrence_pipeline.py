@@ -17,6 +17,7 @@ from tracecc.occurrence_pipeline import (
     index_mwe_occurrences,
     index_word_occurrences,
     iter_word_spans,
+    run_occurrence_indexing_pipeline,
     sample_occurrence_contexts,
     slovene_lemma,
 )
@@ -894,7 +895,10 @@ def test_reindex_preserves_ids_and_promotes_a_late_older_canonical(tmp_path: Pat
     assert rows == [(older_id, "older", None), (later_id, "later", older_id)]
 
 
-def test_document_dedup_is_explicit_and_indexing_retains_documents(tmp_path: Path) -> None:
+@pytest.mark.parametrize("preindex", [False, True])
+def test_shared_indexing_pipeline_deduplicates_documents_and_reconciles(
+    tmp_path: Path, preindex: bool,
+) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "corpus.csv"
@@ -917,35 +921,16 @@ def test_document_dedup_is_explicit_and_indexing_retains_documents(tmp_path: Pat
         timestamp_col="timestamp",
     )
 
-    occurrence_count = materialize_target_rule_occurrences(
-        connection,
-        rules_from_lines(["-*", "+alpha:concept=alpha", "+beta:concept=beta"]),
-    )
-
-    document_ids = connection.execute(
-        "SELECT document_id FROM documents ORDER BY document_id"
-    ).fetchall()
-
-    assert occurrence_count == 3
-    assert document_ids == [
-        ("d1",),
-        ("d2",),
-        ("d3",),
-    ]
-
-    from tracecc.db import deduplicate_documents
-
-    assert deduplicate_documents(connection) == 1
-    materialize_target_rule_occurrences(
-        connection,
-        rules_from_lines(
-            [
-                "-*",
-                "+alpha:concept=alpha",
-                "+beta:concept=beta",
-            ]
-        ),
-    )
+    rules = rules_from_lines(["-*", "+alpha:concept=alpha", "+beta:concept=beta"])
+    if preindex:
+        # The lower-level indexer retains documents; the pipeline deletes them.
+        assert materialize_target_rule_occurrences(connection, rules) == 3
+        assert connection.execute(
+            "SELECT document_id FROM documents ORDER BY document_id"
+        ).fetchall() == [("d1",), ("d2",), ("d3",)]
+    result = run_occurrence_indexing_pipeline(connection, rules)
+    assert result.removed_documents == 1
+    assert result.indexed_occurrences == (0 if preindex else 2)
     assert connection.execute(
         "SELECT document_id FROM documents ORDER BY document_id"
     ).fetchall() == [
@@ -953,6 +938,9 @@ def test_document_dedup_is_explicit_and_indexing_retains_documents(tmp_path: Pat
         ("d3",),
     ]
     assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (2,)
+    repeated = run_occurrence_indexing_pipeline(connection, rules)
+    assert repeated.removed_documents == 0
+    assert repeated.indexed_occurrences == 0
 
 
 def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: Path) -> None:

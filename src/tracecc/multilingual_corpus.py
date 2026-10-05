@@ -9,16 +9,15 @@ from typing import Any
 
 import duckdb
 
-from tracecc.db import deduplicate_documents
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
+    run_occurrence_indexing_pipeline,
 )
 from tracecc.pipeline_state import record_step_state
 from tracecc.target_rules import (
     TargetRuleSet,
-    materialize_target_rule_occurrences,
     target_rules_config,
 )
 
@@ -263,8 +262,7 @@ def run_multilingual_occurrence_pipeline(
     show_progress: bool = False,
 ) -> tuple[int, int]:
     """Index category-level keyword occurrences and build occurrence embeddings."""
-    deduplicate_documents(connection)
-    occurrence_count = materialize_target_rule_occurrences(
+    indexed = run_occurrence_indexing_pipeline(
         connection,
         rule_set,
         index_workers=index_workers,
@@ -290,4 +288,4 @@ def run_multilingual_occurrence_pipeline(
         embedding_config=embedding_config,
     )
     record_step_state(connection, step_name="occurrence-embedding", config=embedding_config)
-    return occurrence_count, embedded_count
+    return indexed.indexed_occurrences, embedded_count

@@ -12,6 +12,7 @@ import tempfile
 import traceback
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from heapq import heappop, heappush
 from typing import Any, Protocol, cast
 
@@ -19,15 +20,18 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from tracecc.db import deduplicate_documents
 from tracecc.embeddings import (
     DEFAULT_MAX_LENGTH,
     OccurrenceContext,
     TokenWindowContext,
     l2_normalize,
 )
+from tracecc.indexing import materialize_target_rule_occurrences
 from tracecc.lexical import simple_lemma, slovene_lemma
 from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.progress import progress_iter, progress_message
+from tracecc.rules import TargetRuleSet
 from tracecc.text import (
     TextSpan,
     context_slice,
@@ -49,6 +53,42 @@ class OccurrenceEmbedder(Protocol):
         self,
         contexts: list[OccurrenceContext],
     ) -> tuple[list[list[float]], list[str | None]]: ...
+
+
+@dataclass(frozen=True)
+class OccurrenceIndexingResult:
+    removed_documents: int
+    indexed_occurrences: int
+
+
+def run_occurrence_indexing_pipeline(
+    connection: duckdb.DuckDBPyConnection,
+    rule_set: TargetRuleSet,
+    *,
+    language: str | None = None,
+    chunk_size: int = 10000,
+    index_workers: int = 1,
+    restrict_to_categories: bool = False,
+    show_progress: bool = False,
+) -> OccurrenceIndexingResult:
+    """Delete exact duplicate documents, then index the remaining corpus.
+
+    Each step commits independently. Use materialize_target_rule_occurrences
+    directly when duplicate documents should be retained.
+    """
+    if chunk_size <= 0 or index_workers <= 0:
+        raise ValueError("chunk_size and index_workers must be positive")
+    removed = deduplicate_documents(connection)
+    indexed = materialize_target_rule_occurrences(
+        connection,
+        rule_set,
+        language=language,
+        chunk_size=chunk_size,
+        index_workers=index_workers,
+        restrict_to_categories=restrict_to_categories,
+        show_progress=show_progress,
+    )
+    return OccurrenceIndexingResult(removed, indexed)
 
 
 def normalize_term_rule(rule: str) -> str:
