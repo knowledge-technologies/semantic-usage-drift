@@ -65,7 +65,8 @@ The core package lives under `src/tracecc`:
   fully converged Leiden seeds run in parallel worker processes. It then computes
   Leiden microcommunity centroids and merges them by exact cosine average-linkage,
   stopping before a merge would combine two
-  supported Leiden cores. Ambiguous residual communities remain separate, and
+  supported Leiden cores. Remaining fragments attach to the closest supported
+  group by average centroid distance, and
   deterministic ordering makes the result independent of Leiden's numeric labels.
   It then selects representative contexts and measures how strongly the resulting
   sense distribution depends on calendar time. Ranking

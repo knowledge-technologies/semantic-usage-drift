@@ -1144,6 +1144,29 @@ def _merge_leiden_communities_average_linkage(
         active.remove(right)
         active.add(merged)
 
+    # The first prohibited core-to-core merge can precede every merge involving
+    # a distant fragment. Attach those remaining fragments by average linkage
+    # to the active groups that contain a supported core.
+    core_nodes = sorted(
+        (node for node in active if contains_supported[node]),
+        key=lambda node: min(members[node]),
+    )
+    residual_nodes = sorted(
+        (node for node in active if not contains_supported[node]),
+        key=lambda node: min(members[node]),
+    )
+    core_members = {node: tuple(members[node]) for node in core_nodes}
+    for node in residual_nodes:
+        nearest_core = min(
+            core_nodes,
+            key=lambda core: (
+                float(distances[np.ix_(members[node], core_members[core])].mean()),
+                min(core_members[core]),
+            ),
+        )
+        members[nearest_core].extend(members.pop(node))
+        active.remove(node)
+
     groups = sorted(
         (members[node] for node in active),
         key=lambda group: min(

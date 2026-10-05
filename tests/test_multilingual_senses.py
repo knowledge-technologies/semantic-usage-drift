@@ -801,7 +801,7 @@ def test_average_linkage_merge_is_invariant_to_community_labels() -> None:
     assert attached[8] == attached[3]
 
 
-def test_average_linkage_stops_before_supported_cores_merge() -> None:
+def test_average_linkage_keeps_supported_cores_separate_and_attaches_fragments() -> None:
     from tracecc.inventory import _merge_leiden_communities_average_linkage
 
     vectors = np.asarray(
@@ -825,8 +825,37 @@ def test_average_linkage_stops_before_supported_cores_merge() -> None:
     )
 
     assert merged[0] != merged[3]
-    assert merged[6] != merged[0]
-    assert merged[6] != merged[3]
+    assert merged[6] == merged[7]
+    assert merged[6] in {merged[0], merged[3]}
+
+
+def test_average_linkage_attaches_outlier_after_first_core_merge_is_blocked() -> None:
+    from tracecc.inventory import _merge_leiden_communities_average_linkage
+
+    vectors = np.vstack(
+        [
+            np.tile([1.0, 0.0], (500, 1)),
+            np.tile([0.99, 0.1], (500, 1)),
+            np.tile([-1.0, 0.2], (5, 1)),
+        ]
+    )
+    labels = np.repeat([10, 20, 30], [500, 500, 5])
+
+    merged = _merge_leiden_communities_average_linkage(
+        vectors,
+        labels,
+        tiny_fraction=0.02,
+    )
+
+    assert merged[0] != merged[500]
+    assert merged[1000] == merged[500]
+    assert sorted(np.unique(merged, return_counts=True)[1]) == [500, 505]
+    renamed = _merge_leiden_communities_average_linkage(
+        vectors,
+        np.repeat([99, 2, 42], [500, 500, 5]),
+        tiny_fraction=0.02,
+    )
+    assert np.array_equal(merged, renamed)
 
 
 def test_framing_vectors_remove_frequent_target_form_offsets() -> None:
