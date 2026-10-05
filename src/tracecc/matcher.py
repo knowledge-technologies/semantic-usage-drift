@@ -229,6 +229,18 @@ class SurfaceAllow:
     case_sensitive: bool
     regex: re.Pattern[str]
     rules: tuple[TargetRule, ...]
+    rules_by_text: Mapping[str, TargetRule]
+
+    def matched_rule(self, match: re.Match[str]) -> TargetRule:
+        if len(self.rules) == 1:
+            return self.rules[0]
+        # Identify the winning branch only at an actual hit. Capturing each
+        # branch during the document search disables regex prefix skipping.
+        matched_text = match.group()
+        rule = self.rules_by_text.get(matched_text)
+        if rule is not None:
+            return rule
+        return self.rules_by_text[" ".join(matched_text.split())]
 
 
 @dataclass(frozen=True)
@@ -282,7 +294,7 @@ class CompiledMatcher:
                 if selected is not None and concept not in selected:
                     continue
                 for span, match in matches(instruction.regex, instruction.case_sensitive):
-                    rule = instruction.rules[int(cast(str, match.lastgroup)[1:])]
+                    rule = instruction.matched_rule(match)
                     decisions[(concept, span.start, span.end)] = ResolvedOccurrence(
                         concept,
                         text[span.start : span.end],
@@ -366,16 +378,19 @@ def compile_matcher(rule_set: TargetRuleSet, *, language: str | None = None) -> 
             ordered = sorted(
                 unique.values(), key=lambda rule: (-len(rule.match_target), rule.match_target)
             )
-            parts = [
-                f"(?P<r{index}>{_surface_target_regex(rule.match_target)})"
-                for index, rule in enumerate(ordered)
-            ]
+            parts = [_surface_target_regex(rule.match_target) for rule in ordered]
+            rules_by_text: dict[str, TargetRule] = {}
+            for rule in ordered:
+                # Flexible whitespace can make distinct targets equivalent.
+                # Preserve the first branch of the longest-first alternation.
+                rules_by_text.setdefault(" ".join(rule.match_target.split()), rule)
             instructions.append(
                 SurfaceAllow(
                     concept,
                     sensitive,
                     re.compile("(?:" + "|".join(parts) + ")"),
                     tuple(ordered),
+                    rules_by_text,
                 )
             )
         pending[:] = retained

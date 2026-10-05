@@ -72,6 +72,37 @@ def test_fast_surface_skips_deny_checks_and_normalization_without_allow_match(mo
     assert index.resolve("Unrelated news article") == []
 
 
+@pytest.mark.parametrize("sensitive", [False, True])
+def test_surface_alternation_without_captures_preserves_rule_metadata(sensitive: bool) -> None:
+    suffix = ":concept=place" + (",case=sensitive" if sensitive else "")
+    rules = rules_from_lines(
+        ["+United States" + suffix, "+United States of America" + suffix,
+         "+USA" + suffix, "+USA" + suffix, "+Straße" + suffix]
+    )
+    matcher = compile_matcher(rules)
+    instruction = matcher.instructions[0]
+    assert isinstance(instruction, SurfaceAllow)
+    assert instruction.regex.groups == 0
+    text = "xUSA United\tStates of America; United\nStates; USA; Straße"
+    occurrences = matcher.resolve(text)
+    assert [(item.matched_term, item.order) for item in occurrences] == [
+        ("United\tStates of America", 1), ("United\nStates", 0), ("USA", 3), ("Straße", 4)
+    ]
+    assert all(text[item.span.start:item.span.end] == item.matched_term for item in occurrences)
+
+
+def test_capture_free_metadata_keeps_first_equivalent_whitespace_branch() -> None:
+    rules = rules_from_lines(
+        ["+New York:concept=place,case=sensitive",
+         "+New  York:concept=place,case=sensitive"]
+    )
+    occurrences = compile_matcher(rules).resolve("New\tYork; New York")
+    # The longer spelling sorts first even though both regexes accept each hit.
+    assert [(item.matched_term, item.order) for item in occurrences] == [
+        ("New\tYork", 1), ("New York", 1)
+    ]
+
+
 def test_fast_surface_unselected_insensitive_concept_does_not_normalize(monkeypatch) -> None:
     rules = rules_from_lines(
         [
