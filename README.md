@@ -171,6 +171,10 @@ Each rule has the form
 Rules can include files; see the comments and multilingual examples in
 `data/ml_kw_targets.txt`.
 
+Nested variants of the same concept count as one occurrence: `United States of
+America` takes precedence over `United States` inside that phrase. Standalone
+shorter variants and overlapping matches for different concepts are retained.
+
 New and changed documents are marked for occurrence indexing during ingestion.
 Their complete occurrence sets are extracted and classified in one transaction;
 new numeric `occurrence_row_id` values are assigned directly, without matching or

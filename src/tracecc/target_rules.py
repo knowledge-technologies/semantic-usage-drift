@@ -256,7 +256,10 @@ def _strip_rule_comment(line: str) -> str:
 
 def target_rules_config(rule_set: TargetRuleSet) -> dict[str, object]:
     """Return stable target-rule config data."""
-    return rule_set.as_config()
+    return {
+        **rule_set.as_config(),
+        "occurrence_matching": "longest_variant_per_concept_v1",
+    }
 
 
 def resolve_text_occurrences(
@@ -276,8 +279,20 @@ def resolve_text_occurrences(
             _apply_phrase_rule(decisions, rule=rule, text=text)
             continue
         _apply_token_rule(decisions, rule=rule, tokens=tokens, key_name="surface")
-    return sorted(
+    # Keep one occurrence when several variants of a concept cover the same
+    # passage. Different concepts may still refer to overlapping source spans.
+    retained: list[ResolvedOccurrence] = []
+    furthest_end: dict[str, int] = {}
+    for occurrence in sorted(
         decisions.values(),
+        key=lambda item: (item.concept_id, item.span.start, -item.span.end),
+    ):
+        if occurrence.span.end <= furthest_end.get(occurrence.concept_id, -1):
+            continue
+        furthest_end[occurrence.concept_id] = occurrence.span.end
+        retained.append(occurrence)
+    return sorted(
+        retained,
         key=lambda item: (item.span.start, item.span.end, item.concept_id),
     )
 
@@ -296,7 +311,7 @@ def materialize_target_rule_occurrences(
     connection.execute("BEGIN TRANSACTION")
     try:
         index_config = {
-            "target_rules": rule_set.as_config(),
+            "target_rules": target_rules_config(rule_set),
             "language": language,
             "document_sections": "body_only",
         }
@@ -460,7 +475,7 @@ def _build_fast_surface_index(
     if not allow_rules:
         return None
 
-    concept_parts: dict[str, list[tuple[str, bool]]] = {}
+    concept_parts: dict[str, dict[bool, list[str]]] = {}
     unique_rules = sorted(
         {
             (rule.match_target, rule.concept_id, rule.case_sensitive): rule
@@ -470,8 +485,8 @@ def _build_fast_surface_index(
     )
     for rule in unique_rules:
         concept = rule.concept_id or rule.normalized_target
-        concept_parts.setdefault(concept, []).append(
-            (_surface_target_regex(rule.match_target), rule.case_sensitive)
+        concept_parts.setdefault(concept, {}).setdefault(rule.case_sensitive, []).append(
+            _surface_target_regex(rule.match_target)
         )
     deny_parts: dict[str, list[tuple[str, bool]]] = {}
     for rule in deny_rules:
@@ -493,10 +508,10 @@ def _build_fast_surface_index(
     return _FastSurfacePattern(
         concept_regexes={
             concept: tuple(
-                (re.compile(pattern, re.UNICODE), case_sensitive)
-                for pattern, case_sensitive in parts
+                (re.compile("(?:" + "|".join(parts) + ")", re.UNICODE), case_sensitive)
+                for case_sensitive, parts in groups.items()
             )
-            for concept, parts in concept_parts.items()
+            for concept, groups in concept_parts.items()
         },
         deny_regexes={
             concept: tuple(
@@ -741,6 +756,7 @@ def _fast_surface_records_for_chunk(
                     source_text, deny_text, source_offsets, span_denies
                 )
 
+            spans: list[TextSpan] = []
             for match, case_sensitive in chain((first_match,), matches):
                 span = (
                     TextSpan(match.start(), match.end())
@@ -757,6 +773,19 @@ def _fast_surface_records_for_chunk(
                 if key in seen_spans:
                     continue
                 seen_spans.add(key)
+                spans.append(span)
+
+            if len(concept_regexes[concept_id]) > 1:
+                # Case-sensitive and normalized alternatives search different
+                # strings. Remove contained spans across those two searches.
+                furthest_end = -1
+                retained_spans: list[TextSpan] = []
+                for span in sorted(spans, key=lambda span: (span.start, -span.end)):
+                    if span.end > furthest_end:
+                        retained_spans.append(span)
+                        furthest_end = span.end
+                spans = retained_spans
+            for span in spans:
                 lemma_id = concept_ids[concept_id]
                 records.append(
                     {

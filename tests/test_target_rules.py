@@ -8,6 +8,7 @@ import pytest
 import tracecc.target_rules as target_rules
 from tracecc.db import ensure_schema
 from tracecc.ingest import ingest_corpus
+from tracecc.pipeline_state import record_step_state
 from tracecc.target_rules import (
     TargetRuleError,
     _build_fast_surface_index,
@@ -130,6 +131,79 @@ def test_fast_surface_lazy_normalization_preserves_mixed_case_rule_spans(
     expected = [] if blocked else ["Tesla Motors", "Stra\u00dfe"]
     assert [text[row["char_start"]:row["char_end"]] for row in records] == expected
     assert calls == [text]
+
+
+@pytest.mark.parametrize("index_workers", [1, 2])
+@pytest.mark.parametrize(
+    "long_sensitive,short_sensitive", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_nested_concept_variants_count_once(
+    tmp_path: Path, index_workers: int, long_sensitive: bool, short_sensitive: bool
+) -> None:
+    text = "\u2026 United States of America; United States; USA."
+    rules = rules_from_lines([
+        "-*",
+        "+United States:concept=zda" + (",case=sensitive" if short_sensitive else ""),
+        "+United States of America:concept=zda" + (",case=sensitive" if long_sensitive else ""),
+        "+America:concept=zda",
+        "+USA:case=sensitive,concept=zda",
+        "+United States:concept=other",
+    ])
+    index = _build_fast_surface_index(rules, language=None)
+    assert index is not None
+    # Case-sensitive variants search source text; the others search normalized
+    # text. Each mode has one alternation, including any number of variants.
+    assert len(index.concept_regexes["zda"]) <= 2
+    resolved = resolve_text_occurrences(text, rules)
+    assert [item.matched_term for item in resolved if item.concept_id == "zda"] == [
+        "United States of America", "United States", "USA",
+    ]
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame({"document_id": ["d1"], "text": [text], "timestamp": ["2020-01-01"]}).to_csv(
+        corpus, index=False
+    )
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+    )
+    materialize_target_rule_occurrences(connection, rules, index_workers=index_workers)
+    rows = connection.execute("""
+        SELECT l.lemma, o.char_start, o.char_end
+        FROM word_occurrences o JOIN lemmas l USING (lemma_id)
+        ORDER BY o.char_start, o.char_end, l.lemma
+    """).fetchall()
+    assert rows == [(item.concept_id, item.span.start, item.span.end) for item in resolved]
+    assert sum(row[0] == "other" for row in rows) == 2
+
+
+def test_longest_variant_policy_reindexes_legacy_occurrences(tmp_path: Path) -> None:
+    text = "United States of America"
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame({"document_id": ["d1"], "text": [text], "timestamp": ["2020-01-01"]}).to_csv(
+        corpus, index=False
+    )
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+    )
+    materialize_target_rule_occurrences(
+        connection, rules_from_lines(["+United States:concept=zda"])
+    )
+    rules = rules_from_lines([
+        "+United States:concept=zda", "+United States of America:concept=zda",
+    ])
+    record_step_state(connection, step_name="target-occurrences", config={
+        "target_rules": rules.as_config(), "language": None, "document_sections": "body_only",
+    })
+    assert connection.execute("SELECT occurrences_indexed FROM documents").fetchone() == (True,)
+
+    materialize_target_rule_occurrences(connection, rules)
+
+    assert connection.execute("SELECT char_start, char_end FROM word_occurrences").fetchall() == [
+        (0, len(text)),
+    ]
 
 
 def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path) -> None:
