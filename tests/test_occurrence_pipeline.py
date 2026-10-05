@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import duckdb
@@ -164,6 +165,23 @@ class SplitWordTokenizer(FakeWindowTokenizer):
         return result
 
 
+class TokenlessControlTokenizer(FakeWindowTokenizer):
+    """Model a fast tokenizer that discards standalone OCR/control fragments."""
+
+    def __call__(self, text: str, **kwargs: object) -> dict[str, object]:
+        ids: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        for match in re.finditer(r"\S+", text):
+            if all(char in "\ufeff\u200b\x07" for char in match.group()):
+                continue
+            ids.append(self.token_ids.setdefault(match.group(), 1000 + len(self.token_ids)))
+            offsets.append(match.span())
+        result: dict[str, object] = {"input_ids": ids}
+        if kwargs.get("return_offsets_mapping"):
+            result["offset_mapping"] = offsets
+        return result
+
+
 def _window_test_row(
     occurrence_id: int,
     *,
@@ -256,6 +274,38 @@ def test_shared_window_boundaries_do_not_split_whitespace_words() -> None:
     assert input_ids[1] in tokenizer.first_piece_ids
     assert input_ids[attended - 2] not in tokenizer.first_piece_ids
     assert len(records[0][8]) == 2
+
+
+@pytest.mark.parametrize("control", ["\ufeff", "\u200b", "\x07"])
+def test_tokenless_ocr_fragments_do_not_abort_window_assignment(control: str) -> None:
+    tokenizer = TokenlessControlTokenizer()
+    body = f"{control} alpha beta {control} is real {control}"
+    target_start = body.index("alpha")
+    row = (
+        1,
+        "document",
+        1,
+        pd.Timestamp("2020-01-01"),
+        target_start,
+        target_start + len("alpha beta"),
+        "",
+        body,
+    )
+
+    records, window_count = _token_window_records_for_document(
+        [row],
+        tokenizer=tokenizer,
+        max_length=6,
+        stride=3,
+        first_window_id=10,
+    )
+
+    assert window_count == 1
+    assert records[0][0] == 10
+    assert records[0][8] == [1, 2]
+    assert records[0][5][1:5] == [
+        tokenizer.token_ids[word] for word in ("alpha", "beta", "is", "real")
+    ]
 
 
 def test_occurrence_embedding_encodes_each_occupied_window_once(tmp_path: Path) -> None:

@@ -727,7 +727,7 @@ def _token_window_records_for_document(
     document_id = str(rows[0][1])
     title = "" if rows[0][6] is None else str(rows[0][6])
     body = str(rows[0][7])
-    word_matches = list(re.finditer(r"\S+", body))
+    source_word_matches = re.finditer(r"\S+", body)
     encoded = tokenizer(
         body,
         add_special_tokens=False,
@@ -753,9 +753,10 @@ def _token_window_records_for_document(
     if regular_capacity <= 0 or (title_ids and first_body_capacity <= 0):
         raise ValueError("max_length does not leave room for body tokens")
 
+    word_matches: list[re.Match[str]] = []
     word_token_ranges: list[tuple[int, int]] = []
     token_cursor = 0
-    for word in word_matches:
+    for word in source_word_matches:
         while token_cursor < len(offsets) and offsets[token_cursor][1] <= word.start():
             token_cursor += 1
         word_token_start = token_cursor
@@ -765,9 +766,10 @@ def _token_window_records_for_document(
             else:
                 break
         if word_token_start == token_cursor:
-            raise RuntimeError(
-                f"whitespace token did not map to tokenizer subtokens in document {document_id}"
-            )
+            # Fast tokenizers can discard standalone OCR/control characters.
+            # They occupy no model-window capacity and cannot form a boundary.
+            continue
+        word_matches.append(word)
         word_token_ranges.append((word_token_start, token_cursor))
 
     # (char_start, char_end, token_start, token_end, placement)
