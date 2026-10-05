@@ -55,9 +55,9 @@ The core package lives under `src/tracecc`:
   context, up to 32 title tokens are prepended to the opening boundary window
   and appended to the final partial body window; titles remain context only. The
   final-layer subtokens overlapping each target are averaged and L2-normalized.
-- `occurrence_pipeline.py` coordinates occurrence indexing and embedding batches,
-  including multi-GPU workers and staging-table validation before atomically
-  replacing live embeddings.
+- `occurrence_pipeline.py` coordinates embedding batches, including multi-GPU
+  workers and staging-table validation before atomically replacing live embeddings.
+  Occurrence indexing orchestration lives in `indexing.py`.
 - `dedup.py` builds a temporary per-concept MinHash sidecar, verifies candidates
   with RapidFuzz, and assigns duplicate occurrences to the oldest canonical row
   before any embeddings are produced.
@@ -217,7 +217,7 @@ For the standard document-deduplication and indexing workflow, use the shared
 entry point used by both multilingual pipelines:
 
 ```python
-from tracecc.occurrence_pipeline import run_occurrence_indexing_pipeline
+from tracecc.indexing import run_occurrence_indexing_pipeline
 
 result = run_occurrence_indexing_pipeline(connection, rule_set)
 print(result.removed_documents, result.indexed_occurrences)
@@ -225,8 +225,11 @@ print(result.removed_documents, result.indexed_occurrences)
 
 It deletes exact duplicate documents, keeping the earliest article, then indexes
 the remaining corpus. The two steps commit independently. Direct calls to
-`materialize_target_rule_occurrences`, `index_word_occurrences`, or
-`index_mwe_occurrences` retain documents and only deduplicate occurrence contexts.
+`materialize_target_rule_occurrences` retains documents and only deduplicates
+occurrence contexts. The convenience helpers `index_word_occurrences` and
+`index_mwe_occurrences`, and the Slovene demo, use the shared workflow and remove
+exact duplicate documents first. Importing `tracecc.indexing` does not load the
+embedding models or their Torch/Transformers dependencies.
 
 ## CLI and database schema
 

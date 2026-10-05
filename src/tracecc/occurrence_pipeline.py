@@ -12,7 +12,6 @@ import tempfile
 import traceback
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
 from heapq import heappop, heappush
 from typing import Any, Protocol, cast
 
@@ -20,18 +19,17 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from tracecc.db import deduplicate_documents
 from tracecc.embeddings import (
     DEFAULT_MAX_LENGTH,
     OccurrenceContext,
     TokenWindowContext,
     l2_normalize,
 )
-from tracecc.indexing import materialize_target_rule_occurrences
+from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.lexical import simple_lemma, slovene_lemma
 from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.progress import progress_iter, progress_message
-from tracecc.rules import TargetRuleSet
+from tracecc.rules import rules_from_lines
 from tracecc.text import (
     TextSpan,
     context_slice,
@@ -53,42 +51,6 @@ class OccurrenceEmbedder(Protocol):
         self,
         contexts: list[OccurrenceContext],
     ) -> tuple[list[list[float]], list[str | None]]: ...
-
-
-@dataclass(frozen=True)
-class OccurrenceIndexingResult:
-    removed_documents: int
-    indexed_occurrences: int
-
-
-def run_occurrence_indexing_pipeline(
-    connection: duckdb.DuckDBPyConnection,
-    rule_set: TargetRuleSet,
-    *,
-    language: str | None = None,
-    chunk_size: int = 10000,
-    index_workers: int = 1,
-    restrict_to_categories: bool = False,
-    show_progress: bool = False,
-) -> OccurrenceIndexingResult:
-    """Delete exact duplicate documents, then index the remaining corpus.
-
-    Each step commits independently. Use materialize_target_rule_occurrences
-    directly when duplicate documents should be retained.
-    """
-    if chunk_size <= 0 or index_workers <= 0:
-        raise ValueError("chunk_size and index_workers must be positive")
-    removed = deduplicate_documents(connection)
-    indexed = materialize_target_rule_occurrences(
-        connection,
-        rule_set,
-        language=language,
-        chunk_size=chunk_size,
-        index_workers=index_workers,
-        restrict_to_categories=restrict_to_categories,
-        show_progress=show_progress,
-    )
-    return OccurrenceIndexingResult(removed, indexed)
 
 
 def normalize_term_rule(rule: str) -> str:
@@ -115,15 +77,13 @@ def index_word_occurrences(
     chunk_size: int = 1000,
     language: str | None = None,
 ) -> int:
-    """Tokenize documents and write one context-free row per word occurrence."""
-    from tracecc.target_rules import materialize_target_rule_occurrences, rules_from_lines
-
-    return materialize_target_rule_occurrences(
+    """Deduplicate documents, then write context-free word occurrence rows."""
+    return run_occurrence_indexing_pipeline(
         connection,
         rules_from_lines(["+*:match=lemma"]),
         language=language,
         chunk_size=chunk_size,
-    )
+    ).indexed_occurrences
 
 
 def index_mwe_occurrences(
@@ -132,7 +92,7 @@ def index_mwe_occurrences(
     terms: Sequence[str],
     chunk_size: int = 1000,
 ) -> int:
-    """Materialize exact multiword expression occurrences as phrase lemmas."""
+    """Deduplicate documents, then index exact multiword expressions."""
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
 
@@ -145,13 +105,11 @@ def index_mwe_occurrences(
     )
     if not normalized_terms:
         return 0
-    from tracecc.target_rules import materialize_target_rule_occurrences, rules_from_lines
-
-    return materialize_target_rule_occurrences(
+    return run_occurrence_indexing_pipeline(
         connection,
         rules_from_lines([f"+{term}:concept={term}" for term in normalized_terms]),
         chunk_size=chunk_size,
-    )
+    ).indexed_occurrences
 
 
 def embed_word_occurrences(

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from dataclasses import dataclass
 
 import duckdb
 
+from tracecc.db import deduplicate_documents
 from tracecc.dedup import (
     create_occurrence_staging_table,
     reconcile_staged_occurrences,
@@ -50,6 +52,42 @@ def _resolve_worker_chunk(chunk, changed, restrict_to_categories):
     if _WORKER_MATCHER is None:
         raise RuntimeError("matcher worker was not initialized")
     return _resolve_chunk(_WORKER_MATCHER, chunk, changed, restrict_to_categories)
+
+
+@dataclass(frozen=True)
+class OccurrenceIndexingResult:
+    removed_documents: int
+    indexed_occurrences: int
+
+
+def run_occurrence_indexing_pipeline(
+    connection: duckdb.DuckDBPyConnection,
+    rule_set: TargetRuleSet,
+    *,
+    language: str | None = None,
+    chunk_size: int = 10000,
+    index_workers: int = 1,
+    restrict_to_categories: bool = False,
+    show_progress: bool = False,
+) -> OccurrenceIndexingResult:
+    """Delete exact duplicate documents, then index the remaining corpus.
+
+    Each step commits independently. Use materialize_target_rule_occurrences
+    directly when duplicate documents should be retained.
+    """
+    if chunk_size <= 0 or index_workers <= 0:
+        raise ValueError("chunk_size and index_workers must be positive")
+    removed = deduplicate_documents(connection)
+    indexed = materialize_target_rule_occurrences(
+        connection,
+        rule_set,
+        language=language,
+        chunk_size=chunk_size,
+        index_workers=index_workers,
+        restrict_to_categories=restrict_to_categories,
+        show_progress=show_progress,
+    )
+    return OccurrenceIndexingResult(removed, indexed)
 
 
 def materialize_target_rule_occurrences(

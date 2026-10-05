@@ -11,12 +11,12 @@ import duckdb
 import tracecc.multilingual_corpus as multilingual_corpus
 from tracecc.db import ensure_schema
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, TransformerSpanEmbedder
+from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
     TITLE_PREFIX_MAX_TOKENS,
     embed_word_occurrences,
     embed_word_occurrences_multi_gpu,
-    run_occurrence_indexing_pipeline,
 )
 from tracecc.pipeline_state import record_step_state, step_state_status
 from tracecc.progress import progress_iter

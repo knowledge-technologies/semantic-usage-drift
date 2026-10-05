@@ -8,6 +8,7 @@ import pytest
 
 from tracecc.db import ensure_schema
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, OccurrenceContext
+from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
@@ -17,7 +18,6 @@ from tracecc.occurrence_pipeline import (
     index_mwe_occurrences,
     index_word_occurrences,
     iter_word_spans,
-    run_occurrence_indexing_pipeline,
     sample_occurrence_contexts,
     slovene_lemma,
 )
@@ -893,6 +893,29 @@ def test_reindex_preserves_ids_and_promotes_a_late_older_canonical(tmp_path: Pat
     ).fetchall()
     older_id = int(rows[0][0])
     assert rows == [(older_id, "older", None), (later_id, "later", older_id)]
+
+
+@pytest.mark.parametrize("kind", ["words", "mwe"])
+def test_convenience_indexers_remove_exact_duplicate_documents(tmp_path: Path, kind: str) -> None:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "duplicates.csv"
+    pd.DataFrame({
+        "document_id": ["late", "early"],
+        "text": ["socialno varstvo", "socialno varstvo"],
+        "timestamp": ["2020-01-02", "2020-01-01"],
+    }).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+    )
+    if kind == "words":
+        assert index_word_occurrences(connection) == 2
+    else:
+        assert index_mwe_occurrences(connection, terms=["socialno varstvo"]) == 1
+    assert connection.execute("SELECT document_id FROM documents").fetchall() == [("early",)]
+    assert connection.execute(
+        "SELECT DISTINCT document_id FROM word_occurrences"
+    ).fetchall() == [("early",)]
 
 
 @pytest.mark.parametrize("preindex", [False, True])

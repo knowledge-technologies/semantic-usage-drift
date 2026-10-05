@@ -22,13 +22,14 @@ if str(SRC) not in sys.path:
 from tracecc.db import connect  # noqa: E402
 from tracecc.embeddings import TransformerSpanEmbedder  # noqa: E402
 from tracecc.explorer_data import ManualSenseAnalysis, analyze_manual_selection  # noqa: E402
+from tracecc.indexing import run_occurrence_indexing_pipeline  # noqa: E402
 from tracecc.ingest import ingest_corpus  # noqa: E402
 from tracecc.occurrence_pipeline import (  # noqa: E402
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
 )
 from tracecc.progress import progress_iter  # noqa: E402
-from tracecc.target_rules import materialize_target_rule_occurrences, rules_from_lines  # noqa: E402
+from tracecc.rules import rules_from_lines  # noqa: E402
 from tracecc.text import TextSpan  # noqa: E402
 
 YEAR_COLUMNS = {"1997": "sentence 1997", "2018": "sentence 2018"}
@@ -305,7 +306,7 @@ def run_occurrence_pipeline(
             timestamp_col="timestamp",
             metadata_cols=["lemma", "source_year", "matched_form", "similarity", "row_id"],
         )
-        materialize_target_rule_occurrences(connection, rules_from_lines(rule_lines))
+        run_occurrence_indexing_pipeline(connection, rules_from_lines(rule_lines))
         embedder = TransformerSpanEmbedder(
             model,
             device=device,
