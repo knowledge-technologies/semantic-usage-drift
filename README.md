@@ -248,11 +248,17 @@ Occurrence deduplication runs during target indexing, before embedding. The targ
 itself is excluded and the left and right contexts are normalized separately for
 OCR noise (Unicode NFKC, soft-hyphen removal, line-break dehyphenation, casefolding,
 and Unicode letter/number filtering). Each side stores a 24-byte signature: six
-16-bit token-bigram MinHashes plus six 16-bit character-fivegram MinHashes. The
-temporary sidecar uses strict three-value or paired two-value bands to generate
-candidates, and RapidFuzz verifies them at 80% similarity. Only canonical rows
+16-bit token-bigram MinHashes plus six 16-bit character-fivegram MinHashes. Each
+feature is hashed once with xxHash64, then six rankings are derived with
+vectorized SplitMix64 mixing. Minima are taken at 64 bits before storage at 16
+bits. The temporary sidecar uses strict three-value or paired two-value bands to
+generate candidates, and RapidFuzz verifies them at 80% similarity. Only canonical rows
 retain signatures; duplicate rows store `duplicate_of`, pointing directly to the
 oldest verified canonical `occurrence_row_id`, and never receive an embedding row.
+The hash recipe is versioned: the next indexing run reclassifies existing
+occurrences when it changes, even if the target rules are unchanged. Occurrence
+IDs and embeddings survive for rows that remain canonical; newly canonical rows
+are embedded on the next embedding run.
 
 The project is pre-release and does not maintain schema compatibility. Rebuild an
 older database when the schema changes; unrelated durable tables are not dropped.

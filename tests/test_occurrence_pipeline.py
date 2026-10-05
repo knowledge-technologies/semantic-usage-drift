@@ -530,9 +530,82 @@ def test_embedding_stores_one_normalized_vector_per_occurrence(tmp_path: Path) -
         [alpha_id],
     ).fetchall()
 
-    assert [row[0] for row in rows] == ["d1", "d3", "d4"]
+    assert [row[0] for row in rows] == ["d1", "d2", "d3", "d4"]
     assert np.allclose(np.asarray(rows[0][1], dtype=float)[:2], [1.0, 0.0])
-    assert np.allclose(np.asarray(rows[1][1], dtype=float)[:2], [0.0, 1.0])
+    assert np.allclose(np.asarray(rows[1][1], dtype=float)[:2], [1.0, 0.0])
+    assert np.allclose(np.asarray(rows[2][1], dtype=float)[:2], [0.0, 1.0])
+
+
+def test_hash_recipe_migration_reclassifies_without_reindexing_or_reembedding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import xxhash
+
+    import tracecc.dedup as dedup
+
+    def legacy_feature(features):
+        values = set(features)
+        if not values:
+            return (dedup.MAX_HASH16,) * dedup.HASHES_PER_FEATURE
+        return tuple(
+            min(xxhash.xxh64_intdigest(value, seed=seed) for value in values)
+            & dedup.MAX_HASH16 for seed in range(dedup.HASHES_PER_FEATURE)
+        )
+
+    def legacy_side(text):
+        return legacy_feature(dedup._token_bigrams(text)) + legacy_feature(dedup._fivegrams(text))
+
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _ingest_small_corpus(connection, tmp_path)
+    rules = rules_from_lines(["-*", "+alpha:concept=alpha", "+beta:concept=beta"])
+    with monkeypatch.context() as legacy:
+        legacy.setattr(dedup, "side_signature", legacy_side)
+        legacy.setattr(dedup, "DEDUP_CONFIG", {
+            key: value for key, value in dedup.DEDUP_CONFIG.items() if key != "feature_hash"
+        })
+        materialize_target_rule_occurrences(connection, rules)
+        embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake")
+
+    before_ids = connection.execute(
+        "SELECT occurrence_row_id FROM word_occurrences ORDER BY occurrence_row_id"
+    ).fetchall()
+    before_vectors = connection.execute(
+        "SELECT occurrence_row_id, vector FROM lemma_occurrence_embeddings "
+        "ORDER BY occurrence_row_id"
+    ).fetchall()
+    alpha_id = connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'alpha'").fetchone()[0]
+    old_d2 = connection.execute(
+        "SELECT occurrence_row_id, duplicate_of FROM word_occurrences "
+        "WHERE lemma_id = ? AND document_id = 'd2'", [alpha_id]
+    ).fetchone()
+    assert old_d2[1] is not None
+    old_state = load_step_state(connection, step_name="dedup:alpha")
+    assert old_state is not None
+    assert "feature_hash" not in old_state.config
+
+    # No changed rules or dirty documents: only the new dedup recipe triggers work.
+    assert materialize_target_rule_occurrences(connection, rules) == 0
+    assert connection.execute(
+        "SELECT occurrence_row_id FROM word_occurrences ORDER BY occurrence_row_id"
+    ).fetchall() == before_ids
+    assert connection.execute(
+        "SELECT occurrence_row_id, duplicate_of FROM word_occurrences "
+        "WHERE lemma_id = ? AND document_id = 'd2'", [alpha_id]
+    ).fetchone() == (old_d2[0], None)
+    assert connection.execute(
+        "SELECT occurrence_row_id, vector FROM lemma_occurrence_embeddings "
+        "ORDER BY occurrence_row_id"
+    ).fetchall() == before_vectors
+    new_state = load_step_state(connection, step_name="dedup:alpha")
+    assert new_state is not None
+    assert new_state.config["feature_hash"] == "xxh64-splitmix64-v1"
+    assert new_state.config_hash != old_state.config_hash
+
+    # Embed just the newly canonical occurrence, then settle into the cached path.
+    assert embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake") == 1
+    assert materialize_target_rule_occurrences(connection, rules) == 0
+    assert embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake") == 0
 
 
 def test_failed_embedding_rebuild_preserves_previous_vectors(tmp_path: Path) -> None:
@@ -654,7 +727,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     )
 
     assert occurrence_count == 14
-    assert embedded_count == 9
+    assert embedded_count == 10
     assert repeated_count == 0
     assert connection.execute(
         """
@@ -663,7 +736,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
             WHERE lemma_id = ?
             """,
         [alpha_id],
-    ).fetchone() == (3,)
+    ).fetchone() == (4,)
     tables = {
         str(row[0])
         for row in connection.execute("SELECT table_name FROM duckdb_tables()").fetchall()

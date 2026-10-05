@@ -8,7 +8,6 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from functools import lru_cache
 from itertools import pairwise
 
 import duckdb
@@ -24,6 +23,11 @@ CONTEXT_WORDS = 10
 HASHES_PER_FEATURE = 6
 SIGNATURE_BYTES = 24
 MAX_HASH16 = (1 << 16) - 1
+_HASH_OFFSETS = np.asarray(
+    [(0x9E3779B97F4A7C15 * (index + 1)) & ((1 << 64) - 1)
+     for index in range(HASHES_PER_FEATURE)],
+    dtype=np.uint64,
+)[:, None]
 RAPIDFUZZ_THRESHOLD = 80.0
 DEDUP_CONFIG: dict[str, object] = {
     "context_words": CONTEXT_WORDS,
@@ -32,6 +36,7 @@ DEDUP_CONFIG: dict[str, object] = {
     "token_bigram_hashes_per_side": HASHES_PER_FEATURE,
     "character_fivegram_hashes_per_side": HASHES_PER_FEATURE,
     "stored_hash_bits": 16,
+    "feature_hash": "xxh64-splitmix64-v1",
     "candidate_rule": "strict-3-either-side-or-loose-2-both-sides",
     "rapidfuzz_threshold": RAPIDFUZZ_THRESHOLD,
     "canonical_order": [
@@ -444,16 +449,21 @@ def _feature_signature(features: Iterable[str]) -> tuple[int, ...]:
     values = set(features)
     if not values:
         return (MAX_HASH16,) * HASHES_PER_FEATURE
-    hashes = [_feature_hashes(value) for value in values]
-    # Take full-width minima before truncating, preserving existing signatures.
-    return tuple(min(column) & MAX_HASH16 for column in zip(*hashes, strict=True))
-
-
-@lru_cache(maxsize=65536)
-def _feature_hashes(value: str) -> tuple[int, ...]:
-    """Reuse seeded hashes across contexts with a bounded, process-local cache."""
-    return tuple(xxhash.xxh64_intdigest(value, seed=seed)
-                 for seed in range(HASHES_PER_FEATURE))
+    base = np.fromiter(
+        (xxhash.xxh64_intdigest(value) for value in values),
+        dtype=np.uint64,
+        count=len(values),
+    )
+    # Mix each stream before taking its minimum: offsets alone would leave
+    # the rankings strongly correlated. uint64 wraps modulo 2**64.
+    # SplitMix64 mixer: https://prng.di.unimi.it/splitmix64.c (public domain).
+    hashes = base[None, :] + _HASH_OFFSETS
+    hashes ^= hashes >> 30
+    hashes *= np.uint64(0xBF58476D1CE4E5B9)
+    hashes ^= hashes >> 27
+    hashes *= np.uint64(0x94D049BB133111EB)
+    hashes ^= hashes >> 31
+    return tuple(int(value) & MAX_HASH16 for value in hashes.min(axis=1))
 
 
 def _loose_keys(

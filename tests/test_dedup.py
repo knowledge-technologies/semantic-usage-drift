@@ -15,17 +15,37 @@ from tracecc.dedup import (
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
 
 
-def test_cached_signatures_preserve_seeded_hash_results() -> None:
+def test_derived_signatures_match_scalar_reference() -> None:
+    mask = (1 << 64) - 1
+
+    def reference_hash(feature: str, stream: int) -> int:
+        value = (xxhash.xxh64_intdigest(feature) +
+                 (stream + 1) * 0x9E3779B97F4A7C15) & mask
+        value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & mask
+        value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask
+        return value ^ (value >> 31)
+
     assert _feature_signature([]) == (MAX_HASH16,) * HASHES_PER_FEATURE
     for count in (1, 5, 30, 70, 120):
         features = [f"žeton-{index}" for index in range(count)]
         expected = tuple(
-            min(xxhash.xxh64_intdigest(feature, seed=seed) for feature in features)
-            & MAX_HASH16 for seed in range(HASHES_PER_FEATURE)
+            min(reference_hash(feature, stream) for feature in features)
+            & MAX_HASH16 for stream in range(HASHES_PER_FEATURE)
         )
         assert _feature_signature(features) == expected
         assert _feature_signature(reversed(features)) == expected
         assert _feature_signature(features * 2) == expected
+
+
+def test_derived_signatures_track_set_similarity() -> None:
+    agreements = 0
+    for trial in range(300):
+        features = [f"feature-{trial}-{index}" for index in range(60)]
+        left = _feature_signature(features[:40])
+        right = _feature_signature(features[20:])
+        agreements += sum(a == b for a, b in zip(left, right, strict=True))
+    # Intersection 20 / union 60; check aggregate similarity over fixed sets.
+    assert agreements / (300 * HASHES_PER_FEATURE) == pytest.approx(1 / 3, abs=0.05)
 
 
 def test_concept_occurrences_preserve_order_across_document_batches() -> None:
