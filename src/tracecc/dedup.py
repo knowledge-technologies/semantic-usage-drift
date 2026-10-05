@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -16,7 +17,7 @@ import xxhash
 from rapidfuzz import fuzz
 
 from tracecc.pipeline_state import record_step_state, stable_config_hash
-from tracecc.text import TextSpan, context_slice
+from tracecc.text import WORD_PATTERN, TextSpan, context_slice
 
 CONTEXT_WORDS = 10
 HASHES_PER_FEATURE = 6
@@ -59,6 +60,7 @@ class OccurrenceForDedup:
     char_start: int
     char_end: int
     text: str
+    context_span: TextSpan | None = None
 
 
 @dataclass(frozen=True)
@@ -175,19 +177,7 @@ def reconcile_staged_occurrences(
 
     classified: list[ClassifiedOccurrence] = []
     for lemma_id in sorted(changed_concepts & staged_concepts):
-        rows = connection.execute(
-            """
-            SELECT r.occurrence_row_id, r.lemma_id, r.document_id, r.timestamp,
-                   r.char_start, r.char_end, d.body
-            FROM _tracecc_reconciled_occurrences r
-            JOIN documents d USING (document_id)
-            WHERE r.lemma_id = ?
-            ORDER BY r.timestamp, r.document_id, r.char_start, r.char_end,
-                     r.occurrence_row_id
-            """,
-            [lemma_id],
-        ).fetchall()
-        classified.extend(classify_occurrences([_row_to_occurrence(row) for row in rows]))
+        classified.extend(classify_occurrences(_iter_concept_occurrences(connection, lemma_id)))
 
     if changed_concepts:
         changed = pd.DataFrame({"lemma_id": sorted(changed_concepts)})
@@ -292,7 +282,60 @@ def reconcile_staged_occurrences(
     return DeduplicationResult(total, canonical, duplicates, len(changed_concepts))
 
 
-def classify_occurrences(rows: list[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:
+def _iter_concept_occurrences(
+    connection: duckdb.DuckDBPyConnection, lemma_id: int
+) -> Iterator[OccurrenceForDedup]:
+    """Read each body once and retain only occurrence-sized context windows."""
+    cursor = connection.execute(
+        """
+        WITH grouped AS (
+            SELECT document_id, timestamp,
+                   list(struct_pack(
+                       occurrence_row_id := occurrence_row_id,
+                       char_start := char_start, char_end := char_end
+                   ) ORDER BY char_start, char_end, occurrence_row_id) AS occurrences
+            FROM _tracecc_reconciled_occurrences
+            WHERE lemma_id = ?
+            GROUP BY document_id, timestamp
+        )
+        SELECT g.document_id, g.timestamp, d.body, g.occurrences
+        FROM grouped g JOIN documents d USING (document_id)
+        ORDER BY g.timestamp, g.document_id
+        """,
+        [lemma_id],
+    )
+    while (document := cursor.fetchone()) is not None:
+        document_id, timestamp, body, occurrences = document
+        starts: list[int] = []
+        ends: list[int] = []
+        for token in WORD_PATTERN.finditer(body):
+            starts.append(token.start())
+            ends.append(token.end())
+        for occurrence in occurrences:
+            char_start, char_end = occurrence["char_start"], occurrence["char_end"]
+            first = bisect_right(ends, char_start)
+            stop = bisect_left(starts, char_end)
+            if not starts:
+                window_start, window_end = 0, len(body)
+            elif first >= stop:
+                window_start = max(char_start - 256, 0)
+                window_end = min(char_end + 256, len(body))
+            else:
+                window_start = starts[max(first - CONTEXT_WORDS, 0)]
+                window_end = ends[min(stop + CONTEXT_WORDS, len(ends)) - 1]
+            yield OccurrenceForDedup(
+                occurrence_row_id=occurrence["occurrence_row_id"],
+                lemma_id=lemma_id,
+                document_id=document_id,
+                timestamp=timestamp,
+                char_start=char_start,
+                char_end=char_end,
+                text=body[window_start:window_end],
+                context_span=TextSpan(char_start - window_start, char_end - window_start),
+            )
+
+
+def classify_occurrences(rows: Iterable[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:
     """Classify timestamp-ordered rows against canonical rows only."""
     sidecar: dict[tuple[int, int, int, int, int], list[int]] = defaultdict(list)
     signatures: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
@@ -300,11 +343,15 @@ def classify_occurrences(rows: list[OccurrenceForDedup]) -> list[ClassifiedOccur
     ids: dict[int, int] = {}
     result: list[ClassifiedOccurrence] = []
     for index, row in enumerate(rows):
-        sliced = context_slice(
-            row.text, TextSpan(row.char_start, row.char_end), token_radius=CONTEXT_WORDS
-        )
-        left = normalize_ocr_side(sliced.text[: sliced.target_span.start])
-        right = normalize_ocr_side(sliced.text[sliced.target_span.end :])
+        if row.context_span is None:
+            sliced = context_slice(
+                row.text, TextSpan(row.char_start, row.char_end), token_radius=CONTEXT_WORDS
+            )
+            text, span = sliced.text, sliced.target_span
+        else:
+            text, span = row.text, row.context_span
+        left = normalize_ocr_side(text[: span.start])
+        right = normalize_ocr_side(text[span.end :])
         normalized = f"{left} target {right}".strip()
         left_signature, right_signature = side_signature(left), side_signature(right)
         loose: dict[tuple[int, int], set[int]] = {}
@@ -418,9 +465,3 @@ def _concept_ids(connection: duckdb.DuckDBPyConnection, table: str) -> set[int]:
     return {int(row[0]) for row in connection.execute(
         f"SELECT DISTINCT lemma_id FROM {table}"
     ).fetchall()}
-
-
-def _row_to_occurrence(row: tuple[object, ...]) -> OccurrenceForDedup:
-    return OccurrenceForDedup(
-        int(row[0]), int(row[1]), str(row[2]), row[3], int(row[4]), int(row[5]), str(row[6])
-    )
