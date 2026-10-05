@@ -8,6 +8,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from itertools import chain
 from pathlib import Path
 from typing import Literal, cast
 
@@ -702,52 +703,70 @@ def _fast_surface_records_for_chunk(
     for document_id_value, timestamp, text_value, categories_value in chunk:
         document_id = str(document_id_value)
         source_text = str(text_value)
-        normalized_text, source_offsets = normalize_for_match_with_offsets(source_text)
+        normalized_text: str | None = None
+        source_offsets: Sequence[int] = range(len(source_text))
+
+        def matching_text(case_sensitive: bool, source: str = source_text) -> str:
+            nonlocal normalized_text, source_offsets
+            if case_sensitive:
+                return source
+            if normalized_text is None:
+                normalized_text, source_offsets = normalize_for_match_with_offsets(source)
+            return normalized_text
+
         seen_spans: set[tuple[str, int, int]] = set()
         for concept_id in _concepts_for_categories(
             categories_value,
             concepts=concept_regexes.keys(),
         ):
-            if _fast_surface_document_denied(
-                source_text,
-                normalized_text,
-                document_deny_regexes.get(concept_id, ()),
-            ):
-                continue
-            denied_spans = _fast_surface_denied_spans(
-                source_text,
-                normalized_text,
-                source_offsets,
-                deny_regexes.get(concept_id, ()),
+            matches = (
+                (match, case_sensitive)
+                for regex, case_sensitive in concept_regexes[concept_id]
+                for match in regex.finditer(matching_text(case_sensitive))
             )
-            for regex, case_sensitive in concept_regexes[concept_id]:
-                match_text = source_text if case_sensitive else normalized_text
-                for match in regex.finditer(match_text):
-                    span = (
-                        TextSpan(match.start(), match.end())
-                        if case_sensitive
-                        else normalized_span_to_source_span(
-                            source_offsets,
-                            match.start(),
-                            match.end(),
-                        )
+            first_match = next(matches, None)
+            if first_match is None:
+                continue
+
+            document_denies = document_deny_regexes.get(concept_id, ())
+            if document_denies:
+                deny_text = matching_text(all(sensitive for _, sensitive in document_denies))
+                if _fast_surface_document_denied(source_text, deny_text, document_denies):
+                    continue
+            span_denies = deny_regexes.get(concept_id, ())
+            denied_spans: list[TextSpan] = []
+            if span_denies:
+                deny_text = matching_text(all(sensitive for _, sensitive in span_denies))
+                denied_spans = _fast_surface_denied_spans(
+                    source_text, deny_text, source_offsets, span_denies
+                )
+
+            for match, case_sensitive in chain((first_match,), matches):
+                span = (
+                    TextSpan(match.start(), match.end())
+                    if case_sensitive
+                    else normalized_span_to_source_span(
+                        source_offsets,
+                        match.start(),
+                        match.end(),
                     )
-                    if _span_inside_any(span, denied_spans):
-                        continue
-                    key = (concept_id, span.start, span.end)
-                    if key in seen_spans:
-                        continue
-                    seen_spans.add(key)
-                    lemma_id = concept_ids[concept_id]
-                    records.append(
-                        {
-                            "lemma_id": lemma_id,
-                            "document_id": document_id,
-                            "char_start": span.start,
-                            "char_end": span.end,
-                            "timestamp": timestamp,
-                        }
-                    )
+                )
+                if _span_inside_any(span, denied_spans):
+                    continue
+                key = (concept_id, span.start, span.end)
+                if key in seen_spans:
+                    continue
+                seen_spans.add(key)
+                lemma_id = concept_ids[concept_id]
+                records.append(
+                    {
+                        "lemma_id": lemma_id,
+                        "document_id": document_id,
+                        "char_start": span.start,
+                        "char_end": span.end,
+                        "timestamp": timestamp,
+                    }
+                )
     return records
 
 

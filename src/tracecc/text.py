@@ -2,8 +2,10 @@
 
 import re
 import unicodedata
-from collections.abc import Iterator
+from bisect import bisect_right
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from typing import overload
 
 WORD_PATTERN = re.compile(r"\S+")
 ARTIFACT_CHARS = frozenset("^_#|■®")
@@ -68,19 +70,68 @@ def normalize_for_match(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
 
 
-def normalize_for_match_with_offsets(text: str) -> tuple[str, list[int]]:
-    """Normalize text and map each normalized character back to a source offset."""
+@dataclass(frozen=True)
+class _SparseSourceOffsets(Sequence[int]):
+    """Map normalized positions using only changes in the source offset shift."""
+
+    length: int
+    positions: tuple[int, ...]
+    shifts: tuple[int, ...]
+
+    def __len__(self) -> int:
+        return self.length
+
+    @overload
+    def __getitem__(self, index: int) -> int: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> Sequence[int]: ...
+
+    def __getitem__(self, index: int | slice) -> int | Sequence[int]:
+        if isinstance(index, slice):
+            return [self[position] for position in range(*index.indices(self.length))]
+        if index < 0:
+            index += self.length
+        if index < 0 or index >= self.length:
+            raise IndexError("source offset index out of range")
+        return index + self.shifts[bisect_right(self.positions, index) - 1]
+
+
+def normalize_for_match_with_offsets(text: str) -> tuple[str, Sequence[int]]:
+    """Normalize text with a compact map from normalized to source positions."""
+    if unicodedata.is_normalized("NFKC", text):
+        folded = text.casefold()
+        # Casefolding never contracts a character, so equal lengths imply that
+        # every source character still occupies exactly one output position.
+        if len(folded) == len(text):
+            return folded, range(len(text))
+
     normalized_parts: list[str] = []
-    source_offsets: list[int] = []
+    positions: list[int] = []
+    shifts: list[int] = []
+    normalized_offset = 0
     for source_offset, char in enumerate(text):
         normalized = normalize_for_match(char)
         normalized_parts.append(normalized)
-        source_offsets.extend([source_offset] * len(normalized))
+        if normalized:
+            shift = source_offset - normalized_offset
+            if not shifts or shift != shifts[-1]:
+                positions.append(normalized_offset)
+                shifts.append(shift)
+            for extra_offset in range(1, len(normalized)):
+                positions.append(normalized_offset + extra_offset)
+                shifts.append(shift - extra_offset)
+        normalized_offset += len(normalized)
+    source_offsets: Sequence[int] = (
+        range(normalized_offset)
+        if not shifts or shifts == [0]
+        else _SparseSourceOffsets(normalized_offset, tuple(positions), tuple(shifts))
+    )
     return "".join(normalized_parts), source_offsets
 
 
 def normalized_span_to_source_span(
-    source_offsets: list[int],
+    source_offsets: Sequence[int],
     start: int,
     end: int,
 ) -> TextSpan:

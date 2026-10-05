@@ -5,10 +5,13 @@ import duckdb
 import pandas as pd
 import pytest
 
+import tracecc.target_rules as target_rules
 from tracecc.db import ensure_schema
 from tracecc.ingest import ingest_corpus
 from tracecc.target_rules import (
     TargetRuleError,
+    _build_fast_surface_index,
+    _fast_surface_records_for_chunk,
     _iter_phrase_spans,
     _surface_target_regex,
     load_target_rules,
@@ -45,6 +48,88 @@ def test_literal_first_regex_preserves_boundary_spans(target: str) -> None:
     assert [(span.start, span.end) for span in _iter_phrase_spans(
         text, target, case_sensitive=True
     )] == [match.span() for match in re.finditer(phrase_pattern, text)]
+
+
+def test_fast_surface_skips_deny_checks_and_normalization_without_allow_match(monkeypatch) -> None:
+    rules = rules_from_lines([
+        "+Tesla:case=sensitive,concept=tesla",
+        "-Nikola Tesla:concept=tesla,scope=document",
+        "-Tesla Electric:concept=tesla",
+    ])
+    index = _build_fast_surface_index(rules, language=None)
+    assert index is not None
+
+    def unexpected_work(*args, **kwargs):
+        pytest.fail("unmatched concepts must not normalize text or evaluate deny rules")
+
+    monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", unexpected_work)
+    monkeypatch.setattr(target_rules, "_fast_surface_document_denied", unexpected_work)
+    monkeypatch.setattr(target_rules, "_fast_surface_denied_spans", unexpected_work)
+    assert _fast_surface_records_for_chunk(
+        [("d1", None, "Unrelated news article", None)],
+        concept_regexes=index.concept_regexes,
+        deny_regexes=index.deny_regexes,
+        document_deny_regexes=index.document_deny_regexes,
+        concept_ids={"tesla": 1},
+    ) == []
+
+
+def test_fast_surface_unselected_insensitive_concept_does_not_normalize(monkeypatch) -> None:
+    rules = rules_from_lines([
+        "+Tesla:case=sensitive,concept=tesla",
+        "-Nikola Tesla:case=sensitive,concept=tesla,scope=document",
+        "+warming:concept=climate",
+    ])
+    index = _build_fast_surface_index(rules, language=None)
+    assert index is not None
+
+    def unexpected_normalization(*args):
+        pytest.fail("selected case-sensitive rules must not normalize the document")
+
+    monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", unexpected_normalization)
+    records = _fast_surface_records_for_chunk(
+        [("d1", None, "Tesla warming", "tesla")],
+        concept_regexes=index.concept_regexes,
+        deny_regexes=index.deny_regexes,
+        document_deny_regexes=index.document_deny_regexes,
+        concept_ids={"tesla": 1, "climate": 2},
+    )
+    assert records == [{
+        "lemma_id": 1, "document_id": "d1", "char_start": 0, "char_end": 5, "timestamp": None,
+    }]
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_fast_surface_lazy_normalization_preserves_mixed_case_rule_spans(
+    monkeypatch, blocked
+) -> None:
+    rules = rules_from_lines([
+        "+Tesla Motors:case=sensitive,concept=tesla",
+        "+strasse:concept=tesla",
+        "-blocked:concept=tesla,scope=document",
+        "-fake strasse:concept=tesla",
+    ])
+    index = _build_fast_surface_index(rules, language=None)
+    assert index is not None
+    normalize = target_rules.normalize_for_match_with_offsets
+    calls = []
+
+    def counted_normalization(text):
+        calls.append(text)
+        return normalize(text)
+
+    monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", counted_normalization)
+    text = "\u2026 Tesla Motors, Stra\u00dfe, fake Stra\u00dfe" + (" BLOCKED" if blocked else "")
+    records = _fast_surface_records_for_chunk(
+        [("d1", None, text, None)],
+        concept_regexes=index.concept_regexes,
+        deny_regexes=index.deny_regexes,
+        document_deny_regexes=index.document_deny_regexes,
+        concept_ids={"tesla": 1},
+    )
+    expected = [] if blocked else ["Tesla Motors", "Stra\u00dfe"]
+    assert [text[row["char_start"]:row["char_end"]] for row in records] == expected
+    assert calls == [text]
 
 
 def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path) -> None:

@@ -66,7 +66,12 @@ def parse_args() -> argparse.Namespace:
             "Use visible ordinals after CUDA_VISIBLE_DEVICES remapping, e.g. 0,1,2,3,4."
         ),
     )
-    parser.add_argument("--index-workers", type=int, default=1)
+    parser.add_argument(
+        "--index-workers",
+        type=int,
+        default=1,
+        help="Indexing workers; 1 runs in the main process and avoids copying document bodies.",
+    )
     parser.add_argument(
         "--embedding-dtype",
         choices=["float32", "float16", "bfloat16"],

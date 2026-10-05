@@ -123,11 +123,16 @@ Important defaults can be overridden on the command line or in `.config.mk`:
 
 ```make
 ML_MODEL = /path/to/local/model
+ML_INDEX_WORKERS = 1
 ML_EMBEDDING_DEVICES = 0,1
 ML_BATCH_SIZE = 512
 ML_SENSE_MAX_SAMPLE = 50000
 ML_SENSE_RANKING_BIN = quarter
 ```
+
+Indexing defaults to one worker and runs in the main process. This avoids sending
+every document body to a process pool. If indexing is still a bottleneck, compare
+two to four workers on your corpus before increasing `ML_INDEX_WORKERS` further.
 
 Generated state defaults to:
 
