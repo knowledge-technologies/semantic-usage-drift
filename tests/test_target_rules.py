@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import duckdb
@@ -8,11 +9,42 @@ from tracecc.db import ensure_schema
 from tracecc.ingest import ingest_corpus
 from tracecc.target_rules import (
     TargetRuleError,
+    _iter_phrase_spans,
+    _surface_target_regex,
     load_target_rules,
     materialize_target_rule_occurrences,
     resolve_text_occurrences,
     rules_from_lines,
 )
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["tesla", "t", "_", "Тесла", "é", "a_b", "U.S.A.", "САД-у", "United States", ".net"],
+)
+def test_literal_first_regex_preserves_boundary_spans(target: str) -> None:
+    escaped = r"\s+".join(re.escape(part) for part in target.split())
+    word_prefix = target[0].isalnum() or target[0] == "_"
+    phrase_pattern = (r"(?<!\w)" if word_prefix else "") + escaped + r"(?!\w)"
+    surface_pattern = (
+        rf"(?<![\w-]){re.escape(target)}(?![\w-])"
+        if target.isalnum() or target == "_"
+        else phrase_pattern
+    )
+    variants = [target, target.replace(" ", "\t\n ")]
+    boundaries = ["", " ", "\n", "-", "_", "a", "é", "Ж", "1", ".", "\u200b"]
+    text = "\n".join(
+        left + variant + right
+        for variant in variants
+        for left in boundaries
+        for right in boundaries
+    )
+    expected = [match.span() for match in re.finditer(surface_pattern, text)]
+    actual = [match.span() for match in re.finditer(_surface_target_regex(target), text)]
+    assert actual == expected
+    assert [(span.start, span.end) for span in _iter_phrase_spans(
+        text, target, case_sensitive=True
+    )] == [match.span() for match in re.finditer(phrase_pattern, text)]
 
 
 def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path) -> None:

@@ -735,6 +735,7 @@ def _token_window_records_for_document(
         add_special_tokens=False,
         padding=False,
         truncation=False,
+        verbose=False,  # Model length limits are enforced on the windows below.
         return_offsets_mapping=True,
     )
     body_ids = [int(value) for value in encoded["input_ids"]]
@@ -748,6 +749,7 @@ def _token_window_records_for_document(
             add_special_tokens=False,
             padding=False,
             truncation=False,
+            verbose=False,
         )["input_ids"]
     ][-TITLE_PREFIX_MAX_TOKENS:]
     pair_specials = int(tokenizer.num_special_tokens_to_add(pair=True))

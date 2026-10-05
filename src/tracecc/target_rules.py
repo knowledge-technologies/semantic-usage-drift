@@ -516,13 +516,21 @@ def _build_fast_surface_index(
 
 def _surface_target_regex(normalized_target: str) -> str:
     if normalized_target.isalnum() or normalized_target == "_":
-        return rf"(?<![\w-]){re.escape(normalized_target)}(?![\w-])"
+        # Consume the first literal before checking the preceding character so
+        # Python's regex search can skip ahead to candidate starting letters.
+        return (
+            re.escape(normalized_target[0])
+            + r"(?<![\w-].)"
+            + re.escape(normalized_target[1:])
+            + r"(?![\w-])"
+        )
     if len(normalized_target.split()) > 1:
         escaped = r"\s+".join(re.escape(part) for part in normalized_target.split())
     else:
         escaped = re.escape(normalized_target)
-    prefix = r"(?<!\w)" if normalized_target[0].isalnum() or normalized_target[0] == "_" else ""
-    return prefix + escaped + r"(?!\w)"
+    if normalized_target[0].isalnum() or normalized_target[0] == "_":
+        escaped = escaped[0] + r"(?<!\w.)" + escaped[1:]
+    return escaped + r"(?!\w)"
 
 
 def _materialize_fast_surface_occurrences(
@@ -1069,11 +1077,10 @@ def _iter_phrase_spans(
     escaped_parts = [re.escape(part) for part in target.split()]
     if not escaped_parts:
         return []
-    pattern = re.compile(
-        (r"(?<!\w)" if target[0].isalnum() or target[0] == "_" else "")
-        + r"\s+".join(escaped_parts)
-        + r"(?!\w)"
-    )
+    escaped = r"\s+".join(escaped_parts)
+    if target[0].isalnum() or target[0] == "_":
+        escaped = escaped[0] + r"(?<!\w.)" + escaped[1:]
+    pattern = re.compile(escaped + r"(?!\w)")
     if case_sensitive:
         return [TextSpan(match.start(), match.end()) for match in pattern.finditer(text)]
     normalized_text, source_offsets = normalize_for_match_with_offsets(text)
