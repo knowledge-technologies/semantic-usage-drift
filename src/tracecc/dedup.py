@@ -6,7 +6,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -110,8 +110,15 @@ def stage_occurrences(
 
 def reconcile_staged_occurrences(
     connection: duckdb.DuckDBPyConnection,
+    *,
+    replace_concept_ids: Sequence[int] = (),
 ) -> DeduplicationResult:
-    """Classify a complete snapshot; the caller owns the write transaction."""
+    """Classify affected concepts; the caller owns the write transaction."""
+    connection.execute(
+        "CREATE OR REPLACE TEMP TABLE _tracecc_replaced_concepts AS "
+        "SELECT unnest(?::BIGINT[]) AS lemma_id",
+        [list(replace_concept_ids)],
+    )
     connection.execute(
         """
         CREATE OR REPLACE TEMP TABLE _tracecc_reconciled_occurrences AS
@@ -127,6 +134,7 @@ def reconcile_staged_occurrences(
         WHERE document_id NOT IN (
             SELECT document_id FROM documents WHERE occurrences_indexed = false
         )
+        AND lemma_id NOT IN (SELECT lemma_id FROM _tracecc_replaced_concepts)
         UNION ALL
         SELECT * FROM added
         """
@@ -147,6 +155,8 @@ def reconcile_staged_occurrences(
         for row in connection.execute(
             """
             SELECT lemma_id FROM _tracecc_occurrence_staging
+            UNION
+            SELECT lemma_id FROM _tracecc_replaced_concepts
             UNION
             SELECT o.lemma_id
             FROM word_occurrences o

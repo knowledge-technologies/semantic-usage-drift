@@ -5,17 +5,19 @@ import duckdb
 import pandas as pd
 import pytest
 
-import tracecc.target_rules as target_rules
+import tracecc.matcher as target_rules
 from tracecc.db import ensure_schema
 from tracecc.ingest import ingest_corpus
+from tracecc.matcher import (
+    SurfaceAllow,
+    _concepts_for_categories,
+    _iter_phrase_spans,
+    _surface_target_regex,
+    compile_matcher,
+)
 from tracecc.pipeline_state import record_step_state
 from tracecc.target_rules import (
     TargetRuleError,
-    _build_fast_surface_index,
-    _concepts_for_categories,
-    _fast_surface_records_for_chunk,
-    _iter_phrase_spans,
-    _surface_target_regex,
     load_target_rules,
     materialize_target_rule_occurrences,
     resolve_text_occurrences,
@@ -53,66 +55,57 @@ def test_literal_first_regex_preserves_boundary_spans(target: str) -> None:
 
 
 def test_fast_surface_skips_deny_checks_and_normalization_without_allow_match(monkeypatch) -> None:
-    rules = rules_from_lines([
-        "+Tesla:case=sensitive,concept=tesla",
-        "-Nikola Tesla:concept=tesla,scope=document",
-        "-Tesla Electric:concept=tesla",
-    ])
-    index = _build_fast_surface_index(rules, language=None)
+    rules = rules_from_lines(
+        [
+            "+Tesla:case=sensitive,concept=tesla",
+            "-Nikola Tesla:concept=tesla,scope=document",
+            "-Tesla Electric:concept=tesla",
+        ]
+    )
+    index = compile_matcher(rules)
     assert index is not None
 
     def unexpected_work(*args, **kwargs):
         pytest.fail("unmatched concepts must not normalize text or evaluate deny rules")
 
     monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", unexpected_work)
-    monkeypatch.setattr(target_rules, "_fast_surface_document_denied", unexpected_work)
-    monkeypatch.setattr(target_rules, "_fast_surface_denied_spans", unexpected_work)
-    assert _fast_surface_records_for_chunk(
-        [("d1", None, "Unrelated news article", None)],
-        concept_regexes=index.concept_regexes,
-        deny_regexes=index.deny_regexes,
-        document_deny_regexes=index.document_deny_regexes,
-        concept_ids={"tesla": 1},
-    ) == []
+    assert index.resolve("Unrelated news article") == []
 
 
 def test_fast_surface_unselected_insensitive_concept_does_not_normalize(monkeypatch) -> None:
-    rules = rules_from_lines([
-        "+Tesla:case=sensitive,concept=tesla",
-        "-Nikola Tesla:case=sensitive,concept=tesla,scope=document",
-        "+warming:concept=climate",
-    ])
-    index = _build_fast_surface_index(rules, language=None)
+    rules = rules_from_lines(
+        [
+            "+Tesla:case=sensitive,concept=tesla",
+            "-Nikola Tesla:case=sensitive,concept=tesla,scope=document",
+            "+warming:concept=climate",
+        ]
+    )
+    index = compile_matcher(rules)
     assert index is not None
 
     def unexpected_normalization(*args):
         pytest.fail("selected case-sensitive rules must not normalize the document")
 
     monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", unexpected_normalization)
-    records = _fast_surface_records_for_chunk(
-        [("d1", None, "Tesla warming", "['tesla']")],
-        concept_regexes=index.concept_regexes,
-        deny_regexes=index.deny_regexes,
-        document_deny_regexes=index.document_deny_regexes,
-        concept_ids={"tesla": 1, "climate": 2},
-        restrict_to_categories=True,
-    )
-    assert records == [{
-        "lemma_id": 1, "document_id": "d1", "char_start": 0, "char_end": 5, "timestamp": None,
-    }]
+    records = index.resolve("Tesla warming", categories="['tesla']", restrict_to_categories=True)
+    assert [(item.concept_id, item.span.start, item.span.end) for item in records] == [
+        ("tesla", 0, 5),
+    ]
 
 
 @pytest.mark.parametrize("blocked", [False, True])
 def test_fast_surface_lazy_normalization_preserves_mixed_case_rule_spans(
     monkeypatch, blocked
 ) -> None:
-    rules = rules_from_lines([
-        "+Tesla Motors:case=sensitive,concept=tesla",
-        "+strasse:concept=tesla",
-        "-blocked:concept=tesla,scope=document",
-        "-fake strasse:concept=tesla",
-    ])
-    index = _build_fast_surface_index(rules, language=None)
+    rules = rules_from_lines(
+        [
+            "+Tesla Motors:case=sensitive,concept=tesla",
+            "+strasse:concept=tesla",
+            "-blocked:concept=tesla,scope=document",
+            "-fake strasse:concept=tesla",
+        ]
+    )
+    index = compile_matcher(rules)
     assert index is not None
     normalize = target_rules.normalize_for_match_with_offsets
     calls = []
@@ -123,15 +116,9 @@ def test_fast_surface_lazy_normalization_preserves_mixed_case_rule_spans(
 
     monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", counted_normalization)
     text = "\u2026 Tesla Motors, Stra\u00dfe, fake Stra\u00dfe" + (" BLOCKED" if blocked else "")
-    records = _fast_surface_records_for_chunk(
-        [("d1", None, text, None)],
-        concept_regexes=index.concept_regexes,
-        deny_regexes=index.deny_regexes,
-        document_deny_regexes=index.document_deny_regexes,
-        concept_ids={"tesla": 1},
-    )
+    records = index.resolve(text)
     expected = [] if blocked else ["Tesla Motors", "Stra\u00dfe"]
-    assert [text[row["char_start"]:row["char_end"]] for row in records] == expected
+    assert [item.matched_term for item in records] == expected
     assert calls == [text]
 
 
@@ -143,22 +130,32 @@ def test_nested_concept_variants_count_once(
     tmp_path: Path, index_workers: int, long_sensitive: bool, short_sensitive: bool
 ) -> None:
     text = "\u2026 United States of America; United States; USA."
-    rules = rules_from_lines([
-        "-*",
-        "+United States:concept=zda" + (",case=sensitive" if short_sensitive else ""),
-        "+United States of America:concept=zda" + (",case=sensitive" if long_sensitive else ""),
-        "+America:concept=zda",
-        "+USA:case=sensitive,concept=zda",
-        "+United States:concept=other",
-    ])
-    index = _build_fast_surface_index(rules, language=None)
+    rules = rules_from_lines(
+        [
+            "-*",
+            "+United States:concept=zda" + (",case=sensitive" if short_sensitive else ""),
+            "+United States of America:concept=zda" + (",case=sensitive" if long_sensitive else ""),
+            "+America:concept=zda",
+            "+USA:case=sensitive,concept=zda",
+            "+United States:concept=other",
+        ]
+    )
+    index = compile_matcher(rules)
     assert index is not None
     # Case-sensitive variants search source text; the others search normalized
     # text. Each mode has one alternation, including any number of variants.
-    assert len(index.concept_regexes["zda"]) <= 2
+    assert (
+        sum(
+            isinstance(item, SurfaceAllow) and item.concept_id == "zda"
+            for item in index.instructions
+        )
+        <= 2
+    )
     resolved = resolve_text_occurrences(text, rules)
     assert [item.matched_term for item in resolved if item.concept_id == "zda"] == [
-        "United States of America", "United States", "USA",
+        "United States of America",
+        "United States",
+        "USA",
     ]
     corpus = tmp_path / "corpus.csv"
     pd.DataFrame({"document_id": ["d1"], "text": [text], "timestamp": ["2020-01-01"]}).to_csv(
@@ -343,7 +340,7 @@ def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path
         """
     ).fetchall()
     assert indexed == [("beta",), ("gamma",)]
-    assert embedded == []
+    assert embedded == [("beta",)]
 
 
 def test_target_rules_parse_includes_options_and_comments(tmp_path: Path) -> None:
@@ -840,3 +837,93 @@ def test_fast_surface_index_accepts_token_denies(tmp_path: Path) -> None:
     ).fetchall()
     assert count == 1
     assert rows == [("d1", "Tesla")]
+
+
+@pytest.mark.parametrize("language", [None, "sl"])
+@pytest.mark.parametrize(
+    "extra", [[], ["+absent:match=lemma,concept=extra"], ["+absent*:concept=extra"]]
+)
+def test_ordered_surface_results_do_not_depend_on_token_rules_or_language(language, extra):
+    rules = rules_from_lines(
+        [
+            "-*",
+            "+tesla:concept=tesla",
+            "-Nikola Tesla:concept=tesla,scope=document",
+            "+Tesla Motors:concept=tesla",
+            "+NATO:case=sensitive,concept=nato",
+            *extra,
+        ]
+    )
+    # The later allow intentionally overrides the preceding document deny.
+    text = "Nikola Tesla; Tesla Motors and NATO"
+    matcher = compile_matcher(rules, language=language)
+    assert [(item.concept_id, item.matched_term) for item in matcher.resolve(text)] == [
+        ("tesla", "Tesla Motors"),
+        ("nato", "NATO"),
+    ]
+    assert [
+        (item.concept_id, item.matched_term)
+        for item in matcher.resolve(
+            text,
+            categories="['tesla']",
+            restrict_to_categories=True,
+        )
+    ] == [("tesla", "Tesla Motors")]
+
+
+def test_mixed_matcher_normalizes_document_once(monkeypatch):
+    text = "Straße phrase one phrase two Tesla"
+    rules = rules_from_lines(
+        [
+            "+strasse:concept=street",
+            "+phrase one:concept=one",
+            "+phrase two:concept=two",
+            "+tesla:match=lemma,concept=tesla",
+        ]
+    )
+    original = target_rules.normalize_for_match_with_offsets
+    calls = []
+
+    def normalize(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", normalize)
+    assert len(compile_matcher(rules).resolve(text)) == 4
+    assert calls == [text]
+
+
+def test_semantic_rule_hashes_ignore_comments_paths_and_other_concept_positions(tmp_path):
+    from tracecc.rules import concept_rule_hashes, target_rules_config
+
+    first = tmp_path / "first.txt"
+    second = tmp_path / "elsewhere.txt"
+    first.write_text("-*\n+Tesla:concept=tesla\n+NATO:concept=nato\n")
+    second.write_text(
+        "# new comment\n-* # reset\n+Tesla:concept=tesla # company\n+NATO:concept=nato\n"
+    )
+    original = load_target_rules(first)
+    equivalent = load_target_rules(second)
+    assert target_rules_config(original) == target_rules_config(equivalent)
+    original_hashes = concept_rule_hashes(original)
+    changed = rules_from_lines(
+        ["-*", "+Tesla Motors:concept=tesla", "+Tesla:concept=tesla", "+NATO:concept=nato"]
+    )
+    assert concept_rule_hashes(changed)["nato"] == original_hashes["nato"]
+    assert concept_rule_hashes(changed)["tesla"] != original_hashes["tesla"]
+
+
+@pytest.mark.parametrize("extra_rule", [
+    "+absent:match=lemma", "+absent:match=lemma,concept=extra", "+absent*:concept=extra",
+])
+def test_unrelated_token_rule_does_not_split_overlapping_surface_variants(extra_rule):
+    text = "New York City"
+    baseline = rules_from_lines([
+        "+New York:concept=place", "+York City:concept=place", "-New York:concept=place",
+    ])
+    mixed = rules_from_lines([
+        "+New York:concept=place", extra_rule,
+        "+York City:concept=place", "-New York:concept=place",
+    ])
+    assert compile_matcher(baseline).resolve(text) == []
+    assert compile_matcher(mixed).resolve(text) == []

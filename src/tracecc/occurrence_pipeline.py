@@ -11,8 +11,7 @@ import re
 import tempfile
 import traceback
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Sequence
-from functools import lru_cache
+from collections.abc import Iterable, Mapping, Sequence
 from heapq import heappop, heappush
 from typing import Any, Protocol, cast
 
@@ -26,6 +25,8 @@ from tracecc.embeddings import (
     TokenWindowContext,
     l2_normalize,
 )
+from tracecc.lexical import simple_lemma, slovene_lemma
+from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.progress import progress_iter, progress_message
 from tracecc.text import (
     TextSpan,
@@ -50,31 +51,9 @@ class OccurrenceEmbedder(Protocol):
     ) -> tuple[list[list[float]], list[str | None]]: ...
 
 
-def simple_lemma(token: str) -> str:
-    """Return a stable, lightweight lemma surrogate for all-word indexing."""
-    return normalize_for_match(token).strip()
-
-
 def normalize_term_rule(rule: str) -> str:
     """Normalize a single allow/block rule with the matching normalizer."""
     return normalize_for_match(rule).strip()
-
-
-@lru_cache(maxsize=1)
-def slovene_lemmatizer() -> object:
-    """Load the Slovene lemmatizer lazily."""
-    from lemmagen3 import Lemmatizer
-
-    return Lemmatizer("sl")
-
-
-def slovene_lemma(token: str) -> str:
-    """Return a Slovene lemma for an alphabetic token."""
-    normalized = token.casefold()
-    if not normalized.isalpha():
-        return ""
-    lemmatizer = slovene_lemmatizer()
-    return str(lemmatizer.lemmatize(normalized)).strip()
 
 
 def iter_word_spans(
@@ -144,6 +123,8 @@ def embed_word_occurrences(
     context_tokens: int = 64,
     batch_size: int = 256,
     show_progress: bool = False,
+    embedding_config: Mapping[str, Any] | None = None,
+    force: bool = False,
 ) -> int:
     """Embed occurrence contexts and store one normalized vector per occurrence."""
     if dimension <= 0:
@@ -151,6 +132,18 @@ def embed_word_occurrences(
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
     candidate_table = _embedding_candidate_table_name("single")
+    cache_config = {
+        "model": model_name,
+        "dimension": dimension,
+        "context_tokens": context_tokens,
+        "max_length": int(getattr(embedder, "max_length", DEFAULT_MAX_LENGTH)),
+        "dtype": str(getattr(embedder, "dtype", "float32")),
+        "prepared_windows": hasattr(embedder, "encode_token_windows"),
+        "pipeline_config": dict(embedding_config or {}),
+    }
+    retain_existing = _prepare_embedding_selection(
+        connection, cache_config, model_name, dimension, force=force
+    )
     _create_embedding_staging_table(connection)
     tokenizer = getattr(embedder, "tokenizer", None)
     if tokenizer is not None and hasattr(embedder, "encode_token_windows"):
@@ -164,6 +157,7 @@ def embed_word_occurrences(
                 chunk_size=max(batch_size * 4, 1000),
                 temporary=True,
                 show_progress=show_progress,
+                selection_table="_tracecc_embedding_selection",
             )
             embedded_count = 0
             for first_window in progress_iter(
@@ -199,11 +193,11 @@ def embed_word_occurrences(
                 )
                 embedded_count += len(records)
             if embedded_count != total_occurrences:
-                raise RuntimeError(
-                    f"embedded {embedded_count} of {total_occurrences} occurrences"
-                )
+                raise RuntimeError(f"embedded {embedded_count} of {total_occurrences} occurrences")
             _replace_occurrence_embeddings(
                 connection,
+                retain_existing=retain_existing,
+                cache_config=cache_config,
                 expected_count=embedded_count,
                 model_name=model_name,
                 dimension=dimension,
@@ -219,11 +213,14 @@ def embed_word_occurrences(
         chunk_size=max(batch_size * 4, 1000),
         temporary=True,
         show_progress=show_progress,
+        selection_table="_tracecc_embedding_selection",
     )
     if total_occurrences == 0:
         connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
         _replace_occurrence_embeddings(
             connection,
+            retain_existing=retain_existing,
+            cache_config=cache_config,
             expected_count=0,
             model_name=model_name,
             dimension=dimension,
@@ -286,6 +283,8 @@ def embed_word_occurrences(
             )
         _replace_occurrence_embeddings(
             connection,
+            retain_existing=retain_existing,
+            cache_config=cache_config,
             expected_count=embedded_count,
             model_name=model_name,
             dimension=dimension,
@@ -306,6 +305,8 @@ def embed_word_occurrences_multi_gpu(
     context_tokens: int = 64,
     batch_size: int = 256,
     show_progress: bool = False,
+    embedding_config: Mapping[str, Any] | None = None,
+    force: bool = False,
 ) -> int:
     """Embed word occurrences across devices and store occurrence-level vectors."""
     if dimension <= 0:
@@ -321,6 +322,18 @@ def embed_word_occurrences_multi_gpu(
     try:
         from transformers import AutoTokenizer
 
+        cache_config = {
+            "model": model_name,
+            "dimension": dimension,
+            "context_tokens": context_tokens,
+            "max_length": DEFAULT_MAX_LENGTH,
+            "dtype": dtype,
+            "prepared_windows": True,
+            "pipeline_config": dict(embedding_config or {}),
+        }
+        retain_existing = _prepare_embedding_selection(
+            connection, cache_config, model_name, dimension, force=force
+        )
         _create_embedding_staging_table(connection)
         tokenizer = AutoTokenizer.from_pretrained(
             model_name,
@@ -336,6 +349,7 @@ def embed_word_occurrences_multi_gpu(
             chunk_size=max(batch_size * 4, 1000),
             temporary=False,
             show_progress=show_progress,
+            selection_table="_tracecc_embedding_selection",
         )
     finally:
         connection.close()
@@ -345,6 +359,8 @@ def embed_word_occurrences_multi_gpu(
             cleanup_connection.execute(f"DROP TABLE IF EXISTS {candidate_table}")
             _replace_occurrence_embeddings(
                 cleanup_connection,
+                retain_existing=retain_existing,
+                cache_config=cache_config,
                 expected_count=0,
                 model_name=model_name,
                 dimension=dimension,
@@ -437,6 +453,8 @@ def embed_word_occurrences_multi_gpu(
             )
             _replace_occurrence_embeddings(
                 connection,
+                retain_existing=retain_existing,
+                cache_config=cache_config,
                 expected_count=embedded_count,
                 model_name=model_name,
                 dimension=dimension,
@@ -530,42 +548,6 @@ def _debug_context_words(context_words: int) -> int:
     return max(context_words, math.ceil(context_words * 2.5))
 
 
-def ensure_lemmas(connection: duckdb.DuckDBPyConnection, lemmas: Sequence[str]) -> dict[str, int]:
-    if not lemmas:
-        return {}
-    existing = connection.execute(
-        "SELECT lemma_id, lemma FROM lemmas WHERE lemma IN (SELECT UNNEST(?))",
-        [list(lemmas)],
-    ).fetchall()
-    mapping = {str(lemma): int(lemma_id) for lemma_id, lemma in existing}
-    missing = [lemma for lemma in lemmas if lemma not in mapping]
-    if missing:
-        max_id = connection.execute("SELECT COALESCE(MAX(lemma_id), 0) FROM lemmas").fetchone()[0]
-        records = [
-            {"lemma_id": int(max_id) + index + 1, "lemma": lemma}
-            for index, lemma in enumerate(missing)
-        ]
-        frame = pd.DataFrame.from_records(records)
-        frame["lemma"] = frame["lemma"].astype(str).astype(object)
-        connection.register("_tracecc_lemmas", frame)
-        try:
-            connection.execute(
-                """
-                INSERT INTO lemmas (lemma_id, lemma)
-                SELECT lemma_id, lemma FROM _tracecc_lemmas
-                ON CONFLICT (lemma) DO NOTHING
-                """
-            )
-        finally:
-            connection.unregister("_tracecc_lemmas")
-        existing = connection.execute(
-            "SELECT lemma_id, lemma FROM lemmas WHERE lemma IN (SELECT UNNEST(?))",
-            [list(lemmas)],
-        ).fetchall()
-        mapping = {str(lemma): int(lemma_id) for lemma_id, lemma in existing}
-    return mapping
-
-
 def _embedding_candidate_table_name(run_id: str) -> str:
     digest = hashlib.sha1(run_id.encode("utf-8")).hexdigest()[:16]
     return f"{_EMBEDDING_CANDIDATE_TABLE_PREFIX}_{digest}"
@@ -594,8 +576,14 @@ def _materialize_token_window_candidates(
     chunk_size: int,
     temporary: bool,
     show_progress: bool,
+    selection_table: str | None = None,
 ) -> tuple[int, int]:
     """Assign canonical occurrences to occupied overlapping model-token windows."""
+    selection_filter = (
+        f" AND occurrence_row_id IN (SELECT occurrence_row_id FROM {selection_table})"
+        if selection_table
+        else ""
+    )
     if max_length <= 4:
         raise ValueError("max_length must leave room for model content tokens")
     if stride <= 0:
@@ -619,27 +607,29 @@ def _materialize_token_window_candidates(
         )
         """
     )
-    total_occurrences = int(connection.execute(
-        "SELECT count(*) FROM word_occurrences WHERE duplicate_of IS NULL"
-    ).fetchone()[0])
+    total_occurrences = int(
+        connection.execute(
+            f"SELECT count(*) FROM word_occurrences WHERE duplicate_of IS NULL{selection_filter}"
+        ).fetchone()[0]
+    )
     if total_occurrences == 0:
         return 0, 0
 
     progress_message("Assigning occurrences to shared token windows", enabled=show_progress)
     connection.execute(
-        """
+        f"""
         CREATE OR REPLACE TEMP TABLE _tracecc_embedding_document_ids AS
         SELECT row_number() OVER (ORDER BY document_id) AS rn, document_id
         FROM (
             SELECT DISTINCT document_id
             FROM word_occurrences
-            WHERE duplicate_of IS NULL
+            WHERE duplicate_of IS NULL{selection_filter}
         )
         """
     )
-    document_count = int(connection.execute(
-        "SELECT count(*) FROM _tracecc_embedding_document_ids"
-    ).fetchone()[0])
+    document_count = int(
+        connection.execute("SELECT count(*) FROM _tracecc_embedding_document_ids").fetchone()[0]
+    )
     pending_rows: list[tuple[object, ...]] = []
     current_document: str | None = None
     document_rows: list[tuple[object, ...]] = []
@@ -690,14 +680,14 @@ def _materialize_token_window_candidates(
     document_chunk_size = max(1, min(chunk_size, 1000))
     for start in range(0, document_count, document_chunk_size):
         rows = connection.execute(
-            """
+            f"""
             SELECT o.occurrence_row_id, o.document_id, o.lemma_id, o.timestamp,
                    o.char_start, o.char_end, d.title, d.body
             FROM _tracecc_embedding_document_ids i
             JOIN documents d USING (document_id)
             JOIN word_occurrences o USING (document_id)
             WHERE i.rn > ? AND i.rn <= ?
-              AND o.duplicate_of IS NULL
+              AND o.duplicate_of IS NULL{selection_filter}
             ORDER BY o.document_id, o.char_start, o.char_end, o.occurrence_row_id
             """,
             [start, start + document_chunk_size],
@@ -984,7 +974,13 @@ def _materialize_embedding_candidates(
     chunk_size: int,
     temporary: bool,
     show_progress: bool,
+    selection_table: str | None = None,
 ) -> int:
+    selection_filter = (
+        f" AND occurrence_row_id IN (SELECT occurrence_row_id FROM {selection_table})"
+        if selection_table
+        else ""
+    )
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
     _configure_duckdb_threads(connection)
@@ -1006,7 +1002,7 @@ def _materialize_embedding_candidates(
                 substring(d.body, o.char_end + 1) AS right_text
             FROM word_occurrences o
             JOIN documents d USING (document_id)
-            WHERE o.duplicate_of IS NULL
+            WHERE o.duplicate_of IS NULL{selection_filter}
         ),
         context_parts AS (
             SELECT
@@ -1460,6 +1456,8 @@ def _replace_occurrence_embeddings(
     expected_count: int,
     model_name: str,
     dimension: int,
+    retain_existing: bool = False,
+    cache_config: Mapping[str, Any] | None = None,
 ) -> None:
     row = connection.execute(
         f"""
@@ -1485,14 +1483,53 @@ def _replace_occurrence_embeddings(
 
     connection.execute("BEGIN TRANSACTION")
     try:
-        connection.execute("DELETE FROM lemma_occurrence_embeddings")
+        if retain_existing:
+            connection.execute(f"""
+                DELETE FROM lemma_occurrence_embeddings
+                WHERE occurrence_row_id IN (
+                    SELECT occurrence_row_id FROM {_EMBEDDING_STAGING_TABLE}
+                )
+                   OR occurrence_row_id NOT IN (
+                       SELECT occurrence_row_id FROM word_occurrences WHERE duplicate_of IS NULL
+                   )
+            """)
+        else:
+            connection.execute("DELETE FROM lemma_occurrence_embeddings")
         connection.execute(
             f"""
             INSERT INTO lemma_occurrence_embeddings
             SELECT * FROM {_EMBEDDING_STAGING_TABLE}
             """
         )
+        if cache_config is not None:
+            record_step_state(
+                connection, step_name="occurrence-embedding-cache", config=cache_config
+            )
     except Exception:
         connection.execute("ROLLBACK")
         raise
     connection.execute("COMMIT")
+
+
+def _prepare_embedding_selection(
+    connection: duckdb.DuckDBPyConnection,
+    config: Mapping[str, Any],
+    model_name: str,
+    dimension: int,
+    *,
+    force: bool = False,
+) -> bool:
+    """Select only missing vectors when the full embedding recipe is unchanged."""
+    previous = load_step_state(connection, step_name="occurrence-embedding-cache")
+    retain = not force and previous is not None and previous.config == dict(config)
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_embedding_selection AS
+        SELECT o.occurrence_row_id FROM word_occurrences o
+        LEFT JOIN lemma_occurrence_embeddings e USING (occurrence_row_id)
+        WHERE o.duplicate_of IS NULL
+          AND (NOT ? OR e.occurrence_row_id IS NULL OR e.model_name <> ? OR e.dimension <> ?)
+    """,
+        [retain, model_name, dimension],
+    )
+    return retain

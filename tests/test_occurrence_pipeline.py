@@ -648,23 +648,18 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
 
     assert occurrence_count == 14
     assert embedded_count == 9
-    assert repeated_count == 9
-    assert (
-        connection.execute(
-            """
+    assert repeated_count == 0
+    assert connection.execute(
+        """
             SELECT count(*)
             FROM lemma_occurrence_embeddings
             WHERE lemma_id = ?
             """,
-            [alpha_id],
-        ).fetchone()
-        == (3,)
-    )
+        [alpha_id],
+    ).fetchone() == (3,)
     tables = {
         str(row[0])
-        for row in connection.execute(
-            "SELECT table_name FROM duckdb_tables()"
-        ).fetchall()
+        for row in connection.execute("SELECT table_name FROM duckdb_tables()").fetchall()
     }
     assert "vectors" not in tables
     assert "occurrences" not in tables
@@ -893,7 +888,7 @@ def test_reindex_preserves_ids_and_promotes_a_late_older_canonical(tmp_path: Pat
     assert rows == [(older_id, "older", None), (later_id, "later", older_id)]
 
 
-def test_target_rule_indexing_removes_exact_duplicate_documents(tmp_path: Path) -> None:
+def test_document_dedup_is_explicit_and_indexing_retains_documents(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "corpus.csv"
@@ -925,11 +920,33 @@ def test_target_rule_indexing_removes_exact_duplicate_documents(tmp_path: Path) 
         "SELECT document_id FROM documents ORDER BY document_id"
     ).fetchall()
 
-    assert occurrence_count == 2
+    assert occurrence_count == 3
     assert document_ids == [
+        ("d1",),
         ("d2",),
         ("d3",),
     ]
+
+    from tracecc.db import deduplicate_documents
+
+    assert deduplicate_documents(connection) == 1
+    materialize_target_rule_occurrences(
+        connection,
+        rules_from_lines(
+            [
+                "-*",
+                "+alpha:concept=alpha",
+                "+beta:concept=beta",
+            ]
+        ),
+    )
+    assert connection.execute(
+        "SELECT document_id FROM documents ORDER BY document_id"
+    ).fetchall() == [
+        ("d2",),
+        ("d3",),
+    ]
+    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (2,)
 
 
 def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: Path) -> None:
@@ -1178,3 +1195,68 @@ def test_mwe_occurrences_can_be_filtered_with_target_rules(
 
     assert occurrence_count == 1
     assert connection.execute("SELECT lemma FROM lemmas").fetchall() == [("socialno varstvo",)]
+
+
+@pytest.mark.parametrize("prepared_windows", [False, True])
+def test_rule_edit_preserves_other_concept_vectors_and_embeds_only_changed_concept(
+    tmp_path,
+    prepared_windows,
+):
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    corpus = tmp_path / "incremental.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["d1"],
+            "text": ["Tesla Tesla Motors NATO"],
+            "timestamp": ["2020-01-01"],
+        }
+    ).to_csv(corpus, index=False)
+    ingest_corpus(
+        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+    )
+    rules = rules_from_lines(["-*", "+Tesla:concept=tesla", "+NATO:concept=nato"])
+    materialize_target_rule_occurrences(connection, rules)
+    embedder = CountingWindowEmbedder() if prepared_windows else CountingOccurrenceEmbedder()
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 3
+    nato = connection.execute("""
+        SELECT e.* FROM lemma_occurrence_embeddings e JOIN lemmas l USING (lemma_id)
+        WHERE l.lemma = 'nato'
+    """).fetchall()
+    # A comment-only/unchanged run performs neither matching nor embedding.
+    assert materialize_target_rule_occurrences(connection, rules) == 0
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 0
+    changed = rules_from_lines(
+        [
+            "-*",
+            "+Tesla:concept=tesla",
+            "+Tesla Motors:concept=tesla",
+            "+NATO:concept=nato",
+        ]
+    )
+    assert materialize_target_rule_occurrences(connection, changed) == 2
+    assert (
+        connection.execute("""
+        SELECT e.* FROM lemma_occurrence_embeddings e JOIN lemmas l USING (lemma_id)
+        WHERE l.lemma = 'nato'
+    """).fetchall()
+        == nato
+    )
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 2
+    assert (
+        connection.execute("""
+        SELECT e.* FROM lemma_occurrence_embeddings e JOIN lemmas l USING (lemma_id)
+        WHERE l.lemma = 'nato'
+    """).fetchall()
+        == nato
+    )
+    assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone() == (3,)
+    # Changing the embedding recipe rebuilds every canonical occurrence.
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=5) == 3
+    assert embed_word_occurrences(
+        connection, embedder, model_name="fake", context_tokens=5, force=True,
+    ) == 3
+    # Removing a concept removes its vectors and leaves the other concept intact.
+    materialize_target_rule_occurrences(connection, rules_from_lines(["-*", "+NATO:concept=nato"]))
+    assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone() == (1,)
+    assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=5) == 0

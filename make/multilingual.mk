@@ -32,6 +32,11 @@ ML_INDEX_SOURCES := \
 	src/tracecc/multilingual_corpus.py \
 	src/tracecc/pipeline_state.py \
 	src/tracecc/target_rules.py \
+	src/tracecc/rules.py \
+	src/tracecc/matcher.py \
+	src/tracecc/indexing.py \
+	src/tracecc/lexical.py \
+	src/tracecc/vocabulary.py \
 	src/tracecc/text.py
 ML_EMBED_SOURCES := \
 	scripts/run_multilingual_senses.py \

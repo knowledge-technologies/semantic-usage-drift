@@ -9,7 +9,7 @@ from pathlib import Path
 import duckdb
 
 import tracecc.multilingual_corpus as multilingual_corpus
-from tracecc.db import ensure_schema
+from tracecc.db import deduplicate_documents, ensure_schema
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, TransformerSpanEmbedder
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
@@ -90,6 +90,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--no-embedding", action="store_true")
     parser.add_argument("--embedding-only", action="store_true")
+    parser.add_argument(
+        "--rebuild-embeddings",
+        action="store_true",
+        help="Re-encode all canonical occurrences even when embedding settings are unchanged.",
+    )
     return parser.parse_args()
 
 
@@ -140,11 +145,13 @@ def main() -> None:
             )
             print(
                 "occurrence-embedding config: "
-                f"{step_state_status(
-                    connection,
-                    step_name='occurrence-embedding',
-                    config=embedding_config,
-                )}"
+                f"{
+                    step_state_status(
+                        connection,
+                        step_name='occurrence-embedding',
+                        config=embedding_config,
+                    )
+                }"
             )
         finally:
             connection.close()
@@ -171,6 +178,8 @@ def main() -> None:
                     context_tokens=args.context_radius,
                     batch_size=args.batch_size,
                     show_progress=True,
+                    embedding_config=embedding_config,
+                    force=args.rebuild_embeddings,
                 )
                 connection = duckdb.connect(str(args.db))
                 ensure_schema(connection)
@@ -189,6 +198,8 @@ def main() -> None:
                     context_tokens=args.context_radius,
                     batch_size=args.batch_size,
                     show_progress=True,
+                    embedding_config=embedding_config,
+                    force=args.rebuild_embeddings,
                 )
             record_step_state(connection, step_name="occurrence-embedding", config=embedding_config)
             print(f"Embedded {embedded_count} occurrences")
@@ -206,6 +217,8 @@ def main() -> None:
         ensure_schema(connection)
         document_count = ingest_multilingual_keyword_shards(connection, cleaned_paths)
         print(f"Ingested {document_count} documents")
+        removed = deduplicate_documents(connection)
+        print(f"Removed {removed} exact duplicate documents")
 
         occurrence_count = materialize_target_rule_occurrences(
             connection,
@@ -233,6 +246,8 @@ def main() -> None:
                 context_tokens=args.context_radius,
                 batch_size=args.batch_size,
                 show_progress=True,
+                embedding_config=embedding_config,
+                force=args.rebuild_embeddings,
             )
             connection = duckdb.connect(str(args.db))
             ensure_schema(connection)
@@ -251,6 +266,8 @@ def main() -> None:
                 context_tokens=args.context_radius,
                 batch_size=args.batch_size,
                 show_progress=True,
+                embedding_config=embedding_config,
+                force=args.rebuild_embeddings,
             )
         record_step_state(connection, step_name="occurrence-embedding", config=embedding_config)
         print(f"Embedded {embedded_count} occurrences")

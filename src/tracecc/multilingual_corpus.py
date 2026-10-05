@@ -9,6 +9,7 @@ from typing import Any
 
 import duckdb
 
+from tracecc.db import deduplicate_documents
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
@@ -262,6 +263,7 @@ def run_multilingual_occurrence_pipeline(
     show_progress: bool = False,
 ) -> tuple[int, int]:
     """Index category-level keyword occurrences and build occurrence embeddings."""
+    deduplicate_documents(connection)
     occurrence_count = materialize_target_rule_occurrences(
         connection,
         rule_set,
@@ -285,6 +287,7 @@ def run_multilingual_occurrence_pipeline(
         context_tokens=context_radius,
         batch_size=batch_size,
         show_progress=show_progress,
+        embedding_config=embedding_config,
     )
     record_step_state(connection, step_name="occurrence-embedding", config=embedding_config)
     return occurrence_count, embedded_count

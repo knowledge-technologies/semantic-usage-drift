@@ -37,11 +37,15 @@ The core package lives under `src/tracecc`:
   body-relative occurrence offsets, occurrence embeddings, and pipeline
   configuration hashes. Re-ingesting changed text or timestamps invalidates the
   affected derived rows.
-- `target_rules.py` resolves ordered surface, lemma, case-sensitive, multiword,
-  glob, span-deny, and document-deny rules into canonical concept occurrences.
-  Only article bodies are searched; titles cannot create occurrences or affect
-  deduplication or frequency counts. Exact duplicate documents are removed before
-  occurrence indexing.
+- `rules.py` parses target rules and computes semantic hashes per concept.
+  `matcher.py` compiles one ordered matcher for surface, lemma, case-sensitive,
+  multiword, glob, span-deny, and document-deny rules. `indexing.py` manages workers,
+  database transactions and incremental updates. `target_rules.py` re-exports the
+  public API for existing callers. Concept IDs use the legacy `lemmas` table through
+  `vocabulary.py`; `lexical.py` provides optional language lemmatization.
+  Only article bodies create occurrences. The multilingual pipeline removes exact
+  duplicate articles in an explicit step before calling the occurrence indexer;
+  the indexer itself never deletes documents.
 - `embeddings.py` tokenizes each complete article body once, then derives
   overlapping windows of at most 128 model tokens with an approximately 64-token
   stride adjusted to whitespace-word boundaries. Windows without a target are
@@ -157,8 +161,13 @@ python scripts/run_multilingual_senses.py --embedding-only --embedding-devices 0
 
 Ordinary runs preserve the database and reconcile changes. Use `--rebuild-db`
 only when you explicitly want to delete and reconstruct the complete database.
-Embedding rebuilds are prepared and validated in a staging table before the live
-rows are replaced.
+Embedding runs reuse existing vectors when the model and context-window settings
+are unchanged, and encode only missing or incompatible canonical occurrences.
+Changing the embedding settings rebuilds all vectors. Use `--rebuild-embeddings` to
+refresh everything explicitly, for example after replacing model weights at the
+same path. Updates are prepared and
+validated in a staging table before they are published atomically. The first run
+with the new matcher/cache state performs a rebuild to establish those states.
 
 ## Target rules
 
@@ -187,8 +196,17 @@ New and changed documents are marked for occurrence indexing during ingestion.
 Their complete occurrence sets are extracted and classified in one transaction;
 new numeric `occurrence_row_id` values are assigned directly, without matching or
 hashing document/span tuples. Each affected concept is deduplicated before commit.
-Unchanged documents are not reprocessed, and removed or newly duplicate rows lose
-their embeddings while unchanged canonical rows retain them.
+Rule hashes ignore comments, file paths and absolute positions of other concepts'
+rules. Editing Tesla's rules reprocesses Tesla across the corpus and retains NATO's
+occurrence IDs and vectors. New or changed documents are searched for all concepts.
+Removed or newly duplicate rows lose their embeddings. Global denies affect every
+concept; changing language or category restriction rebuilds the index. Open
+vocabulary allows such as `+*:match=lemma` use a full rebuild when their rules
+change because the emitted concept list is not known in advance.
+
+Surface rules keep their compiled regex searches when lemma/glob rules are added or
+when a language is set. The matcher shares one lazy normalization per document and
+retains ordered allow/deny behaviour, including a later allow overriding a deny.
 
 ## CLI and database schema
 
