@@ -480,7 +480,7 @@ def compile_matcher(rule_set: TargetRuleSet, *, language: str | None = None) -> 
         instructions.append(rule)
         # The bare `*` keeps its word-by-word meaning; other surface denies,
         # including wildcard denies, are found by regex.
-        if rule.match_mode == "surface" and rule.match_target != "*":
+        if rule.action == "deny" and rule.match_mode == "surface" and rule.match_target != "*":
             denies[rule.order] = re.compile(_surface_target_regex(rule.match_target))
     flush()
     return CompiledMatcher(tuple(instructions), denies, language)

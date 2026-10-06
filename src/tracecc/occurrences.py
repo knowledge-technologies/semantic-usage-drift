@@ -1,0 +1,496 @@
+"""Concept-free occurrence indexing.
+
+Rules are split into scan patterns. Every span matched by an allow pattern is
+stored once as an occurrence, whatever concept or deny rule may later apply to
+it. Spans matched by context denies (multi-word or document-scope denies) are
+stored separately so that reports can exclude occurrences without rescanning.
+Concepts are resolved from rules at report time; see ``tracecc.resolution``.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Sequence
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from dataclasses import dataclass
+from typing import Literal
+
+import duckdb
+import pandas as pd
+
+from tracecc.dedup import group_occurrences
+from tracecc.lexical import slovene_lemma
+from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _surface_target_regex
+from tracecc.pipeline_state import load_step_state, record_step_state
+from tracecc.progress import progress_iter
+from tracecc.rules import TargetRule, TargetRuleSet, target_words
+from tracecc.text import normalize_for_match, normalize_for_match_with_offsets
+
+ScanKind = Literal["occurrence", "context"]
+ScanMode = Literal["regex", "token_surface", "token_lemma"]
+INDEX_STEP = "occurrence-patterns"
+INDEX_VERSION = "occurrence-scan-v1"
+
+
+@dataclass(frozen=True)
+class ScanPattern:
+    """One searchable target; the key identifies it across indexing runs."""
+
+    kind: ScanKind
+    mode: ScanMode
+    case_sensitive: bool
+    target: str
+    language: str | None = None
+
+    @property
+    def key(self) -> str:
+        case = "case" if self.case_sensitive else "fold"
+        language = self.language or "-"
+        return f"{self.kind}|{self.mode}|{case}|{language}|{self.target}"
+
+
+@dataclass(frozen=True)
+class OccurrenceIndexResult:
+    scanned_documents: int
+    new_patterns: int
+    new_occurrences: int
+    groups: int
+
+
+def is_context_rule(rule: TargetRule) -> bool:
+    """Context rules exclude occurrences by their surroundings and always win.
+
+    They are concept-scoped denies that cover a whole document or a multi-word
+    phrase containing other matches (``-NOVI SAD:concept=zda``). All other rules
+    describe word forms and are evaluated top to bottom per matched form.
+    """
+    if rule.action != "deny" or rule.concept_id is None:
+        return False
+    if rule.deny_scope == "document":
+        return True
+    return rule.match_mode == "surface" and len(target_words(rule.match_target)) > 1
+
+
+def scan_patterns(rule_set: TargetRuleSet, *, language: str | None = None) -> list[ScanPattern]:
+    """Return the patterns needed to resolve every rule in the set."""
+    patterns: dict[str, ScanPattern] = {}
+    for rule in rule_set.rules:
+        pattern: ScanPattern | None = None
+        if rule.action == "allow":
+            if rule.match_mode == "lemma":
+                pattern = ScanPattern(
+                    "occurrence", "token_lemma", False, rule.normalized_target, language
+                )
+            elif rule.concept_id is None and rule.is_glob:
+                # Open vocabulary: every matching token becomes its own concept.
+                pattern = ScanPattern(
+                    "occurrence", "token_surface", rule.case_sensitive, rule.match_target
+                )
+            else:
+                pattern = ScanPattern(
+                    "occurrence", "regex", rule.case_sensitive, rule.match_target
+                )
+        elif is_context_rule(rule):
+            pattern = ScanPattern("context", "regex", rule.case_sensitive, rule.match_target)
+        if pattern is not None:
+            patterns.setdefault(pattern.key, pattern)
+    return list(patterns.values())
+
+
+@dataclass(frozen=True)
+class _CompiledPattern:
+    pattern: ScanPattern
+    regex: re.Pattern[str] | None
+
+
+def _compile(patterns: Sequence[ScanPattern]) -> tuple[_CompiledPattern, ...]:
+    return tuple(
+        _CompiledPattern(
+            pattern,
+            re.compile(_surface_target_regex(pattern.target))
+            if pattern.mode == "regex"
+            else None,
+        )
+        for pattern in patterns
+    )
+
+
+def _lemma(token: str, language: str | None) -> str:
+    if language == "sl":
+        return slovene_lemma(token)
+    return normalize_for_match(token).strip()
+
+
+PREFIX_LENGTH = 4
+
+
+@dataclass(frozen=True)
+class _ScanPlan:
+    """How to find every match of a set of patterns with few passes over a text.
+
+    Patterns starting with literal text are located through their first few
+    literal characters, searched together as one prefix trie per case mode.
+    At each hit, every pattern sharing a prefix found there is matched exactly,
+    so shorter, nested and overlapping matches are all found.
+    """
+
+    prefixes: dict[bool, re.Pattern[str]]
+    buckets: dict[bool, dict[str, tuple[_CompiledPattern, ...]]]
+    prefix_lengths: dict[bool, tuple[int, ...]]
+    standalone: tuple[_CompiledPattern, ...]
+    tokens: tuple[_CompiledPattern, ...]
+
+
+_PLANS: dict[tuple[str, ...], _ScanPlan] = {}
+
+
+def _literal_prefix(target: str) -> str:
+    prefix: list[str] = []
+    for kind, value in target_words(target)[0]:
+        if kind != "literal" or len(prefix) == PREFIX_LENGTH:
+            break
+        prefix.append(value)
+    return "".join(prefix)
+
+
+def _trie_regex(words: Sequence[str]) -> str:
+    """Compile literal words into a regex trie so branches share prefixes."""
+    trie: dict[str, dict] = {}
+    for word in words:
+        node = trie
+        for character in word:
+            node = node.setdefault(character, {})
+        node[""] = {}
+
+    def render(node: dict[str, dict]) -> str:
+        optional = "" in node
+        branches = [re.escape(char) + render(child) for char, child in node.items() if char]
+        if not branches:
+            return ""
+        body = branches[0] if len(branches) == 1 else "(?:" + "|".join(branches) + ")"
+        return f"(?:{body})?" if optional else body
+
+    return render(trie)
+
+
+def _scan_plan(patterns: Sequence[_CompiledPattern]) -> _ScanPlan:
+    key = tuple(item.pattern.key for item in patterns)
+    plan = _PLANS.get(key)
+    if plan is not None:
+        return plan
+    buckets: dict[bool, dict[str, list[_CompiledPattern]]] = {False: {}, True: {}}
+    standalone: list[_CompiledPattern] = []
+    tokens: list[_CompiledPattern] = []
+    for item in patterns:
+        if item.regex is None:
+            tokens.append(item)
+            continue
+        prefix = _literal_prefix(item.pattern.target)
+        if prefix and (prefix[0].isalnum() or prefix[0] == "_"):
+            buckets[item.pattern.case_sensitive].setdefault(prefix, []).append(item)
+        else:
+            # A leading wildcard or punctuation has no prefix to search for.
+            standalone.append(item)
+    plan = _ScanPlan(
+        {
+            case: re.compile(_trie_regex(sorted(groups)))
+            for case, groups in buckets.items()
+            if groups
+        },
+        {
+            case: {prefix: tuple(items) for prefix, items in groups.items()}
+            for case, groups in buckets.items()
+        },
+        {
+            case: tuple(sorted({len(prefix) for prefix in groups}))
+            for case, groups in buckets.items()
+        },
+        tuple(standalone),
+        tuple(tokens),
+    )
+    _PLANS[key] = plan
+    return plan
+
+
+def _regex_matches(
+    text: str, plan: _ScanPlan, case_sensitive: bool
+) -> list[tuple[_CompiledPattern, int, int]]:
+    found: list[tuple[_CompiledPattern, int, int]] = []
+    prefixes = plan.prefixes.get(case_sensitive)
+    if prefixes is not None:
+        buckets = plan.buckets[case_sensitive]
+        lengths = plan.prefix_lengths[case_sensitive]
+        checked: set[int] = set()
+        for hit in prefixes.finditer(text):
+            # Another prefix may start inside this hit, so check every position.
+            for position in range(hit.start(), hit.end()):
+                if position in checked:
+                    continue
+                checked.add(position)
+                for length in lengths:
+                    for item in buckets.get(text[position:position + length], ()):
+                        match = item.regex.match(text, position)
+                        if match is not None:
+                            found.append((item, position, match.end()))
+    for item in plan.standalone:
+        if item.pattern.case_sensitive == case_sensitive:
+            found.extend((item, m.start(), m.end()) for m in item.regex.finditer(text))
+    return found
+
+
+def scan_document(
+    body: str,
+    patterns: Sequence[_CompiledPattern],
+) -> tuple[list[tuple[int, int, str | None]], list[tuple[str, int, int]]]:
+    """Return (occurrences, context matches) for one document body.
+
+    Occurrences are (start, end, lemma); a span found by several patterns is
+    returned once, keeping a lemma when any lemma pattern found it.
+    """
+    plan = _scan_plan(patterns)
+    occurrences: dict[tuple[int, int], str | None] = {}
+    contexts: list[tuple[str, int, int]] = []
+
+    def record(item: _CompiledPattern, span: tuple[int, int]) -> None:
+        if item.pattern.kind == "context":
+            contexts.append((item.pattern.key, *span))
+        else:
+            occurrences.setdefault(span, None)
+
+    for item, start, end in _regex_matches(body, plan, True):
+        record(item, (start, end))
+    if plan.prefixes.get(False) is not None or any(
+        not item.pattern.case_sensitive for item in plan.standalone
+    ):
+        text, offsets = normalize_for_match_with_offsets(body)
+        for item, start, end in _regex_matches(text, plan, False):
+            record(item, (offsets[start], offsets[end - 1] + 1))
+
+    if plan.tokens:
+        lemmas: dict[tuple[str, str | None], str] = {}
+        for token in WORD_TOKEN_PATTERN.finditer(body):
+            surface = token.group()
+            for item in plan.tokens:
+                pattern = item.pattern
+                if pattern.mode == "token_lemma":
+                    cache_key = (surface, pattern.language)
+                    value = lemmas.get(cache_key)
+                    if value is None:
+                        value = lemmas[cache_key] = _lemma(surface, pattern.language)
+                elif pattern.case_sensitive:
+                    value = surface
+                else:
+                    value = normalize_for_match(surface).strip()
+                if not value or not _matches(pattern.target, value):
+                    continue
+                span = (token.start(), token.end())
+                lemma = value if pattern.mode == "token_lemma" else None
+                if occurrences.get(span) is None:
+                    occurrences[span] = lemma
+    return [(start, end, lemma) for (start, end), lemma in occurrences.items()], contexts
+
+
+_WORKER_PATTERNS: dict[str, tuple[_CompiledPattern, ...]] = {}
+
+
+def _init_worker(all_patterns: tuple[_CompiledPattern, ...]) -> None:
+    _WORKER_PATTERNS["all"] = all_patterns
+
+
+def _scan_chunk(
+    chunk: Sequence[tuple[object, ...]],
+    all_patterns: tuple[_CompiledPattern, ...],
+    new_keys: frozenset[str],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    new_patterns = tuple(item for item in all_patterns if item.pattern.key in new_keys)
+    occurrences: list[dict[str, object]] = []
+    contexts: list[dict[str, object]] = []
+    for document_id, timestamp, body, dirty in chunk:
+        text = str(body)
+        found, context_found = scan_document(text, all_patterns if dirty else new_patterns)
+        for start, end, lemma in found:
+            occurrences.append({
+                "document_id": str(document_id),
+                "char_start": start,
+                "char_end": end,
+                "timestamp": timestamp,
+                "matched_text": text[start:end],
+                # Single-word rules never match a word joined by a hyphen.
+                "hyphen_joined": (start > 0 and text[start - 1] == "-")
+                or (end < len(text) and text[end] == "-"),
+                "lemma": lemma,
+            })
+        for key, start, end in context_found:
+            contexts.append({
+                "pattern": key,
+                "document_id": str(document_id),
+                "char_start": start,
+                "char_end": end,
+            })
+    return occurrences, contexts
+
+
+def _scan_worker_chunk(chunk, new_keys):
+    return _scan_chunk(chunk, _WORKER_PATTERNS["all"], new_keys)
+
+
+def index_occurrences(
+    connection: duckdb.DuckDBPyConnection,
+    rule_set: TargetRuleSet,
+    *,
+    language: str | None = None,
+    chunk_size: int = 2000,
+    index_workers: int = 1,
+    show_progress: bool = False,
+) -> OccurrenceIndexResult:
+    """Index occurrences for every pattern of the rule set, then regroup duplicates.
+
+    New and changed documents are scanned for all patterns; already scanned
+    documents only for patterns added since the last run. Concept names, deny
+    rules and rule order do not affect what is stored here.
+    """
+    if chunk_size <= 0 or index_workers <= 0:
+        raise ValueError("chunk_size and index_workers must be positive")
+    patterns = scan_patterns(rule_set, language=language)
+    keys = {pattern.key for pattern in patterns}
+    settings = {"language": language, "version": INDEX_VERSION}
+    stored = load_step_state(connection, step_name=INDEX_STEP)
+    previous = stored.config if stored is not None else {}
+    full_rebuild = previous.get("settings") != settings
+    indexed_keys = set() if full_rebuild else set(previous.get("patterns", []))
+    new_keys = frozenset(keys - indexed_keys)
+    compiled = _compile(patterns)
+
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        if full_rebuild:
+            for table in ("occurrence_embeddings", "occurrence_spans", "context_matches"):
+                connection.execute(f"DELETE FROM {table}")
+            connection.execute("DELETE FROM scanned_documents")
+        # Context matches of patterns no longer in use are never consulted.
+        connection.execute(
+            "DELETE FROM context_matches WHERE pattern NOT IN (SELECT unnest(?::TEXT[]))",
+            [sorted(keys)],
+        )
+        connection.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _tracecc_scan_ids AS
+            SELECT row_number() OVER (ORDER BY d.document_id) AS rn, d.document_id,
+                   s.document_id IS NULL AS dirty
+            FROM documents d LEFT JOIN scanned_documents s USING (document_id)
+            WHERE s.document_id IS NULL OR ?
+            """,
+            [bool(new_keys)],
+        )
+        count = int(connection.execute("SELECT count(*) FROM _tracecc_scan_ids").fetchone()[0])
+        before = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
+
+        def chunks() -> Iterable[list[tuple[object, ...]]]:
+            for start in progress_iter(
+                range(0, count, chunk_size),
+                enabled=show_progress,
+                desc="Indexing occurrences",
+                unit="batch",
+            ):
+                yield connection.execute(
+                    """
+                    SELECT d.document_id, d.timestamp, d.body, i.dirty
+                    FROM _tracecc_scan_ids i JOIN documents d USING (document_id)
+                    WHERE i.rn > ? AND i.rn <= ? ORDER BY i.rn
+                    """,
+                    [start, start + chunk_size],
+                ).fetchall()
+
+        def store(result: tuple[list[dict[str, object]], list[dict[str, object]]]) -> None:
+            _store_scan(connection, *result)
+
+        if index_workers == 1:
+            for chunk in chunks():
+                store(_scan_chunk(chunk, compiled, new_keys))
+        else:
+            pending: set = set()
+            with ProcessPoolExecutor(
+                max_workers=index_workers, initializer=_init_worker, initargs=(compiled,)
+            ) as executor:
+                for chunk in chunks():
+                    pending.add(executor.submit(_scan_worker_chunk, chunk, new_keys))
+                    if len(pending) >= index_workers:
+                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for future in done:
+                            store(future.result())
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        store(future.result())
+
+        dirty = int(connection.execute(
+            "SELECT count(*) FROM _tracecc_scan_ids WHERE dirty"
+        ).fetchone()[0])
+        connection.execute(
+            """
+            INSERT INTO scanned_documents
+            SELECT document_id FROM _tracecc_scan_ids WHERE dirty
+            """
+        )
+        after = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
+        ungrouped = int(connection.execute(
+            "SELECT count(*) FROM occurrence_spans WHERE group_id IS NULL"
+        ).fetchone()[0])
+        if after != before or dirty or ungrouped:
+            groups = group_occurrences(connection)
+        else:
+            groups = int(connection.execute(
+                "SELECT count(DISTINCT group_id) FROM occurrence_spans"
+            ).fetchone()[0])
+        record_step_state(
+            connection,
+            step_name=INDEX_STEP,
+            config={"settings": settings, "patterns": sorted(keys)},
+        )
+        connection.execute("DROP TABLE _tracecc_scan_ids")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    connection.execute("COMMIT")
+    return OccurrenceIndexResult(count, len(new_keys), after - before, groups)
+
+
+def _store_scan(
+    connection: duckdb.DuckDBPyConnection,
+    occurrences: list[dict[str, object]],
+    contexts: list[dict[str, object]],
+) -> None:
+    if occurrences:
+        frame = pd.DataFrame.from_records(occurrences)
+        frame["lemma"] = frame["lemma"].astype(object)
+        connection.register("_tracecc_scanned_occurrences", frame)
+        try:
+            connection.execute(
+                """
+                INSERT INTO occurrence_spans (
+                    document_id, char_start, char_end, timestamp, matched_text,
+                    hyphen_joined, lemma
+                )
+                SELECT document_id, char_start, char_end, timestamp, matched_text,
+                       hyphen_joined, lemma
+                FROM _tracecc_scanned_occurrences
+                ON CONFLICT (document_id, char_start, char_end) DO UPDATE SET
+                    lemma = coalesce(occurrence_spans.lemma, excluded.lemma)
+                """
+            )
+        finally:
+            connection.unregister("_tracecc_scanned_occurrences")
+    if contexts:
+        frame = pd.DataFrame.from_records(contexts)
+        connection.register("_tracecc_scanned_contexts", frame)
+        try:
+            connection.execute(
+                """
+                INSERT INTO context_matches
+                SELECT pattern, document_id, char_start, char_end
+                FROM _tracecc_scanned_contexts
+                ON CONFLICT DO NOTHING
+                """
+            )
+        finally:
+            connection.unregister("_tracecc_scanned_contexts")

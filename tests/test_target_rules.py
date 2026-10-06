@@ -1181,3 +1181,11 @@ def test_only_wildcard_rules_change_rule_hashes() -> None:
     assert "wildcards" not in literal.rules[0].as_config()
     assert "wildcards" not in literal.rules[1].as_config()
     assert wildcard.rules[1].as_config()["wildcards"] == "word-regex-v1"
+
+
+def test_concept_less_wildcard_allows_emit_each_matched_form() -> None:
+    # Regression: an open-vocabulary allow was also compiled as a deny and dropped.
+    assert _matched(["-*", "+tesl*"], "Tesla in Tesle, ne pa Ikea.") == [
+        ("tesla", "Tesla"),
+        ("tesle", "Tesle"),
+    ]

@@ -326,6 +326,13 @@ def _iter_concept_occurrences(
         """,
         [lemma_id],
     )
+    return _iter_document_contexts(cursor, lemma_id=lemma_id)
+
+
+def _iter_document_contexts(
+    cursor: duckdb.DuckDBPyConnection, *, lemma_id: int
+) -> Iterator[OccurrenceForDedup]:
+    """Turn (document, timestamp, body, occurrences) rows into context windows."""
     while documents := cursor.fetchmany(1000):
         for document in documents:
             document_id, timestamp, body, occurrences = document
@@ -356,6 +363,61 @@ def _iter_concept_occurrences(
                     text=body[window_start:window_end],
                     context_span=TextSpan(char_start - window_start, char_end - window_start),
                 )
+
+
+def group_occurrences(connection: duckdb.DuckDBPyConnection) -> int:
+    """Assign every concept-free occurrence to a near-duplicate group.
+
+    A group is identified by its oldest member's id. Grouping ignores the matched
+    word, so OCR or inflection variants of a reprinted context share a group.
+    Returns the number of groups. The caller owns the write transaction.
+    """
+    cursor = connection.execute(
+        """
+        WITH grouped AS (
+            SELECT document_id, timestamp,
+                   list(struct_pack(
+                       occurrence_row_id := occurrence_id,
+                       char_start := char_start, char_end := char_end
+                   ) ORDER BY char_start, char_end, occurrence_id) AS occurrences
+            FROM occurrence_spans
+            GROUP BY document_id, timestamp
+        )
+        SELECT g.document_id, g.timestamp, d.body, g.occurrences
+        FROM grouped g JOIN documents d USING (document_id)
+        ORDER BY g.timestamp, g.document_id
+        """
+    )
+    classified = classify_occurrences(_iter_document_contexts(cursor, lemma_id=0))
+    if not classified:
+        return 0
+    frame = pd.DataFrame.from_records([
+        {
+            "occurrence_id": item.row.occurrence_row_id,
+            "group_id": (
+                item.duplicate_of if item.duplicate_of is not None
+                else item.row.occurrence_row_id
+            ),
+            "left_minhash": item.left_minhash,
+            "right_minhash": item.right_minhash,
+        }
+        for item in classified
+    ])
+    connection.register("_tracecc_occurrence_groups", frame)
+    try:
+        connection.execute(
+            """
+            UPDATE occurrence_spans o
+            SET group_id = g.group_id,
+                left_minhash = g.left_minhash,
+                right_minhash = g.right_minhash
+            FROM _tracecc_occurrence_groups g
+            WHERE o.occurrence_id = g.occurrence_id
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_occurrence_groups")
+    return int(frame["group_id"].nunique())
 
 
 def classify_occurrences(rows: Iterable[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:

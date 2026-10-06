@@ -12,6 +12,29 @@ def connect(db_path: Path | str) -> duckdb.DuckDBPyConnection:
     return connection
 
 
+def forget_document_occurrences(
+    connection: duckdb.DuckDBPyConnection, document_ids_query: str
+) -> None:
+    """Drop concept-free occurrences, vectors and scan state for some documents.
+
+    ``document_ids_query`` is a SELECT returning one ``document_id`` column. The
+    documents are rescanned for every pattern on the next indexing run.
+    """
+    connection.execute(
+        f"""
+        DELETE FROM occurrence_embeddings
+        WHERE occurrence_id IN (
+            SELECT occurrence_id FROM occurrence_spans
+            WHERE document_id IN ({document_ids_query})
+        )
+        """
+    )
+    for table in ("occurrence_spans", "context_matches", "scanned_documents"):
+        connection.execute(
+            f"DELETE FROM {table} WHERE document_id IN ({document_ids_query})"
+        )
+
+
 def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
     """Delete exact duplicate article texts, keeping the earliest stable row."""
     connection.execute("BEGIN TRANSACTION")
@@ -48,6 +71,9 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
                 DELETE FROM word_occurrences
                 WHERE document_id IN (SELECT document_id FROM _tracecc_duplicate_documents)
                 """
+            )
+            forget_document_occurrences(
+                connection, "SELECT document_id FROM _tracecc_duplicate_documents"
             )
             connection.execute(
                 """
@@ -97,6 +123,16 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         connection.execute(
             "CREATE SEQUENCE IF NOT EXISTS occurrence_row_id_sequence "
             f"START {next_occurrence_id}"
+        )
+        next_span_id = 1
+        if connection.execute(
+            "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'occurrence_spans'"
+        ).fetchone()[0]:
+            next_span_id = int(connection.execute(
+                "SELECT coalesce(max(occurrence_id), 0) + 1 FROM occurrence_spans"
+            ).fetchone()[0])
+        connection.execute(
+            f"CREATE SEQUENCE IF NOT EXISTS occurrence_id_sequence START {next_span_id}"
         )
         _create_schema(connection)
     except Exception:
@@ -178,6 +214,56 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
         """
         CREATE INDEX IF NOT EXISTS lemma_occurrence_embeddings_lemma_time_idx
         ON lemma_occurrence_embeddings (lemma_id, timestamp)
+        """
+    )
+    # Concept-free occurrence store: spans found by any allow pattern, grouped
+    # by near-duplicate context. Concepts are resolved from rules at report time.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS occurrence_spans (
+            occurrence_id BIGINT PRIMARY KEY DEFAULT nextval('occurrence_id_sequence'),
+            document_id TEXT NOT NULL,
+            char_start INTEGER NOT NULL,
+            char_end INTEGER NOT NULL,
+            timestamp TIMESTAMP NOT NULL,
+            matched_text TEXT NOT NULL,
+            hyphen_joined BOOLEAN NOT NULL,
+            lemma TEXT,
+            group_id BIGINT,
+            left_minhash BLOB,
+            right_minhash BLOB,
+            UNIQUE (document_id, char_start, char_end),
+            CHECK (char_start >= 0 AND char_end > char_start)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS context_matches (
+            pattern TEXT NOT NULL,
+            document_id TEXT NOT NULL,
+            char_start INTEGER NOT NULL,
+            char_end INTEGER NOT NULL,
+            PRIMARY KEY (pattern, document_id, char_start, char_end)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS scanned_documents (
+            document_id TEXT PRIMARY KEY
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS occurrence_embeddings (
+            occurrence_id BIGINT PRIMARY KEY,
+            model_name TEXT NOT NULL,
+            dimension INTEGER NOT NULL,
+            vector FLOAT[] NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
         """
     )
     connection.execute(

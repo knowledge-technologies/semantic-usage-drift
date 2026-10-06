@@ -9,6 +9,7 @@ from typing import Any
 
 import duckdb
 
+from tracecc.db import forget_document_occurrences
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.occurrence_pipeline import (
@@ -203,6 +204,18 @@ def ingest_multilingual_csv_native(
                        OR current.metadata IS DISTINCT FROM incoming.metadata
                 )
                 """
+            )
+            forget_document_occurrences(
+                connection,
+                f"""
+                SELECT current.document_id
+                FROM documents current
+                JOIN {staging_table} incoming USING (document_id)
+                WHERE current.title IS DISTINCT FROM incoming.title
+                   OR current.body IS DISTINCT FROM incoming.body
+                   OR current.timestamp IS DISTINCT FROM incoming.timestamp
+                   OR current.metadata IS DISTINCT FROM incoming.metadata
+                """,
             )
         connection.execute(
             f"""

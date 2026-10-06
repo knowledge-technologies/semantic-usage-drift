@@ -7,6 +7,8 @@ from typing import cast
 import duckdb
 import pandas as pd
 
+from tracecc.db import forget_document_occurrences
+
 SUPPORTED_SUFFIXES = {".csv", ".parquet"}
 
 
@@ -142,6 +144,9 @@ def ingest_corpus(
             DELETE FROM word_occurrences
             WHERE document_id IN (SELECT document_id FROM _tracecc_changed_documents)
             """
+        )
+        forget_document_occurrences(
+            connection, "SELECT document_id FROM _tracecc_changed_documents"
         )
         connection.execute(
             """
