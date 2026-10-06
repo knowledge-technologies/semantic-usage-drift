@@ -40,6 +40,34 @@ class ResolvedOccurrence:
     order: int
 
 
+def _glob_regex(tokens: Sequence[tuple[str, str]], *, any_char: str, only_any: str) -> str:
+    """Translate literal, `*` ("any") and `?` ("one") tokens into a regex.
+
+    Like ``fnmatch.translate``, every `*` before the last one matches lazily inside
+    an atomic group, so each literal part binds to its first occurrence and a
+    failed match cannot try every way of splitting the text between stars. Only
+    the final `*` is greedy. This finds the same matches as a naive translation
+    whenever the end of the match is fixed, as it is for whole words and values.
+    """
+    if tokens and all(kind == "any" for kind, _ in tokens):
+        return only_any
+    segments: list[str] = [""]
+    for kind, value in tokens:
+        if kind == "any":
+            if segments[-1] or len(segments) == 1:
+                segments.append("")
+            continue
+        segments[-1] += re.escape(value) if kind == "literal" else any_char
+    if len(segments) == 1:
+        return segments[0]
+    *middle, last = segments[1:]
+    return (
+        segments[0]
+        + "".join(f"(?>{any_char}*?{segment})" for segment in middle)
+        + f"{any_char}*{last}"
+    )
+
+
 def _surface_target_regex(target: str) -> str:
     """Compile a normalized or case-sensitive target into a whole-word regex.
 
@@ -54,13 +82,8 @@ def _surface_target_regex(target: str) -> str:
         return kind != "literal" or value.isalnum() or value == "_"
 
     def word_regex(word: list[tuple[str, str]]) -> str:
-        if all(kind == "any" for kind, _ in word):
-            # A word made only of `*` must still match at least one character.
-            return r"\w+"
-        return "".join(
-            re.escape(value) if kind == "literal" else (r"\w*" if kind == "any" else r"\w")
-            for kind, value in word
-        )
+        # A word made only of `*` must still match at least one character.
+        return _glob_regex(word, any_char=r"\w", only_any=r"\w+")
 
     # Hyphen-aware boundaries apply to alphanumeric words (wildcards count as
     # alphanumeric) and to the bare "_", exactly as for literal targets before.
@@ -205,22 +228,22 @@ def _matches(pattern: str, value: str) -> bool:
 @lru_cache(maxsize=4096)
 def _value_regex(pattern: str) -> re.Pattern[str]:
     """Match a whole token, lemma or term; `*` and `?` keep their fnmatch meaning."""
-    parts: list[str] = []
+    tokens: list[tuple[str, str]] = []
     index = 0
     while index < len(pattern):
         character = pattern[index]
         if character == "\\" and index + 1 < len(pattern):
-            parts.append(re.escape(pattern[index + 1]))
+            tokens.append(("literal", pattern[index + 1]))
             index += 2
             continue
         if character == "*":
-            parts.append(".*")
+            tokens.append(("any", ""))
         elif character == "?":
-            parts.append(".")
+            tokens.append(("one", ""))
         else:
-            parts.append(re.escape(character))
+            tokens.append(("literal", character))
         index += 1
-    return re.compile("".join(parts), re.DOTALL)
+    return re.compile(_glob_regex(tokens, any_char=".", only_any=".*"), re.DOTALL)
 
 
 def _concepts_for_categories(

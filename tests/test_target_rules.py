@@ -1156,3 +1156,66 @@ def test_concept_less_wildcard_allows_emit_each_matched_form() -> None:
         ("tesla", "Tesla"),
         ("tesle", "Tesle"),
     ]
+
+
+def _naive_word_regex(pattern: str) -> str:
+    """Reference translation: every `*` greedy, as before atomic segments."""
+    from tracecc.rules import target_words
+
+    words = target_words(pattern)
+    hyphenated = len(words) == 1 and all(
+        kind != "literal" or value.isalnum() for kind, value in words[0]
+    )
+    boundary = r"[\w-]" if hyphenated else r"\w"
+    body = r"\s+".join(
+        r"\w+" if all(kind == "any" for kind, _ in word) else "".join(
+            re.escape(value) if kind == "literal" else (r"\w*" if kind == "any" else r"\w")
+            for kind, value in word
+        )
+        for word in words
+    )
+    return rf"(?<!{boundary}){body}(?!{boundary})"
+
+
+def test_wildcard_translation_matches_naive_reference() -> None:
+    import fnmatch
+    import random
+
+    from tracecc.matcher import _value_regex
+
+    rng = random.Random(3)
+    for _ in range(600):
+        pattern = " ".join(
+            "a" + "".join(rng.choice("ab*?") for _ in range(rng.randint(0, 5)))
+            for _ in range(rng.choice([1, 1, 2]))
+        )
+        compiled = re.compile(_surface_target_regex(pattern))
+        reference = re.compile(_naive_word_regex(pattern))
+        for _ in range(10):
+            text = "".join(rng.choice("aab -") for _ in range(rng.randint(0, 20)))
+            assert [m.span() for m in compiled.finditer(text)] == [
+                m.span() for m in reference.finditer(text)
+            ], (pattern, text)
+            assert (_value_regex(pattern).fullmatch(text) is not None) == fnmatch.fnmatchcase(
+                text, pattern
+            ), (pattern, text)
+
+
+def test_many_wildcards_do_not_backtrack_catastrophically() -> None:
+    import time
+
+    from tracecc.matcher import _value_regex
+
+    word = "a" * 3000
+    started = time.perf_counter()
+    assert re.compile(_surface_target_regex("a*a*a*a*a*b")).search(word) is None
+    assert _value_regex("a*a*a*a*a*b").fullmatch(word) is None
+    assert re.compile(_surface_target_regex("a*a*a*a*a*b")).search(word + "b") is not None
+    # The naive translation needs seconds for 300 characters.
+    assert time.perf_counter() - started < 0.5
+
+
+def test_bare_wildcard_rule_matches_whole_words_like_literal_rules() -> None:
+    # `*` never crosses a hyphen, so hyphen-joined parts are not separate words.
+    assert _matched(["-*", "+*:concept=any"], "a b-c") == [("any", "a")]
+    assert _matched(["-*", "+b:concept=any"], "a b-c") == []

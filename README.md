@@ -217,7 +217,9 @@ of a phrase:
 +nikol? tesl?:concept=nikola_tesla            # Nikola Tesla, Nikole Tesle, ...
 ```
 
-A word consisting only of `*` matches at least one character. Wildcard rules keep
+A word consisting only of `*` matches at least one character, so `+*:concept=x`
+matches every whole word that is not joined to another by a hyphen, like any
+single-word rule. Wildcard rules keep
 the last-matching-rule-wins order, so forms can be layered as above. A target that
 starts with a wildcard (`*esla`) works but warns: it cannot skip ahead to candidate
 letters, and in a benchmark one such rule added about 70% to matching time.
