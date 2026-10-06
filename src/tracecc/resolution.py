@@ -58,7 +58,6 @@ class FormEvaluator:
 
     def __init__(self, rules: Sequence[TargetRule], *, language: str | None = None) -> None:
         self.language = language
-        self._lemmas: dict[str, str] = {}
         self.rules = tuple(
             _FormRule(
                 rule,
@@ -71,21 +70,17 @@ class FormEvaluator:
             if not is_context_rule(rule)
         )
 
-    def _lemma(self, text: str) -> str:
-        lemma = self._lemmas.get(text)
-        if lemma is None:
-            lemma = self._lemmas[text] = _lemma(text, self.language)
-        return lemma
-
-    def concepts(self, text: str, hyphen_joined: bool) -> set[str]:
+    def concepts(self, text: str, lemma: str | None, hyphen_joined: bool) -> set[str]:
         normalized = normalize_for_match_with_offsets(text)[0].strip()
         is_token = WORD_TOKEN_PATTERN.fullmatch(text) is not None
         selected: set[str] = set()
         for item in self.rules:
             rule = item.rule
             if rule.match_mode == "lemma":
-                # Lemma rules apply to every single-word span, whichever pattern found it.
-                lemma = self._lemma(text) if is_token else None
+                # Lemma rules apply to every single-word span, whichever pattern
+                # found it; only lemma patterns store the lemma while indexing.
+                if lemma is None and is_token:
+                    lemma = _lemma(text, self.language)
                 if not lemma or not _matches(rule.normalized_target, lemma):
                     continue
                 emitted = rule.concept_id or lemma
@@ -153,7 +148,7 @@ def resolve_concepts(
     for text, lemma, hyphen_joined in connection.execute(
         "SELECT DISTINCT matched_text, lemma, hyphen_joined FROM occurrence_spans"
     ).fetchall():
-        for concept in evaluator.concepts(str(text), bool(hyphen_joined)):
+        for concept in evaluator.concepts(str(text), lemma, bool(hyphen_joined)):
             if wanted is None or concept in wanted:
                 mapping.append({
                     "matched_text": text,

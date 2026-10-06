@@ -21,7 +21,7 @@ import pandas as pd
 from tracecc.db import invalidate_concept_occurrences
 from tracecc.dedup import DEDUP_CONFIG, group_occurrences
 from tracecc.lexical import slovene_lemma
-from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _surface_target_regex
+from tracecc.matcher import _matches, _surface_target_regex
 from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.progress import progress_iter
 from tracecc.rules import TargetRule, TargetRuleSet, target_words
@@ -124,13 +124,28 @@ def _compile(patterns: Sequence[ScanPattern]) -> tuple[_CompiledPattern, ...]:
     )
 
 
+_CACHE_LIMIT = 500_000
+_LEMMAS: dict[tuple[str, str | None], str] = {}
+
+
 def _lemma(token: str, language: str | None) -> str:
-    if language == "sl":
-        return slovene_lemma(token)
-    return normalize_for_match(token).strip()
+    """Lemmatize a token, remembering each form for the life of the process."""
+    # Slovene lemmas depend only on the casefolded form.
+    key = (token.casefold() if language == "sl" else token, language)
+    lemma = _LEMMAS.get(key)
+    if lemma is None:
+        if len(_LEMMAS) >= _CACHE_LIMIT:
+            _LEMMAS.clear()
+        lemma = _LEMMAS[key] = (
+            slovene_lemma(token) if language == "sl" else normalize_for_match(token).strip()
+        )
+    return lemma
 
 
 PREFIX_LENGTH = 4
+# The same tokens as WORD_TOKEN_PATTERN: a maximal run of word characters is
+# already bounded by \b on both sides, and the plain form is faster to search.
+_WORD = re.compile(r"\w+")
 
 
 @dataclass(frozen=True)
@@ -148,6 +163,10 @@ class _ScanPlan:
     prefix_lengths: dict[bool, tuple[int, ...]]
     standalone: tuple[_CompiledPattern, ...]
     tokens: tuple[_CompiledPattern, ...]
+    # Word forms already evaluated against the token patterns, and for the
+    # matching ones, each pattern they match with the matched lemma.
+    token_forms: set[str]
+    token_hits: dict[str, tuple[tuple[_CompiledPattern, str | None], ...]]
 
 
 _PLANS: dict[tuple[str, ...], _ScanPlan] = {}
@@ -216,6 +235,8 @@ def _scan_plan(patterns: Sequence[_CompiledPattern]) -> _ScanPlan:
         },
         tuple(standalone),
         tuple(tokens),
+        set(),
+        {},
     )
     _PLANS[key] = plan
     return plan
@@ -247,6 +268,23 @@ def _regex_matches(
     return found
 
 
+def _token_hits(
+    surface: str, patterns: Sequence[_CompiledPattern]
+) -> tuple[tuple[_CompiledPattern, str | None], ...]:
+    hits = []
+    for item in patterns:
+        pattern = item.pattern
+        if pattern.mode == "token_lemma":
+            value = _lemma(surface, pattern.language)
+        elif pattern.case_sensitive:
+            value = surface
+        else:
+            value = normalize_for_match(surface).strip()
+        if value and _matches(pattern.target, value):
+            hits.append((item, value if pattern.mode == "token_lemma" else None))
+    return tuple(hits)
+
+
 def scan_document(
     body: str,
     patterns: Sequence[_CompiledPattern],
@@ -276,29 +314,32 @@ def scan_document(
             record(item, (offsets[start], offsets[end - 1] + 1))
 
     if plan.tokens:
-        lemmas: dict[tuple[str, str | None], str] = {}
-        for token in WORD_TOKEN_PATTERN.finditer(body):
-            surface = token.group()
-            for item in plan.tokens:
-                pattern = item.pattern
-                if pattern.mode == "token_lemma":
-                    cache_key = (surface, pattern.language)
-                    value = lemmas.get(cache_key)
-                    if value is None:
-                        value = lemmas[cache_key] = _lemma(surface, pattern.language)
-                elif pattern.case_sensitive:
-                    value = surface
-                else:
-                    value = normalize_for_match(surface).strip()
-                if not value or not _matches(pattern.target, value):
-                    continue
-                if pattern.kind == "context":
-                    contexts.append((pattern.key, token.start(), token.end()))
+        # Each distinct word form is evaluated once per process; documents
+        # without a matching form are not walked token by token.
+        forms = set(_WORD.findall(body))
+        new_forms = forms - plan.token_forms
+        if new_forms:
+            if len(plan.token_forms) >= _CACHE_LIMIT:
+                plan.token_forms.clear()
+                plan.token_hits.clear()
+                new_forms = forms
+            for surface in new_forms:
+                matched = _token_hits(surface, plan.tokens)
+                if matched:
+                    plan.token_hits[surface] = matched
+            plan.token_forms.update(new_forms)
+        hits = {surface: plan.token_hits[surface] for surface in forms & plan.token_hits.keys()}
+        if hits:
+            for token in _WORD.finditer(body):
+                matched = hits.get(token.group())
+                if matched is None:
                     continue
                 span = (token.start(), token.end())
-                lemma = value if pattern.mode == "token_lemma" else None
-                if occurrences.get(span) is None:
-                    occurrences[span] = lemma
+                for item, lemma in matched:
+                    if item.pattern.kind == "context":
+                        contexts.append((item.pattern.key, *span))
+                    elif occurrences.get(span) is None:
+                        occurrences[span] = lemma
     return [(start, end, lemma) for (start, end), lemma in occurrences.items()], contexts
 
 
