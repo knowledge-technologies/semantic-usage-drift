@@ -73,6 +73,13 @@ def is_context_rule(rule: TargetRule) -> bool:
     return rule.match_mode == "surface" and len(target_words(rule.match_target)) > 1
 
 
+def context_pattern(rule: TargetRule, *, language: str | None = None) -> ScanPattern:
+    """The pattern whose matches exclude occurrences for a context rule."""
+    if rule.match_mode == "lemma":
+        return ScanPattern("context", "token_lemma", False, rule.normalized_target, language)
+    return ScanPattern("context", "regex", rule.case_sensitive, rule.match_target)
+
+
 def scan_patterns(rule_set: TargetRuleSet, *, language: str | None = None) -> list[ScanPattern]:
     """Return the patterns needed to resolve every rule in the set."""
     patterns: dict[str, ScanPattern] = {}
@@ -93,7 +100,7 @@ def scan_patterns(rule_set: TargetRuleSet, *, language: str | None = None) -> li
                     "occurrence", "regex", rule.case_sensitive, rule.match_target
                 )
         elif is_context_rule(rule):
-            pattern = ScanPattern("context", "regex", rule.case_sensitive, rule.match_target)
+            pattern = context_pattern(rule, language=language)
         if pattern is not None:
             patterns.setdefault(pattern.key, pattern)
     return list(patterns.values())
@@ -284,6 +291,9 @@ def scan_document(
                 else:
                     value = normalize_for_match(surface).strip()
                 if not value or not _matches(pattern.target, value):
+                    continue
+                if pattern.kind == "context":
+                    contexts.append((pattern.key, token.start(), token.end()))
                     continue
                 span = (token.start(), token.end())
                 lemma = value if pattern.mode == "token_lemma" else None

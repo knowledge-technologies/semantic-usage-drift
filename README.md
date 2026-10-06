@@ -310,7 +310,9 @@ tracecc sense-report --db trace.duckdb --out reports/sense_report.html
 
 `sense-report` resolves concepts with the rules stored at indexing time; pass
 `--targets other_rules.txt` to try different rules without re-indexing, as long as
-they need no new patterns.
+they need no new patterns. Other rules can make a different near-duplicate the
+representative of a concept; if any representative has no vector yet, the report
+stops and lists the affected concepts instead of silently leaving them out.
 
 Occurrence deduplication runs during target indexing, before embedding. The target
 itself is excluded and the left and right contexts are normalized separately for

@@ -166,13 +166,30 @@ def sense_report(
     if null_permutations < 0:
         raise typer.BadParameter("--null-permutations must be non-negative")
 
+    from tracecc.resolution import ensure_concept_occurrences, missing_representative_vectors
+
     connection = connect(db)
     try:
         if targets is not None:
-            from tracecc.resolution import ensure_concept_occurrences
             from tracecc.rules import load_target_rules
 
             ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
+        else:
+            ensure_concept_occurrences(connection)
+        missing = missing_representative_vectors(connection)
+        if concept_id is not None:
+            missing = {key: value for key, value in missing.items() if key == concept_id}
+        if missing:
+            listed = ", ".join(f"{key} ({value:,})" for key, value in list(missing.items())[:10])
+            more = f" and {len(missing) - 10} more" if len(missing) > 10 else ""
+            typer.echo(
+                f"{sum(missing.values()):,} representative occurrence(s) have no vector: "
+                f"{listed}{more}. Index and embed occurrences with "
+                + ("these --targets" if targets is not None else "the stored rules")
+                + " before rendering the report.",
+                err=True,
+            )
+            raise typer.Exit(1)
         concepts = _document_embedding_concepts(connection)
         if concept_id is not None:
             concepts = [concept for concept in concepts if concept == concept_id]

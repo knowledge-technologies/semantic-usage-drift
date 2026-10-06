@@ -99,6 +99,51 @@ def test_index_and_resolution_match_the_document_matcher(name: str) -> None:
     assert _resolved(connection, rules) == _matcher(DOCUMENTS, rules)
 
 
+SLOVENE_DOCUMENTS = [
+    ("s1", "2020-01-01", "Tesla in valovi.", None),
+    ("s2", "2020-01-02", "Teslo nese val, valove pa veter.", None),
+    ("s3", "2020-01-03", "Morski valovi in Tesla-kino.", None),
+    ("s4", "2020-01-04", "Tesla danes prodaja avtomobile.", None),
+]
+SLOVENE_RULE_SETS = {
+    "lemma deny of surface allow": ["-*", "+valovi:concept=val", "-val:match=lemma,concept=val"],
+    "concept-less lemma deny of surface allow": [
+        "-*", "+valovi", "+tesla", "-val:match=lemma",
+    ],
+    "lemma allow then surface deny": [
+        "-*", "+val:match=lemma,concept=val", "-valove:concept=val",
+    ],
+    "document lemma deny": [
+        "-*", "+tesl*:concept=tesla", "-val:match=lemma,concept=tesla,scope=document",
+    ],
+}
+
+
+@pytest.mark.parametrize("name", SLOVENE_RULE_SETS)
+def test_lemma_rules_match_the_document_matcher(name: str) -> None:
+    rules = rules_from_lines(SLOVENE_RULE_SETS[name])
+    connection = _connection(SLOVENE_DOCUMENTS)
+    index_occurrences(connection, rules, language="sl")
+    matcher = compile_matcher(rules, language="sl")
+    expected = {
+        (item.concept_id, doc, item.span.start, item.span.end)
+        for doc, _, body, _ in SLOVENE_DOCUMENTS
+        for item in matcher.resolve(body)
+    }
+
+    assert _resolved(connection, rules, language="sl") == expected
+
+
+def test_document_lemma_deny_excludes_by_lemma() -> None:
+    rules = rules_from_lines(
+        ["-*", "+tesl*:concept=tesla", "-val:match=lemma,concept=tesla,scope=document"]
+    )
+    connection = _connection(SLOVENE_DOCUMENTS)
+    index_occurrences(connection, rules, language="sl")
+
+    assert {doc for _, doc, _, _ in _resolved(connection, rules, language="sl")} == {"s4"}
+
+
 def test_category_restriction_matches_the_document_matcher() -> None:
     documents = [
         ("a", "2020-01-01", "Tesla in IKEA.", ["tesla"]),

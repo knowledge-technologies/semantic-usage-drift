@@ -21,7 +21,8 @@ from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _parse_categories, _su
 from tracecc.occurrences import (
     INDEX_STEP,
     INDEX_VERSION,
-    ScanPattern,
+    _lemma,
+    context_pattern,
     is_context_rule,
     scan_patterns,
 )
@@ -55,7 +56,9 @@ def _word_like(target: str) -> bool:
 class FormEvaluator:
     """Map one matched form to the concepts its word-form rules select."""
 
-    def __init__(self, rules: Sequence[TargetRule]) -> None:
+    def __init__(self, rules: Sequence[TargetRule], *, language: str | None = None) -> None:
+        self.language = language
+        self._lemmas: dict[str, str] = {}
         self.rules = tuple(
             _FormRule(
                 rule,
@@ -68,13 +71,21 @@ class FormEvaluator:
             if not is_context_rule(rule)
         )
 
-    def concepts(self, text: str, lemma: str | None, hyphen_joined: bool) -> set[str]:
+    def _lemma(self, text: str) -> str:
+        lemma = self._lemmas.get(text)
+        if lemma is None:
+            lemma = self._lemmas[text] = _lemma(text, self.language)
+        return lemma
+
+    def concepts(self, text: str, hyphen_joined: bool) -> set[str]:
         normalized = normalize_for_match_with_offsets(text)[0].strip()
         is_token = WORD_TOKEN_PATTERN.fullmatch(text) is not None
         selected: set[str] = set()
         for item in self.rules:
             rule = item.rule
             if rule.match_mode == "lemma":
+                # Lemma rules apply to every single-word span, whichever pattern found it.
+                lemma = self._lemma(text) if is_token else None
                 if not lemma or not _matches(rule.normalized_target, lemma):
                     continue
                 emitted = rule.concept_id or lemma
@@ -136,13 +147,13 @@ def resolve_concepts(
             "with these rules first"
         )
 
-    evaluator = FormEvaluator(rule_set.rules)
+    evaluator = FormEvaluator(rule_set.rules, language=language)
     wanted = None if concepts is None else set(concepts)
     mapping: list[dict[str, object]] = []
     for text, lemma, hyphen_joined in connection.execute(
         "SELECT DISTINCT matched_text, lemma, hyphen_joined FROM occurrence_spans"
     ).fetchall():
-        for concept in evaluator.concepts(str(text), lemma, bool(hyphen_joined)):
+        for concept in evaluator.concepts(str(text), bool(hyphen_joined)):
             if wanted is None or concept in wanted:
                 mapping.append({
                     "matched_text": text,
@@ -156,9 +167,7 @@ def resolve_concepts(
     context_rules = pd.DataFrame.from_records(
         [
             {
-                "pattern": ScanPattern(
-                    "context", "regex", rule.case_sensitive, rule.match_target
-                ).key,
+                "pattern": context_pattern(rule, language=language).key,
                 "concept_id": rule.concept_id,
                 "whole_document": rule.deny_scope == "document",
             }
@@ -316,3 +325,23 @@ def ensure_concept_occurrences(
             stored_restrict if restrict_to_categories is None else restrict_to_categories
         ),
     )
+
+
+def missing_representative_vectors(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:
+    """Count resolved representatives without a vector, per concept.
+
+    Reports read representatives joined to their vectors, so a representative
+    that was never embedded (for example after resolving with other rules than
+    the embedding run used) would silently drop out of them.
+    """
+    rows = connection.execute(
+        f"""
+        SELECT c.concept_id, count(DISTINCT c.occurrence_id)
+        FROM {CONCEPT_OCCURRENCES} c
+        ANTI JOIN occurrence_embeddings e USING (occurrence_id)
+        WHERE c.representative
+        GROUP BY c.concept_id
+        ORDER BY count(DISTINCT c.occurrence_id) DESC, c.concept_id
+        """
+    ).fetchall()
+    return {str(concept): int(count) for concept, count in rows}
