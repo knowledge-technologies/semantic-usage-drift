@@ -142,6 +142,13 @@ def sense_report(
         str,
         typer.Option("--title", help="Report title."),
     ] = "Whole-Timeline Sense Report",
+    targets: Annotated[
+        Path | None,
+        typer.Option(
+            "--targets",
+            help="Resolve concepts with these rules instead of the ones stored at indexing.",
+        ),
+    ] = None,
 ) -> None:
     """Render a whole-timeline sense-cluster report from occurrence embeddings."""
     from tracecc.inventory import (
@@ -161,6 +168,11 @@ def sense_report(
 
     connection = connect(db)
     try:
+        if targets is not None:
+            from tracecc.resolution import ensure_concept_occurrences
+            from tracecc.rules import load_target_rules
+
+            ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
         concepts = _document_embedding_concepts(connection)
         if concept_id is not None:
             concepts = [concept for concept in concepts if concept == concept_id]
@@ -274,13 +286,18 @@ def sense_report(
 
 
 def _document_embedding_concepts(connection: object) -> list[str]:
+    """List resolved concepts that have embedded representatives, most frequent first."""
+    from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
+
+    ensure_concept_occurrences(connection)  # type: ignore[arg-type]
     rows = connection.execute(  # type: ignore[attr-defined]
-        """
-        SELECT l.lemma
-        FROM lemma_occurrence_embeddings e
-        JOIN lemmas l USING (lemma_id)
-        GROUP BY l.lemma
-        ORDER BY COUNT(*) DESC, l.lemma
+        f"""
+        SELECT c.concept_id
+        FROM {CONCEPT_OCCURRENCES} c
+        JOIN occurrence_embeddings e USING (occurrence_id)
+        WHERE c.representative
+        GROUP BY c.concept_id
+        ORDER BY COUNT(*) DESC, c.concept_id
         """,
     ).fetchall()
     return [str(row[0]) for row in rows]

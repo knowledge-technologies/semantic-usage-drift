@@ -6,6 +6,8 @@ import pytest
 
 from tracecc.db import ensure_schema
 from tracecc.ingest import IngestError, ingest_corpus, normalize_documents
+from tracecc.occurrences import index_occurrences
+from tracecc.rules import rules_from_lines
 
 
 def test_normalize_documents_with_metadata() -> None:
@@ -89,21 +91,12 @@ def test_reingesting_changed_text_invalidates_derived_rows(tmp_path: Path) -> No
         text_col="text",
         timestamp_col="timestamp",
     )
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'old')")
+    rules = rules_from_lines(["-*", "+old:concept=old"])
+    index_occurrences(connection, rules)
     connection.execute(
         """
-        INSERT INTO word_occurrences
-        (occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp,
-         left_minhash, right_minhash)
-        VALUES (1, 1, 'a', 0, 3, '2020-01-01', from_hex(repeat('00', 24)),
-                from_hex(repeat('00', 24)))
-        """
-    )
-    connection.execute(
-        """
-        INSERT INTO lemma_occurrence_embeddings
-        (occurrence_row_id, lemma_id, document_id, timestamp, model_name, dimension, vector)
-        VALUES (1, 1, 'a', '2020-01-01', 'test', 2, [1.0, 0.0])
+        INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+        SELECT occurrence_id, 'test', 2, [1.0, 0.0] FROM occurrence_spans
         """
     )
     pd.DataFrame(
@@ -118,7 +111,6 @@ def test_reingesting_changed_text_invalidates_derived_rows(tmp_path: Path) -> No
         timestamp_col="timestamp",
     )
 
-    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (0,)
-    assert connection.execute(
-        "SELECT count(*) FROM lemma_occurrence_embeddings"
-    ).fetchone() == (0,)
+    for table in ("occurrence_spans", "occurrence_embeddings", "scanned_documents"):
+        assert connection.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+    assert index_occurrences(connection, rules).scanned_documents == 1

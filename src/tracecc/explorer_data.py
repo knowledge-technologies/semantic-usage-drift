@@ -18,6 +18,7 @@ from tracecc.inventory import (
     summarize_joint_communities,
     target_sample_size,
 )
+from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 
 
 @dataclass(frozen=True)
@@ -63,15 +64,16 @@ def search_terms(
         raise ValueError("limit must be positive")
 
     like = f"%{query.strip().lower()}%"
+    ensure_concept_occurrences(connection)
     frame = connection.execute(
-        """
-        SELECT l.lemma AS concept_id, l.lemma AS display_term,
+        f"""
+        SELECT c.concept_id, c.concept_id AS display_term,
             count(*) AS occurrence_count
-        FROM lemmas l
-        JOIN lemma_occurrence_embeddings e USING (lemma_id)
-        WHERE ? = '%%' OR lower(l.lemma) LIKE ?
-        GROUP BY l.lemma
-        ORDER BY occurrence_count DESC, l.lemma
+        FROM {CONCEPT_OCCURRENCES} c
+        JOIN occurrence_embeddings e USING (occurrence_id)
+        WHERE c.representative AND (? = '%%' OR lower(c.concept_id) LIKE ?)
+        GROUP BY c.concept_id
+        ORDER BY occurrence_count DESC, c.concept_id
         LIMIT ?
         """,
         [like, like, limit],
@@ -94,12 +96,13 @@ def concept_timeline(
     concept_id: str,
 ) -> pd.DataFrame:
     """Return daily occurrence counts for one concept."""
+    ensure_concept_occurrences(connection)
     frame = connection.execute(
-        """
-        SELECT CAST(timestamp AS DATE) AS day, COUNT(*) AS occurrence_count
-        FROM lemma_occurrence_embeddings e
-        JOIN lemmas l USING (lemma_id)
-        WHERE l.lemma = ?
+        f"""
+        SELECT CAST(c.timestamp AS DATE) AS day, COUNT(*) AS occurrence_count
+        FROM {CONCEPT_OCCURRENCES} c
+        JOIN occurrence_embeddings e USING (occurrence_id)
+        WHERE c.concept_id = ? AND c.representative
         GROUP BY day
         ORDER BY day
         """,

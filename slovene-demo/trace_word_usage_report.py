@@ -29,6 +29,7 @@ from tracecc.occurrence_pipeline import (  # noqa: E402
     embed_word_occurrences,
 )
 from tracecc.progress import progress_iter  # noqa: E402
+from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences  # noqa: E402
 from tracecc.rules import rules_from_lines  # noqa: E402
 from tracecc.text import TextSpan  # noqa: E402
 
@@ -335,15 +336,17 @@ def build_comparisons(
 ) -> list[ManualSenseAnalysis]:
     connection = connect(db_path)
     try:
+        ensure_concept_occurrences(connection)
         lemmas = connection.execute(
-            """
-            SELECT l.lemma
-            FROM lemma_occurrence_embeddings e
-            JOIN lemmas l USING (lemma_id)
-            GROUP BY l.lemma
-            HAVING count(*) FILTER (WHERE year(e.timestamp) = 1997) >= ?
-               AND count(*) FILTER (WHERE year(e.timestamp) = 2018) >= ?
-            ORDER BY l.lemma
+            f"""
+            SELECT c.concept_id
+            FROM {CONCEPT_OCCURRENCES} c
+            JOIN occurrence_embeddings e USING (occurrence_id)
+            WHERE c.representative
+            GROUP BY c.concept_id
+            HAVING count(*) FILTER (WHERE year(c.timestamp) = 1997) >= ?
+               AND count(*) FILTER (WHERE year(c.timestamp) = 2018) >= ?
+            ORDER BY c.concept_id
             """,
             [min_occurrences, min_occurrences],
         ).fetchall()

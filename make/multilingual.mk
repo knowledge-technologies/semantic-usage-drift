@@ -36,18 +36,20 @@ ML_INDEX_SOURCES := \
 	src/tracecc/matcher.py \
 	src/tracecc/indexing.py \
 	src/tracecc/lexical.py \
-	src/tracecc/vocabulary.py \
+	src/tracecc/occurrences.py \
+	src/tracecc/resolution.py \
 	src/tracecc/text.py
 ML_EMBED_SOURCES := \
 	scripts/run_multilingual_senses.py \
 	src/tracecc/embeddings.py \
 	src/tracecc/occurrence_pipeline.py \
 	src/tracecc/pipeline_state.py \
+	src/tracecc/resolution.py \
 	src/tracecc/text.py
 ML_REPORT_SOURCES := \
 	src/tracecc/cli.py \
-	src/tracecc/dedup.py \
-	src/tracecc/inventory.py
+	src/tracecc/inventory.py \
+	src/tracecc/resolution.py
 
 ML_RSYNC_EXCLUDES := \
 	--exclude=.git \

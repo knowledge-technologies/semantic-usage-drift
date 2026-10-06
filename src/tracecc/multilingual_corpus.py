@@ -163,48 +163,6 @@ def ingest_multilingual_csv_native(
     try:
         connection.execute(f"CREATE TEMP TABLE {staging_table} AS {document_select}")
         if update_existing:
-            connection.execute(
-                f"""
-                UPDATE documents SET occurrences_indexed = false
-                WHERE document_id IN (
-                    SELECT current.document_id
-                    FROM documents current
-                    JOIN {staging_table} incoming USING (document_id)
-                    WHERE current.title IS DISTINCT FROM incoming.title
-                       OR current.body IS DISTINCT FROM incoming.body
-                       OR current.timestamp IS DISTINCT FROM incoming.timestamp
-                       OR current.metadata IS DISTINCT FROM incoming.metadata
-                )
-                """
-            )
-            connection.execute(
-                f"""
-                DELETE FROM lemma_occurrence_embeddings
-                WHERE document_id IN (
-                    SELECT current.document_id
-                    FROM documents current
-                    JOIN {staging_table} incoming USING (document_id)
-                    WHERE current.title IS DISTINCT FROM incoming.title
-                       OR current.body IS DISTINCT FROM incoming.body
-                       OR current.timestamp IS DISTINCT FROM incoming.timestamp
-                       OR current.metadata IS DISTINCT FROM incoming.metadata
-                )
-                """
-            )
-            connection.execute(
-                f"""
-                DELETE FROM word_occurrences
-                WHERE document_id IN (
-                    SELECT current.document_id
-                    FROM documents current
-                    JOIN {staging_table} incoming USING (document_id)
-                    WHERE current.title IS DISTINCT FROM incoming.title
-                       OR current.body IS DISTINCT FROM incoming.body
-                       OR current.timestamp IS DISTINCT FROM incoming.timestamp
-                       OR current.metadata IS DISTINCT FROM incoming.metadata
-                )
-                """
-            )
             forget_document_occurrences(
                 connection,
                 f"""

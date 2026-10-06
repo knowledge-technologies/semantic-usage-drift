@@ -163,10 +163,10 @@ def main() -> None:
         try:
             ensure_schema(connection)
             occurrence_count = connection.execute(
-                "SELECT count(*) FROM word_occurrences"
+                "SELECT count(*) FROM occurrence_spans"
             ).fetchone()[0]
             if int(occurrence_count) == 0:
-                raise ValueError("Cannot run --embedding-only: word_occurrences is empty")
+                raise ValueError("Cannot run --embedding-only: no occurrences are indexed")
             devices = embedding_devices(args.embedding_devices)
             if len(devices) > 1:
                 connection.close()

@@ -127,24 +127,6 @@ def ingest_corpus(
                OR d.metadata IS DISTINCT FROM incoming.metadata::JSON
             """
         )
-        connection.execute(
-            """
-            UPDATE documents SET occurrences_indexed = false
-            WHERE document_id IN (SELECT document_id FROM _tracecc_changed_documents)
-            """
-        )
-        connection.execute(
-            """
-            DELETE FROM lemma_occurrence_embeddings
-            WHERE document_id IN (SELECT document_id FROM _tracecc_changed_documents)
-            """
-        )
-        connection.execute(
-            """
-            DELETE FROM word_occurrences
-            WHERE document_id IN (SELECT document_id FROM _tracecc_changed_documents)
-            """
-        )
         forget_document_occurrences(
             connection, "SELECT document_id FROM _tracecc_changed_documents"
         )

@@ -18,7 +18,8 @@ from typing import Literal
 import duckdb
 import pandas as pd
 
-from tracecc.dedup import group_occurrences
+from tracecc.db import invalidate_concept_occurrences
+from tracecc.dedup import DEDUP_CONFIG, group_occurrences
 from tracecc.lexical import slovene_lemma
 from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _surface_target_regex
 from tracecc.pipeline_state import load_step_state, record_step_state
@@ -29,6 +30,7 @@ from tracecc.text import normalize_for_match, normalize_for_match_with_offsets
 ScanKind = Literal["occurrence", "context"]
 ScanMode = Literal["regex", "token_surface", "token_lemma"]
 INDEX_STEP = "occurrence-patterns"
+GROUPS_STEP = "occurrence-groups"
 INDEX_VERSION = "occurrence-scan-v1"
 
 
@@ -436,8 +438,11 @@ def index_occurrences(
         ungrouped = int(connection.execute(
             "SELECT count(*) FROM occurrence_spans WHERE group_id IS NULL"
         ).fetchone()[0])
-        if after != before or dirty or ungrouped:
+        grouped_with = load_step_state(connection, step_name=GROUPS_STEP)
+        recipe_changed = grouped_with is None or grouped_with.config != DEDUP_CONFIG
+        if after != before or dirty or ungrouped or recipe_changed:
             groups = group_occurrences(connection)
+            record_step_state(connection, step_name=GROUPS_STEP, config=DEDUP_CONFIG)
         else:
             groups = int(connection.execute(
                 "SELECT count(DISTINCT group_id) FROM occurrence_spans"
@@ -448,6 +453,7 @@ def index_occurrences(
             config={"settings": settings, "patterns": sorted(keys)},
         )
         connection.execute("DROP TABLE _tracecc_scan_ids")
+        invalidate_concept_occurrences(connection)
     except Exception:
         connection.execute("ROLLBACK")
         raise

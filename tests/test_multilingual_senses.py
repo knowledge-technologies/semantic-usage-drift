@@ -15,11 +15,11 @@ import pytest
 import tracecc.multilingual_corpus as ml_core
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
+from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, sample_occurrence_contexts
 from tracecc.pipeline_state import load_step_state, stable_config_hash
 from tracecc.target_rules import (
     load_target_rules,
-    materialize_target_rule_occurrences,
     resolve_text_occurrences,
     rules_from_lines,
 )
@@ -50,6 +50,31 @@ class FakeOccurrenceEmbedder:
             vector[0 if context.concept_id == "1" else 1] = 1.0
             vectors.append(vector.tolist())
         return vectors, [None] * len(contexts)
+
+
+def _index_documents(
+    connection: duckdb.DuckDBPyConnection,
+    documents: list[tuple[str, object, str]],
+    rule_lines: list[str],
+    vectors: dict[str, list[float]] | None = None,
+) -> None:
+    """Insert documents, index them with the rules, and attach vectors by document."""
+    connection.executemany(
+        """
+        INSERT INTO documents (document_id, timestamp, body, metadata, source_file)
+        VALUES (?, ?, ?, '{}'::JSON, 'test')
+        """,
+        documents,
+    )
+    run_occurrence_indexing_pipeline(connection, rules_from_lines(rule_lines))
+    for document_id, vector in (vectors or {}).items():
+        connection.execute(
+            """
+            INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+            SELECT occurrence_id, 'fake', ?, ? FROM occurrence_spans WHERE document_id = ?
+            """,
+            [len(vector), vector, document_id],
+        )
 
 
 def _keyword_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
@@ -277,21 +302,11 @@ def test_duckdb_native_reingestion_invalidates_changed_document_derivatives(
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     ml_core.ingest_multilingual_csv_native(connection, shard)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'climate')")
+    run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+body:concept=c"]))
     connection.execute(
         """
-        INSERT INTO word_occurrences (
-            occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp,
-            left_minhash, right_minhash
-        ) VALUES (1, 1, 'd1', 0, 7, '2020-01-01',
-                  from_hex(repeat('00', 24)), from_hex(repeat('00', 24)))
-        """
-    )
-    connection.execute(
-        """
-        INSERT INTO lemma_occurrence_embeddings (
-            occurrence_row_id, lemma_id, document_id, timestamp, model_name, dimension, vector
-        ) VALUES (1, 1, 'd1', '2020-01-01', 'fake', 2, [1.0, 0.0])
+        INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+        SELECT occurrence_id, 'fake', 2, [1.0, 0.0] FROM occurrence_spans
         """
     )
 
@@ -302,8 +317,8 @@ def test_duckdb_native_reingestion_invalidates_changed_document_derivatives(
         "Climate",
         "New body",
     )
-    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0] == 0
-    assert connection.execute("SELECT count(*) FROM lemma_occurrence_embeddings").fetchone()[0] == 0
+    assert connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0] == 0
+    assert connection.execute("SELECT count(*) FROM occurrence_embeddings").fetchone()[0] == 0
 
 
 def test_duckdb_native_ingestion_filters_large_published_created_gap(tmp_path: Path) -> None:
@@ -406,11 +421,10 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
 
     rows = connection.execute(
         """
-        SELECT l.lemma, count(*) AS n
-        FROM word_occurrences o
-        JOIN lemmas l USING (lemma_id)
-        GROUP BY l.lemma
-        ORDER BY l.lemma
+        SELECT concept_id, count(*) AS n
+        FROM concept_occurrences
+        GROUP BY concept_id
+        ORDER BY concept_id
         """
     ).fetchall()
     assert indexed == 6
@@ -434,34 +448,29 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
         )
         """
     )
-    materialize_target_rule_occurrences(
+    run_occurrence_indexing_pipeline(
         connection,
         rules_from_lines(["-*", "+globalno segrevanje:concept=global_warming"]),
     )
-    lemma_id = int(
-        connection.execute("SELECT lemma_id FROM lemmas WHERE lemma = 'global_warming'").fetchone()[
-            0
-        ]
-    )
     occurrence_id = str(
-        connection.execute("SELECT occurrence_row_id FROM word_occurrences").fetchone()[0]
+        connection.execute("SELECT occurrence_id FROM occurrence_spans").fetchone()[0]
     )
 
     contexts = sample_occurrence_contexts(
         connection,
-        lemma_id=lemma_id,
+        concept_id="global_warming",
         start=pd.Timestamp("2020-01-01"),
         end=pd.Timestamp("2020-01-02"),
         limit=1,
         context_words=4,
     )
-    assert contexts.iloc[0]["lemma"] == "global_warming"
+    assert contexts.iloc[0]["concept_id"] == "global_warming"
     assert contexts.iloc[0]["matched_text"] == "globalno segrevanje"
     assert "globalno segrevanje" in contexts.iloc[0]["snippet"]
 
     examples = occurrence_context_examples(
         connection,
-        lemma_id=lemma_id,
+        concept_id="global_warming",
         occurrence_ids=[occurrence_id],
         context_words=4,
     )
@@ -531,52 +540,21 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'global_warming')")
-    rows = []
-    embedding_rows = []
+    topics = ["morju", "gozdovih", "mestih", "poljih", "gorah", "rekah"]
+    documents = []
+    vectors = {}
     for index, day in enumerate(pd.date_range("2020-01-01", periods=6, freq="D"), start=1):
         document_id = f"d{index}"
-        text = f"Dokument omenja globalno segrevanje {index}."
-        start = text.index("globalno")
-        end = start + len("globalno segrevanje")
-        rows.append((document_id, day, text, "{}", "test", index, start, end))
-        vector = np.asarray([1.0, 0.0] if index % 2 else [0.0, 1.0], dtype=float)
-        embedding_rows.append((index, 1, document_id, day, "fake", 2, vector.tolist()))
-    connection.executemany(
-        """
-        INSERT INTO documents (document_id, timestamp, body, metadata, source_file)
-        VALUES (?, ?, ?, ?::JSON, ?)
-        """,
-        [
-            (document_id, day, text, metadata, source_file)
-            for document_id, day, text, metadata, source_file, *_rest in rows
-        ],
-    )
-    connection.executemany(
-        """
-        INSERT INTO word_occurrences (
-            occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp,
-            left_minhash, right_minhash
+        topic = topics[index - 1]
+        documents.append(
+            (document_id, day, f"Poročilo {index} o {topic} omenja globalno segrevanje {topic}.")
         )
-        VALUES (?, 1, ?, ?, ?, ?, from_hex(repeat('00', 24)),
-                from_hex(repeat('00', 24)))
-        """,
-        [
-            (occurrence_id, document_id, start, end, day)
-            for document_id, day, _text, _metadata, _source_file, occurrence_id, start, end in rows
-        ],
+        # The sixth occurrence stays without a vector.
+        if index < 6:
+            vectors[document_id] = [1.0, 0.0] if index % 2 else [0.0, 1.0]
+    _index_documents(
+        connection, documents, ["-*", "+globalno segrevanje:concept=global_warming"], vectors
     )
-    connection.executemany(
-        """
-        INSERT INTO lemma_occurrence_embeddings (
-            occurrence_row_id, lemma_id, document_id, timestamp, model_name,
-            dimension, vector
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        embedding_rows,
-    )
-    connection.execute("DELETE FROM lemma_occurrence_embeddings WHERE occurrence_row_id = 6")
 
     inventory = timeline_sense_inventory_for_concept(
         connection,
@@ -614,19 +592,19 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'target')")
-    embedding_rows = []
+    # Distinct words around each target keep the contexts from being near-duplicates.
+    rng = np.random.default_rng(7)
+    vocabulary = [f"{stem}{suffix}" for stem in "bcdfgklmnprstvz" for suffix in ("ar", "en", "ol")]
+    documents = []
     for index, day in enumerate(pd.date_range("2020-01-01", periods=40, freq="D"), start=1):
-        embedding_rows.append((index, 1, f"d{index}", day, "fake", 2, [1.0, 0.0]))
-    connection.executemany(
-        """
-        INSERT INTO lemma_occurrence_embeddings (
-            occurrence_row_id, lemma_id, document_id, timestamp, model_name,
-            dimension, vector
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        """,
-        embedding_rows,
+        words = rng.choice(vocabulary, size=8, replace=False)
+        body = " ".join([*words[:4], "target", *words[4:]])
+        documents.append((f"d{index}", day, body))
+    _index_documents(
+        connection,
+        documents,
+        ["-*", "+target:concept=target"],
+        {document_id: [1.0, 0.0] for document_id, _day, _body in documents},
     )
 
     requested_occurrence_ids: list[str] = []
@@ -634,11 +612,11 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
     def fake_context_examples(
         connection: duckdb.DuckDBPyConnection,
         *,
-        lemma_id: int,
+        concept_id: str,
         occurrence_ids: list[str],
         context_words: int,
     ) -> dict[str, dict[str, object]]:
-        del connection, lemma_id, context_words
+        del connection, concept_id, context_words
         requested_occurrence_ids.extend(occurrence_ids)
         return {
             occurrence_id: {
@@ -1218,7 +1196,7 @@ def test_tiny_fixture_runs_ingest_index_and_fake_embeddings(tmp_path: Path) -> N
     assert indexed == 2
     assert embedded == 2
     embedded_count = connection.execute(
-        "SELECT count(*) FROM lemma_occurrence_embeddings "
+        "SELECT count(*) FROM occurrence_embeddings"
     ).fetchone()[0]
 
     assert embedded_count == 2
@@ -1265,9 +1243,9 @@ def test_script_no_embedding_indexes_without_embedding_rows(
 
     connection = duckdb.connect(str(db_path))
     try:
-        occurrence_count = connection.execute("SELECT count(*) FROM word_occurrences").fetchone()[0]
+        occurrence_count = connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0]
         occurrence_embedding_count = connection.execute(
-            "SELECT count(*) FROM lemma_occurrence_embeddings"
+            "SELECT count(*) FROM occurrence_embeddings"
         ).fetchone()[0]
         assert occurrence_count == 2
         assert occurrence_embedding_count == 0

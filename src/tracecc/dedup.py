@@ -6,7 +6,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -16,7 +16,6 @@ import pandas as pd
 import xxhash
 from rapidfuzz import fuzz
 
-from tracecc.pipeline_state import record_step_state, stable_config_hash
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
 
 CONTEXT_WORDS = 10
@@ -44,23 +43,14 @@ DEDUP_CONFIG: dict[str, object] = {
         "document_id",
         "char_start",
         "char_end",
-        "occurrence_row_id",
+        "occurrence_id",
     ],
 }
 
 
 @dataclass(frozen=True)
-class DeduplicationResult:
-    occurrences: int
-    canonical: int
-    duplicates: int
-    affected_concepts: int
-
-
-@dataclass(frozen=True)
 class OccurrenceForDedup:
-    occurrence_row_id: int
-    lemma_id: int
+    occurrence_id: int
     document_id: str
     timestamp: object
     char_start: int
@@ -77,260 +67,34 @@ class ClassifiedOccurrence:
     duplicate_of: int | None
 
 
-def create_occurrence_staging_table(connection: duckdb.DuckDBPyConnection) -> None:
-    connection.execute(
-        """
-        CREATE OR REPLACE TEMP TABLE _tracecc_occurrence_staging (
-            lemma_id BIGINT NOT NULL,
-            document_id TEXT NOT NULL,
-            char_start INTEGER NOT NULL,
-            char_end INTEGER NOT NULL,
-            timestamp TIMESTAMP NOT NULL
-        )
-        """
-    )
-
-
-def stage_occurrences(
-    connection: duckdb.DuckDBPyConnection,
-    records: list[dict[str, object]],
-) -> int:
-    """Append newly extracted occurrences to the current transaction's staging table."""
-    if not records:
-        return 0
-    frame = pd.DataFrame.from_records(records)
-    frame["document_id"] = frame["document_id"].astype(str).astype(object)
-    connection.register("_tracecc_occurrence_batch", frame)
-    try:
-        connection.execute(
-            """
-            INSERT INTO _tracecc_occurrence_staging
-            SELECT lemma_id, document_id, char_start, char_end, timestamp
-            FROM _tracecc_occurrence_batch
-            """
-        )
-    finally:
-        connection.unregister("_tracecc_occurrence_batch")
-    return len(records)
-
-
-def reconcile_staged_occurrences(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    replace_concept_ids: Sequence[int] = (),
-) -> DeduplicationResult:
-    """Classify affected concepts; the caller owns the write transaction."""
-    connection.execute(
-        "CREATE OR REPLACE TEMP TABLE _tracecc_replaced_concepts AS "
-        "SELECT unnest(?::BIGINT[]) AS lemma_id",
-        [list(replace_concept_ids)],
-    )
-    connection.execute(
-        """
-        CREATE OR REPLACE TEMP TABLE _tracecc_reconciled_occurrences AS
-        WITH added AS (
-            SELECT
-                coalesce(o.occurrence_row_id, nextval('occurrence_row_id_sequence'))
-                    AS occurrence_row_id,
-                s.lemma_id, s.document_id, s.char_start, s.char_end, s.timestamp
-            FROM _tracecc_occurrence_staging s
-            LEFT JOIN word_occurrences o
-              ON o.lemma_id = s.lemma_id
-             AND o.document_id = s.document_id
-             AND o.char_start = s.char_start
-             AND o.char_end = s.char_end
-            ORDER BY s.timestamp, s.document_id, s.lemma_id, s.char_start, s.char_end
-        )
-        SELECT occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp
-        FROM word_occurrences
-        WHERE document_id NOT IN (
-            SELECT document_id FROM documents WHERE occurrences_indexed = false
-        )
-        AND lemma_id NOT IN (SELECT lemma_id FROM _tracecc_replaced_concepts)
-        UNION ALL
-        SELECT * FROM added
-        """
-    )
-    total = int(connection.execute(
-        "SELECT count(*) FROM _tracecc_reconciled_occurrences"
-    ).fetchone()[0])
-    existing_concepts = _concept_ids(connection, "word_occurrences")
-    staged_concepts = _concept_ids(connection, "_tracecc_reconciled_occurrences")
-    concept_names = {
-        int(lemma_id): str(lemma)
-        for lemma_id, lemma in connection.execute(
-            "SELECT lemma_id, lemma FROM lemmas"
-        ).fetchall()
-    }
-    changed_concepts = {
-        int(row[0])
-        for row in connection.execute(
-            """
-            SELECT lemma_id FROM _tracecc_occurrence_staging
-            UNION
-            SELECT lemma_id FROM _tracecc_replaced_concepts
-            UNION
-            SELECT o.lemma_id
-            FROM word_occurrences o
-            JOIN documents d USING (document_id)
-            WHERE d.occurrences_indexed = false
-            UNION
-            SELECT duplicate.lemma_id
-            FROM word_occurrences duplicate
-            LEFT JOIN word_occurrences canonical
-              ON canonical.occurrence_row_id = duplicate.duplicate_of
-            WHERE duplicate.duplicate_of IS NOT NULL
-              AND canonical.occurrence_row_id IS NULL
-            """
-        ).fetchall()
-    }
-    config_hash = stable_config_hash(DEDUP_CONFIG)
-    states = {
-        str(name): str(value)
-        for name, value in connection.execute(
-            "SELECT step_name, config_hash FROM pipeline_step_state WHERE step_name LIKE 'dedup:%'"
-        ).fetchall()
-    }
-    changed_concepts.update(
-        lemma_id
-        for lemma_id in staged_concepts
-        if states.get(f"dedup:{concept_names[lemma_id]}") != config_hash
-    )
-
-    classified: list[ClassifiedOccurrence] = []
-    for lemma_id in sorted(changed_concepts & staged_concepts):
-        classified.extend(classify_occurrences(_iter_concept_occurrences(connection, lemma_id)))
-
-    if changed_concepts:
-        changed = pd.DataFrame({"lemma_id": sorted(changed_concepts)})
-        connection.register("_tracecc_changed_concepts", changed)
-        try:
-            connection.execute(
-                "DELETE FROM word_occurrences WHERE lemma_id IN "
-                "(SELECT lemma_id FROM _tracecc_changed_concepts)"
-            )
-        finally:
-            connection.unregister("_tracecc_changed_concepts")
-
-    if classified:
-        frame = pd.DataFrame.from_records([
-            {
-                "occurrence_row_id": item.row.occurrence_row_id,
-                "lemma_id": item.row.lemma_id,
-                "document_id": item.row.document_id,
-                "char_start": item.row.char_start,
-                "char_end": item.row.char_end,
-                "timestamp": item.row.timestamp,
-                "left_minhash": item.left_minhash,
-                "right_minhash": item.right_minhash,
-                "duplicate_of": item.duplicate_of,
-            }
-            for item in classified
-        ])
-        connection.register("_tracecc_classified_occurrences", frame)
-        try:
-            connection.execute(
-                """
-                INSERT INTO word_occurrences (
-                    occurrence_row_id, lemma_id, document_id, char_start, char_end,
-                    timestamp, left_minhash, right_minhash, duplicate_of
-                ) SELECT occurrence_row_id, lemma_id, document_id, char_start, char_end,
-                         timestamp, left_minhash, right_minhash, duplicate_of
-                  FROM _tracecc_classified_occurrences
-                """
-            )
-        finally:
-            connection.unregister("_tracecc_classified_occurrences")
-
-    # Existing vectors survive only when the same row remains canonical.
-    connection.execute(
-        """
-        DELETE FROM lemma_occurrence_embeddings e
-        WHERE NOT EXISTS (
-            SELECT 1 FROM word_occurrences o
-            WHERE o.occurrence_row_id = e.occurrence_row_id
-              AND o.duplicate_of IS NULL
-        )
-        """
-    )
-    for lemma_id in sorted(changed_concepts & staged_concepts):
-        record_step_state(
-            connection,
-            step_name=f"dedup:{concept_names[lemma_id]}",
-            config=DEDUP_CONFIG,
-        )
-    for lemma_id in sorted(existing_concepts - staged_concepts):
-        connection.execute(
-            "DELETE FROM pipeline_step_state WHERE step_name = ?",
-            [f"dedup:{concept_names[lemma_id]}"],
-        )
-
-    connection.execute(
-        "UPDATE documents SET occurrences_indexed = true WHERE occurrences_indexed = false"
-    )
-
-    invalid_references = int(connection.execute(
-        """
-        SELECT count(*)
-        FROM word_occurrences duplicate
-        LEFT JOIN word_occurrences canonical
-          ON canonical.occurrence_row_id = duplicate.duplicate_of
-        WHERE duplicate.duplicate_of IS NOT NULL
-          AND (canonical.occurrence_row_id IS NULL
-               OR canonical.duplicate_of IS NOT NULL
-               OR canonical.lemma_id <> duplicate.lemma_id
-               OR canonical.timestamp > duplicate.timestamp
-               OR (canonical.timestamp = duplicate.timestamp
-                   AND canonical.document_id > duplicate.document_id))
-        """
-    ).fetchone()[0])
-    duplicate_embeddings = int(connection.execute(
-        """
-        SELECT count(*)
-        FROM lemma_occurrence_embeddings e
-        JOIN word_occurrences o USING (occurrence_row_id)
-        WHERE o.duplicate_of IS NOT NULL
-        """
-    ).fetchone()[0])
-    if invalid_references or duplicate_embeddings:
-        raise RuntimeError("occurrence deduplication validation failed")
-
-    canonical = int(connection.execute(
-        "SELECT count(*) FROM word_occurrences WHERE duplicate_of IS NULL"
-    ).fetchone()[0])
-    duplicates = int(connection.execute(
-        "SELECT count(*) FROM word_occurrences WHERE duplicate_of IS NOT NULL"
-    ).fetchone()[0])
-    return DeduplicationResult(total, canonical, duplicates, len(changed_concepts))
-
-
-def _iter_concept_occurrences(
-    connection: duckdb.DuckDBPyConnection, lemma_id: int
+def iter_occurrence_contexts(
+    connection: duckdb.DuckDBPyConnection, table: str = "occurrence_spans"
 ) -> Iterator[OccurrenceForDedup]:
-    """Read bodies in bounded batches and retain occurrence-sized context windows."""
+    """Yield dedup context windows in canonical order, reading each body once.
+
+    ``table`` needs occurrence_id, document_id, timestamp, char_start and char_end.
+    """
     cursor = connection.execute(
-        """
+        f"""
         WITH grouped AS (
             SELECT document_id, timestamp,
                    list(struct_pack(
-                       occurrence_row_id := occurrence_row_id,
+                       occurrence_id := occurrence_id,
                        char_start := char_start, char_end := char_end
-                   ) ORDER BY char_start, char_end, occurrence_row_id) AS occurrences
-            FROM _tracecc_reconciled_occurrences
-            WHERE lemma_id = ?
+                   ) ORDER BY char_start, char_end, occurrence_id) AS occurrences
+            FROM {table}
             GROUP BY document_id, timestamp
         )
         SELECT g.document_id, g.timestamp, d.body, g.occurrences
         FROM grouped g JOIN documents d USING (document_id)
         ORDER BY g.timestamp, g.document_id
-        """,
-        [lemma_id],
+        """
     )
-    return _iter_document_contexts(cursor, lemma_id=lemma_id)
+    return _iter_document_contexts(cursor)
 
 
 def _iter_document_contexts(
-    cursor: duckdb.DuckDBPyConnection, *, lemma_id: int
+    cursor: duckdb.DuckDBPyConnection,
 ) -> Iterator[OccurrenceForDedup]:
     """Turn (document, timestamp, body, occurrences) rows into context windows."""
     while documents := cursor.fetchmany(1000):
@@ -354,8 +118,7 @@ def _iter_document_contexts(
                     window_start = starts[max(first - CONTEXT_WORDS, 0)]
                     window_end = ends[min(stop + CONTEXT_WORDS, len(ends)) - 1]
                 yield OccurrenceForDedup(
-                    occurrence_row_id=occurrence["occurrence_row_id"],
-                    lemma_id=lemma_id,
+                    occurrence_id=occurrence["occurrence_id"],
                     document_id=document_id,
                     timestamp=timestamp,
                     char_start=char_start,
@@ -372,31 +135,15 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> int:
     word, so OCR or inflection variants of a reprinted context share a group.
     Returns the number of groups. The caller owns the write transaction.
     """
-    cursor = connection.execute(
-        """
-        WITH grouped AS (
-            SELECT document_id, timestamp,
-                   list(struct_pack(
-                       occurrence_row_id := occurrence_id,
-                       char_start := char_start, char_end := char_end
-                   ) ORDER BY char_start, char_end, occurrence_id) AS occurrences
-            FROM occurrence_spans
-            GROUP BY document_id, timestamp
-        )
-        SELECT g.document_id, g.timestamp, d.body, g.occurrences
-        FROM grouped g JOIN documents d USING (document_id)
-        ORDER BY g.timestamp, g.document_id
-        """
-    )
-    classified = classify_occurrences(_iter_document_contexts(cursor, lemma_id=0))
+    classified = classify_occurrences(iter_occurrence_contexts(connection))
     if not classified:
         return 0
     frame = pd.DataFrame.from_records([
         {
-            "occurrence_id": item.row.occurrence_row_id,
+            "occurrence_id": item.row.occurrence_id,
             "group_id": (
                 item.duplicate_of if item.duplicate_of is not None
-                else item.row.occurrence_row_id
+                else item.row.occurrence_id
             ),
             "left_minhash": item.left_minhash,
             "right_minhash": item.right_minhash,
@@ -462,7 +209,7 @@ def classify_occurrences(rows: Iterable[OccurrenceForDedup]) -> list[ClassifiedO
             result.append(ClassifiedOccurrence(row, None, None, ids[canonical]))
             continue
         signatures[index] = (left_signature, right_signature)
-        texts[index], ids[index] = normalized, row.occurrence_row_id
+        texts[index], ids[index] = normalized, row.occurrence_id
         result.append(ClassifiedOccurrence(
             row, pack_signature(left_signature), pack_signature(right_signature), None
         ))
@@ -557,9 +304,3 @@ def _verified_score(left: str, right: str) -> float:
     if maximum < RAPIDFUZZ_THRESHOLD:
         return 0.0
     return float(fuzz.ratio(left, right, score_cutoff=RAPIDFUZZ_THRESHOLD))
-
-
-def _concept_ids(connection: duckdb.DuckDBPyConnection, table: str) -> set[int]:
-    return {int(row[0]) for row in connection.execute(
-        f"SELECT DISTINCT lemma_id FROM {table}"
-    ).fetchall()}

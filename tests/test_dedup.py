@@ -9,8 +9,8 @@ from tracecc.dedup import (
     HASHES_PER_FEATURE,
     MAX_HASH16,
     _feature_signature,
-    _iter_concept_occurrences,
     classify_occurrences,
+    iter_occurrence_contexts,
 )
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
 
@@ -48,27 +48,27 @@ def test_derived_signatures_track_set_similarity() -> None:
     assert agreements / (300 * HASHES_PER_FEATURE) == pytest.approx(1 / 3, abs=0.05)
 
 
-def test_concept_occurrences_preserve_order_across_document_batches() -> None:
+def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
     with duckdb.connect(":memory:") as connection:
         connection.execute(
             "CREATE TABLE documents AS SELECT i::VARCHAR AS document_id, "
             "'before target after' AS body FROM range(1001) AS t(i)"
         )
         connection.execute(
-            "CREATE TEMP TABLE _tracecc_reconciled_occurrences AS "
-            "SELECT i * 2 + j AS occurrence_row_id, 1 AS lemma_id, "
+            "CREATE TEMP TABLE spans AS "
+            "SELECT i * 2 + j AS occurrence_id, "
             "i::VARCHAR AS document_id, TIMESTAMP '2020-01-01' AS timestamp, "
             "7 AS char_start, 13 AS char_end "
             "FROM range(1001) AS t(i) CROSS JOIN range(2) AS u(j)"
         )
 
-        rows = list(_iter_concept_occurrences(connection, 1))
+        rows = list(iter_occurrence_contexts(connection, "spans"))
         expected = [
             (document_id, int(document_id) * 2 + j)
             for document_id in sorted(str(i) for i in range(1001))
             for j in range(2)
         ]
-        assert [(row.document_id, row.occurrence_row_id) for row in rows] == expected
+        assert [(row.document_id, row.occurrence_id) for row in rows] == expected
         assert all(row.text == "before target after" for row in rows)
         assert all(row.context_span == TextSpan(7, 13) for row in rows)
 
@@ -86,8 +86,8 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
     with duckdb.connect(":memory:") as connection:
         connection.execute("CREATE TABLE documents (document_id TEXT, body TEXT)")
         connection.execute(
-            "CREATE TEMP TABLE _tracecc_reconciled_occurrences "
-            "(occurrence_row_id BIGINT, lemma_id BIGINT, document_id TEXT, "
+            "CREATE TEMP TABLE spans "
+            "(occurrence_id BIGINT, document_id TEXT, "
             "timestamp TIMESTAMP, char_start INTEGER, char_end INTEGER)"
         )
         tokens = list(WORD_PATTERN.finditer(body))
@@ -111,20 +111,20 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
                 row_id = document_index * len(spans) + index
                 original[row_id] = (start, end)
                 connection.execute(
-                    "INSERT INTO _tracecc_reconciled_occurrences VALUES (?, 1, ?, ?, ?, ?)",
+                    "INSERT INTO spans VALUES (?, ?, ?, ?, ?)",
                     [row_id, document_id, timestamp, start, end],
                 )
 
-        compact = list(_iter_concept_occurrences(connection, 1))
+        compact = list(iter_occurrence_contexts(connection, "spans"))
         assert [
-            (row.timestamp, row.document_id, row.char_start, row.char_end, row.occurrence_row_id)
+            (row.timestamp, row.document_id, row.char_start, row.char_end, row.occurrence_id)
             for row in compact
         ] == sorted(
-            (row.timestamp, row.document_id, row.char_start, row.char_end, row.occurrence_row_id)
+            (row.timestamp, row.document_id, row.char_start, row.char_end, row.occurrence_id)
             for row in compact
         )
         for row in compact:
-            assert (row.char_start, row.char_end) == original[row.occurrence_row_id]
+            assert (row.char_start, row.char_end) == original[row.occurrence_id]
             expected = context_slice(
                 body, TextSpan(row.char_start, row.char_end), token_radius=CONTEXT_WORDS
             )
@@ -132,7 +132,7 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
             assert row.context_span == expected.target_span
         if len(tokens) > 100:
             single_word_rows = [
-                row for row in compact if row.occurrence_row_id % len(spans) < len(tokens)
+                row for row in compact if row.occurrence_id % len(spans) < len(tokens)
             ]
             assert max(len(row.text) for row in single_word_rows) < len(body) / 4
 

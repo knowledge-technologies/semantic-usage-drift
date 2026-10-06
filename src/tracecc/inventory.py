@@ -13,6 +13,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.text import TextSpan, context_slice
 
 
@@ -467,22 +468,21 @@ def timeline_sense_inventory_for_concept(
     null_permutations: int = 100,
     seed: int = 13,
 ) -> TimelineSenseInventory | None:
-    """Load sampled occurrence embeddings for one concept and build its timeline inventory."""
-    lemma_row = connection.execute(
-        "SELECT lemma_id FROM lemmas WHERE lemma = ?",
-        [concept_id],
-    ).fetchone()
-    if lemma_row is None:
-        return None
-    lemma_id = int(lemma_row[0])
+    """Load sampled occurrence embeddings for one concept and build its timeline inventory.
+
+    Concepts are resolved with the stored rules unless the caller already
+    resolved them on this connection.
+    """
+    ensure_concept_occurrences(connection)
     available_nodes = int(
         connection.execute(
-            """
+            f"""
             SELECT COUNT(*)
-            FROM lemma_occurrence_embeddings
-            WHERE lemma_id = ?
+            FROM {CONCEPT_OCCURRENCES} c
+            JOIN occurrence_embeddings e USING (occurrence_id)
+            WHERE c.concept_id = ? AND c.representative
             """,
-            [lemma_id],
+            [concept_id],
         ).fetchone()[0]
     )
     if available_nodes == 0:
@@ -496,39 +496,33 @@ def timeline_sense_inventory_for_concept(
     connection.register("_tracecc_timeline_sample_indices", sample_frame)
     try:
         frame = connection.execute(
-            """
+            f"""
             WITH ordered AS (
                 SELECT
                     row_number() OVER (
-                        ORDER BY e.timestamp, e.document_id, e.occurrence_row_id
+                        ORDER BY c.timestamp, c.document_id, c.occurrence_id
                     ) - 1
                         AS idx,
-                    e.occurrence_row_id AS occurrence_id
-                FROM lemma_occurrence_embeddings e
-                WHERE e.lemma_id = ?
-            ),
-            selected AS (
-                SELECT o.occurrence_id
-                FROM ordered o
-                JOIN _tracecc_timeline_sample_indices s USING (idx)
+                    c.occurrence_id
+                FROM {CONCEPT_OCCURRENCES} c
+                JOIN occurrence_embeddings e USING (occurrence_id)
+                WHERE c.concept_id = ? AND c.representative
             )
             SELECT
-                e.occurrence_row_id AS occurrence_id,
-                e.document_id,
-                e.timestamp,
+                c.occurrence_id,
+                c.document_id,
+                c.timestamp,
                 e.vector,
-                coalesce(
-                    substring(d.body, w.char_start + 1, w.char_end - w.char_start),
-                    ?
-                ) AS term
-            FROM lemma_occurrence_embeddings e
-            JOIN selected s ON s.occurrence_id = e.occurrence_row_id
-            LEFT JOIN word_occurrences w
-              ON w.occurrence_row_id = e.occurrence_row_id
-            LEFT JOIN documents d ON d.document_id = e.document_id
-            ORDER BY e.timestamp, e.document_id, e.occurrence_row_id
+                o.matched_text AS term
+            FROM ordered
+            JOIN _tracecc_timeline_sample_indices s USING (idx)
+            JOIN {CONCEPT_OCCURRENCES} c
+              ON c.occurrence_id = ordered.occurrence_id AND c.concept_id = ?
+            JOIN occurrence_embeddings e ON e.occurrence_id = c.occurrence_id
+            JOIN occurrence_spans o ON o.occurrence_id = c.occurrence_id
+            ORDER BY c.timestamp, c.document_id, c.occurrence_id
             """,
-            [lemma_id, concept_id],
+            [concept_id, concept_id],
         ).fetchdf()
     finally:
         connection.unregister("_tracecc_timeline_sample_indices")
@@ -565,7 +559,7 @@ def timeline_sense_inventory_for_concept(
     )
     examples = occurrence_context_examples(
         connection,
-        lemma_id=lemma_id,
+        concept_id=concept_id,
         occurrence_ids=representative_occurrence_ids,
         context_words=context_words,
     )
@@ -596,7 +590,7 @@ def timeline_sample_indices(total_count: int, *, max_sample: int, seed: int) -> 
 def occurrence_context_examples(
     connection: duckdb.DuckDBPyConnection,
     *,
-    lemma_id: int,
+    concept_id: str,
     occurrence_ids: list[str],
     context_words: int,
 ) -> dict[str, dict[str, object]]:
@@ -609,30 +603,25 @@ def occurrence_context_examples(
         rows = connection.execute(
             """
             SELECT
-                o.occurrence_row_id AS occurrence_id,
+                o.occurrence_id,
                 o.document_id,
-                l.lemma,
-                substring(d.body, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
+                o.matched_text,
                 json_extract_string(d.metadata, '$.language') AS language,
                 d.body,
                 o.char_start,
                 o.char_end
-            FROM word_occurrences o
-            JOIN lemmas l USING (lemma_id)
+            FROM occurrence_spans o
             JOIN documents d USING (document_id)
-            JOIN _tracecc_context_occurrences w
-              ON w.occurrence_id = o.occurrence_row_id
-            WHERE o.lemma_id = ?
-            ORDER BY o.occurrence_row_id
-            """,
-            [lemma_id],
+            JOIN _tracecc_context_occurrences w USING (occurrence_id)
+            ORDER BY o.occurrence_id
+            """
         ).fetchall()
     finally:
         connection.unregister("_tracecc_context_occurrences")
 
     examples: dict[str, dict[str, object]] = {}
     for (
-        occurrence_id, document_id, lemma, matched_text,
+        occurrence_id, document_id, matched_text,
         language, text, char_start, char_end,
     ) in rows:
         sliced = context_slice(
@@ -640,7 +629,7 @@ def occurrence_context_examples(
             TextSpan(int(char_start), int(char_end)),
             token_radius=context_words,
         )
-        term = str(matched_text) if matched_text is not None and str(matched_text) else str(lemma)
+        term = str(matched_text) if matched_text else concept_id
         examples[str(occurrence_id)] = {
             "document_id": str(document_id),
             "term": term,
@@ -659,18 +648,18 @@ def occurrence_vectors(
     start: pd.Timestamp,
     end: pd.Timestamp,
 ) -> pd.DataFrame:
+    ensure_concept_occurrences(connection)
     frame = connection.execute(
-        """
-        SELECT e.occurrence_row_id AS occurrence_id, e.document_id, e.timestamp,
-            substring(d.body, o.char_start + 1, o.char_end - o.char_start) AS term,
-            d.body AS context_text, e.vector
-        FROM lemma_occurrence_embeddings e
-        JOIN word_occurrences o USING (occurrence_row_id)
-        JOIN lemmas l ON l.lemma_id = e.lemma_id
-        JOIN documents d ON d.document_id = e.document_id
-        WHERE l.lemma = ?
-          AND e.timestamp >= ? AND e.timestamp < ?
-        ORDER BY o.timestamp, o.occurrence_row_id
+        f"""
+        SELECT c.occurrence_id, c.document_id, c.timestamp,
+            o.matched_text AS term, d.body AS context_text, e.vector
+        FROM {CONCEPT_OCCURRENCES} c
+        JOIN occurrence_spans o USING (occurrence_id)
+        JOIN occurrence_embeddings e USING (occurrence_id)
+        JOIN documents d ON d.document_id = c.document_id
+        WHERE c.concept_id = ? AND c.representative
+          AND c.timestamp >= ? AND c.timestamp < ?
+        ORDER BY c.timestamp, c.occurrence_id
         """,
         [concept_id, start, end],
     ).fetchdf()

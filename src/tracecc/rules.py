@@ -11,7 +11,6 @@ from itertools import product
 from pathlib import Path
 from typing import Literal, cast
 
-from tracecc.pipeline_state import stable_config_hash
 from tracecc.text import normalize_for_match
 
 RuleAction = Literal["allow", "deny"]
@@ -106,6 +105,27 @@ class TargetRuleSet:
         return {
             "rules": [rule.as_config() for rule in self.rules],
         }
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, object]) -> TargetRuleSet:
+        """Rebuild rules stored with ``as_config``; file paths are not kept."""
+        rules = []
+        for item in cast(Sequence[Mapping[str, object]], config["rules"]):
+            rules.append(
+                TargetRule(
+                    action=cast(RuleAction, item["action"]),
+                    raw_target=str(item["raw_target"]),
+                    normalized_target=str(item["target"]),
+                    match_mode=cast(MatchMode, item["match_mode"]),
+                    concept_id=None if item["concept_id"] is None else str(item["concept_id"]),
+                    case_sensitive=bool(item["case_sensitive"]),
+                    deny_scope=cast(DenyScope, item["deny_scope"]),
+                    order=int(cast(int, item["order"])),
+                    source="<stored>",
+                    line_number=0,
+                )
+            )
+        return cls(tuple(rules), {})
 
 
 def load_target_rules(path: Path) -> TargetRuleSet:
@@ -511,47 +531,3 @@ def _file_digest(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def concept_rule_configs(rule_set: TargetRuleSet) -> dict[str, dict[str, object]] | None:
-    """Return independent semantic configs, or None for open vocabulary rules.
-
-    Global denies affect every concept. Glob allows without an
-    explicit concept can emit an unbounded vocabulary and use a full rebuild.
-    Absolute rule positions are omitted; relative ordering is preserved.
-    """
-    concepts: set[str] = set()
-    for rule in rule_set.rules:
-        if rule.action != "allow":
-            continue
-        if rule.concept_id is None and rule.is_glob:
-            return None
-        concepts.add(rule.concept_id or rule.literal_target)
-    configs = {}
-    for concept in sorted(concepts):
-        relevant = []
-        for rule in rule_set.rules:
-            affects = (
-                rule.concept_id == concept
-                or (rule.action == "deny" and rule.concept_id is None)
-                or (
-                    rule.action == "allow"
-                    and rule.concept_id is None
-                    and rule.literal_target == concept
-                )
-            )
-            if affects:
-                config = rule.as_config()
-                config.pop("order")
-                relevant.append(config)
-        configs[concept] = {"rules": relevant, "occurrence_matching": "ordered_compiled_v2"}
-    return configs
-
-
-def concept_rule_hashes(rule_set: TargetRuleSet) -> dict[str, str] | None:
-    configs = concept_rule_configs(rule_set)
-    return (
-        None
-        if configs is None
-        else {name: stable_config_hash(config) for name, config in configs.items()}
-    )

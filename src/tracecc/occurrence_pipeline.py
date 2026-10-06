@@ -29,10 +29,10 @@ from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.lexical import simple_lemma, slovene_lemma
 from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.progress import progress_iter, progress_message
+from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.rules import escape_target, rules_from_lines
 from tracecc.text import (
     TextSpan,
-    context_slice,
     context_window,
     normalize_for_match,
 )
@@ -168,7 +168,7 @@ def embed_word_occurrences(
             ):
                 rows = connection.execute(
                     f"""
-                    SELECT window_id, occurrence_id, document_id, lemma_id, timestamp,
+                    SELECT window_id, occurrence_id, document_id, timestamp,
                            input_ids, attention_mask, token_type_ids, target_token_ids
                     FROM {candidate_table}
                     WHERE window_id >= ? AND window_id < ?
@@ -241,7 +241,6 @@ def embed_word_occurrences(
                 SELECT
                     occurrence_id,
                     document_id,
-                    lemma_id,
                     timestamp,
                     context_text,
                     target_start,
@@ -265,10 +264,7 @@ def embed_word_occurrences(
                 normalized = _normalized_embedding(vector, dimension=dimension)
                 records.append(
                     {
-                        "occurrence_id": str(context.occurrence_id),
-                        "lemma_id": int(context.concept_id),
-                        "document_id": str(context.document_id),
-                        "timestamp": pd.Timestamp(context.timestamp),
+                        "occurrence_id": int(context.occurrence_id),
                         "model_name": model_name,
                         "dimension": dimension,
                         "vector": normalized.astype(float).tolist(),
@@ -467,48 +463,46 @@ def embed_word_occurrences_multi_gpu(
 def sample_occurrence_contexts(
     connection: duckdb.DuckDBPyConnection,
     *,
-    lemma_id: int,
+    concept_id: str,
     start: pd.Timestamp | str,
     end: pd.Timestamp | str,
     limit: int = 20,
     context_words: int = 8,
 ) -> pd.DataFrame:
-    """Sample contexts by slicing documents; no stored context_text is required."""
+    """Sample a concept's representative contexts by slicing their documents."""
     if limit <= 0:
         raise ValueError("limit must be positive")
+    ensure_concept_occurrences(connection)
     rows = connection.execute(
-        """
+        f"""
         SELECT
-            o.occurrence_row_id AS occurrence_id,
-            o.lemma_id,
-            l.lemma,
-            substring(d.body, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
-            o.document_id,
-            o.timestamp,
-            o.char_start,
-            o.char_end,
+            c.occurrence_id,
+            c.concept_id,
+            substring(d.body, c.char_start + 1, c.char_end - c.char_start) AS matched_text,
+            c.document_id,
+            c.timestamp,
+            c.char_start,
+            c.char_end,
             coalesce(d.title, d.metadata->>'title') AS title,
             d.metadata->>'media_name' AS media_name,
             d.metadata->>'language' AS language,
             d.body AS text
-        FROM word_occurrences o
-        JOIN lemmas l USING (lemma_id)
+        FROM {CONCEPT_OCCURRENCES} c
         JOIN documents d USING (document_id)
-        WHERE o.lemma_id = ?
-          AND o.duplicate_of IS NULL
-          AND o.timestamp >= ?
-          AND o.timestamp < ?
-        ORDER BY o.timestamp, o.occurrence_row_id
+        WHERE c.concept_id = ?
+          AND c.representative
+          AND c.timestamp >= ?
+          AND c.timestamp < ?
+        ORDER BY c.timestamp, c.occurrence_id
         LIMIT ?
         """,
-        [lemma_id, pd.Timestamp(start), pd.Timestamp(end), limit],
+        [concept_id, pd.Timestamp(start), pd.Timestamp(end), limit],
     ).fetchdf()
     if rows.empty:
         return pd.DataFrame(
             columns=[
                 "occurrence_id",
-                "lemma_id",
-                "lemma",
+                "concept_id",
                 "matched_text",
                 "document_id",
                 "timestamp",
@@ -577,12 +571,13 @@ def _materialize_token_window_candidates(
     show_progress: bool,
     selection_table: str | None = None,
 ) -> tuple[int, int]:
-    """Assign canonical occurrences to occupied overlapping model-token windows."""
+    """Assign selected occurrences to occupied overlapping model-token windows."""
     selection_filter = (
-        f" AND occurrence_row_id IN (SELECT occurrence_row_id FROM {selection_table})"
+        f" AND occurrence_id IN (SELECT occurrence_id FROM {selection_table})"
         if selection_table
         else ""
     )
+    joined_filter = selection_filter.replace("occurrence_id IN", "o.occurrence_id IN", 1)
     if max_length <= 4:
         raise ValueError("max_length must leave room for model content tokens")
     if stride <= 0:
@@ -597,7 +592,6 @@ def _materialize_token_window_candidates(
             window_id BIGINT NOT NULL,
             occurrence_id BIGINT NOT NULL,
             document_id TEXT NOT NULL,
-            lemma_id BIGINT NOT NULL,
             timestamp TIMESTAMP NOT NULL,
             input_ids INTEGER[] NOT NULL,
             attention_mask INTEGER[] NOT NULL,
@@ -608,7 +602,7 @@ def _materialize_token_window_candidates(
     )
     total_occurrences = int(
         connection.execute(
-            f"SELECT count(*) FROM word_occurrences WHERE duplicate_of IS NULL{selection_filter}"
+            f"SELECT count(*) FROM occurrence_spans WHERE true{selection_filter}"
         ).fetchone()[0]
     )
     if total_occurrences == 0:
@@ -621,8 +615,8 @@ def _materialize_token_window_candidates(
         SELECT row_number() OVER (ORDER BY document_id) AS rn, document_id
         FROM (
             SELECT DISTINCT document_id
-            FROM word_occurrences
-            WHERE duplicate_of IS NULL{selection_filter}
+            FROM occurrence_spans
+            WHERE true{selection_filter}
         )
         """
     )
@@ -659,7 +653,6 @@ def _materialize_token_window_candidates(
                 "window_id",
                 "occurrence_id",
                 "document_id",
-                "lemma_id",
                 "timestamp",
                 "input_ids",
                 "attention_mask",
@@ -680,14 +673,13 @@ def _materialize_token_window_candidates(
     for start in range(0, document_count, document_chunk_size):
         rows = connection.execute(
             f"""
-            SELECT o.occurrence_row_id, o.document_id, o.lemma_id, o.timestamp,
+            SELECT o.occurrence_id, o.document_id, o.timestamp,
                    o.char_start, o.char_end, d.title, d.body
             FROM _tracecc_embedding_document_ids i
             JOIN documents d USING (document_id)
-            JOIN word_occurrences o USING (document_id)
-            WHERE i.rn > ? AND i.rn <= ?
-              AND o.duplicate_of IS NULL{selection_filter}
-            ORDER BY o.document_id, o.char_start, o.char_end, o.occurrence_row_id
+            JOIN occurrence_spans o USING (document_id)
+            WHERE i.rn > ? AND i.rn <= ?{joined_filter}
+            ORDER BY o.document_id, o.char_start, o.char_end, o.occurrence_id
             """,
             [start, start + document_chunk_size],
         ).fetchall()
@@ -716,8 +708,8 @@ def _token_window_records_for_document(
 ) -> tuple[list[tuple[object, ...]], int]:
     """Build target-bearing, whitespace-aligned windows for one document."""
     document_id = str(rows[0][1])
-    title = "" if rows[0][6] is None else str(rows[0][6])
-    body = str(rows[0][7])
+    title = "" if rows[0][5] is None else str(rows[0][5])
+    body = str(rows[0][6])
     source_word_matches = re.finditer(r"\S+", body)
     encoded = tokenizer(
         body,
@@ -823,7 +815,7 @@ def _token_window_records_for_document(
 
     target_rows: list[tuple[tuple[object, ...], list[int]]] = []
     for row in rows:
-        char_start, char_end = int(row[4]), int(row[5])
+        char_start, char_end = int(row[3]), int(row[4])
         token_start = bisect_right(offset_ends, char_start)
         token_end = bisect_left(offset_starts, char_end)
         token_ids = [
@@ -844,10 +836,10 @@ def _token_window_records_for_document(
     next_spec = 0
     for row_index in sorted(
         range(len(target_rows)),
-        key=lambda index: (int(target_rows[index][0][4]), int(target_rows[index][0][5])),
+        key=lambda index: (int(target_rows[index][0][3]), int(target_rows[index][0][4])),
     ):
         row, _token_ids = target_rows[row_index]
-        char_start, char_end = int(row[4]), int(row[5])
+        char_start, char_end = int(row[3]), int(row[4])
         while next_spec < len(sorted_specs) and sorted_specs[next_spec][0] <= char_start:
             spec = sorted_specs[next_spec]
             active_specs.add(spec)
@@ -954,8 +946,7 @@ def _token_window_records_for_document(
                 window_ids[key],
                 int(row[0]),
                 document_id,
-                int(row[2]),
-                row[3],
+                row[2],
                 input_ids,
                 attention_mask,
                 token_type_ids,
@@ -976,7 +967,7 @@ def _materialize_embedding_candidates(
     selection_table: str | None = None,
 ) -> int:
     selection_filter = (
-        f" AND occurrence_row_id IN (SELECT occurrence_row_id FROM {selection_table})"
+        f" AND o.occurrence_id IN (SELECT occurrence_id FROM {selection_table})"
         if selection_table
         else ""
     )
@@ -991,23 +982,21 @@ def _materialize_embedding_candidates(
         CREATE {table_kind} {table_name} AS
         WITH tokenized AS (
             SELECT
-                o.occurrence_row_id AS occurrence_id,
+                o.occurrence_id,
                 o.document_id,
-                o.lemma_id,
                 o.timestamp,
                 substring(d.body, 1, o.char_start) AS left_text,
                 substring(d.body, o.char_start + 1, o.char_end - o.char_start)
                     AS target_text,
                 substring(d.body, o.char_end + 1) AS right_text
-            FROM word_occurrences o
+            FROM occurrence_spans o
             JOIN documents d USING (document_id)
-            WHERE o.duplicate_of IS NULL{selection_filter}
+            WHERE true{selection_filter}
         ),
         context_parts AS (
             SELECT
                 occurrence_id,
                 document_id,
-                lemma_id,
                 timestamp,
                 array_to_string(
                     list_slice(
@@ -1036,7 +1025,6 @@ def _materialize_embedding_candidates(
             SELECT
                 occurrence_id,
                 document_id,
-                lemma_id,
                 timestamp,
                 array_to_string(
                     list_filter(
@@ -1055,7 +1043,6 @@ def _materialize_embedding_candidates(
         SELECT
             occurrence_id,
             document_id,
-            lemma_id,
             timestamp,
             context_text,
             target_start,
@@ -1066,81 +1053,16 @@ def _materialize_embedding_candidates(
     return int(connection.execute(f"SELECT count(*) FROM {table_name}").fetchone()[0])
 
 
-def _load_word_contexts(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    context_tokens: int,
-    batch_size: int,
-    offset: int,
-) -> list[OccurrenceContext]:
-    rows = connection.execute(
-        """
-        SELECT
-            o.occurrence_row_id AS occurrence_id,
-            o.document_id,
-            o.lemma_id,
-            o.timestamp,
-            d.body,
-            o.char_start,
-            o.char_end
-        FROM word_occurrences o
-        JOIN documents d USING (document_id)
-        WHERE o.duplicate_of IS NULL
-        ORDER BY o.occurrence_row_id
-        LIMIT ?
-        OFFSET ?
-        """,
-        [batch_size, offset],
-    ).fetchall()
-    contexts: list[OccurrenceContext] = []
-    for occurrence_id, document_id, lemma_id, timestamp, text, char_start, char_end in rows:
-        span = TextSpan(int(char_start), int(char_end))
-        sliced = context_slice(str(text), span, token_radius=context_tokens)
-        contexts.append(
-            OccurrenceContext(
-                occurrence_id=str(occurrence_id),
-                document_id=str(document_id),
-                concept_id=str(int(lemma_id)),
-                timestamp=timestamp,
-                text=sliced.text,
-                target_span=sliced.target_span,
-            )
-        )
-    return contexts
-
-
-def _word_contexts_from_rows(
-    rows: Sequence[tuple[object, object, object, object, object, object, object]],
-    *,
-    context_tokens: int,
-) -> list[OccurrenceContext]:
-    contexts: list[OccurrenceContext] = []
-    for occurrence_id, document_id, lemma_id, timestamp, text, char_start, char_end in rows:
-        span = TextSpan(int(char_start), int(char_end))
-        sliced = context_slice(str(text), span, token_radius=context_tokens)
-        contexts.append(
-            OccurrenceContext(
-                occurrence_id=str(occurrence_id),
-                document_id=str(document_id),
-                concept_id=str(int(lemma_id)),
-                timestamp=timestamp,
-                text=sliced.text,
-                target_span=sliced.target_span,
-            )
-        )
-    return contexts
-
-
 def _candidate_contexts_from_rows(
     rows: Sequence[tuple[object, object, object, object, object, object, object]],
 ) -> list[OccurrenceContext]:
     contexts: list[OccurrenceContext] = []
-    for occurrence_id, document_id, lemma_id, timestamp, text, target_start, target_end in rows:
+    for occurrence_id, document_id, timestamp, text, target_start, target_end in rows:
         contexts.append(
             OccurrenceContext(
                 occurrence_id=str(occurrence_id),
                 document_id=str(document_id),
-                concept_id=str(int(lemma_id)),
+                concept_id="",
                 timestamp=timestamp,
                 text=str(text),
                 target_span=TextSpan(int(target_start), int(target_end)),
@@ -1157,7 +1079,6 @@ def _token_window_contexts_from_rows(
         window_id,
         occurrence_id,
         document_id,
-        lemma_id,
         timestamp,
         input_ids,
         attention_mask,
@@ -1168,7 +1089,7 @@ def _token_window_contexts_from_rows(
             TokenWindowContext(
                 occurrence_id=str(occurrence_id),
                 document_id=str(document_id),
-                concept_id=str(int(lemma_id)),
+                concept_id="",
                 timestamp=timestamp,
                 window_id=int(window_id),
                 input_ids=[int(value) for value in input_ids],
@@ -1227,10 +1148,7 @@ def _embedding_records(
         normalized = _normalized_embedding(vector, dimension=dimension)
         records.append(
             {
-                "occurrence_id": context.occurrence_id,
-                "lemma_id": int(context.concept_id),
-                "document_id": context.document_id,
-                "timestamp": pd.Timestamp(context.timestamp),
+                "occurrence_id": int(context.occurrence_id),
                 "model_name": model_name,
                 "dimension": dimension,
                 "vector": normalized.astype(float).tolist(),
@@ -1291,7 +1209,6 @@ def _embed_word_occurrence_gpu_worker(
                     window_id,
                     occurrence_id,
                     document_id,
-                    lemma_id,
                     timestamp,
                     input_ids,
                     attention_mask,
@@ -1350,79 +1267,42 @@ def _insert_occurrence_embeddings(
     connection: duckdb.DuckDBPyConnection,
     records: list[dict[str, object]],
     *,
-    table_name: str = "lemma_occurrence_embeddings",
+    table_name: str = "occurrence_embeddings",
 ) -> None:
     if not records:
         return
     frame = pd.DataFrame.from_records(records)
-    for column in ["occurrence_id", "document_id", "model_name"]:
-        frame[column] = frame[column].astype(str).astype(object)
-    connection.register("_tracecc_lemma_occurrence_embeddings", frame)
+    frame["model_name"] = frame["model_name"].astype(str).astype(object)
+    connection.register("_tracecc_occurrence_embedding_batch", frame)
     try:
         connection.execute(
             f"""
-            INSERT INTO {table_name} (
-                occurrence_row_id,
-                lemma_id,
-                document_id,
-                timestamp,
-                model_name,
-                dimension,
-                vector
-            )
-            SELECT
-                occurrence_id,
-                lemma_id,
-                document_id,
-                timestamp,
-                model_name,
-                dimension,
-                vector
-            FROM _tracecc_lemma_occurrence_embeddings
-            ON CONFLICT (occurrence_row_id) DO UPDATE SET
-                lemma_id = excluded.lemma_id,
-                document_id = excluded.document_id,
-                timestamp = excluded.timestamp,
+            INSERT INTO {table_name} (occurrence_id, model_name, dimension, vector)
+            SELECT occurrence_id, model_name, dimension, vector
+            FROM _tracecc_occurrence_embedding_batch
+            ON CONFLICT (occurrence_id) DO UPDATE SET
                 model_name = excluded.model_name,
                 dimension = excluded.dimension,
                 vector = excluded.vector
             """
         )
     finally:
-        connection.unregister("_tracecc_lemma_occurrence_embeddings")
+        connection.unregister("_tracecc_occurrence_embedding_batch")
 
 
 def _insert_occurrence_embedding_parquets(
     connection: duckdb.DuckDBPyConnection,
     parquet_paths: Sequence[str],
     *,
-    table_name: str = "lemma_occurrence_embeddings",
+    table_name: str = "occurrence_embeddings",
 ) -> None:
     for parquet_path in parquet_paths:
         connection.execute(
             f"""
-            INSERT INTO {table_name} (
-                occurrence_row_id,
-                lemma_id,
-                document_id,
-                timestamp,
-                model_name,
-                dimension,
-                vector
-            )
-            SELECT
-                occurrence_id,
-                lemma_id,
-                document_id,
-                timestamp,
-                model_name,
-                dimension,
-                vector
+            INSERT INTO {table_name} (occurrence_id, model_name, dimension, vector)
+            SELECT occurrence_id, model_name, dimension, vector
             FROM read_parquet(?)
-            ON CONFLICT (occurrence_row_id) DO UPDATE SET
-                lemma_id = excluded.lemma_id,
-                document_id = excluded.document_id,
-                timestamp = excluded.timestamp,
+            ON CONFLICT (occurrence_id) DO UPDATE SET
                 model_name = excluded.model_name,
                 dimension = excluded.dimension,
                 vector = excluded.vector
@@ -1436,10 +1316,7 @@ def _create_embedding_staging_table(connection: duckdb.DuckDBPyConnection) -> No
     connection.execute(
         f"""
         CREATE TABLE {_EMBEDDING_STAGING_TABLE} (
-            occurrence_row_id BIGINT PRIMARY KEY,
-            lemma_id BIGINT NOT NULL,
-            document_id TEXT NOT NULL,
-            timestamp TIMESTAMP NOT NULL,
+            occurrence_id BIGINT PRIMARY KEY,
             model_name TEXT NOT NULL,
             dimension INTEGER NOT NULL,
             vector FLOAT[] NOT NULL,
@@ -1482,21 +1359,20 @@ def _replace_occurrence_embeddings(
 
     connection.execute("BEGIN TRANSACTION")
     try:
+        # Vectors outlive changes in which member represents a group; they are
+        # dropped only with their document, or here when the recipe changes.
         if retain_existing:
-            connection.execute(f"""
-                DELETE FROM lemma_occurrence_embeddings
-                WHERE occurrence_row_id IN (
-                    SELECT occurrence_row_id FROM {_EMBEDDING_STAGING_TABLE}
-                )
-                   OR occurrence_row_id NOT IN (
-                       SELECT occurrence_row_id FROM word_occurrences WHERE duplicate_of IS NULL
-                   )
-            """)
+            connection.execute(
+                f"""
+                DELETE FROM occurrence_embeddings
+                WHERE occurrence_id IN (SELECT occurrence_id FROM {_EMBEDDING_STAGING_TABLE})
+                """
+            )
         else:
-            connection.execute("DELETE FROM lemma_occurrence_embeddings")
+            connection.execute("DELETE FROM occurrence_embeddings")
         connection.execute(
             f"""
-            INSERT INTO lemma_occurrence_embeddings
+            INSERT INTO occurrence_embeddings
             SELECT * FROM {_EMBEDDING_STAGING_TABLE}
             """
         )
@@ -1523,7 +1399,11 @@ def _prepare_embedding_selection(
     *,
     force: bool = False,
 ) -> bool:
-    """Select only missing vectors when the full embedding recipe is unchanged."""
+    """Select concept representatives that lack a vector for the current recipe.
+
+    Representatives come from the concept rules stored at indexing time, unless
+    the caller already resolved concepts on this connection.
+    """
     previous = load_step_state(connection, step_name="occurrence-embedding-cache")
     previous_config = dict(previous.config) if previous is not None else None
     if previous_config is not None:
@@ -1533,14 +1413,15 @@ def _prepare_embedding_selection(
             previous_config.get("pipeline_config", {})
         )
     retain = not force and previous_config is not None and previous_config == dict(config)
+    ensure_concept_occurrences(connection)
     connection.execute(
-        """
+        f"""
         CREATE OR REPLACE TEMP TABLE _tracecc_embedding_selection AS
-        SELECT o.occurrence_row_id FROM word_occurrences o
-        LEFT JOIN lemma_occurrence_embeddings e USING (occurrence_row_id)
-        WHERE o.duplicate_of IS NULL
-          AND (NOT ? OR e.occurrence_row_id IS NULL OR e.model_name <> ? OR e.dimension <> ?)
-    """,
+        SELECT DISTINCT c.occurrence_id FROM {CONCEPT_OCCURRENCES} c
+        LEFT JOIN occurrence_embeddings e USING (occurrence_id)
+        WHERE c.representative
+          AND (NOT ? OR e.occurrence_id IS NULL OR e.model_name <> ? OR e.dimension <> ?)
+        """,
         [retain, model_name, dimension],
     )
     return retain

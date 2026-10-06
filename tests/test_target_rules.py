@@ -15,19 +15,19 @@ from tracecc.matcher import (
     _surface_target_regex,
     compile_matcher,
 )
-from tracecc.pipeline_state import record_step_state
+from tracecc.occurrences import scan_patterns
+from tracecc.resolution import resolve_concepts
 from tracecc.rules import (
     EXPANSION_LIMIT,
     TargetRuleWarning,
-    concept_rule_hashes,
     escape_target,
 )
 from tracecc.target_rules import (
     TargetRuleError,
     load_target_rules,
-    materialize_target_rule_occurrences,
     resolve_text_occurrences,
     rules_from_lines,
+    run_occurrence_indexing_pipeline,
 )
 
 
@@ -203,43 +203,14 @@ def test_nested_concept_variants_count_once(
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
     )
-    materialize_target_rule_occurrences(connection, rules, index_workers=index_workers)
+    run_occurrence_indexing_pipeline(connection, rules, index_workers=index_workers)
+    resolve_concepts(connection, rules)
     rows = connection.execute("""
-        SELECT l.lemma, o.char_start, o.char_end
-        FROM word_occurrences o JOIN lemmas l USING (lemma_id)
-        ORDER BY o.char_start, o.char_end, l.lemma
+        SELECT concept_id, char_start, char_end FROM concept_occurrences
+        ORDER BY char_start, char_end, concept_id
     """).fetchall()
     assert rows == [(item.concept_id, item.span.start, item.span.end) for item in resolved]
     assert sum(row[0] == "other" for row in rows) == 2
-
-
-def test_longest_variant_policy_reindexes_legacy_occurrences(tmp_path: Path) -> None:
-    text = "United States of America"
-    corpus = tmp_path / "corpus.csv"
-    pd.DataFrame({"document_id": ["d1"], "text": [text], "timestamp": ["2020-01-01"]}).to_csv(
-        corpus, index=False
-    )
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
-    )
-    materialize_target_rule_occurrences(
-        connection, rules_from_lines(["+United States:concept=zda"])
-    )
-    rules = rules_from_lines([
-        "+United States:concept=zda", "+United States of America:concept=zda",
-    ])
-    record_step_state(connection, step_name="target-occurrences", config={
-        "target_rules": rules.as_config(), "language": None, "document_sections": "body_only",
-    })
-    assert connection.execute("SELECT occurrences_indexed FROM documents").fetchone() == (True,)
-
-    materialize_target_rule_occurrences(connection, rules)
-
-    assert connection.execute("SELECT char_start, char_end FROM word_occurrences").fetchall() == [
-        (0, len(text)),
-    ]
 
 
 @pytest.mark.parametrize("categories,expected", [
@@ -266,7 +237,7 @@ def test_category_selection_rejects_malformed_lists(categories) -> None:
 
 
 @pytest.mark.parametrize("language,index_workers", [(None, 1), (None, 2), ("sl", 1)])
-def test_category_filter_is_opt_in_and_changes_trigger_reindexing(
+def test_category_filter_is_opt_in_and_needs_no_reindexing(
     tmp_path: Path, language: str | None, index_workers: int
 ) -> None:
     corpus = tmp_path / "corpus.csv"
@@ -290,19 +261,22 @@ def test_category_filter_is_opt_in_and_changes_trigger_reindexing(
     rules = rules_from_lines([
         "+Tesla:concept=zda", "+NATO:concept=nato,case=sensitive", "+world:concept=z",
     ])
-    options = {"language": language, "index_workers": index_workers}
-    materialize_target_rule_occurrences(connection, rules, **options)
-    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (15,)
+    run_occurrence_indexing_pipeline(
+        connection, rules, language=language, index_workers=index_workers
+    )
 
-    materialize_target_rule_occurrences(connection, rules, restrict_to_categories=True, **options)
-    rows = connection.execute("""
-        SELECT o.document_id, l.lemma FROM word_occurrences o JOIN lemmas l USING (lemma_id)
-        ORDER BY o.document_id, l.lemma
-    """).fetchall()
-    assert rows == [("exact", "zda"), ("multiple", "nato"), ("multiple", "zda")]
+    def resolved(restrict: bool) -> list[tuple[str, str]]:
+        resolve_concepts(
+            connection, rules, language=language, restrict_to_categories=restrict
+        )
+        return connection.execute(
+            "SELECT document_id, concept_id FROM concept_occurrences "
+            "ORDER BY document_id, concept_id"
+        ).fetchall()
 
-    materialize_target_rule_occurrences(connection, rules, restrict_to_categories=False, **options)
-    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (15,)
+    assert len(resolved(False)) == 15
+    assert resolved(True) == [("exact", "zda"), ("multiple", "nato"), ("multiple", "zda")]
+    assert len(resolved(False)) == 15
 
 
 def test_disabled_category_filter_ignores_malformed_metadata(tmp_path: Path) -> None:
@@ -318,14 +292,13 @@ def test_disabled_category_filter_ignores_malformed_metadata(tmp_path: Path) -> 
         metadata_cols=["categories"],
     )
     rules = rules_from_lines(["+Tesla:concept=zda"])
-    materialize_target_rule_occurrences(connection, rules)
+    run_occurrence_indexing_pipeline(connection, rules)
+    assert resolve_concepts(connection, rules) == 1
     with pytest.raises(TargetRuleError, match="categories must be a list of strings"):
-        materialize_target_rule_occurrences(connection, rules, restrict_to_categories=True)
-    # Failed filtering rolls back and retains the previous occurrence set.
-    assert connection.execute("SELECT count(*) FROM word_occurrences").fetchone() == (1,)
+        resolve_concepts(connection, rules, restrict_to_categories=True)
 
 
-def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path) -> None:
+def test_rule_changes_keep_existing_vectors(tmp_path: Path) -> None:
     corpus = tmp_path / "corpus.csv"
     pd.DataFrame(
         {
@@ -343,41 +316,27 @@ def test_rule_reconciliation_keeps_only_still_selected_embeddings(tmp_path: Path
         text_col="text",
         timestamp_col="timestamp",
     )
-    materialize_target_rule_occurrences(
-        connection,
-        rules_from_lines(["-*", "+alpha", "+beta"]),
-    )
+    run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+alpha", "+beta"]))
     connection.execute(
         """
-        INSERT INTO lemma_occurrence_embeddings
-        SELECT occurrence_row_id, lemma_id, document_id, timestamp,
-               'test', 2, [1.0, 0.0], now()
-        FROM word_occurrences
-        WHERE duplicate_of IS NULL
+        INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+        SELECT occurrence_id, 'test', 2, [1.0, 0.0] FROM occurrence_spans
         """
     )
 
-    materialize_target_rule_occurrences(
-        connection,
-        rules_from_lines(["-*", "+beta", "+gamma"]),
-    )
+    rules = rules_from_lines(["-*", "+beta", "+gamma"])
+    run_occurrence_indexing_pipeline(connection, rules)
+    resolve_concepts(connection, rules)
 
-    indexed = connection.execute(
-        """
-        SELECT l.lemma
-        FROM word_occurrences o JOIN lemmas l USING (lemma_id)
-        ORDER BY l.lemma
-        """
-    ).fetchall()
-    embedded = connection.execute(
-        """
-        SELECT l.lemma
-        FROM lemma_occurrence_embeddings e JOIN lemmas l USING (lemma_id)
-        ORDER BY l.lemma
-        """
-    ).fetchall()
-    assert indexed == [("beta",), ("gamma",)]
-    assert embedded == [("beta",)]
+    def texts(query: str) -> list[tuple[str]]:
+        return connection.execute(
+            f"SELECT o.matched_text FROM occurrence_spans o WHERE o.occurrence_id IN ({query}) "
+            "ORDER BY o.matched_text"
+        ).fetchall()
+
+    # Vectors are dropped only with their document; alpha's survives for later rules.
+    assert texts("SELECT occurrence_id FROM occurrence_embeddings") == [("alpha",), ("beta",)]
+    assert texts("SELECT occurrence_id FROM concept_occurrences") == [("beta",), ("gamma",)]
 
 
 def test_target_rules_parse_includes_options_and_comments(tmp_path: Path) -> None:
@@ -583,7 +542,7 @@ def test_phrase_rule_spans_remain_source_offsets_after_normalization_expansion()
     assert text[occurrence.span.start : occurrence.span.end] == "globalno segrevanje"
 
 
-def test_materialize_target_rules_groups_by_concept(tmp_path: Path) -> None:
+def test_resolution_groups_occurrences_by_concept(tmp_path: Path) -> None:
     corpus = tmp_path / "corpus.csv"
     pd.DataFrame(
         {
@@ -611,18 +570,17 @@ def test_materialize_target_rules_groups_by_concept(tmp_path: Path) -> None:
         ]
     )
 
-    count = materialize_target_rule_occurrences(connection, rule_set, language="sl")
+    run_occurrence_indexing_pipeline(connection, rule_set, language="sl")
+    resolve_concepts(connection, rule_set, language="sl")
 
     rows = connection.execute(
         """
-        SELECT l.lemma, count(*)
-        FROM word_occurrences o
-        JOIN lemmas l USING (lemma_id)
-        GROUP BY l.lemma
-        ORDER BY l.lemma
+        SELECT concept_id, count(*)
+        FROM concept_occurrences
+        GROUP BY concept_id
+        ORDER BY concept_id
         """
     ).fetchall()
-    assert count == 3
     assert rows == [("val", 1), ("zda", 2)]
 
 
@@ -667,21 +625,23 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
         (occurrence.concept_id, occurrence.span.start, occurrence.span.end)
         for occurrence in resolve_text_occurrences(text, rule_set)
     ]
-    count = materialize_target_rule_occurrences(connection, rule_set, chunk_size=1, index_workers=2)
+    count = run_occurrence_indexing_pipeline(
+        connection, rule_set, chunk_size=1, index_workers=2
+    ).indexed_occurrences
+    resolve_concepts(connection, rule_set)
 
     rows = connection.execute(
         """
         SELECT
-            l.lemma,
-            o.document_id,
-            o.char_start,
-            o.char_end,
-            o.timestamp,
-            d.body[o.char_start + 1:o.char_end] AS matched_text
-        FROM word_occurrences o
-        JOIN lemmas l USING (lemma_id)
-        JOIN documents d USING (document_id)
-        ORDER BY o.char_start, o.char_end, l.lemma
+            c.concept_id,
+            c.document_id,
+            c.char_start,
+            c.char_end,
+            c.timestamp,
+            o.matched_text
+        FROM concept_occurrences c
+        JOIN occurrence_spans o USING (occurrence_id)
+        ORDER BY c.char_start, c.char_end, c.concept_id
         """
     ).fetchall()
     actual = [(row[0], row[2], row[3]) for row in rows]
@@ -767,16 +727,16 @@ def test_fast_surface_index_applies_scoped_phrase_denies(tmp_path: Path) -> None
         ]
     )
 
-    count = materialize_target_rule_occurrences(connection, rule_set, index_workers=2)
+    run_occurrence_indexing_pipeline(connection, rule_set, index_workers=2)
+    count = resolve_concepts(connection, rule_set)
 
     rows = connection.execute(
         """
-        SELECT d.document_id, d.body[o.char_start + 1:o.char_end] AS matched_text
-        FROM word_occurrences o
-        JOIN lemmas l USING (lemma_id)
-        JOIN documents d USING (document_id)
-        WHERE l.lemma = 'tesla'
-        ORDER BY d.document_id, o.char_start
+        SELECT c.document_id, o.matched_text
+        FROM concept_occurrences c
+        JOIN occurrence_spans o USING (occurrence_id)
+        WHERE c.concept_id = 'tesla'
+        ORDER BY c.document_id, c.char_start
         """
     ).fetchall()
     assert count == 2
@@ -812,16 +772,16 @@ def test_fast_surface_index_applies_document_scope_denies(tmp_path: Path) -> Non
         ]
     )
 
-    count = materialize_target_rule_occurrences(connection, rule_set, index_workers=2)
+    run_occurrence_indexing_pipeline(connection, rule_set, index_workers=2)
+    count = resolve_concepts(connection, rule_set)
 
     rows = connection.execute(
         """
-        SELECT d.document_id, d.body[o.char_start + 1:o.char_end] AS matched_text
-        FROM word_occurrences o
-        JOIN lemmas l USING (lemma_id)
-        JOIN documents d USING (document_id)
-        WHERE l.lemma = 'tesla'
-        ORDER BY d.document_id, o.char_start
+        SELECT c.document_id, o.matched_text
+        FROM concept_occurrences c
+        JOIN occurrence_spans o USING (occurrence_id)
+        WHERE c.concept_id = 'tesla'
+        ORDER BY c.document_id, c.char_start
         """
     ).fetchall()
     assert count == 1
@@ -860,16 +820,16 @@ def test_fast_surface_index_accepts_token_denies(tmp_path: Path) -> None:
         ]
     )
 
-    count = materialize_target_rule_occurrences(connection, rule_set, index_workers=2)
+    run_occurrence_indexing_pipeline(connection, rule_set, index_workers=2)
+    count = resolve_concepts(connection, rule_set)
 
     rows = connection.execute(
         """
-        SELECT d.document_id, d.body[o.char_start + 1:o.char_end] AS matched_text
-        FROM word_occurrences o
-        JOIN lemmas l USING (lemma_id)
-        JOIN documents d USING (document_id)
-        WHERE l.lemma = 'tesla'
-        ORDER BY d.document_id, o.char_start
+        SELECT c.document_id, o.matched_text
+        FROM concept_occurrences c
+        JOIN occurrence_spans o USING (occurrence_id)
+        WHERE c.concept_id = 'tesla'
+        ORDER BY c.document_id, c.char_start
         """
     ).fetchall()
     assert count == 1
@@ -930,8 +890,8 @@ def test_mixed_matcher_normalizes_document_once(monkeypatch):
     assert calls == [text]
 
 
-def test_semantic_rule_hashes_ignore_comments_paths_and_other_concept_positions(tmp_path):
-    from tracecc.rules import concept_rule_hashes, target_rules_config
+def test_index_patterns_ignore_comments_paths_and_concept_names(tmp_path):
+    from tracecc.rules import target_rules_config
 
     first = tmp_path / "first.txt"
     second = tmp_path / "elsewhere.txt"
@@ -942,12 +902,17 @@ def test_semantic_rule_hashes_ignore_comments_paths_and_other_concept_positions(
     original = load_target_rules(first)
     equivalent = load_target_rules(second)
     assert target_rules_config(original) == target_rules_config(equivalent)
-    original_hashes = concept_rule_hashes(original)
-    changed = rules_from_lines(
-        ["-*", "+Tesla Motors:concept=tesla", "+Tesla:concept=tesla", "+NATO:concept=nato"]
-    )
-    assert concept_rule_hashes(changed)["nato"] == original_hashes["nato"]
-    assert concept_rule_hashes(changed)["tesla"] != original_hashes["tesla"]
+
+    def keys(rule_set):
+        return {pattern.key for pattern in scan_patterns(rule_set)}
+
+    assert keys(original) == keys(equivalent)
+    renamed = rules_from_lines(["-*", "+Tesla:concept=company", "+NATO:concept=alliance"])
+    assert keys(renamed) == keys(original)
+    widened = rules_from_lines(["-*", "+Tesla Motors:concept=tesla", "+Tesla:concept=tesla"])
+    assert keys(widened) - keys(original) == {
+        pattern.key for pattern in scan_patterns(rules_from_lines(["+Tesla Motors"]))
+    }
 
 
 @pytest.mark.parametrize("extra_rule", [
@@ -1017,7 +982,9 @@ def test_ending_lists_match_and_hash_like_explicit_rules() -> None:
     assert spans(braced) == spans(explicit)
     assert len(spans(braced)) == 5
     # Converting a rule file to ending lists must not trigger re-indexing.
-    assert concept_rule_hashes(braced) == concept_rule_hashes(explicit)
+    assert {pattern.key for pattern in scan_patterns(braced)} == {
+        pattern.key for pattern in scan_patterns(explicit)
+    }
 
 
 def test_ending_lists_expand_every_combination_and_drop_duplicates() -> None:

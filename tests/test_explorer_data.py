@@ -7,19 +7,20 @@ from tracecc.db import ensure_schema
 from tracecc.explorer import _community_example_text
 from tracecc.explorer_data import concept_timeline, search_terms
 from tracecc.inventory import CommunityExample, occurrence_vectors
+from tracecc.occurrences import index_occurrences
+from tracecc.resolution import store_concept_rules
+from tracecc.rules import rules_from_lines
 
 
 def _explorer_connection() -> duckdb.DuckDBPyConnection:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    connection.execute("INSERT INTO lemmas (lemma_id, lemma) VALUES (1, 'climate')")
-    for index, (timestamp, duplicate) in enumerate(
-        [("2020-01-01", False), ("2020-01-01", True), ("2020-01-02", False)],
-        start=1,
-    ):
-        document_id = f"d{index}"
-        occurrence_id = index
-        text = f"A climate example {index}."
+    # d2 reprints d1, so only d1 represents that context for the concept.
+    for document_id, timestamp, text in [
+        ("d1", "2020-01-01", "A climate example about forests and rivers."),
+        ("d2", "2020-01-01", "A climate example about forests and rivers."),
+        ("d3", "2020-01-02", "Policy on climate changed rapidly in many countries."),
+    ]:
         connection.execute(
             """
             INSERT INTO documents (document_id, timestamp, body, metadata, source_file)
@@ -27,27 +28,16 @@ def _explorer_connection() -> duckdb.DuckDBPyConnection:
             """,
             [document_id, timestamp, text],
         )
-        connection.execute(
-            """
-            INSERT INTO word_occurrences (
-                occurrence_row_id, lemma_id, document_id, char_start, char_end, timestamp,
-                left_minhash, right_minhash, duplicate_of
-            ) VALUES (?, 1, ?, 2, 9, ?, ?, ?, ?)
-            """,
-            [occurrence_id, document_id, timestamp,
-             None if duplicate else bytes(24), None if duplicate else bytes(24),
-             1 if duplicate else None],
-        )
-        if not duplicate:
-            connection.execute(
-                """
-                INSERT INTO lemma_occurrence_embeddings (
-                    occurrence_row_id, lemma_id, document_id, timestamp, model_name,
-                    dimension, vector
-                ) VALUES (?, 1, ?, ?, 'fake', 2, [1.0, 0.0])
-                """,
-                [occurrence_id, document_id, timestamp],
-            )
+    rules = rules_from_lines(["-*", "+climate:concept=climate"])
+    index_occurrences(connection, rules)
+    store_concept_rules(connection, rules)
+    connection.execute(
+        """
+        INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+        SELECT occurrence_id, 'fake', 2, [1.0, 0.0] FROM occurrence_spans
+        WHERE document_id <> 'd2'
+        """
+    )
     return connection
 
 

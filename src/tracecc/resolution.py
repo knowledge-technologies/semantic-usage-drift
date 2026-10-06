@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import duckdb
 import pandas as pd
 
+from tracecc.db import invalidate_concept_occurrences
 from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _parse_categories, _surface_target_regex
 from tracecc.occurrences import (
     INDEX_STEP,
@@ -24,11 +25,12 @@ from tracecc.occurrences import (
     is_context_rule,
     scan_patterns,
 )
-from tracecc.pipeline_state import load_step_state
+from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.rules import TargetRule, TargetRuleSet, target_words
 from tracecc.text import normalize_for_match_with_offsets
 
 CONCEPT_OCCURRENCES = "concept_occurrences"
+CONCEPT_RULES_STEP = "concept-rules"
 
 
 class ResolutionError(ValueError):
@@ -251,3 +253,66 @@ def resolve_concepts(
     )
     connection.execute("DROP TABLE _tracecc_candidates")
     return int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+
+
+def store_concept_rules(
+    connection: duckdb.DuckDBPyConnection,
+    rule_set: TargetRuleSet,
+    *,
+    language: str | None = None,
+    restrict_to_categories: bool = False,
+) -> None:
+    """Remember the rules reports and embedding use when none are given."""
+    invalidate_concept_occurrences(connection)
+    record_step_state(
+        connection,
+        step_name=CONCEPT_RULES_STEP,
+        config={
+            "rules": rule_set.as_config(),
+            "language": language,
+            "restrict_to_categories": restrict_to_categories,
+        },
+    )
+
+
+def load_concept_rules(
+    connection: duckdb.DuckDBPyConnection,
+) -> tuple[TargetRuleSet, str | None, bool]:
+    stored = load_step_state(connection, step_name=CONCEPT_RULES_STEP)
+    if stored is None:
+        raise ResolutionError("no concept rules are stored; run occurrence indexing first")
+    config = stored.config
+    return (
+        TargetRuleSet.from_config(config["rules"]),
+        config.get("language"),
+        bool(config.get("restrict_to_categories", False)),
+    )
+
+
+def ensure_concept_occurrences(
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    rule_set: TargetRuleSet | None = None,
+    restrict_to_categories: bool | None = None,
+) -> int:
+    """Resolve concepts once per connection, by default with the stored rules.
+
+    Passing ``rule_set`` or ``restrict_to_categories`` always re-resolves.
+    """
+    exists = connection.execute(
+        "SELECT count(*) FROM duckdb_tables() WHERE table_name = ? AND temporary",
+        [CONCEPT_OCCURRENCES],
+    ).fetchone()[0]
+    if exists and rule_set is None and restrict_to_categories is None:
+        return int(
+            connection.execute(f"SELECT count(*) FROM {CONCEPT_OCCURRENCES}").fetchone()[0]
+        )
+    stored_rules, language, stored_restrict = load_concept_rules(connection)
+    return resolve_concepts(
+        connection,
+        rule_set if rule_set is not None else stored_rules,
+        language=language,
+        restrict_to_categories=(
+            stored_restrict if restrict_to_categories is None else restrict_to_categories
+        ),
+    )

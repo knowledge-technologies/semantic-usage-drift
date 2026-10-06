@@ -33,19 +33,20 @@ The core package lives under `src/tracecc`:
 - `clean.py` and `text.py` normalize scraped text and remove likely OCR artifacts
   while preserving the source offsets needed to locate target spans.
 - `db.py` and `ingest.py` manage the DuckDB schema and CSV/Parquet ingestion.
-  The database stores document titles and bodies separately, canonical concepts,
-  body-relative occurrence offsets, occurrence embeddings, and pipeline
-  configuration hashes. Re-ingesting changed text or timestamps invalidates the
-  affected derived rows.
-- `rules.py` parses target rules and computes semantic hashes per concept.
-  `matcher.py` compiles one ordered matcher for surface, lemma, case-sensitive,
-  multiword, glob, span-deny, and document-deny rules. `indexing.py` manages workers,
-  database transactions and incremental updates. `target_rules.py` re-exports the
-  public API for existing callers. Concept IDs use the legacy `lemmas` table through
-  `vocabulary.py`; `lexical.py` provides optional language lemmatization.
-  Only article bodies create occurrences. The multilingual pipeline removes exact
-  duplicate articles in an explicit step before calling the occurrence indexer;
-  the indexer itself never deletes documents.
+  The database stores document titles and bodies separately, concept-free
+  occurrence spans with body-relative offsets, context-deny matches, occurrence
+  embeddings, and pipeline state. Concepts are not stored; they are resolved from
+  rules when needed. Re-ingesting changed text or timestamps drops that document's
+  spans and vectors so it is rescanned.
+- `rules.py` parses target rules. `occurrences.py` indexes every span that any
+  allow pattern matches, once and without a concept, plus the matches of context
+  denies; it tracks changes per pattern. `resolution.py` resolves concepts from
+  rules at report time. `matcher.py` resolves a single document directly with the
+  same rule semantics. `indexing.py` is the shared indexing workflow and
+  `target_rules.py` re-exports the public API for existing callers. `lexical.py`
+  provides optional language lemmatization. Only article bodies create
+  occurrences. The shared workflow removes exact duplicate articles before
+  indexing; the indexer itself never deletes documents.
 - `embeddings.py` tokenizes each complete article body once, then derives
   overlapping windows of at most 128 model tokens with an approximately 64-token
   stride adjusted to whitespace-word boundaries. Windows without a target are
@@ -56,11 +57,12 @@ The core package lives under `src/tracecc`:
   and appended to the final partial body window; titles remain context only. The
   final-layer subtokens overlapping each target are averaged and L2-normalized.
 - `occurrence_pipeline.py` coordinates embedding batches, including multi-GPU
-  workers and staging-table validation before atomically replacing live embeddings.
+  workers and staging-table validation before atomically publishing vectors. It
+  embeds only concept representatives that do not have a vector yet.
   Occurrence indexing orchestration lives in `indexing.py`.
-- `dedup.py` builds a temporary per-concept MinHash sidecar, verifies candidates
-  with RapidFuzz, and assigns duplicate occurrences to the oldest canonical row
-  before any embeddings are produced.
+- `dedup.py` groups occurrences whose surrounding text is a near duplicate,
+  whatever word they match, using a temporary MinHash sidecar verified with
+  RapidFuzz. A group is identified by its oldest member.
 - `inventory.py` prepares framing vectors by removing frequent target-form
   centroids and applying partial PCA whitening, constructs an unweighted
   reciprocal nearest-neighbor graph, and stabilizes Leiden with edge consensus:
@@ -228,24 +230,37 @@ Nested variants of the same concept count as one occurrence: `United States of
 America` takes precedence over `United States` inside that phrase. Standalone
 shorter variants and overlapping matches for different concepts are retained.
 
-New and changed documents are marked for occurrence indexing during ingestion.
-Their complete occurrence sets are extracted and classified in one transaction.
-Reconciliation reuses an existing `occurrence_row_id` when concept, document and
-span are unchanged, and assigns a new ID otherwise. Ingestion clears occurrences
-and vectors for changed documents, so their updated contexts are embedded again.
-Each affected concept is deduplicated before commit.
-Rule hashes ignore comments, file paths and absolute positions of other concepts'
-rules. Editing Tesla's rules reprocesses Tesla across the corpus and retains NATO's
-occurrence IDs and vectors. Unchanged Tesla spans also retain their IDs and vectors
-when they remain canonical. New or changed documents are searched for all concepts.
-Removed or newly duplicate rows lose their embeddings. Global denies affect every
-concept; changing language or category restriction rebuilds the index. Open
-vocabulary allows such as `+*:match=lemma` use a full rebuild when their rules
-change because the emitted concept list is not known in advance.
+### How rules are applied
 
-Surface rules keep their compiled regex searches when lemma/glob rules are added or
-when a language is set. The matcher shares one lazy normalization per document and
-retains ordered allow/deny behaviour, including a later allow overriding a deny.
+Indexing does not know about concepts. It stores every span that any allow
+pattern matches, including spans a deny rule currently excludes, and the spans
+matched by context denies. Concepts are resolved later, from the rules:
+
+- Word-form rules are single words, wildcards, multi-word allows and denies
+  without a concept. They are applied top to bottom to each distinct matched
+  form, and the last matching rule wins.
+- Context rules are concept-scoped multi-word denies such as
+  `-NOVI SAD:concept=zda` and document denies such as
+  `-Nikola Tesla:concept=tesla,scope=document`. They always exclude, wherever they
+  appear in the file.
+
+Each concept counts a group of near-duplicate occurrences once. Its
+representative is the earliest member the concept includes, so a concept whose
+rules exclude a reprint's oldest copy is represented by the next copy it does
+include. Only representatives are embedded.
+
+What a change costs:
+
+| Change | Rescanning | Embedding |
+|---|---|---|
+| Rename, merge or re-layer concepts, edit denies, change category restriction | none | new representatives only, usually none |
+| Add a target or context pattern | that pattern only | new representatives only |
+| New or changed documents | those documents | their representatives |
+| Edit comments or reorder unrelated lines | none | none |
+| Change the language | full rebuild | everything |
+
+Vectors are kept when a span stops being a representative and are deleted only
+with their document, or when the embedding settings change.
 
 For the standard document-deduplication and indexing workflow, use the shared
 entry point used by both multilingual pipelines:
@@ -257,13 +272,26 @@ result = run_occurrence_indexing_pipeline(connection, rule_set)
 print(result.removed_documents, result.indexed_occurrences)
 ```
 
-It deletes exact duplicate documents, keeping the earliest article, then indexes
-the remaining corpus. The two steps commit independently. Direct calls to
-`materialize_target_rule_occurrences` retains documents and only deduplicates
-occurrence contexts. The convenience helpers `index_word_occurrences` and
-`index_mwe_occurrences`, and the Slovene demo, use the shared workflow and remove
-exact duplicate documents first. Importing `tracecc.indexing` does not load the
-embedding models or their Torch/Transformers dependencies.
+It deletes exact duplicate documents, keeping the earliest article, indexes the
+remaining corpus and stores the rules and category setting. Reports and embedding
+resolve concepts with the stored rules unless given others. The steps commit
+independently. `tracecc.occurrences.index_occurrences` indexes without deleting
+documents. The convenience helpers `index_word_occurrences` and
+`index_mwe_occurrences`, and the Slovene demo, use the shared workflow. Importing
+`tracecc.indexing` does not load the embedding models or their Torch/Transformers
+dependencies.
+
+To resolve concepts yourself:
+
+```python
+from tracecc.resolution import resolve_concepts
+
+resolve_concepts(connection, rule_set, restrict_to_categories=True)
+connection.execute("SELECT * FROM concept_occurrences WHERE representative")
+```
+
+If the rules need a pattern that was never indexed, resolution stops and asks for
+an indexing run instead of silently missing matches.
 
 ## CLI and database schema
 
@@ -278,6 +306,10 @@ tracecc ingest corpus.parquet --db trace.duckdb \
 tracecc sense-report --db trace.duckdb --out reports/sense_report.html
 ```
 
+`sense-report` resolves concepts with the rules stored at indexing time; pass
+`--targets other_rules.txt` to try different rules without re-indexing, as long as
+they need no new patterns.
+
 Occurrence deduplication runs during target indexing, before embedding. The target
 itself is excluded and the left and right contexts are normalized separately for
 OCR noise (Unicode NFKC, soft-hyphen removal, line-break dehyphenation, casefolding,
@@ -286,13 +318,12 @@ and Unicode letter/number filtering). Each side stores a 24-byte signature: six
 feature is hashed once with xxHash64, then six rankings are derived with
 vectorized SplitMix64 mixing. Minima are taken at 64 bits before storage at 16
 bits. The temporary sidecar uses strict three-value or paired two-value bands to
-generate candidates, and RapidFuzz verifies them at 80% similarity. Only canonical rows
-retain signatures; duplicate rows store `duplicate_of`, pointing directly to the
-oldest verified canonical `occurrence_row_id`, and never receive an embedding row.
-The hash recipe is versioned: the next indexing run reclassifies existing
-occurrences when it changes, even if the target rules are unchanged. Occurrence
-IDs and embeddings survive for rows that remain canonical; newly canonical rows
-are embedded on the next embedding run.
+generate candidates, and RapidFuzz verifies them at 80% similarity. Grouping
+ignores the matched word, so OCR or inflection variants of a reprinted passage
+share a group. Each span stores its `group_id`, the id of the group's oldest
+member, and group anchors keep their signatures. The dedup recipe is versioned:
+when it changes, the next indexing run regroups existing spans without
+rescanning documents or deleting vectors.
 
 The project is pre-release and does not maintain schema compatibility. Rebuild an
 older database when the schema changes; unrelated durable tables are not dropped.

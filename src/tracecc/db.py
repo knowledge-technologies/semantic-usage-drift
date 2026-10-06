@@ -33,6 +33,12 @@ def forget_document_occurrences(
         connection.execute(
             f"DELETE FROM {table} WHERE document_id IN ({document_ids_query})"
         )
+    invalidate_concept_occurrences(connection)
+
+
+def invalidate_concept_occurrences(connection: duckdb.DuckDBPyConnection) -> None:
+    """Drop this connection's resolved concepts after occurrences or rules change."""
+    connection.execute("DROP TABLE IF EXISTS temp.concept_occurrences")
 
 
 def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
@@ -60,18 +66,6 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
         ).fetchone()
         duplicate_count = int(row[0]) if row is not None else 0
         if duplicate_count:
-            connection.execute(
-                """
-                DELETE FROM lemma_occurrence_embeddings
-                WHERE document_id IN (SELECT document_id FROM _tracecc_duplicate_documents)
-                """
-            )
-            connection.execute(
-                """
-                DELETE FROM word_occurrences
-                WHERE document_id IN (SELECT document_id FROM _tracecc_duplicate_documents)
-                """
-            )
             forget_document_occurrences(
                 connection, "SELECT document_id FROM _tracecc_duplicate_documents"
             )
@@ -102,28 +96,20 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     }
     if document_columns and not {"title", "body"}.issubset(document_columns):
         raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
-    columns = {
+    obsolete_tables = {
         str(row[0])
         for row in connection.execute(
             """
-            SELECT column_name FROM duckdb_columns()
-            WHERE table_name = 'word_occurrences'
+            SELECT table_name FROM duckdb_tables()
+            WHERE table_name IN ('word_occurrences', 'lemma_occurrence_embeddings')
             """
         ).fetchall()
     }
-    if columns and "occurrence_row_id" not in columns:
+    if obsolete_tables:
+        # Concept-bound occurrence tables predate report-time concept resolution.
         raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
     connection.execute("BEGIN TRANSACTION")
     try:
-        next_occurrence_id = 1
-        if columns:
-            next_occurrence_id = int(connection.execute(
-                "SELECT coalesce(max(occurrence_row_id), 0) + 1 FROM word_occurrences"
-            ).fetchone()[0])
-        connection.execute(
-            "CREATE SEQUENCE IF NOT EXISTS occurrence_row_id_sequence "
-            f"START {next_occurrence_id}"
-        )
         next_span_id = 1
         if connection.execute(
             "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'occurrence_spans'"
@@ -142,7 +128,7 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
 
 
 def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
-    """Create the transactional occurrence-deduplication schema."""
+    """Create documents, concept-free occurrences, vectors and pipeline state."""
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS documents (
@@ -152,68 +138,8 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             body TEXT NOT NULL,
             metadata JSON,
             source_file TEXT NOT NULL,
-            occurrences_indexed BOOLEAN NOT NULL DEFAULT false,
             ingested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS lemmas (
-            lemma_id BIGINT PRIMARY KEY,
-            lemma TEXT NOT NULL UNIQUE,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS word_occurrences (
-            occurrence_row_id BIGINT PRIMARY KEY
-                DEFAULT nextval('occurrence_row_id_sequence'),
-            lemma_id BIGINT NOT NULL,
-            document_id TEXT NOT NULL,
-            char_start INTEGER NOT NULL,
-            char_end INTEGER NOT NULL,
-            timestamp TIMESTAMP NOT NULL,
-            left_minhash BLOB,
-            right_minhash BLOB,
-            duplicate_of BIGINT,
-            CHECK (char_start >= 0 AND char_end > char_start),
-            CHECK (
-                (duplicate_of IS NULL
-                    AND left_minhash IS NOT NULL
-                    AND right_minhash IS NOT NULL
-                    AND octet_length(left_minhash) = 24
-                    AND octet_length(right_minhash) = 24)
-                OR
-                (duplicate_of IS NOT NULL
-                    AND duplicate_of <> occurrence_row_id
-                    AND left_minhash IS NULL
-                    AND right_minhash IS NULL)
-            ),
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS lemma_occurrence_embeddings (
-            occurrence_row_id BIGINT PRIMARY KEY,
-            lemma_id BIGINT NOT NULL,
-            document_id TEXT NOT NULL,
-            timestamp TIMESTAMP NOT NULL,
-            model_name TEXT NOT NULL,
-            dimension INTEGER NOT NULL,
-            vector FLOAT[] NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    connection.execute(
-        """
-        CREATE INDEX IF NOT EXISTS lemma_occurrence_embeddings_lemma_time_idx
-        ON lemma_occurrence_embeddings (lemma_id, timestamp)
         """
     )
     # Concept-free occurrence store: spans found by any allow pattern, grouped
