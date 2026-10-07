@@ -98,6 +98,11 @@ The core package lives under `src/tracecc`:
   mean. If null variance is zero (including `--null-permutations 0`), they instead
   require an excess greater than 0.01 and describe effect size rather than
   statistical significance.
+- `report_data.py` holds every query reports read occurrences through. It
+  prepares document coordinates and one observation per concept and
+  near-duplicate group (the vector-bearing representative plus the document that
+  dates the group), from the legacy timestamp or a JSON metadata path, and stops
+  when a representative has no vector instead of silently leaving it out.
 - `inventory/manual.py` implements balanced baseline/current period comparisons,
   used by the Slovene demo.
 - `pipeline_state.py` records stable hashes of input and model configuration so a

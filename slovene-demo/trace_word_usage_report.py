@@ -29,7 +29,7 @@ from tracecc.occurrence_pipeline import (  # noqa: E402
     embed_word_occurrences,
 )
 from tracecc.progress import progress_iter  # noqa: E402
-from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences  # noqa: E402
+from tracecc.report_data import concepts_observed_in_periods, prepare_report_inputs  # noqa: E402
 from tracecc.rules import rules_from_lines  # noqa: E402
 from tracecc.text import TextSpan  # noqa: E402
 
@@ -336,24 +336,21 @@ def build_comparisons(
 ) -> list[ManualSenseAnalysis]:
     connection = connect(db_path)
     try:
-        ensure_concept_occurrences(connection)
-        lemmas = connection.execute(
-            f"""
-            SELECT c.concept_id
-            FROM {CONCEPT_OCCURRENCES} c
-            JOIN occurrence_embeddings e USING (occurrence_id)
-            WHERE c.representative
-            GROUP BY c.concept_id
-            HAVING count(*) FILTER (WHERE year(c.timestamp) = 1997) >= ?
-               AND count(*) FILTER (WHERE year(c.timestamp) = 2018) >= ?
-            ORDER BY c.concept_id
-            """,
-            [min_occurrences, min_occurrences],
-        ).fetchall()
+        inputs = prepare_report_inputs(connection)
+        lemmas = concepts_observed_in_periods(
+            connection,
+            inputs,
+            periods=[
+                (pd.Timestamp(f"{year}-01-01"), pd.Timestamp(f"{int(year) + 1}-01-01"))
+                for year in YEAR_COLUMNS
+            ],
+            min_observations=min_occurrences,
+        )
         return [
             analyze_manual_selection(
                 connection,
-                concept_id=str(lemma),
+                inputs,
+                concept_id=lemma,
                 baseline_periods=[{"start_date": "1997-01-01", "end_date": "1997-12-31"}],
                 current_periods=[{"start_date": "2018-01-01", "end_date": "2018-12-31"}],
                 sample_fraction=1.0,
@@ -362,7 +359,7 @@ def build_comparisons(
                 snippet_top=top_snippets,
                 snippet_context_words=context_words,
             )
-            for (lemma,) in lemmas
+            for lemma in lemmas
         ]
     finally:
         connection.close()

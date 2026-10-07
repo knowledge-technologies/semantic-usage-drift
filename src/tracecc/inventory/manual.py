@@ -11,8 +11,8 @@ import pandas as pd
 
 from tracecc.inventory.clustering import cluster_occurrences, sample_occurrences, target_sample_size
 from tracecc.inventory.communities import summarize_joint_communities
-from tracecc.inventory.loading import occurrence_vectors
 from tracecc.inventory.model import DEFAULT_MUTUAL_K, CommunitySummary
+from tracecc.report_data import ReportInputs, occurrence_vectors
 
 
 @dataclass(frozen=True)
@@ -84,6 +84,7 @@ def merge_intervals(raw_intervals: list[dict[str, object]] | None) -> list[Selec
 
 def analyze_manual_selection(
     connection: duckdb.DuckDBPyConnection,
+    inputs: ReportInputs,
     *,
     concept_id: str,
     baseline_periods: list[dict[str, object]] | None,
@@ -106,8 +107,12 @@ def analyze_manual_selection(
         raise ValueError("current selection is empty")
     _validate_no_cross_overlap(baseline, current)
 
-    baseline_vectors = _load_side_vectors(connection, concept_id=concept_id, intervals=baseline)
-    current_vectors = _load_side_vectors(connection, concept_id=concept_id, intervals=current)
+    baseline_vectors = _load_side_vectors(
+        connection, inputs, concept_id=concept_id, intervals=baseline
+    )
+    current_vectors = _load_side_vectors(
+        connection, inputs, concept_id=concept_id, intervals=current
+    )
     if baseline_vectors.empty:
         raise ValueError("baseline selection contains no occurrences")
     if current_vectors.empty:
@@ -164,6 +169,7 @@ def analyze_manual_selection(
 
     snippets = _manual_snippets(
         connection,
+        inputs,
         concept_id=concept_id,
         baseline=baseline,
         current=current,
@@ -202,6 +208,7 @@ def _validate_no_cross_overlap(
 
 def _load_side_vectors(
     connection: duckdb.DuckDBPyConnection,
+    inputs: ReportInputs,
     *,
     concept_id: str,
     intervals: list[SelectedInterval],
@@ -209,6 +216,7 @@ def _load_side_vectors(
     frames = [
         occurrence_vectors(
             connection,
+            inputs,
             concept_id=concept_id,
             start=interval.start,
             end=interval.end,
@@ -220,6 +228,7 @@ def _load_side_vectors(
 
 def _manual_snippets(
     connection: duckdb.DuckDBPyConnection,
+    inputs: ReportInputs,
     *,
     concept_id: str,
     baseline: list[SelectedInterval],
@@ -227,8 +236,12 @@ def _manual_snippets(
     top: int,
     context_words: int,
 ) -> pd.DataFrame:
-    baseline_rows = _load_side_vectors(connection, concept_id=concept_id, intervals=baseline)
-    current_rows = _load_side_vectors(connection, concept_id=concept_id, intervals=current)
+    baseline_rows = _load_side_vectors(
+        connection, inputs, concept_id=concept_id, intervals=baseline
+    )
+    current_rows = _load_side_vectors(
+        connection, inputs, concept_id=concept_id, intervals=current
+    )
     if baseline_rows.empty or current_rows.empty:
         return pd.DataFrame()
 

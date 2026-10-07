@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import multiprocessing as mp
 import os
 import queue
@@ -13,7 +12,7 @@ import traceback
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from heapq import heappop, heappush
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 import duckdb
 import numpy as np
@@ -34,7 +33,6 @@ from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.rules import escape_target, rules_from_lines
 from tracecc.text import (
     TextSpan,
-    context_window,
     normalize_for_match,
 )
 
@@ -459,87 +457,6 @@ def embed_word_occurrences_multi_gpu(
         finally:
             connection.close()
     return embedded_count
-
-
-def sample_occurrence_contexts(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    concept_id: str,
-    start: pd.Timestamp | str,
-    end: pd.Timestamp | str,
-    limit: int = 20,
-    context_words: int = 8,
-) -> pd.DataFrame:
-    """Sample a concept's representative contexts by slicing their documents."""
-    if limit <= 0:
-        raise ValueError("limit must be positive")
-    ensure_concept_occurrences(connection)
-    rows = connection.execute(
-        f"""
-        SELECT
-            c.occurrence_id,
-            c.concept_id,
-            substring(d.body, c.char_start + 1, c.char_end - c.char_start) AS matched_text,
-            c.document_id,
-            c.timestamp,
-            c.char_start,
-            c.char_end,
-            coalesce(d.title, d.metadata->>'title') AS title,
-            d.metadata->>'media_name' AS media_name,
-            d.metadata->>'language' AS language,
-            d.body AS text
-        FROM {CONCEPT_OCCURRENCES} c
-        JOIN documents d USING (document_id)
-        WHERE c.concept_id = ?
-          AND c.representative
-          AND c.timestamp >= ?
-          AND c.timestamp < ?
-        ORDER BY c.timestamp, c.occurrence_id
-        LIMIT ?
-        """,
-        [concept_id, pd.Timestamp(start), pd.Timestamp(end), limit],
-    ).fetchdf()
-    if rows.empty:
-        return pd.DataFrame(
-            columns=[
-                "occurrence_id",
-                "concept_id",
-                "matched_text",
-                "document_id",
-                "timestamp",
-                "char_start",
-                "char_end",
-                "title",
-                "media_name",
-                "language",
-                "snippet",
-                "display_snippet",
-            ]
-        )
-    display_snippets = [
-        context_window(
-            str(row["text"]),
-            TextSpan(int(row["char_start"]), int(row["char_end"])),
-            token_radius=context_words,
-        )
-        for _index, row in rows.iterrows()
-    ]
-    debug_snippets = [
-        context_window(
-            str(row["text"]),
-            TextSpan(int(row["char_start"]), int(row["char_end"])),
-            token_radius=_debug_context_words(context_words),
-        )
-        for _index, row in rows.iterrows()
-    ]
-    result = rows.drop(columns=["text"]).copy()
-    result["snippet"] = debug_snippets
-    result["display_snippet"] = display_snippets
-    return cast(pd.DataFrame, result)
-
-
-def _debug_context_words(context_words: int) -> int:
-    return max(context_words, math.ceil(context_words * 2.5))
 
 
 def _embedding_candidate_table_name(run_id: str) -> str:

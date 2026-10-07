@@ -16,7 +16,6 @@ from tracecc.inventory.geometry import (
     _geometry_pca_plot_uri,
     _timeline_sense_plot_uri,
 )
-from tracecc.inventory.loading import occurrence_context_examples, timeline_sample_indices
 from tracecc.inventory.model import (
     DEFAULT_MUTUAL_K,
     GeometryEndpointExample,
@@ -25,7 +24,13 @@ from tracecc.inventory.model import (
     _ClusterResult,
 )
 from tracecc.inventory.scoring import _timeline_change_score
-from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
+from tracecc.report_data import (
+    ReportInputs,
+    observation_count,
+    occurrence_context_examples,
+    sampled_observations,
+    timeline_sample_indices,
+)
 
 
 def build_timeline_sense_inventory(
@@ -154,6 +159,7 @@ def _build_clustered_timeline_sense_inventory(
 
 def timeline_sense_inventory_for_concept(
     connection: duckdb.DuckDBPyConnection,
+    inputs: ReportInputs,
     *,
     concept_id: str,
     max_sample: int = 50000,
@@ -162,23 +168,8 @@ def timeline_sense_inventory_for_concept(
     null_permutations: int = 100,
     seed: int = 13,
 ) -> TimelineSenseInventory | None:
-    """Load sampled occurrence embeddings for one concept and build its timeline inventory.
-
-    Concepts are resolved with the stored rules unless the caller already
-    resolved them on this connection.
-    """
-    ensure_concept_occurrences(connection)
-    available_nodes = int(
-        connection.execute(
-            f"""
-            SELECT COUNT(*)
-            FROM {CONCEPT_OCCURRENCES} c
-            JOIN occurrence_embeddings e USING (occurrence_id)
-            WHERE c.concept_id = ? AND c.representative
-            """,
-            [concept_id],
-        ).fetchone()[0]
-    )
+    """Load sampled observations for one concept and build its timeline inventory."""
+    available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
         return None
     sample_indices = timeline_sample_indices(
@@ -186,40 +177,9 @@ def timeline_sense_inventory_for_concept(
         max_sample=max_sample,
         seed=seed,
     )
-    sample_frame = pd.DataFrame({"idx": sample_indices})
-    connection.register("_tracecc_timeline_sample_indices", sample_frame)
-    try:
-        frame = connection.execute(
-            f"""
-            WITH ordered AS (
-                SELECT
-                    row_number() OVER (
-                        ORDER BY c.timestamp, c.document_id, c.occurrence_id
-                    ) - 1
-                        AS idx,
-                    c.occurrence_id
-                FROM {CONCEPT_OCCURRENCES} c
-                JOIN occurrence_embeddings e USING (occurrence_id)
-                WHERE c.concept_id = ? AND c.representative
-            )
-            SELECT
-                c.occurrence_id,
-                c.document_id,
-                c.timestamp,
-                e.vector,
-                o.matched_text AS term
-            FROM ordered
-            JOIN _tracecc_timeline_sample_indices s USING (idx)
-            JOIN {CONCEPT_OCCURRENCES} c
-              ON c.occurrence_id = ordered.occurrence_id AND c.concept_id = ?
-            JOIN occurrence_embeddings e ON e.occurrence_id = c.occurrence_id
-            JOIN occurrence_spans o ON o.occurrence_id = c.occurrence_id
-            ORDER BY c.timestamp, c.document_id, c.occurrence_id
-            """,
-            [concept_id, concept_id],
-        ).fetchdf()
-    finally:
-        connection.unregister("_tracecc_timeline_sample_indices")
+    frame = sampled_observations(
+        connection, inputs, concept_id=concept_id, sample_indices=sample_indices
+    )
     if frame.empty:
         return None
     working = frame.copy()

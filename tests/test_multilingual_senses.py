@@ -17,8 +17,13 @@ import tracecc.multilingual_corpus as ml_core
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
-from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, sample_occurrence_contexts
+from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM
 from tracecc.pipeline_state import load_step_state, stable_config_hash
+from tracecc.report_data import (
+    occurrence_context_examples,
+    prepare_report_inputs,
+    sample_occurrence_contexts,
+)
 from tracecc.target_rules import (
     load_target_rules,
     resolve_text_occurrences,
@@ -491,8 +496,6 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
 
 
 def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None:
-    from tracecc.inventory.loading import occurrence_context_examples
-
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     connection.execute(
@@ -515,8 +518,15 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
         connection.execute("SELECT occurrence_id FROM occurrence_spans").fetchone()[0]
     )
 
+    connection.execute(
+        """
+        INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+        SELECT occurrence_id, 'fake', 2, [1.0, 0.0] FROM occurrence_spans
+        """
+    )
     contexts = sample_occurrence_contexts(
         connection,
+        prepare_report_inputs(connection),
         concept_id="global_warming",
         start=pd.Timestamp("2020-01-01"),
         end=pd.Timestamp("2020-01-02"),
@@ -608,15 +618,14 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
         documents.append(
             (document_id, day, f"Poročilo {index} o {topic} omenja globalno segrevanje {topic}.")
         )
-        # The sixth occurrence stays without a vector.
-        if index < 6:
-            vectors[document_id] = [1.0, 0.0] if index % 2 else [0.0, 1.0]
+        vectors[document_id] = [1.0, 0.0] if index % 2 else [0.0, 1.0]
     _index_documents(
         connection, documents, ["-*", "+globalno segrevanje:concept=global_warming"], vectors
     )
 
     inventory = timeline_sense_inventory_for_concept(
         connection,
+        prepare_report_inputs(connection),
         concept_id="global_warming",
         context_words=4,
         max_sample=10,
@@ -625,7 +634,7 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
     html = render_timeline_sense_inventory_html(inventory)
 
     assert inventory is not None
-    assert inventory.available_nodes == 5
+    assert inventory.available_nodes == 6
     assert inventory.change_score.nmi_time_sense >= 0.0
     assert inventory.change_score.active_time_bins > 0
     assert inventory.change_score.ranking_bin == "quarter"
@@ -690,6 +699,7 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
 
     result = timeline_sense_inventory_for_concept(
         connection,
+        prepare_report_inputs(connection),
         concept_id="target",
         max_sample=40,
         seed=13,

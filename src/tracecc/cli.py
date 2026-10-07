@@ -6,7 +6,7 @@ from typing import Annotated
 import typer
 
 from tracecc.clean import clean_corpus_file
-from tracecc.db import connect, warn_if_import_incomplete
+from tracecc.db import connect
 from tracecc.ingest import IngestError, ingest_corpus
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -184,39 +184,34 @@ def sense_report(
     if null_permutations < 0:
         raise typer.BadParameter("--null-permutations must be non-negative")
 
-    from tracecc.resolution import ensure_concept_occurrences, missing_representative_vectors
+    from tracecc.report_data import MissingVectorsError, observed_concepts, prepare_report_inputs
+    from tracecc.resolution import ensure_concept_occurrences
 
     connection = connect(db)
     try:
-        warn_if_import_incomplete(connection)
         if targets is not None:
             from tracecc.rules import load_target_rules
 
             ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
-        else:
-            ensure_concept_occurrences(connection)
-        missing = missing_representative_vectors(connection)
-        if concept_id is not None:
-            missing = {key: value for key, value in missing.items() if key == concept_id}
-        if missing:
-            listed = ", ".join(f"{key} ({value:,})" for key, value in list(missing.items())[:10])
-            more = f" and {len(missing) - 10} more" if len(missing) > 10 else ""
+        try:
+            inputs = prepare_report_inputs(
+                connection, concepts=None if concept_id is None else [concept_id]
+            )
+        except MissingVectorsError as error:
             typer.echo(
-                f"{sum(missing.values()):,} representative occurrence(s) have no vector: "
-                f"{listed}{more}. Index and embed occurrences with "
+                f"{error}. Index and embed occurrences with "
                 + ("these --targets" if targets is not None else "the stored rules")
                 + " before rendering the report.",
                 err=True,
             )
-            raise typer.Exit(1)
-        concepts = _document_embedding_concepts(connection)
-        if concept_id is not None:
-            concepts = [concept for concept in concepts if concept == concept_id]
+            raise typer.Exit(1) from error
+        concepts = observed_concepts(connection, inputs)
         inventories = []
         for index, concept in enumerate(concepts, start=1):
             typer.echo(f"Building whole-timeline sense inventory {index} for {concept}...")
             inventory = timeline_sense_inventory_for_concept(
                 connection,
+                inputs,
                 concept_id=concept,
                 max_sample=max_sample,
                 context_words=context_words,
@@ -319,24 +314,6 @@ def sense_report(
     finally:
         connection.close()
     typer.echo(f"Wrote {out}")
-
-
-def _document_embedding_concepts(connection: object) -> list[str]:
-    """List resolved concepts that have embedded representatives, most frequent first."""
-    from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
-
-    ensure_concept_occurrences(connection)  # type: ignore[arg-type]
-    rows = connection.execute(  # type: ignore[attr-defined]
-        f"""
-        SELECT c.concept_id
-        FROM {CONCEPT_OCCURRENCES} c
-        JOIN occurrence_embeddings e USING (occurrence_id)
-        WHERE c.representative
-        GROUP BY c.concept_id
-        ORDER BY COUNT(*) DESC, c.concept_id
-        """,
-    ).fetchall()
-    return [str(row[0]) for row in rows]
 
 
 def _score_bar_percent(score: float, top_score: float) -> float:

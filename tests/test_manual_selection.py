@@ -8,6 +8,7 @@ import pytest
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.inventory.manual import analyze_manual_selection, merge_intervals
+from tracecc.report_data import prepare_report_inputs
 from tracecc.rules import rules_from_lines
 
 BASELINE = [{"start_date": "1997-01-01", "end_date": "1997-12-31"}]
@@ -53,6 +54,7 @@ def test_manual_selection_compares_balanced_period_samples() -> None:
 
     analysis = analyze_manual_selection(
         connection,
+        prepare_report_inputs(connection),
         concept_id="val",
         baseline_periods=BASELINE,
         current_periods=CURRENT,
@@ -76,14 +78,16 @@ def test_manual_selection_compares_balanced_period_samples() -> None:
 
 def test_manual_selection_validates_periods() -> None:
     connection = _manual_connection()
+    inputs = prepare_report_inputs(connection)
 
     with pytest.raises(ValueError, match="must not overlap"):
         analyze_manual_selection(
-            connection, concept_id="val", baseline_periods=BASELINE, current_periods=BASELINE
+            connection, inputs, concept_id="val", baseline_periods=BASELINE,
+            current_periods=BASELINE,
         )
     with pytest.raises(ValueError, match="baseline selection is empty"):
         analyze_manual_selection(
-            connection, concept_id="val", baseline_periods=[], current_periods=CURRENT
+            connection, inputs, concept_id="val", baseline_periods=[], current_periods=CURRENT
         )
     connection.close()
 

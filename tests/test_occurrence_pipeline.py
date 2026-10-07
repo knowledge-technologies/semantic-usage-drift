@@ -18,7 +18,6 @@ from tracecc.occurrence_pipeline import (
     index_mwe_occurrences,
     index_word_occurrences,
     iter_word_spans,
-    sample_occurrence_contexts,
     slovene_lemma,
 )
 from tracecc.occurrences import index_occurrences
@@ -28,6 +27,7 @@ from tracecc.pipeline_state import (
     stable_config_hash,
     step_state_status,
 )
+from tracecc.report_data import prepare_report_inputs, sample_occurrence_contexts
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.target_rules import (
     TargetRuleSet,
@@ -724,6 +724,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     )
     contexts = sample_occurrence_contexts(
         connection,
+        prepare_report_inputs(connection),
         concept_id="alpha",
         start="2020-01-03",
         end="2020-01-05",
@@ -1043,9 +1044,11 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
         metadata_cols=["title", "media_name", "language"],
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
+    embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake")
 
     contexts = sample_occurrence_contexts(
         connection,
+        prepare_report_inputs(connection),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-01-02",
@@ -1191,6 +1194,7 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
     (lemma,) = {row[0] for row in _concept_rows(connection)}
     contexts = sample_occurrence_contexts(
         connection,
+        prepare_report_inputs(connection),
         concept_id=lemma,
         start="2020-01-01",
         end="2020-01-03",

@@ -320,23 +320,3 @@ def ensure_concept_occurrences(
             stored_restrict if restrict_to_categories is None else restrict_to_categories
         ),
     )
-
-
-def missing_representative_vectors(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:
-    """Count resolved representatives without a vector, per concept.
-
-    Reports read representatives joined to their vectors, so a representative
-    that was never embedded (for example after resolving with other rules than
-    the embedding run used) would silently drop out of them.
-    """
-    rows = connection.execute(
-        f"""
-        SELECT c.concept_id, count(DISTINCT c.occurrence_id)
-        FROM {CONCEPT_OCCURRENCES} c
-        ANTI JOIN occurrence_embeddings e USING (occurrence_id)
-        WHERE c.representative
-        GROUP BY c.concept_id
-        ORDER BY count(DISTINCT c.occurrence_id) DESC, c.concept_id
-        """
-    ).fetchall()
-    return {str(concept): int(count) for concept, count in rows}

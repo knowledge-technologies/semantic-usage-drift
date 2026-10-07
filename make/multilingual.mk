@@ -50,6 +50,7 @@ ML_EMBED_SOURCES := \
 ML_REPORT_SOURCES := \
 	src/tracecc/cli.py \
 	$(wildcard src/tracecc/inventory/*.py) \
+	src/tracecc/report_data.py \
 	src/tracecc/resolution.py
 
 ML_RSYNC_EXCLUDES := \
