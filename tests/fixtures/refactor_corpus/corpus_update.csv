@@ -1,0 +1,6 @@
+document_id,timestamp,text,source,pub.date,publication date,page,categories
+d02,2020-01-02,The government announced a new climate strategy on Monday after long negotiations with industry groups and environmental organisations across the country.,Evening Herald (archive),02.01.2020,2020-01,4,['climate']
+d05,2020-01-08,City council members debated the parking policy for several hours without reaching any agreement on the proposed fees.,City Gazette (corrected),08.01.2020,2020-01,3,"['policy', 'transport']"
+d14,2020-03-05,The minister defended the new education policy in a short statement and promised additional funding for urban schools.,Morning Post,05.03.2020,2020-03,3,['policy']
+d16,2020-03-18,Local climate activists organised a march through the old town and asked the mayor to declare an emergency.,City Gazette,18.03.2020,2020-03,2,['climate']
+d31,2021-01-10,"The climate strategy announced last year was revised after long negotiations with industry groups and environmental organisations.",Morning Post,10.01.2021,2021-01,1,['climate']

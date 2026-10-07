@@ -1,0 +1,31 @@
+document_id,timestamp,text,source,pub.date,publication date,page,categories
+d01,2020-01-01,The government announced a new climate strategy on Monday after long negotiations with industry groups and environmental organisations across the country.,Morning Post,01.01.2020,2020-01,1,['climate']
+d02,2020-01-02,The government announced a new climate strategy on Monday after long negotiations with industry groups and environmental organisations across the country.,Evening Herald,02.01.2020,2020-01,4,['climate']
+d03,2020-01-03,The government announced a new climate strategy on Monday after lengthy negotiations with industry groups and environmental organisations across the whole country.,Daily Echo,03.01.2020,2020-01,2,"['climate', 'policy']"
+d04,2020-01-05,Farmers in the north worry that the storm season will arrive early this year and damage the harvest before it can be collected.,Rural Weekly,05.01.2020,2020-01,7,['storm']
+d05,2020-01-08,City council members debated the parking policy for several hours without reaching any agreement on the proposed fees.,City Gazette,08.01.2020,2020-01,3,['policy']
+d06,2020-01-10,City council members debated the parking policy for several hours without reaching any agreement on the proposed fees.,Morning Post,,2020,,['policy']
+d07,2020-01-12,Scientists presented new climate measurements from the polar stations showing faster warming than the models had predicted for the decade.,Science Today,12.01.2020,2020-01,11,['climate']
+d08,2020-01-15,"Scientists presented new climate measurements from the polar stations, showing faster warming than models had predicted for this decade.",Daily Echo,15.01.2020,2020-01,9,['climate']
+d09,2020-02-01,The storm closed several roads in the valley and left thousands of households without electricity for two days.,Rural Weekly,01.02.2020,2020-02,1,['storm']
+d10,2020-02-03,"A new climate policy was adopted by parliament, but the opposition argued that the climate targets remain too weak.",Morning Post,03.02.2020,2020-02,2,"['climate', 'policy']"
+d11,2020-02-10,"A new climate policy was adopted by parliament, but the opposition argued that the climate targets remain too weak.",Evening Herald,10.02.2020,2020-02,5,['climate']
+d12,2020-02-14,"A new climate policy was adopted by parliament, but the opposition argued that the climate targets remain too weak.",City Gazette,14.02.2020,2020-02,,['policy']
+d13,2020-03-01,Readers wrote letters about the storm that destroyed the old pier near the harbour last weekend.,Coastal News,01.03.2020,2020-03,12,['storm']
+d14,2020-03-05,The minister defended the education policy in a long interview and promised more funding for rural schools next year.,Morning Post,05.03.2020,2020-03,3,['policy']
+d15,2020-03-09,The minister defended the education policy in a lengthy interview and promised more funding for rural schools next year.,Evening Herald,09.03.2020,2020-03,6,['policy']
+d16,2020-03-20,Local climate activists organised a march through the old town and asked the mayor to declare an emergency.,City Gazette,20.03.2020,2020-03,2,['climate']
+d17,2020-04-02,A report on the football match and the cold weather that kept many spectators at home on Sunday.,Sports Daily,02.04.2020,2020-04,14,[]
+d18,2020-04-10,Insurance companies expect claims to rise after the storm damaged roofs across the coastal towns on Friday night.,Coastal News,10.04.2020,2020-04,1,['storm']
+d19,2020-04-20,The climate summit was postponed because of travel restrictions and will now take place in the autumn instead of the spring.,Morning Post,20.04.2020,2020-04,1,['climate']
+d20,2020-05-01,The climate summit has been postponed because of travel restrictions and will now take place in the autumn instead of the spring.,Science Today,01.05.2020,2020-05,4,['climate']
+d21,2020-05-15,Economists say the new tax policy will mostly affect small businesses and families with several children.,Business Review,15.05.2020,2020-05,8,['policy']
+d22,2020-06-01,The climate of fear in the newsroom grew after the editor was dismissed without any explanation from the owners.,Media Watch,01.06.2020,2020-06,3,['climate']
+d23,2020-06-15,Another storm warning was issued for the mountain regions where heavy snow is expected to fall overnight.,Rural Weekly,15.06.2020,2020-06,2,['storm']
+d24,2020-07-01,Another storm warning was issued for the mountain regions where heavy snow is expected to fall overnight.,Coastal News,01.07.2020,2020-07,5,"['storm', 'climate']"
+d25,2020-07-20,The company changed its privacy policy and now shares customer data with advertising partners abroad.,Business Review,20.07.2020,2020-07,6,['policy']
+d26,2020-08-10,Researchers argued that climate change makes such extreme weather events more frequent and more intense in the region.,Science Today,10.08.2020,2020-08,10,['climate']
+d27,2020-09-01,Researchers argue that climate change makes such extreme weather events more frequent and more intense in the region.,Daily Echo,01.09.2020,2020-09,7,['climate']
+d28,2020-10-01,The political climate in the region remains tense ahead of the elections planned for the coming spring.,Morning Post,01.10.2020,2020-10,1,['climate']
+d29,2020-11-01,Storm clouds gathered over the negotiations as both parties refused to compromise on the policy details.,Business Review,01.11.2020,2020-11,2,"['storm', 'policy']"
+d30,2020-12-01,The year ended with a calm winter and no major climate events reported by the national weather service.,Science Today,01.12.2020,2020-12,4,['climate']
