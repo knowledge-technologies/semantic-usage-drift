@@ -171,11 +171,9 @@ def sense_report(
     ] = None,
 ) -> None:
     """Render a whole-timeline sense-cluster report from occurrence embeddings."""
-    from tracecc.inventory import (
-        render_timeline_sense_inventory_html,
-        score_band,
-        timeline_sense_inventory_for_concept,
-    )
+    from tracecc.inventory.rendering import render_timeline_sense_inventory_html
+    from tracecc.inventory.scoring import score_band
+    from tracecc.inventory.timeline import timeline_sense_inventory_for_concept
 
     if max_sample <= 0:
         raise typer.BadParameter("--max-sample must be positive")

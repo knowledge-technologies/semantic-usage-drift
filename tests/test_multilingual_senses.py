@@ -491,7 +491,7 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
 
 
 def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None:
-    from tracecc.inventory import occurrence_context_examples
+    from tracecc.inventory.loading import occurrence_context_examples
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -543,7 +543,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
 
 
 def test_inventory_snippet_fallback_does_not_fabricate_shifted_term() -> None:
-    from tracecc.inventory import _centered_snippet
+    from tracecc.inventory.rendering import _centered_snippet
 
     snippet = _centered_snippet(
         "Razprava omenja globalno segrevanje v Evropi.",
@@ -555,7 +555,8 @@ def test_inventory_snippet_fallback_does_not_fabricate_shifted_term() -> None:
 
 
 def test_inventory_snippet_renders_exact_span() -> None:
-    from tracecc.inventory import CommunityExample, _render_example
+    from tracecc.inventory.model import CommunityExample
+    from tracecc.inventory.rendering import _render_example
 
     example = CommunityExample(
         timestamp="2006-11-09",
@@ -573,7 +574,8 @@ def test_inventory_snippet_renders_exact_span() -> None:
 
 
 def test_inventory_snippet_offsets_survive_whitespace() -> None:
-    from tracecc.inventory import CommunityExample, _render_example
+    from tracecc.inventory.model import CommunityExample
+    from tracecc.inventory.rendering import _render_example
 
     context = "odnose z Rusijo.\nZDA pa namerava sporočiti"
     start = context.index("ZDA")
@@ -592,10 +594,8 @@ def test_inventory_snippet_offsets_survive_whitespace() -> None:
 
 
 def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
-    from tracecc.inventory import (
-        render_timeline_sense_inventory_html,
-        timeline_sense_inventory_for_concept,
-    )
+    from tracecc.inventory.rendering import render_timeline_sense_inventory_html
+    from tracecc.inventory.timeline import timeline_sense_inventory_for_concept
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -643,11 +643,9 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
 def test_timeline_sense_inventory_fetches_only_representative_contexts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import tracecc.inventory as inventory_module
-    from tracecc.inventory import (
-        render_timeline_sense_inventory_html,
-        timeline_sense_inventory_for_concept,
-    )
+    import tracecc.inventory.timeline as inventory_module
+    from tracecc.inventory.rendering import render_timeline_sense_inventory_html
+    from tracecc.inventory.timeline import timeline_sense_inventory_for_concept
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -705,13 +703,10 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
 
 
 def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None:
-    from tracecc.inventory import (
-        GeometryEndpointExample,
-        TimelineCommunitySummary,
-        _community_examples,
-        _geometry_endpoint_selections,
-        _render_geometry_endpoint_examples,
-    )
+    from tracecc.inventory.communities import _community_examples
+    from tracecc.inventory.geometry import _geometry_endpoint_selections
+    from tracecc.inventory.model import GeometryEndpointExample, TimelineCommunitySummary
+    from tracecc.inventory.rendering import _render_geometry_endpoint_examples
 
     rows = []
     for year, vector in [(2007, [1.0, 0.0, 0.0]), (2024, [0.0, 1.0, 0.0])]:
@@ -757,7 +752,7 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
 
 
 def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
-    from tracecc.inventory import _timeline_score_bins
+    from tracecc.inventory.scoring import _timeline_score_bins
 
     timestamps = pd.Series(pd.date_range("2020-01-01", periods=6, freq="D"))
 
@@ -767,7 +762,7 @@ def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
 
 
 def test_unweighted_mutual_graph_keeps_only_reciprocal_neighbors() -> None:
-    from tracecc.inventory import _build_unweighted_mutual_graph
+    from tracecc.inventory.clustering import _build_unweighted_mutual_graph
 
     neighbors = np.asarray(
         [
@@ -785,7 +780,7 @@ def test_unweighted_mutual_graph_keeps_only_reciprocal_neighbors() -> None:
 
 
 def test_edge_consensus_weights_square_partition_agreement() -> None:
-    from tracecc.inventory import _edge_consensus_weights
+    from tracecc.inventory.clustering import _edge_consensus_weights
 
     edges = [(0, 1), (1, 2), (2, 3)]
     partitions = [
@@ -800,7 +795,7 @@ def test_edge_consensus_weights_square_partition_agreement() -> None:
 
 
 def test_average_linkage_merge_is_invariant_to_community_labels() -> None:
-    from tracecc.inventory import (
+    from tracecc.inventory.clustering import (
         _merge_leiden_communities_average_linkage,
         _normalized_mutual_information,
     )
@@ -839,7 +834,7 @@ def test_average_linkage_merge_is_invariant_to_community_labels() -> None:
 
 
 def test_average_linkage_keeps_supported_cores_separate_and_attaches_fragments() -> None:
-    from tracecc.inventory import _merge_leiden_communities_average_linkage
+    from tracecc.inventory.clustering import _merge_leiden_communities_average_linkage
 
     vectors = np.asarray(
         [
@@ -867,7 +862,7 @@ def test_average_linkage_keeps_supported_cores_separate_and_attaches_fragments()
 
 
 def test_average_linkage_attaches_outlier_after_first_core_merge_is_blocked() -> None:
-    from tracecc.inventory import _merge_leiden_communities_average_linkage
+    from tracecc.inventory.clustering import _merge_leiden_communities_average_linkage
 
     vectors = np.vstack(
         [
@@ -896,7 +891,7 @@ def test_average_linkage_attaches_outlier_after_first_core_merge_is_blocked() ->
 
 
 def test_framing_vectors_remove_frequent_target_form_offsets() -> None:
-    from tracecc.inventory import _framing_vectors, normalize_rows
+    from tracecc.inventory.clustering import _framing_vectors, normalize_rows
 
     rng = np.random.default_rng(7)
     rows = []
@@ -928,14 +923,14 @@ def test_framing_vectors_remove_frequent_target_form_offsets() -> None:
 
 
 def test_framing_vectors_require_target_forms() -> None:
-    from tracecc.inventory import _framing_vectors
+    from tracecc.inventory.clustering import _framing_vectors
 
     with pytest.raises(ValueError, match="term column"):
         _framing_vectors(pd.DataFrame({"vector": [[1.0, 0.0], [0.0, 1.0]]}))
 
 
 def test_partition_nmi_ignores_label_names_and_detects_disagreement() -> None:
-    from tracecc.inventory import _normalized_mutual_information
+    from tracecc.inventory.clustering import _normalized_mutual_information
 
     partition = np.array([0, 0, 1, 1, 2, 2])
     relabeled = np.array([7, 7, 3, 3, 9, 9])
@@ -946,7 +941,7 @@ def test_partition_nmi_ignores_label_names_and_detects_disagreement() -> None:
 
 
 def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
-    from tracecc.inventory import build_timeline_sense_inventory
+    from tracecc.inventory.timeline import build_timeline_sense_inventory
 
     dates = pd.date_range("2020-01-01", periods=8, freq="QS")
     changed_rows = []
@@ -1002,7 +997,7 @@ def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
 
 
 def test_early_late_diagnostics_split_by_occurrence_mass() -> None:
-    from tracecc.inventory import _early_late_jsd, _max_emergence
+    from tracecc.inventory.scoring import _early_late_jsd, _max_emergence
 
     counts = np.array(
         [
@@ -1024,7 +1019,7 @@ def test_early_late_diagnostics_split_by_occurrence_mass() -> None:
 
 
 def test_max_cluster_concentration_ignores_unsupported_clusters() -> None:
-    from tracecc.inventory import _max_cluster_concentration
+    from tracecc.inventory.scoring import _max_cluster_concentration
 
     unsupported = np.array(
         [
@@ -1046,7 +1041,8 @@ def test_max_cluster_concentration_ignores_unsupported_clusters() -> None:
 
 
 def test_dominant_change_type_requires_null_significance() -> None:
-    from tracecc.inventory import _dominant_change_type, _TimelineNullDiagnostics
+    from tracecc.inventory.model import _TimelineNullDiagnostics
+    from tracecc.inventory.scoring import _dominant_change_type
 
     weak_null = _TimelineNullDiagnostics(
         nmi_mean=0.0,
@@ -1091,7 +1087,7 @@ def test_dominant_change_type_requires_null_significance() -> None:
 
 @pytest.mark.parametrize("effect", [0.0, 1e-6, 0.01])
 def test_disabled_null_permutations_require_minimum_change_effect(effect: float) -> None:
-    from tracecc.inventory import _dominant_change_type, _timeline_null_stats
+    from tracecc.inventory.scoring import _dominant_change_type, _timeline_null_stats
 
     null = _timeline_null_stats(
         time_bins=np.array([0, 0, 1, 1]),
@@ -1114,7 +1110,8 @@ def test_disabled_null_permutations_require_minimum_change_effect(effect: float)
 def test_zero_variance_null_selects_largest_excess_above_effect_floor() -> None:
     from dataclasses import replace
 
-    from tracecc.inventory import _dominant_change_type, _TimelineNullDiagnostics
+    from tracecc.inventory.model import _TimelineNullDiagnostics
+    from tracecc.inventory.scoring import _dominant_change_type
 
     null = _TimelineNullDiagnostics(
         nmi_mean=0.0,
@@ -1149,7 +1146,7 @@ def test_zero_variance_null_selects_largest_excess_above_effect_floor() -> None:
 
 
 def test_score_band_labels() -> None:
-    from tracecc.inventory import score_band
+    from tracecc.inventory.scoring import score_band
 
     assert score_band(0.0) == "very low"
     assert score_band(0.009) == "very low"

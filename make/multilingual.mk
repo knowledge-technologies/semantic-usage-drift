@@ -49,7 +49,7 @@ ML_EMBED_SOURCES := \
 	src/tracecc/text.py
 ML_REPORT_SOURCES := \
 	src/tracecc/cli.py \
-	src/tracecc/inventory.py \
+	$(wildcard src/tracecc/inventory/*.py) \
 	src/tracecc/resolution.py
 
 ML_RSYNC_EXCLUDES := \

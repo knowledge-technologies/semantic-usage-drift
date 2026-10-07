@@ -9,15 +9,10 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from tracecc.inventory import (
-    DEFAULT_MUTUAL_K,
-    CommunitySummary,
-    cluster_occurrences,
-    occurrence_vectors,
-    sample_occurrences,
-    summarize_joint_communities,
-    target_sample_size,
-)
+from tracecc.inventory.clustering import cluster_occurrences, sample_occurrences, target_sample_size
+from tracecc.inventory.communities import summarize_joint_communities
+from tracecc.inventory.loading import occurrence_vectors
+from tracecc.inventory.model import DEFAULT_MUTUAL_K, CommunitySummary
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 
 

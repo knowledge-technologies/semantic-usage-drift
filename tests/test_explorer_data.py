@@ -6,7 +6,8 @@ import pandas as pd
 from tracecc.db import ensure_schema
 from tracecc.explorer import _community_example_text
 from tracecc.explorer_data import concept_timeline, search_terms
-from tracecc.inventory import CommunityExample, occurrence_vectors
+from tracecc.inventory.loading import occurrence_vectors
+from tracecc.inventory.model import CommunityExample
 from tracecc.occurrences import index_occurrences
 from tracecc.resolution import store_concept_rules
 from tracecc.rules import rules_from_lines

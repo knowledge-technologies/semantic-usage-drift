@@ -75,7 +75,11 @@ The core package lives under `src/tracecc`:
 - `dedup.py` groups occurrences whose surrounding text is a near duplicate,
   whatever word they match, using a temporary MinHash sidecar verified with
   RapidFuzz. A group is identified by its oldest member.
-- `inventory.py` prepares framing vectors by removing frequent target-form
+- The `inventory` package builds whole-timeline sense inventories: `loading`
+  queries vectors and contexts, `clustering`, `communities`, `scoring` and
+  `geometry` hold the steps below, `rendering` writes the HTML, `model` holds the
+  shared data classes and constants, and `timeline` assembles a concept's
+  inventory. It prepares framing vectors by removing frequent target-form
   centroids and applying partial PCA whitening, constructs an unweighted
   reciprocal nearest-neighbor graph, and stabilizes Leiden with edge consensus:
   edges are reweighted by the squared fraction of initial runs that place their
