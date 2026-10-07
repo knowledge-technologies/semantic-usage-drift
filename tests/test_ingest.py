@@ -325,22 +325,35 @@ def test_crash_mid_batch_rolls_back_only_that_batch_and_resume_continues(
 def test_resume_refuses_other_inputs_until_restarted(tmp_path: Path) -> None:
     corpus = _corpus(tmp_path)
     connection = _connection()
-    _write(
+    bad = _write(
         tmp_path / "bad.csv",
-        {"document_id": ["a", "a"], "text": ["x", "y"], "timestamp": ["2020-01-01"] * 2},
+        {
+            "document_id": ["corpus.csv-0", "b", "b"],
+            "text": ["x", "y", "z"],
+            "timestamp": ["2020-01-01"] * 3,
+        },
     )
-    with pytest.raises(IngestError, match="duplicate"):
-        _ingest(connection, tmp_path / "bad.csv")
+    with pytest.raises(IngestError, match="already imported"):
+        _ingest(connection, bad, rows_per_batch=1)
+    assert connection.execute(
+        "SELECT document_id, import_id FROM documents ORDER BY 1"
+    ).fetchall() == [("b", 1), ("corpus.csv-0", 1)]
 
     with pytest.raises(IngestError, match="Import 1 of other sources or settings is failed"):
         _ingest(connection, corpus)
     with pytest.raises(IngestError, match="is failed"):
-        _ingest(connection, tmp_path / "bad.csv", metadata_cols=["text"])
+        _ingest(connection, bad, metadata_cols=["text"])
 
     result = _ingest(connection, corpus, restart=True)
 
+    # The failed import is gone; its documents stay, and those the new import
+    # wrote again belong to it, so their IDs do not conflict.
     assert result.import_id == 2
-    assert _imports(connection) == [(1, "abandoned", None, None), (2, "complete", 0, 5)]
+    assert _imports(connection) == [(2, "complete", 0, 5)]
+    assert connection.execute(
+        "SELECT document_id, import_id FROM documents WHERE document_id IN ('b', 'corpus.csv-0')"
+        " ORDER BY 1"
+    ).fetchall() == [("b", None), ("corpus.csv-0", 2)]
 
 
 def test_replaying_a_complete_import_is_a_no_op(tmp_path: Path) -> None:
@@ -354,7 +367,27 @@ def test_replaying_a_complete_import_is_a_no_op(tmp_path: Path) -> None:
     assert result.already_complete
     assert result.documents == 0
     assert len(_documents(connection)) == 4
-    assert _ingest(connection, corpus, restart=True).documents == 5
+    assert _ingest(connection, corpus, restart=True).already_complete
+    _write(corpus, {"document_id": ["n"], "text": ["new"], "timestamp": ["2020-01-01"]})
+    assert _ingest(connection, corpus).import_id == 2
+
+
+def test_moved_unchanged_files_resume_and_replay_by_content(tmp_path: Path) -> None:
+    first = _corpus(tmp_path, "first.csv", count=4)
+    connection = _connection()
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _ingest(_CrashingConnection(connection, crash_at=2), first, rows_per_batch=2)
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    first = first.rename(moved / "renamed.csv")
+
+    result = _ingest(connection, first, rows_per_batch=2)
+
+    assert result.resumed
+    assert result.documents == 2
+    assert _imports(connection) == [(1, "complete", 0, 4)]
+    second_move = first.rename(tmp_path / "back.csv")
+    assert _ingest(connection, second_move).already_complete
 
 
 def test_indexing_and_embedding_warn_during_an_incomplete_import(tmp_path: Path) -> None:
@@ -410,7 +443,6 @@ def test_default_metadata_keeps_every_other_column_exactly_as_written(tmp_path: 
     ).fetchone()
     assert document_id == "001"
     assert json.loads(metadata) == {
-        "document_id": "001",
         "timestamp": "2020-01-01",
         "pub.date": "01.01.2020",
         "publication date": None,
@@ -463,7 +495,6 @@ def test_parquet_and_json_metadata_keep_native_types(tmp_path: Path) -> None:
         ).fetchall()
     }
     assert metadata["p"] == {
-        "document_id": "p",
         "timestamp": "2020-01-01",
         "page": 7,
         "score": 0.5,

@@ -292,9 +292,8 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
         "['volkswagen']",
     )
     metadata = json.loads(connection.execute("SELECT metadata FROM documents").fetchone()[0])
-    # Every source field except the model input stays, as written.
+    # Every source field except the ID and the model input stays, as written.
     assert metadata == {
-        "uuid": "d1",
         "created": "2024-05-22T05:17:33.877Z",
         "published": None,
         "categories": "['volkswagen']",

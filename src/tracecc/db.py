@@ -146,6 +146,17 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         connection.execute(
             f"CREATE SEQUENCE IF NOT EXISTS occurrence_id_sequence START {next_span_id}"
         )
+        next_import_id = 1
+        if connection.execute(
+            "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'imports'"
+        ).fetchone()[0]:
+            next_import_id = int(connection.execute(
+                "SELECT coalesce(max(import_id), 0) + 1 FROM imports"
+            ).fetchone()[0])
+        # Import IDs are never reused, even after a restart deletes an import.
+        connection.execute(
+            f"CREATE SEQUENCE IF NOT EXISTS import_id_sequence START {next_import_id}"
+        )
         _create_schema(connection)
     except Exception:
         connection.execute("ROLLBACK")
@@ -173,8 +184,8 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
     # documents keep no import.
     connection.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS import_id BIGINT")
     # One row per import: its ordered sources with fingerprints, loader settings,
-    # status (running, complete, failed or abandoned) and the last committed
-    # input row, so an interrupted import can resume.
+    # status (running, complete or failed) and the last committed input row, so
+    # an interrupted import can resume.
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS imports (

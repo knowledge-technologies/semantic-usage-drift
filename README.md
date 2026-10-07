@@ -36,8 +36,8 @@ The core package lives under `src/tracecc`:
   ingestion. The database stores document titles and bodies separately, concept-free
   occurrence spans with body-relative offsets, context-deny matches, occurrence
   embeddings, pipeline state and a record of each import. Concepts are not stored;
-  they are resolved from rules when needed. Every source column except the text
-  is kept as JSON metadata under its original name (CSV values as written, Parquet
+  they are resolved from rules when needed. Every source column except the ID and
+  text is kept as JSON metadata under its original name (CSV values as written, Parquet
   and JSON values with their types) unless `--metadata-cols` selects columns.
   Re-ingesting a changed body or title drops that document's spans and vectors so
   it is rescanned; a changed timestamp only updates the spans and regroups them on
@@ -45,8 +45,10 @@ The core package lives under `src/tracecc`:
 - Ingestion runs in DuckDB. Corpus adapters are generators of staged batches;
   `ingest_batches` validates and upserts each batch and advances the import's
   checkpoint in one transaction. An interrupted import resumes from its last
-  committed batch when rerun with the same files and settings, and is refused for
-  other inputs until restarted. Replaying a complete import does nothing. Source
+  committed batch when rerun with files of the same content (paths may change) and
+  settings, and is refused for other inputs until restarted; a restart discards
+  the unfinished import record but keeps the documents it wrote. Replaying a
+  complete import of byte-identical files does nothing. Source
   document IDs are required and must be unique across an import; later imports
   may update them. Indexing, embedding and reports warn while the latest import
   is incomplete.
@@ -184,7 +186,7 @@ python scripts/run_multilingual_senses.py --embedding-only --embedding-devices 0
 
 Ordinary runs preserve the database and reconcile changes. The shards form one
 resumable import; after an interruption, rerun with the same inputs to continue,
-or pass `--restart-import` to abandon it and import other inputs. Use `--rebuild-db`
+or pass `--restart-import` to discard it and import other inputs. Use `--rebuild-db`
 only when you explicitly want to delete and reconstruct the complete database.
 Embedding runs reuse existing vectors when the model and context-window settings
 are unchanged, and encode only missing or incompatible canonical occurrences.

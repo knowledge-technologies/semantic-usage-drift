@@ -29,7 +29,7 @@ from tracecc.db import forget_document_occurrences, invalidate_concept_occurrenc
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
 DEFAULT_BATCH_ROWS = 50_000
-TABULAR_LOADER_VERSION = 2
+TABULAR_LOADER_VERSION = 3
 # Adapters may mark rows they read but do not import, so input rows stay
 # source row numbers.
 KEEP_COLUMN = "_tracecc_keep"
@@ -98,10 +98,12 @@ def ingest_batches(
 ) -> ImportResult:
     """Upsert batches as one resumable import of ``import_spec``.
 
-    An incomplete import of the same sources and configuration resumes from its
-    checkpoint; one of other inputs is refused unless ``restart`` abandons it.
-    Replaying a complete import is a no-op. Document IDs must be unique across
-    the whole import; later imports may update them.
+    Sources are matched by content (SHA-256 and size), not by path. An
+    incomplete import of the same contents and configuration resumes from its
+    checkpoint; one of other inputs is refused unless ``restart`` deletes it.
+    Documents it wrote stay, with their import cleared. Replaying the latest
+    complete import is a no-op. Document IDs must be unique across the whole
+    import; later imports may update them.
     """
     import_id, (start_source, start_row), resumed, complete = _open_import(
         connection, import_spec, restart=restart
@@ -150,10 +152,16 @@ def _open_import(
         ).fetchone()
         if latest is not None:
             import_id, stored_sources, stored_config, status = latest[:4]
-            same = json.loads(stored_sources) == sources and json.loads(stored_config) == config
+            same = (
+                _fingerprints(json.loads(stored_sources)) == _fingerprints(sources)
+                and json.loads(stored_config) == config
+            )
             if status in ("running", "failed"):
                 if restart:
-                    _set_import_status(connection, import_id, "abandoned")
+                    connection.execute(
+                        "UPDATE documents SET import_id = NULL WHERE import_id = ?", [import_id]
+                    )
+                    connection.execute("DELETE FROM imports WHERE import_id = ?", [import_id])
                 elif same:
                     _set_import_status(connection, import_id, "running")
                     connection.execute("COMMIT")
@@ -163,14 +171,12 @@ def _open_import(
                 else:
                     raise IngestError(
                         f"Import {import_id} of other sources or settings is {status}; rerun "
-                        "it with the same inputs to resume, or restart to abandon it"
+                        "it with the same inputs to resume, or restart to discard it"
                     )
-            elif status == "complete" and same and not restart:
+            elif same:
                 connection.execute("COMMIT")
                 return int(import_id), (len(sources), 1), False, True
-        import_id = int(
-            connection.execute("SELECT coalesce(max(import_id), 0) + 1 FROM imports").fetchone()[0]
-        )
+        import_id = int(connection.execute("SELECT nextval('import_id_sequence')").fetchone()[0])
         connection.execute(
             """
             INSERT INTO imports (import_id, sources, config, status)
@@ -183,6 +189,10 @@ def _open_import(
         raise
     connection.execute("COMMIT")
     return import_id, (0, 1), False, False
+
+
+def _fingerprints(sources: Sequence[Mapping[str, Any]]) -> list[tuple[str, int]]:
+    return [(str(source["sha256"]), int(source["size"])) for source in sources]
 
 
 def _set_import_status(
@@ -471,7 +481,7 @@ def ingest_corpus(
 ) -> ImportResult:
     """Import documents from CSV, Parquet or JSON files as one resumable import.
 
-    Without ``metadata_cols`` every column except the text is kept as metadata
+    Without ``metadata_cols`` every column except the ID and text is kept as metadata
     under its original name. CSV values are kept as written, as text; Parquet
     and JSON values keep their native types.
     """
@@ -486,9 +496,10 @@ def ingest_corpus(
         ]
         if missing:
             raise IngestError(f"{path}: missing required corpus columns: {', '.join(missing)}")
-        # Raw source fields, including the ID and date columns, stay in metadata.
+        # Raw source fields, including the date column, stay in metadata; the
+        # ID is already the document ID.
         metadata_by_path[path] = (
-            [column for column in columns if column != text_col]
+            [column for column in columns if column not in {id_col, text_col}]
             if metadata_cols is None
             else metadata_cols
         )

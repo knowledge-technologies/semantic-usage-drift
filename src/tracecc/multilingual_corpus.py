@@ -47,7 +47,7 @@ METADATA_COLS = [
     "url",
 ]
 DOCUMENT_COLS = ["uuid", "published", "title", "body", *METADATA_COLS]
-MULTILINGUAL_LOADER_VERSION = 2
+MULTILINGUAL_LOADER_VERSION = 3
 
 
 def word_index_config(
@@ -93,8 +93,8 @@ def ingest_multilingual_files(
 
     The document time is ``published``, falling back to ``created``. Rows whose
     complete published and created times differ by more than six calendar
-    months are skipped. Every source field except title and body, including
-    ``uuid`` and the raw dates, is kept as metadata.
+    months are skipped. Every source field except ``uuid`` (the document ID),
+    title and body, including the raw dates, is kept as metadata.
     """
     metadata_by_path: dict[Path, list[str]] = {}
     for path in paths:
@@ -103,10 +103,15 @@ def ingest_multilingual_files(
         if missing:
             raise IngestError(f"{path}: missing required columns: {', '.join(missing)}")
         metadata_by_path[path] = [
-            column for column in columns if column not in {"title", "body"}
+            column for column in columns if column not in {"uuid", "title", "body"}
         ]
     spec = ImportSpec.from_files(
-        paths, {"loader": "multilingual-keyword", "version": MULTILINGUAL_LOADER_VERSION}
+        paths,
+        {
+            "loader": "multilingual-keyword",
+            "version": MULTILINGUAL_LOADER_VERSION,
+            "id_col": "uuid",
+        },
     )
     batches = file_batches(
         connection,
