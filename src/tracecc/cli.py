@@ -82,7 +82,10 @@ def ingest(
     ] = "timestamp",
     metadata_cols: Annotated[
         str | None,
-        typer.Option("--metadata-cols", help="Comma-separated metadata columns to preserve."),
+        typer.Option(
+            "--metadata-cols",
+            help="Comma-separated metadata columns to keep (default: all but the text).",
+        ),
     ] = None,
     restart: Annotated[
         bool,

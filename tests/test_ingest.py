@@ -5,10 +5,12 @@ import duckdb
 import pandas as pd
 import polars as pl
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
 import tracecc.ingest as ingest_module
+import tracecc.occurrences as occurrences_module
 from tracecc.cli import app
 from tracecc.db import ensure_schema
 from tracecc.ingest import (
@@ -20,6 +22,8 @@ from tracecc.ingest import (
 )
 from tracecc.occurrences import index_occurrences
 from tracecc.rules import rules_from_lines
+
+CLIMATE_RULES = rules_from_lines(["-*", "+climate:concept=climate"])
 
 
 def _connection() -> duckdb.DuckDBPyConnection:
@@ -388,3 +392,179 @@ def test_cli_ingest_restart_and_errors(tmp_path: Path) -> None:
     assert restarted.exit_code == 0
     assert "Ingested 5 documents in import 2" in restarted.output
     assert "already complete" in replayed.output
+
+
+def test_default_metadata_keeps_every_other_column_exactly_as_written(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    corpus.write_text(
+        "document_id,text,timestamp,pub.date,publication date,page,author's name\n"
+        "001,Body,2020-01-01,01.01.2020,,1.50,yes\n",
+        encoding="utf-8",
+    )
+    connection = _connection()
+
+    _ingest(connection, corpus)
+
+    document_id, metadata = connection.execute(
+        "SELECT document_id, metadata FROM documents"
+    ).fetchone()
+    assert document_id == "001"
+    assert json.loads(metadata) == {
+        "document_id": "001",
+        "timestamp": "2020-01-01",
+        "pub.date": "01.01.2020",
+        "publication date": None,
+        "page": "1.50",
+        "author's name": "yes",
+    }
+    assert connection.execute(
+        """SELECT metadata->>'$."pub.date"', metadata->>'$."publication date"' FROM documents"""
+    ).fetchone() == ("01.01.2020", None)
+
+
+def test_parquet_and_json_metadata_keep_native_types(tmp_path: Path) -> None:
+    parquet = tmp_path / "corpus.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "document_id": ["p"],
+                "text": ["Parquet"],
+                "timestamp": ["2020-01-01"],
+                "page": [7],
+                "score": [0.5],
+                "flag": [True],
+                "tags": [["a", "b"]],
+                "source": [{"name": "Post", "issue": 3}],
+            }
+        ),
+        parquet,
+    )
+    jsonl = tmp_path / "corpus.jsonl"
+    jsonl.write_text(
+        json.dumps(
+            {
+                "document_id": "j",
+                "text": "JSON",
+                "timestamp": "2020-01-02",
+                "source": {"name": "Herald", "pages": [1, 2]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    connection = _connection()
+
+    _ingest(connection, [parquet, jsonl])
+
+    metadata = {
+        document_id: json.loads(value)
+        for document_id, value in connection.execute(
+            "SELECT document_id, metadata FROM documents"
+        ).fetchall()
+    }
+    assert metadata["p"] == {
+        "document_id": "p",
+        "timestamp": "2020-01-01",
+        "page": 7,
+        "score": 0.5,
+        "flag": True,
+        "tags": ["a", "b"],
+        "source": {"name": "Post", "issue": 3},
+    }
+    assert metadata["j"]["source"] == {"name": "Herald", "pages": [1, 2]}
+
+
+def _indexed_with_vectors(tmp_path: Path) -> duckdb.DuckDBPyConnection:
+    connection = _connection()
+    _ingest(
+        connection,
+        _write(
+            tmp_path / "corpus.csv",
+            {
+                "document_id": ["a", "b"],
+                "text": ["climate here", "more climate"],
+                "timestamp": ["2020-01-01", "2020-01-02"],
+                "source": ["paper", "book"],
+            },
+        ),
+    )
+    index_occurrences(connection, CLIMATE_RULES)
+    connection.execute(
+        """
+        INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+        SELECT occurrence_id, 'test', 2, [1.0, 0.0] FROM occurrence_spans
+        """
+    )
+    return connection
+
+
+def _spans(connection) -> list[tuple]:
+    return connection.execute(
+        """
+        SELECT o.occurrence_id, o.document_id, o.timestamp, o.group_id,
+               e.occurrence_id IS NOT NULL
+        FROM occurrence_spans o LEFT JOIN occurrence_embeddings e USING (occurrence_id)
+        ORDER BY o.occurrence_id
+        """
+    ).fetchall()
+
+
+def _update(connection, tmp_path: Path, document_id: str, text: str, timestamp: str, **extra):
+    row = {"document_id": [document_id], "text": [text], "timestamp": [timestamp]}
+    _ingest(
+        connection,
+        _write(tmp_path / "update.csv", {**row, **{key: [value] for key, value in extra.items()}}),
+    )
+
+
+def test_metadata_only_update_keeps_spans_and_vectors(tmp_path: Path) -> None:
+    connection = _indexed_with_vectors(tmp_path)
+    before = _spans(connection)
+
+    _update(connection, tmp_path, "a", "climate here", "2020-01-01", source="corrected")
+
+    assert _spans(connection) == before
+    assert connection.execute(
+        "SELECT metadata->>'source' FROM documents WHERE document_id = 'a'"
+    ).fetchone() == ("corrected",)
+    result = index_occurrences(connection, CLIMATE_RULES)
+    assert (result.scanned_documents, result.new_occurrences) == (0, 0)
+
+
+def test_timestamp_update_keeps_vectors_and_marks_grouping_dirty(
+    tmp_path: Path, monkeypatch
+) -> None:
+    connection = _indexed_with_vectors(tmp_path)
+    before = _spans(connection)
+
+    _update(connection, tmp_path, "b", "more climate", "2019-12-31", source="book")
+
+    after = _spans(connection)
+    assert [row[0] for row in after] == [row[0] for row in before]
+    assert all(row[4] for row in after)
+    moved = next(row for row in after if row[1] == "b")
+    assert (str(moved[2]), moved[3]) == ("2019-12-31 00:00:00", None)
+    calls: list[int] = []
+    real_group = occurrences_module.group_occurrences
+
+    def counting_group(*args, **kwargs):
+        calls.append(1)
+        return real_group(*args, **kwargs)
+
+    monkeypatch.setattr(occurrences_module, "group_occurrences", counting_group)
+    assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 0
+    assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 0
+    assert calls == [1]
+    assert connection.execute(
+        "SELECT count(*) FROM occurrence_spans WHERE group_id IS NULL"
+    ).fetchone() == (0,)
+
+
+def test_body_update_forgets_only_that_document(tmp_path: Path) -> None:
+    connection = _indexed_with_vectors(tmp_path)
+    before = _spans(connection)
+
+    _update(connection, tmp_path, "b", "climate edited", "2020-01-02", source="book")
+
+    assert _spans(connection) == [row for row in before if row[1] == "a"]
+    assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 1

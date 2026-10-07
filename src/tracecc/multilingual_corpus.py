@@ -20,7 +20,9 @@ from tracecc.ingest import (
     file_batches,
     file_digest,
     ingest_batches,
+    json_object_sql,
     source_columns,
+    source_reader_sql,
     sql_literal,
 )
 from tracecc.occurrence_pipeline import (
@@ -45,7 +47,7 @@ METADATA_COLS = [
     "url",
 ]
 DOCUMENT_COLS = ["uuid", "published", "title", "body", *METADATA_COLS]
-MULTILINGUAL_LOADER_VERSION = 1
+MULTILINGUAL_LOADER_VERSION = 2
 
 
 def word_index_config(
@@ -91,18 +93,26 @@ def ingest_multilingual_files(
 
     The document time is ``published``, falling back to ``created``. Rows whose
     complete published and created times differ by more than six calendar
-    months are skipped.
+    months are skipped. Every source field except title and body, including
+    ``uuid`` and the raw dates, is kept as metadata.
     """
+    metadata_by_path: dict[Path, list[str]] = {}
     for path in paths:
-        columns = source_columns(connection, _read_source_sql(path))
+        columns = source_columns(connection, source_reader_sql(path))
         missing = [column for column in DOCUMENT_COLS if column not in columns]
         if missing:
             raise IngestError(f"{path}: missing required columns: {', '.join(missing)}")
+        metadata_by_path[path] = [
+            column for column in columns if column not in {"title", "body"}
+        ]
     spec = ImportSpec.from_files(
         paths, {"loader": "multilingual-keyword", "version": MULTILINGUAL_LOADER_VERSION}
     )
     batches = file_batches(
-        connection, paths, _multilingual_staging_sql, rows_per_batch=rows_per_batch
+        connection,
+        paths,
+        lambda path: _multilingual_staging_sql(path, metadata_by_path[path]),
+        rows_per_batch=rows_per_batch,
     )
 
     def progress_batches(start_source: int, start_row: int) -> Iterator[Batch]:
@@ -116,7 +126,7 @@ def ingest_multilingual_files(
     return ingest_batches(connection, spec, progress_batches, restart=restart)
 
 
-def _multilingual_staging_sql(path: Path) -> str:
+def _multilingual_staging_sql(path: Path, metadata_cols: Sequence[str]) -> str:
     published = "TRY_CAST(NULLIF(published, '') AS TIMESTAMP)"
     created = "TRY_CAST(NULLIF(created, '') AS TIMESTAMP)"
     return f"""
@@ -124,16 +134,7 @@ def _multilingual_staging_sql(path: Path) -> str:
             uuid AS document_id,
             COALESCE(title, '') AS title,
             COALESCE(body, '') AS body,
-            json_object(
-                'created', created,
-                'categories', categories,
-                'country', country,
-                'language', language,
-                'media_name', media_name,
-                'media_type', media_type,
-                'section_name', section_name,
-                'url', url
-            ) AS metadata,
+            {json_object_sql(metadata_cols)} AS metadata,
             {sql_literal(str(path))} AS source_file,
             COALESCE({published}, {created}) AS timestamp,
             NOT (
@@ -142,18 +143,8 @@ def _multilingual_staging_sql(path: Path) -> str:
                 AND GREATEST({published}, {created})
                     > LEAST({published}, {created}) + INTERVAL 6 MONTH
             ) AS {KEEP_COLUMN}
-        FROM {_read_source_sql(path)}
+        FROM {source_reader_sql(path)}
     """
-
-
-def _read_source_sql(path: Path) -> str:
-    if path.suffix.lower() == ".parquet":
-        return f"read_parquet({sql_literal(str(path))})"
-    # Read every field as text, exactly as written.
-    return (
-        f"read_csv({sql_literal(str(path))}, all_varchar=true, header=true, "
-        "strict_mode=false, sample_size=-1, max_line_size=100000000)"
-    )
 
 
 def run_multilingual_occurrence_pipeline(

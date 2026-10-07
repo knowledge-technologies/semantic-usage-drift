@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -285,10 +286,34 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
         "Delo",
         "['volkswagen']",
     )
+    metadata = json.loads(connection.execute("SELECT metadata FROM documents").fetchone()[0])
+    # Every source field except the model input stays, as written.
+    assert metadata == {
+        "uuid": "d1",
+        "created": "2024-05-22T05:17:33.877Z",
+        "published": None,
+        "categories": "['volkswagen']",
+        "media_uuid": "m1",
+        "media_name": "Delo",
+        "section_uuid": "s1",
+        "section_name": "News",
+        "media_type": "print",
+        "country": "SI",
+        "language": "sl",
+        "url": None,
+    }
 
 
-def test_duckdb_native_reingestion_invalidates_changed_document_derivatives(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("change", "forgets"),
+    [
+        ({"body": "New body"}, True),
+        ({"title": "New title"}, True),
+        ({"categories": "['climate', 'zda']", "media_name": "Delo"}, False),
+    ],
+)
+def test_duckdb_native_reingestion_invalidates_only_changed_model_input(
+    tmp_path: Path, change: dict[str, str], forgets: bool
 ) -> None:
     shard = tmp_path / "ml-kw-match.cleaned.csv"
     source_row = {
@@ -310,15 +335,18 @@ def test_duckdb_native_reingestion_invalidates_changed_document_derivatives(
         """
     )
 
-    _keyword_frame([{**source_row, "body": "New body"}]).to_csv(shard, index=False)
+    _keyword_frame([{**source_row, **change}]).to_csv(shard, index=False)
     ml_core.ingest_multilingual_files(connection, [shard])
 
     assert connection.execute("SELECT title, body FROM documents").fetchone() == (
-        "Climate",
-        "New body",
+        change.get("title", "Climate"),
+        change.get("body", "Old body"),
     )
-    assert connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0] == 0
-    assert connection.execute("SELECT count(*) FROM occurrence_embeddings").fetchone()[0] == 0
+    remaining = 0 if forgets else 1
+    assert connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0] == remaining
+    assert connection.execute(
+        "SELECT count(*) FROM occurrence_embeddings"
+    ).fetchone()[0] == remaining
 
 
 def test_duckdb_native_ingestion_filters_large_published_created_gap(tmp_path: Path) -> None:

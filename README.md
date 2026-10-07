@@ -36,8 +36,12 @@ The core package lives under `src/tracecc`:
   ingestion. The database stores document titles and bodies separately, concept-free
   occurrence spans with body-relative offsets, context-deny matches, occurrence
   embeddings, pipeline state and a record of each import. Concepts are not stored;
-  they are resolved from rules when needed. Re-ingesting changed text or timestamps
-  drops that document's spans and vectors so it is rescanned.
+  they are resolved from rules when needed. Every source column except the text
+  is kept as JSON metadata under its original name (CSV values as written, Parquet
+  and JSON values with their types) unless `--metadata-cols` selects columns.
+  Re-ingesting a changed body or title drops that document's spans and vectors so
+  it is rescanned; a changed timestamp only updates the spans and regroups them on
+  the next indexing run, and other metadata changes keep everything.
 - Ingestion runs in DuckDB. Corpus adapters are generators of staged batches;
   `ingest_batches` validates and upserts each batch and advances the import's
   checkpoint in one transaction. An interrupted import resumes from its last

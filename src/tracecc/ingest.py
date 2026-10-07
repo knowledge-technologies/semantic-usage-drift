@@ -25,11 +25,11 @@ import duckdb
 import pyarrow as pa
 import pyarrow.compute as pc
 
-from tracecc.db import forget_document_occurrences
+from tracecc.db import forget_document_occurrences, invalidate_concept_occurrences
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
 DEFAULT_BATCH_ROWS = 50_000
-TABULAR_LOADER_VERSION = 1
+TABULAR_LOADER_VERSION = 2
 # Adapters may mark rows they read but do not import, so input rows stay
 # source row numbers.
 KEEP_COLUMN = "_tracecc_keep"
@@ -226,22 +226,7 @@ def _ingest_batch(
         finally:
             connection.unregister("_tracecc_ingest_batch")
         _validate_staged(connection, import_id)
-        connection.execute(
-            f"""
-            CREATE OR REPLACE TEMP TABLE _tracecc_changed_documents AS
-            SELECT current.document_id
-            FROM documents current
-            JOIN {STAGING_TABLE} incoming USING (document_id)
-            WHERE current.title IS DISTINCT FROM incoming.title
-               OR current.body IS DISTINCT FROM incoming.body
-               OR current.timestamp IS DISTINCT FROM incoming.timestamp
-               OR current.metadata IS DISTINCT FROM incoming.metadata
-            """
-        )
-        if connection.execute("SELECT count(*) FROM _tracecc_changed_documents").fetchone()[0]:
-            forget_document_occurrences(
-                connection, "SELECT document_id FROM _tracecc_changed_documents"
-            )
+        _apply_changes(connection)
         connection.execute(
             f"""
             INSERT INTO documents (
@@ -274,12 +259,51 @@ def _ingest_batch(
                 [source_index, source_rows[1], import_id],
             )
         connection.execute(f"DROP TABLE {STAGING_TABLE}")
-        connection.execute("DROP TABLE _tracecc_changed_documents")
     except BaseException:
         connection.execute("ROLLBACK")
         raise
     connection.execute("COMMIT")
     return count
+
+
+def _apply_changes(connection: duckdb.DuckDBPyConnection) -> None:
+    """Invalidate what staged updates of existing documents make stale.
+
+    Only a changed body or title (the model input) forgets a document's spans,
+    scan state and vectors. A changed timestamp updates the spans' copy and
+    marks them ungrouped, so the next indexing run regroups without rescanning.
+    Metadata changes leave derived rows intact. Resolved concepts are always
+    dropped, since metadata can change category restrictions.
+    """
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _tracecc_changed_documents AS
+        SELECT current.document_id,
+               current.title IS DISTINCT FROM incoming.title
+               OR current.body IS DISTINCT FROM incoming.body AS text_changed,
+               incoming.timestamp
+        FROM documents current
+        JOIN {STAGING_TABLE} incoming USING (document_id)
+        WHERE current.title IS DISTINCT FROM incoming.title
+           OR current.body IS DISTINCT FROM incoming.body
+           OR current.timestamp IS DISTINCT FROM incoming.timestamp
+        """
+    )
+    if connection.execute("SELECT count(*) FROM _tracecc_changed_documents").fetchone()[0]:
+        forget_document_occurrences(
+            connection,
+            "SELECT document_id FROM _tracecc_changed_documents WHERE text_changed",
+        )
+        connection.execute(
+            """
+            UPDATE occurrence_spans o
+            SET timestamp = changed.timestamp, group_id = NULL
+            FROM _tracecc_changed_documents changed
+            WHERE o.document_id = changed.document_id AND NOT changed.text_changed
+            """
+        )
+    connection.execute("DROP TABLE _tracecc_changed_documents")
+    invalidate_concept_occurrences(connection)
 
 
 def _validate_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> None:
@@ -375,13 +399,17 @@ def query_batches(
 
 
 def source_reader_sql(path: Path) -> str:
-    """A DuckDB table function reading one source file."""
+    """A DuckDB table function reading one source file.
+
+    CSV files are standard comma-separated files whose values are read as
+    written, as text.
+    """
     suffix = path.suffix.lower()
     literal = sql_literal(str(path))
     if suffix == ".csv":
         return (
-            f"read_csv({literal}, header=true, strict_mode=false, sample_size=-1, "
-            "max_line_size=100000000)"
+            f"read_csv({literal}, delim=',', quote='\"', escape='\"', header=true, "
+            "all_varchar=true, strict_mode=false, max_line_size=100000000)"
         )
     if suffix == ".parquet":
         return f"read_parquet({literal})"
@@ -441,33 +469,37 @@ def ingest_corpus(
     restart: bool = False,
     rows_per_batch: int = DEFAULT_BATCH_ROWS,
 ) -> ImportResult:
-    """Import documents from CSV, Parquet or JSON files as one resumable import."""
+    """Import documents from CSV, Parquet or JSON files as one resumable import.
+
+    Without ``metadata_cols`` every column except the text is kept as metadata
+    under its original name. CSV values are kept as written, as text; Parquet
+    and JSON values keep their native types.
+    """
     paths = [paths] if isinstance(paths, Path) else list(paths)
-    metadata_cols = metadata_cols or []
+    metadata_by_path: dict[Path, list[str]] = {}
     for path in paths:
         columns = source_columns(connection, source_reader_sql(path))
         missing = [
             column
-            for column in [id_col, text_col, timestamp_col, *metadata_cols]
+            for column in [id_col, text_col, timestamp_col, *(metadata_cols or [])]
             if column not in columns
         ]
         if missing:
             raise IngestError(f"{path}: missing required corpus columns: {', '.join(missing)}")
+        # Raw source fields, including the ID and date columns, stay in metadata.
+        metadata_by_path[path] = (
+            [column for column in columns if column != text_col]
+            if metadata_cols is None
+            else metadata_cols
+        )
 
     def staging_sql(path: Path) -> str:
-        metadata = (
-            "json_object("
-            + ", ".join(f"{sql_literal(column)}, {quote(column)}" for column in metadata_cols)
-            + ")"
-            if metadata_cols
-            else "'{}'::JSON"
-        )
         return f"""
             SELECT
                 CAST({quote(id_col)} AS TEXT) AS document_id,
                 NULL::TEXT AS title,
                 CAST({quote(text_col)} AS TEXT) AS body,
-                {metadata} AS metadata,
+                {json_object_sql(metadata_by_path[path])} AS metadata,
                 {sql_literal(str(path))} AS source_file,
                 TRY_CAST({quote(timestamp_col)} AS TIMESTAMP) AS timestamp
             FROM {source_reader_sql(path)}
@@ -489,6 +521,17 @@ def ingest_corpus(
         spec,
         file_batches(connection, paths, staging_sql, rows_per_batch=rows_per_batch),
         restart=restart,
+    )
+
+
+def json_object_sql(columns: Sequence[str]) -> str:
+    """A JSON object of columns under their original names and native types."""
+    if not columns:
+        return "'{}'::JSON"
+    return (
+        "json_object("
+        + ", ".join(f"{sql_literal(column)}, {quote(column)}" for column in columns)
+        + ")"
     )
 
 
