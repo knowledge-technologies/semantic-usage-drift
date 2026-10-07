@@ -1,4 +1,4 @@
-"""Interactive explorer queries and manual period analysis helpers."""
+"""Manual comparison of a concept's senses between baseline and current periods."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from tracecc.inventory.clustering import cluster_occurrences, sample_occurrences
 from tracecc.inventory.communities import summarize_joint_communities
 from tracecc.inventory.loading import occurrence_vectors
 from tracecc.inventory.model import DEFAULT_MUTUAL_K, CommunitySummary
-from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 
 
 @dataclass(frozen=True)
@@ -46,68 +45,6 @@ class ManualSenseAnalysis:
     realized_mutual_k: int
     graph_density: float
     snippets: pd.DataFrame
-
-
-def search_terms(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    query: str = "",
-    limit: int = 50,
-) -> list[dict[str, str]]:
-    """Return concept options for the explorer term selector."""
-    if limit <= 0:
-        raise ValueError("limit must be positive")
-
-    like = f"%{query.strip().lower()}%"
-    ensure_concept_occurrences(connection)
-    frame = connection.execute(
-        f"""
-        SELECT c.concept_id, c.concept_id AS display_term,
-            count(*) AS occurrence_count
-        FROM {CONCEPT_OCCURRENCES} c
-        JOIN occurrence_embeddings e USING (occurrence_id)
-        WHERE c.representative AND (? = '%%' OR lower(c.concept_id) LIKE ?)
-        GROUP BY c.concept_id
-        ORDER BY occurrence_count DESC, c.concept_id
-        LIMIT ?
-        """,
-        [like, like, limit],
-    ).fetchdf()
-    return [
-        {
-            "label": (
-                f"{row['display_term']!s} [{row['concept_id']!s}] "
-                f"({int(row['occurrence_count'])} occurrences)"
-            ),
-            "value": str(row["concept_id"]),
-        }
-        for _index, row in frame.iterrows()
-    ]
-
-
-def concept_timeline(
-    connection: duckdb.DuckDBPyConnection,
-    *,
-    concept_id: str,
-) -> pd.DataFrame:
-    """Return daily occurrence counts for one concept."""
-    ensure_concept_occurrences(connection)
-    frame = connection.execute(
-        f"""
-        SELECT CAST(c.timestamp AS DATE) AS day, COUNT(*) AS occurrence_count
-        FROM {CONCEPT_OCCURRENCES} c
-        JOIN occurrence_embeddings e USING (occurrence_id)
-        WHERE c.concept_id = ? AND c.representative
-        GROUP BY day
-        ORDER BY day
-        """,
-        [concept_id],
-    ).fetchdf()
-    if frame.empty:
-        return pd.DataFrame(columns=["day", "occurrence_count"])
-    frame["day"] = pd.to_datetime(frame["day"]).dt.normalize()
-    frame["occurrence_count"] = frame["occurrence_count"].astype(int)
-    return frame
 
 
 def merge_intervals(raw_intervals: list[dict[str, object]] | None) -> list[SelectedInterval]:

@@ -98,8 +98,8 @@ The core package lives under `src/tracecc`:
   mean. If null variance is zero (including `--null-permutations 0`), they instead
   require an excess greater than 0.01 and describe effect size rather than
   statistical significance.
-- `explorer_data.py` implements balanced baseline/current period comparisons, and
-  `explorer.py` presents them through the standalone Dash application.
+- `inventory/manual.py` implements balanced baseline/current period comparisons,
+  used by the Slovene demo.
 - `pipeline_state.py` records stable hashes of input and model configuration so a
   run can report whether an indexing or embedding stage is current.
 - `cli.py` provides the installed `tracecc` commands. Full multilingual indexing
@@ -350,19 +350,6 @@ rescanning documents or deleting vectors.
 
 The project is pre-release and does not maintain schema compatibility. Rebuild an
 older database when the schema changes; unrelated durable tables are not dropped.
-
-## Interactive explorer
-
-The Dash explorer is intentionally a standalone application rather than a TRACE
-CLI command:
-
-```bash
-python -m tracecc.explorer --db data/ml_keyword_senses.duckdb
-```
-
-Open `http://127.0.0.1:8050`, choose a concept, brush baseline and current date
-ranges, and compare their clustered senses and representative contexts. Use
-`--host`, `--port`, or `--debug` when needed.
 
 ## Slovene 1997/2018 demo
 

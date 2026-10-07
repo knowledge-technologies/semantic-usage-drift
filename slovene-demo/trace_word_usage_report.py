@@ -21,9 +21,9 @@ if str(SRC) not in sys.path:
 
 from tracecc.db import connect  # noqa: E402
 from tracecc.embeddings import TransformerSpanEmbedder  # noqa: E402
-from tracecc.explorer_data import ManualSenseAnalysis, analyze_manual_selection  # noqa: E402
 from tracecc.indexing import run_occurrence_indexing_pipeline  # noqa: E402
 from tracecc.ingest import ingest_corpus  # noqa: E402
+from tracecc.inventory.manual import ManualSenseAnalysis, analyze_manual_selection  # noqa: E402
 from tracecc.occurrence_pipeline import (  # noqa: E402
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
