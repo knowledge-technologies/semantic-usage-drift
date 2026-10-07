@@ -1,96 +1,177 @@
+import json
 from pathlib import Path
 
 import duckdb
 import pandas as pd
+import polars as pl
+import pyarrow as pa
 import pytest
+from typer.testing import CliRunner
 
+import tracecc.ingest as ingest_module
+from tracecc.cli import app
 from tracecc.db import ensure_schema
-from tracecc.ingest import IngestError, ingest_corpus, normalize_documents
+from tracecc.ingest import (
+    ImportSource,
+    ImportSpec,
+    IngestError,
+    ingest_batches,
+    ingest_corpus,
+)
 from tracecc.occurrences import index_occurrences
 from tracecc.rules import rules_from_lines
 
 
-def test_normalize_documents_with_metadata() -> None:
-    frame = pd.DataFrame(
+def _connection() -> duckdb.DuckDBPyConnection:
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    return connection
+
+
+def _write(path: Path, rows: dict[str, list[object]]) -> Path:
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return path
+
+
+def _ingest(connection, path, **kwargs):
+    return ingest_corpus(
+        connection,
+        path,
+        id_col="document_id",
+        text_col="text",
+        timestamp_col="timestamp",
+        **kwargs,
+    )
+
+
+def _documents(connection) -> list[tuple]:
+    return connection.execute(
+        "SELECT document_id, body, source_file FROM documents ORDER BY document_id"
+    ).fetchall()
+
+
+def _imports(connection) -> list[tuple]:
+    return connection.execute(
+        """
+        SELECT import_id, status, checkpoint_source, checkpoint_row
+        FROM imports ORDER BY import_id
+        """
+    ).fetchall()
+
+
+def _corpus(tmp_path: Path, name: str = "corpus.csv", count: int = 5) -> Path:
+    return _write(
+        tmp_path / name,
         {
-            "doc": ["a", "b"],
-            "body": ["First text", "Second text"],
-            "date": ["2020-01-01", "2020-01-02"],
-            "source": ["paper", None],
+            "document_id": [f"{name}-{index}" for index in range(count)],
+            "text": [f"text {index}" for index in range(count)],
+            "timestamp": [f"2020-01-0{index + 1}" for index in range(count)],
+        },
+    )
+
+
+def _spec(*names: str) -> ImportSpec:
+    return ImportSpec(tuple(ImportSource(name, name, 0) for name in names), {"loader": "test"})
+
+
+def _staged(source: str, first_row: int, ids: list[str]) -> pa.Table:
+    return pa.table(
+        {
+            "document_id": ids,
+            "title": [None] * len(ids),
+            "body": [f"body of {document_id}" for document_id in ids],
+            "metadata": ["{}"] * len(ids),
+            "source_file": [source] * len(ids),
+            "input_row": list(range(first_row, first_row + len(ids))),
+            "timestamp": ["2020-01-01"] * len(ids),
         }
     )
 
-    normalized = normalize_documents(
-        frame,
-        id_col="doc",
-        text_col="body",
-        timestamp_col="date",
-        metadata_cols=["source"],
-        source_file="fixture.csv",
+
+def test_ingest_corpus_preserves_selected_metadata(tmp_path: Path) -> None:
+    corpus = _write(
+        tmp_path / "corpus.csv",
+        {
+            "document_id": ["a", "b"],
+            "text": ["First text", "Second text"],
+            "timestamp": ["2020-01-01", "2020-01-02"],
+            "source": ["paper", None],
+        },
     )
+    connection = _connection()
 
-    assert list(normalized["document_id"]) == ["a", "b"]
-    assert '"source": "paper"' in normalized.loc[0, "metadata"]
-    assert '"source": null' in normalized.loc[1, "metadata"]
+    _ingest(connection, corpus, metadata_cols=["source"])
+
+    rows = connection.execute(
+        "SELECT document_id, metadata FROM documents ORDER BY document_id"
+    ).fetchall()
+    assert [(document_id, json.loads(metadata)) for document_id, metadata in rows] == [
+        ("a", {"source": "paper"}),
+        ("b", {"source": None}),
+    ]
 
 
-def test_normalize_documents_rejects_bad_timestamp() -> None:
-    frame = pd.DataFrame({"id": ["a"], "text": ["Body"], "when": ["not-a-date"]})
+def test_ingest_corpus_rejects_bad_timestamp(tmp_path: Path) -> None:
+    corpus = _write(
+        tmp_path / "corpus.csv",
+        {"document_id": ["a", "b"], "text": ["A", "B"], "timestamp": ["2020-01-01", "nope"]},
+    )
+    connection = _connection()
 
-    with pytest.raises(IngestError, match="Timestamps"):
-        normalize_documents(
-            frame,
-            id_col="id",
-            text_col="text",
-            timestamp_col="when",
-            source_file="fixture.csv",
-        )
+    with pytest.raises(IngestError, match=r"timestamps .* \(input rows 2\)"):
+        _ingest(connection, corpus)
+
+    assert _documents(connection) == []
 
 
 def test_ingest_corpus_upserts_documents(tmp_path: Path) -> None:
-    corpus = tmp_path / "corpus.csv"
-    pd.DataFrame(
+    corpus = _write(
+        tmp_path / "corpus.csv",
         {
             "document_id": ["a", "b"],
             "text": ["First text", "Second text"],
             "timestamp": ["2020-01-01", "2020-01-02"],
             "source": ["paper", "book"],
-        }
-    ).to_csv(corpus, index=False)
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-
-    count = ingest_corpus(
-        connection,
-        corpus,
-        id_col="document_id",
-        text_col="text",
-        timestamp_col="timestamp",
-        metadata_cols=["source"],
+        },
     )
+    connection = _connection()
 
-    assert count == 2
+    result = _ingest(connection, corpus, metadata_cols=["source"])
+
+    assert result.documents == 2
     assert connection.execute("SELECT count(*) FROM documents").fetchone() == (2,)
     source_file = connection.execute(
-        "SELECT source_file FROM documents WHERE document_id = 'a'"
+        "SELECT source_file, import_id FROM documents WHERE document_id = 'a'"
     ).fetchone()
-    assert source_file == (str(corpus),)
+    assert source_file == (str(corpus), result.import_id)
+    assert _imports(connection) == [(result.import_id, "complete", 0, 2)]
+
+
+def test_ingest_reads_parquet_and_json_lines(tmp_path: Path) -> None:
+    frame = pd.DataFrame(
+        {"document_id": ["p"], "text": ["Parquet"], "timestamp": [pd.Timestamp("2020-01-01")]}
+    )
+    parquet = tmp_path / "corpus.parquet"
+    frame.to_parquet(parquet)
+    jsonl = tmp_path / "corpus.jsonl"
+    jsonl.write_text(
+        json.dumps({"document_id": "j", "text": "JSON", "timestamp": "2020-01-02"}) + "\n",
+        encoding="utf-8",
+    )
+    connection = _connection()
+
+    assert _ingest(connection, [parquet, jsonl]).documents == 2
+
+    assert _documents(connection) == [("j", "JSON", str(jsonl)), ("p", "Parquet", str(parquet))]
 
 
 def test_reingesting_changed_text_invalidates_derived_rows(tmp_path: Path) -> None:
-    corpus = tmp_path / "corpus.csv"
-    pd.DataFrame(
-        {"document_id": ["a"], "text": ["old"], "timestamp": ["2020-01-01"]}
-    ).to_csv(corpus, index=False)
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    ingest_corpus(
-        connection,
-        corpus,
-        id_col="document_id",
-        text_col="text",
-        timestamp_col="timestamp",
+    corpus = _write(
+        tmp_path / "corpus.csv",
+        {"document_id": ["a"], "text": ["old"], "timestamp": ["2020-01-01"]},
     )
+    connection = _connection()
+    _ingest(connection, corpus)
     rules = rules_from_lines(["-*", "+old:concept=old"])
     index_occurrences(connection, rules)
     connection.execute(
@@ -99,18 +180,211 @@ def test_reingesting_changed_text_invalidates_derived_rows(tmp_path: Path) -> No
         SELECT occurrence_id, 'test', 2, [1.0, 0.0] FROM occurrence_spans
         """
     )
-    pd.DataFrame(
-        {"document_id": ["a"], "text": ["new"], "timestamp": ["2020-01-01"]}
-    ).to_csv(corpus, index=False)
+    _write(corpus, {"document_id": ["a"], "text": ["new"], "timestamp": ["2020-01-01"]})
 
-    ingest_corpus(
-        connection,
-        corpus,
-        id_col="document_id",
-        text_col="text",
-        timestamp_col="timestamp",
-    )
+    _ingest(connection, corpus)
 
     for table in ("occurrence_spans", "occurrence_embeddings", "scanned_documents"):
         assert connection.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
     assert index_occurrences(connection, rules).scanned_documents == 1
+
+
+def test_ingest_batches_accepts_arrow_polars_and_relations() -> None:
+    connection = _connection()
+    relation = connection.sql(
+        """
+        SELECT 'r' AS document_id, NULL AS title, 'body of r' AS body, '{}' AS metadata,
+               'c' AS source_file, 1 AS input_row, '2020-01-01' AS timestamp
+        """
+    )
+
+    def batches(start_source: int, start_row: int):
+        assert (start_source, start_row) == (0, 1)
+        yield 0, 1, _staged("a", 1, ["a1", "a2"])
+        yield 1, 1, pl.from_arrow(_staged("b", 1, ["b1"]))
+        yield 2, 1, relation
+
+    result = ingest_batches(connection, _spec("a", "b", "c"), batches)
+
+    assert result.documents == 4
+    assert [row[0] for row in _documents(connection)] == ["a1", "a2", "b1", "r"]
+    assert _imports(connection) == [(1, "complete", 2, 1)]
+
+
+def test_duplicate_ids_in_one_batch_are_rejected_before_writes() -> None:
+    connection = _connection()
+
+    def batches(start_source: int, start_row: int):
+        yield 0, 1, _staged("a", 1, ["x", "y", "x"])
+
+    with pytest.raises(IngestError, match=r"a: duplicate document ids: 'x' \(input rows 1, 3\)"):
+        ingest_batches(connection, _spec("a"), batches)
+
+    assert _documents(connection) == []
+    assert _imports(connection) == [(1, "failed", None, None)]
+
+
+@pytest.mark.parametrize("second_source", [0, 1])
+def test_ids_must_be_unique_across_batches_and_files(second_source: int) -> None:
+    connection = _connection()
+    source = ["a", "b"][second_source]
+
+    def batches(start_source: int, start_row: int):
+        yield 0, 1, _staged("a", 1, ["x", "y"])
+        yield second_source, 3, _staged(source, 3, ["z", "x"])
+
+    with pytest.raises(
+        IngestError,
+        match=rf"{source}: document id 'x' \(input row 4\) was already imported from a",
+    ):
+        ingest_batches(connection, _spec("a", "b"), batches)
+
+    # The first batch stays committed; the rejected one wrote nothing.
+    assert [row[0] for row in _documents(connection)] == ["x", "y"]
+    assert _imports(connection) == [(1, "failed", 0, 2)]
+
+
+def test_a_later_import_may_update_an_id(tmp_path: Path) -> None:
+    connection = _connection()
+    first = _write(
+        tmp_path / "first.csv",
+        {"document_id": ["x"], "text": ["old"], "timestamp": ["2020-01-01"]},
+    )
+    second = _write(
+        tmp_path / "second.csv",
+        {"document_id": ["x"], "text": ["new"], "timestamp": ["2020-01-01"]},
+    )
+
+    _ingest(connection, first)
+    result = _ingest(connection, second)
+
+    assert _documents(connection) == [("x", "new", str(second))]
+    assert connection.execute("SELECT import_id FROM documents").fetchone() == (
+        result.import_id,
+    )
+
+
+class _CrashingConnection:
+    """Delegates to a connection but fails one checkpoint, after the batch's writes."""
+
+    def __init__(self, connection: duckdb.DuckDBPyConnection, crash_at: int) -> None:
+        self.connection = connection
+        self.crash_at = crash_at
+        self.checkpoints = 0
+
+    def execute(self, query: str, *args):
+        if query.lstrip().startswith("UPDATE imports") and "checkpoint_source" in query:
+            self.checkpoints += 1
+            if self.checkpoints == self.crash_at:
+                raise RuntimeError("simulated crash")
+        return self.connection.execute(query, *args)
+
+    def __getattr__(self, name: str):
+        return getattr(self.connection, name)
+
+
+def test_crash_mid_batch_rolls_back_only_that_batch_and_resume_continues(
+    tmp_path: Path, monkeypatch
+) -> None:
+    first = _corpus(tmp_path, "first.csv", count=5)
+    second = _corpus(tmp_path, "second.csv", count=2)
+    connection = _connection()
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _ingest(_CrashingConnection(connection, crash_at=2), [first, second], rows_per_batch=2)
+
+    assert len(_documents(connection)) == 2
+    assert _imports(connection) == [(1, "failed", 0, 2)]
+
+    read_from: list[tuple[int, int]] = []
+    real_batches = ingest_module.file_batches
+
+    def recording_batches(*args, **kwargs):
+        generate = real_batches(*args, **kwargs)
+
+        def wrapped(start_source: int, start_row: int):
+            read_from.append((start_source, start_row))
+            return generate(start_source, start_row)
+
+        return wrapped
+
+    monkeypatch.setattr(ingest_module, "file_batches", recording_batches)
+    result = _ingest(connection, [first, second], rows_per_batch=2)
+
+    assert read_from == [(0, 3)]
+    assert result.resumed
+    assert result.documents == 5
+    assert len(_documents(connection)) == 7
+    assert _imports(connection) == [(1, "complete", 1, 2)]
+
+
+def test_resume_refuses_other_inputs_until_restarted(tmp_path: Path) -> None:
+    corpus = _corpus(tmp_path)
+    connection = _connection()
+    _write(
+        tmp_path / "bad.csv",
+        {"document_id": ["a", "a"], "text": ["x", "y"], "timestamp": ["2020-01-01"] * 2},
+    )
+    with pytest.raises(IngestError, match="duplicate"):
+        _ingest(connection, tmp_path / "bad.csv")
+
+    with pytest.raises(IngestError, match="Import 1 of other sources or settings is failed"):
+        _ingest(connection, corpus)
+    with pytest.raises(IngestError, match="is failed"):
+        _ingest(connection, tmp_path / "bad.csv", metadata_cols=["text"])
+
+    result = _ingest(connection, corpus, restart=True)
+
+    assert result.import_id == 2
+    assert _imports(connection) == [(1, "abandoned", None, None), (2, "complete", 0, 5)]
+
+
+def test_replaying_a_complete_import_is_a_no_op(tmp_path: Path) -> None:
+    corpus = _corpus(tmp_path)
+    connection = _connection()
+    _ingest(connection, corpus)
+    connection.execute("DELETE FROM documents WHERE document_id = 'corpus.csv-0'")
+
+    result = _ingest(connection, corpus)
+
+    assert result.already_complete
+    assert result.documents == 0
+    assert len(_documents(connection)) == 4
+    assert _ingest(connection, corpus, restart=True).documents == 5
+
+
+def test_indexing_and_embedding_warn_during_an_incomplete_import(tmp_path: Path) -> None:
+    connection = _connection()
+
+    def batches(start_source: int, start_row: int):
+        yield 0, 1, _staged("a", 1, ["x"])
+        raise RuntimeError("interrupted")
+
+    with pytest.raises(RuntimeError):
+        ingest_batches(connection, _spec("a", "b"), batches)
+
+    with pytest.warns(UserWarning, match="Import 1 is failed"):
+        index_occurrences(connection, rules_from_lines(["-*", "+body:concept=body"]))
+
+
+def test_cli_ingest_restart_and_errors(tmp_path: Path) -> None:
+    db = tmp_path / "trace.duckdb"
+    bad = _write(
+        tmp_path / "bad.csv",
+        {"document_id": ["a", None], "text": ["x", "y"], "timestamp": ["2020-01-01"] * 2},
+    )
+    good = _corpus(tmp_path)
+    runner = CliRunner()
+
+    failed = runner.invoke(app, ["ingest", str(bad), "--db", str(db)])
+    refused = runner.invoke(app, ["ingest", str(good), "--db", str(db)])
+    restarted = runner.invoke(app, ["ingest", str(good), "--db", str(db), "--restart"])
+    replayed = runner.invoke(app, ["ingest", str(good), "--db", str(db)])
+
+    assert failed.exit_code == 1
+    assert "document ids must not be null (input rows 2)" in failed.output
+    assert refused.exit_code == 1
+    assert "restart" in refused.output
+    assert restarted.exit_code == 0
+    assert "Ingested 5 documents in import 2" in restarted.output
+    assert "already complete" in replayed.output

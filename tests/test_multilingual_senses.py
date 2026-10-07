@@ -268,7 +268,7 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
 
-    assert ml_core.ingest_multilingual_csv_native(connection, shard) == 1
+    assert ml_core.ingest_multilingual_files(connection, [shard]).documents == 1
     row = connection.execute(
         """
         SELECT document_id, timestamp, title, body,
@@ -301,7 +301,7 @@ def test_duckdb_native_reingestion_invalidates_changed_document_derivatives(
     _keyword_frame([source_row]).to_csv(shard, index=False)
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    ml_core.ingest_multilingual_csv_native(connection, shard)
+    ml_core.ingest_multilingual_files(connection, [shard])
     run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+body:concept=c"]))
     connection.execute(
         """
@@ -311,7 +311,7 @@ def test_duckdb_native_reingestion_invalidates_changed_document_derivatives(
     )
 
     _keyword_frame([{**source_row, "body": "New body"}]).to_csv(shard, index=False)
-    ml_core.ingest_multilingual_csv_native(connection, shard)
+    ml_core.ingest_multilingual_files(connection, [shard])
 
     assert connection.execute("SELECT title, body FROM documents").fetchone() == (
         "Climate",
@@ -346,9 +346,40 @@ def test_duckdb_native_ingestion_filters_large_published_created_gap(tmp_path: P
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
 
-    assert ml_core.ingest_multilingual_csv_native(connection, shard) == 1
+    assert ml_core.ingest_multilingual_files(connection, [shard]).documents == 1
 
     assert connection.execute("SELECT document_id FROM documents").fetchall() == [("kept",)]
+
+
+def test_multilingual_import_numbers_source_rows_and_rejects_repeated_ids(
+    tmp_path: Path,
+) -> None:
+    rows = [
+        {"uuid": "kept-1", "published": "2020-01-01T00:00:00.000Z", "title": "A", "body": "A"},
+        {
+            "uuid": "skipped",
+            "published": "2020-01-01T00:00:00.000Z",
+            "created": "2020-07-02T00:00:00.000Z",
+            "title": "B",
+            "body": "B",
+        },
+        {"uuid": "kept-3", "published": "2020-01-03T00:00:00.000Z", "title": "C", "body": "C"},
+    ]
+    first = tmp_path / "ml-kw-match-00.cleaned.csv"
+    second = tmp_path / "ml-kw-match-01.cleaned.csv"
+    _keyword_frame([{**row, "categories": "['zda']"} for row in rows]).to_csv(first, index=False)
+    _keyword_frame([{**rows[2], "categories": "['zda']"}]).to_csv(second, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+
+    assert ml_core.ingest_multilingual_files(connection, [first], rows_per_batch=1).documents == 2
+    # The skipped row keeps its place, so the checkpoint is the source's last row.
+    assert connection.execute(
+        "SELECT status, checkpoint_source, checkpoint_row FROM imports"
+    ).fetchall() == [("complete", 0, 3)]
+
+    with pytest.raises(ValueError, match=r"'kept-3' .* was already imported from"):
+        ml_core.ingest_multilingual_files(connection, [first, second], restart=True)
 
 
 def test_duckdb_native_ingestion_accepts_parquet(tmp_path: Path) -> None:
@@ -367,7 +398,7 @@ def test_duckdb_native_ingestion_accepts_parquet(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
 
-    assert ml_core.ingest_multilingual_csv_native(connection, shard) == 1
+    assert ml_core.ingest_multilingual_files(connection, [shard]).documents == 1
     assert connection.execute("SELECT title, body FROM documents").fetchone() == (
         "Prihaja Carlos Ghosn",
         "Renault-Nissan v ZDA.",
@@ -396,7 +427,7 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
     ).to_csv(shard, index=False)
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    ml_core.ingest_multilingual_csv_native(connection, shard)
+    ml_core.ingest_multilingual_files(connection, [shard])
 
     count = ml_core.run_multilingual_occurrence_pipeline(
         connection,

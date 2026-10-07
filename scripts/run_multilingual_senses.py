@@ -19,7 +19,6 @@ from tracecc.occurrence_pipeline import (
     embed_word_occurrences_multi_gpu,
 )
 from tracecc.pipeline_state import record_step_state, step_state_status
-from tracecc.progress import progress_iter
 from tracecc.target_rules import load_target_rules
 
 DEFAULT_TARGETS = Path("data/ml_kw_targets.txt")
@@ -36,18 +35,18 @@ def default_input_paths() -> list[Path]:
 def ingest_multilingual_keyword_shards(
     connection: duckdb.DuckDBPyConnection,
     paths: Sequence[Path],
+    *,
+    restart: bool = False,
 ) -> int:
-    """Ingest cleaned multilingual keyword-match shards into documents."""
-    total = 0
-    for path in progress_iter(
-        paths,
-        enabled=True,
-        total=len(paths),
-        desc="Ingesting shards",
-        unit="shard",
-    ):
-        total += multilingual_corpus.ingest_multilingual_csv_native(connection, path)
-    return total
+    """Ingest cleaned multilingual keyword-match shards as one resumable import."""
+    result = multilingual_corpus.ingest_multilingual_files(
+        connection, paths, restart=restart, show_progress=True
+    )
+    if result.already_complete:
+        print(f"Import {result.import_id} of these inputs is already complete")
+    elif result.resumed:
+        print(f"Resumed import {result.import_id}")
+    return result.documents
 
 
 def parse_args() -> argparse.Namespace:
@@ -88,6 +87,11 @@ def parse_args() -> argparse.Namespace:
         "--rebuild-db",
         action="store_true",
         help="Explicitly delete and rebuild the database before ingesting.",
+    )
+    parser.add_argument(
+        "--restart-import",
+        action="store_true",
+        help="Abandon an unfinished import of other inputs and start a new one.",
     )
     parser.add_argument("--no-embedding", action="store_true")
     parser.add_argument("--embedding-only", action="store_true")
@@ -216,7 +220,9 @@ def main() -> None:
     connection = duckdb.connect(str(args.db))
     try:
         ensure_schema(connection)
-        document_count = ingest_multilingual_keyword_shards(connection, cleaned_paths)
+        document_count = ingest_multilingual_keyword_shards(
+            connection, cleaned_paths, restart=args.restart_import
+        )
         print(f"Ingested {document_count} documents")
         indexed = run_occurrence_indexing_pipeline(
             connection,

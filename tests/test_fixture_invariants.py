@@ -104,13 +104,10 @@ def test_each_group_counts_once_and_has_one_vector(fixture_db) -> None:
     assert {(representatives, vectors) for _c, _g, representatives, vectors in rows} == {(1, 1)}
 
 
-@pytest.mark.xfail(
-    strict=True, reason="replaying re-inserts deleted exact duplicates until imports are tracked"
-)
 def test_replaying_an_import_is_a_no_op(fixture_db) -> None:
     before = _state(fixture_db)
 
-    ingest_fixture(fixture_db)
+    assert ingest_fixture(fixture_db).already_complete
     result = index_occurrences(fixture_db, load_target_rules(TARGETS))
 
     assert result.scanned_documents == 0
@@ -166,6 +163,11 @@ def test_legacy_snapshot_loads_with_timestamps_vectors_and_step_state() -> None:
     } <= steps
     vectors = vector_rows(connection)
     assert vectors
+    # Opening the snapshot adds import tracking; legacy documents have no import.
+    assert connection.execute(
+        "SELECT count(*), count(import_id) FROM documents"
+    ).fetchone() == (len(documents), 0)
+    assert connection.execute("SELECT count(*) FROM imports").fetchone() == (0,)
 
     result = index_occurrences(connection, load_target_rules(TARGETS))
     assert (result.scanned_documents, result.new_occurrences) == (0, 0)

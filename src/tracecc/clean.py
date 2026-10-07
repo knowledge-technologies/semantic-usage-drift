@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from tracecc.ingest import IngestError, load_corpus_frame
+from tracecc.ingest import SUPPORTED_SUFFIXES, IngestError
 from tracecc.progress import progress_iter
 from tracecc.text import (
     normalize_for_cleanup,
@@ -14,6 +14,16 @@ from tracecc.text import (
 )
 
 CleanStats = tuple[int, int, int]
+
+
+def load_corpus_frame(path: Path) -> pd.DataFrame:
+    """Load a CSV or Parquet corpus file into a pandas data frame."""
+    suffix = path.suffix.lower()
+    if suffix == ".csv":
+        return pd.read_csv(path)
+    if suffix == ".parquet":
+        return pd.read_parquet(path)
+    raise IngestError(f"Unsupported corpus format {suffix!r}; expected one of {SUPPORTED_SUFFIXES}")
 
 
 def write_frame(frame: pd.DataFrame, path: Path) -> None:

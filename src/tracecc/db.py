@@ -1,5 +1,6 @@
 """DuckDB connection and schema helpers."""
 
+import warnings
 from pathlib import Path
 
 import duckdb
@@ -39,6 +40,31 @@ def forget_document_occurrences(
 def invalidate_concept_occurrences(connection: duckdb.DuckDBPyConnection) -> None:
     """Drop this connection's resolved concepts after occurrences or rules change."""
     connection.execute("DROP TABLE IF EXISTS temp.concept_occurrences")
+
+
+def import_status(connection: duckdb.DuckDBPyConnection) -> tuple[int, str] | None:
+    """The latest import's id and status, if any import was recorded."""
+    if not connection.execute(
+        "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'imports'"
+    ).fetchone()[0]:
+        return None
+    row = connection.execute(
+        "SELECT import_id, status FROM imports ORDER BY import_id DESC LIMIT 1"
+    ).fetchone()
+    return None if row is None else (int(row[0]), str(row[1]))
+
+
+def warn_if_import_incomplete(connection: duckdb.DuckDBPyConnection) -> bool:
+    """Warn when the latest import did not finish; downstream steps still run."""
+    status = import_status(connection)
+    if status is None or status[1] == "complete":
+        return False
+    warnings.warn(
+        f"Import {status[0]} is {status[1]}; results cover only the documents "
+        "committed so far",
+        stacklevel=2,
+    )
+    return True
 
 
 def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
@@ -138,7 +164,28 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             body TEXT NOT NULL,
             metadata JSON,
             source_file TEXT NOT NULL,
-            ingested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            ingested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            import_id BIGINT
+        )
+        """
+    )
+    # Databases created before import tracking gain the column; their existing
+    # documents keep no import.
+    connection.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS import_id BIGINT")
+    # One row per import: its ordered sources with fingerprints, loader settings,
+    # status (running, complete, failed or abandoned) and the last committed
+    # input row, so an interrupted import can resume.
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS imports (
+            import_id BIGINT PRIMARY KEY,
+            sources JSON NOT NULL,
+            config JSON NOT NULL,
+            status TEXT NOT NULL,
+            checkpoint_source INTEGER,
+            checkpoint_row BIGINT,
+            started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         """
     )

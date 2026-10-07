@@ -2,21 +2,33 @@
 
 from __future__ import annotations
 
-import hashlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
-from tracecc.db import forget_document_occurrences
 from tracecc.embeddings import TransformerSpanEmbedder
 from tracecc.indexing import run_occurrence_indexing_pipeline
+from tracecc.ingest import (
+    DEFAULT_BATCH_ROWS,
+    KEEP_COLUMN,
+    Batch,
+    ImportResult,
+    ImportSpec,
+    IngestError,
+    file_batches,
+    file_digest,
+    ingest_batches,
+    source_columns,
+    sql_literal,
+)
 from tracecc.occurrence_pipeline import (
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
 )
 from tracecc.pipeline_state import record_step_state
+from tracecc.progress import progress_iter
 from tracecc.target_rules import (
     TargetRuleSet,
     target_rules_config,
@@ -33,6 +45,7 @@ METADATA_COLS = [
     "url",
 ]
 DOCUMENT_COLS = ["uuid", "published", "title", "body", *METADATA_COLS]
+MULTILINGUAL_LOADER_VERSION = 1
 
 
 def word_index_config(
@@ -54,15 +67,6 @@ def word_index_config(
     }
 
 
-def file_digest(path: Path) -> str:
-    """Return a SHA-256 digest for one file."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def file_config(paths: Sequence[Path]) -> list[dict[str, Any]]:
     """Return content-addressed file config entries."""
     return [
@@ -75,62 +79,49 @@ def file_config(paths: Sequence[Path]) -> list[dict[str, Any]]:
     ]
 
 
-def ingest_multilingual_csv_native(
+def ingest_multilingual_files(
     connection: duckdb.DuckDBPyConnection,
-    path: Path,
+    paths: Sequence[Path],
     *,
-    update_existing: bool = True,
-) -> int:
-    """Ingest one cleaned multilingual keyword CSV through DuckDB."""
-    source = _read_csv_source_sql(path)
-    columns = {
-        str(row[0])
-        for row in connection.execute(f"DESCRIBE SELECT * FROM {source}").fetchall()
-    }
-    missing = [column for column in DOCUMENT_COLS if column not in columns]
-    if missing:
-        raise ValueError(f"{path}: missing required columns: {', '.join(missing)}")
+    restart: bool = False,
+    rows_per_batch: int = DEFAULT_BATCH_ROWS,
+    show_progress: bool = False,
+) -> ImportResult:
+    """Import cleaned multilingual keyword CSV or Parquet shards as one import.
 
-    bad_rows = connection.execute(
-        f"""
-        SELECT uuid, published, created
-        FROM {source}
-        WHERE COALESCE(
-            TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
-            TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
-        ) IS NULL
-        LIMIT 5
-        """
-    ).fetchall()
-    if bad_rows:
-        examples = [
-            {"uuid": row[0], "published": row[1], "created": row[2]} for row in bad_rows
-        ]
-        raise ValueError(
-            f"{path}: published/created contain unparseable timestamps; "
-            f"examples: {examples}"
+    The document time is ``published``, falling back to ``created``. Rows whose
+    complete published and created times differ by more than six calendar
+    months are skipped.
+    """
+    for path in paths:
+        columns = source_columns(connection, _read_source_sql(path))
+        missing = [column for column in DOCUMENT_COLS if column not in columns]
+        if missing:
+            raise IngestError(f"{path}: missing required columns: {', '.join(missing)}")
+    spec = ImportSpec.from_files(
+        paths, {"loader": "multilingual-keyword", "version": MULTILINGUAL_LOADER_VERSION}
+    )
+    batches = file_batches(
+        connection, paths, _multilingual_staging_sql, rows_per_batch=rows_per_batch
+    )
+
+    def progress_batches(start_source: int, start_row: int) -> Iterator[Batch]:
+        return progress_iter(
+            batches(start_source, start_row),
+            enabled=show_progress,
+            desc="Ingesting documents",
+            unit="batch",
         )
 
-    conflict_clause = (
-        """
-        ON CONFLICT (document_id) DO UPDATE SET
-            timestamp = excluded.timestamp,
-            title = excluded.title,
-            body = excluded.body,
-            metadata = excluded.metadata,
-            source_file = excluded.source_file
-        """
-        if update_existing
-        else ""
-    )
-    source_file_sql = _sql_literal(str(path))
-    document_select = f"""
+    return ingest_batches(connection, spec, progress_batches, restart=restart)
+
+
+def _multilingual_staging_sql(path: Path) -> str:
+    published = "TRY_CAST(NULLIF(published, '') AS TIMESTAMP)"
+    created = "TRY_CAST(NULLIF(created, '') AS TIMESTAMP)"
+    return f"""
         SELECT
             uuid AS document_id,
-            COALESCE(
-                TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
-                TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
-            ) AS timestamp,
             COALESCE(title, '') AS title,
             COALESCE(body, '') AS body,
             json_object(
@@ -142,78 +133,27 @@ def ingest_multilingual_csv_native(
                 'media_type', media_type,
                 'section_name', section_name,
                 'url', url
-            )::JSON AS metadata,
-            {source_file_sql} AS source_file
-        FROM {source}
-        WHERE NOT (
-            TRY_CAST(NULLIF(published, '') AS TIMESTAMP) IS NOT NULL
-            AND TRY_CAST(NULLIF(created, '') AS TIMESTAMP) IS NOT NULL
-            AND GREATEST(
-                TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
-                TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
-            ) > LEAST(
-                TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
-                TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
-            ) + INTERVAL 6 MONTH
-        )
+            ) AS metadata,
+            {sql_literal(str(path))} AS source_file,
+            COALESCE({published}, {created}) AS timestamp,
+            NOT (
+                {published} IS NOT NULL
+                AND {created} IS NOT NULL
+                AND GREATEST({published}, {created})
+                    > LEAST({published}, {created}) + INTERVAL 6 MONTH
+            ) AS {KEEP_COLUMN}
+        FROM {_read_source_sql(path)}
     """
-    staging_table = "_tracecc_multilingual_documents_staging"
-    connection.execute(f"DROP TABLE IF EXISTS {staging_table}")
-    connection.execute("BEGIN")
-    try:
-        connection.execute(f"CREATE TEMP TABLE {staging_table} AS {document_select}")
-        if update_existing:
-            forget_document_occurrences(
-                connection,
-                f"""
-                SELECT current.document_id
-                FROM documents current
-                JOIN {staging_table} incoming USING (document_id)
-                WHERE current.title IS DISTINCT FROM incoming.title
-                   OR current.body IS DISTINCT FROM incoming.body
-                   OR current.timestamp IS DISTINCT FROM incoming.timestamp
-                   OR current.metadata IS DISTINCT FROM incoming.metadata
-                """,
-            )
-        connection.execute(
-            f"""
-            INSERT INTO documents (
-                document_id, timestamp, title, body, metadata, source_file
-            )
-            SELECT document_id, timestamp, title, body, metadata, source_file
-            FROM {staging_table}
-            {conflict_clause}
-            """
-        )
-        connection.execute("COMMIT")
-    except Exception:
-        connection.execute("ROLLBACK")
-        raise
-    finally:
-        connection.execute(f"DROP TABLE IF EXISTS {staging_table}")
-    return int(
-        connection.execute(
-            f"SELECT count(*) FROM documents WHERE source_file = {source_file_sql}"
-        ).fetchone()[0]
-    )
 
 
-def _read_csv_source_sql(path: Path) -> str:
+def _read_source_sql(path: Path) -> str:
     if path.suffix.lower() == ".parquet":
-        return f"read_parquet({_sql_literal(str(path))})"
+        return f"read_parquet({sql_literal(str(path))})"
+    # Read every field as text, exactly as written.
     return (
-        f"read_csv_auto({_sql_literal(str(path))}, "
-        "all_varchar=true, "
-        "header=true, "
-        "null_padding=true, "
-        "strict_mode=false, "
-        "sample_size=-1, "
-        "max_line_size=100000000)"
+        f"read_csv({sql_literal(str(path))}, all_varchar=true, header=true, "
+        "strict_mode=false, sample_size=-1, max_line_size=100000000)"
     )
-
-
-def _sql_literal(value: str) -> str:
-    return "'" + value.replace("'", "''") + "'"
 
 
 def run_multilingual_occurrence_pipeline(

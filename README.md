@@ -32,12 +32,20 @@ The core package lives under `src/tracecc`:
 
 - `clean.py` and `text.py` normalize scraped text and remove likely OCR artifacts
   while preserving the source offsets needed to locate target spans.
-- `db.py` and `ingest.py` manage the DuckDB schema and CSV/Parquet ingestion.
-  The database stores document titles and bodies separately, concept-free
+- `db.py` and `ingest.py` manage the DuckDB schema and CSV, Parquet and JSON
+  ingestion. The database stores document titles and bodies separately, concept-free
   occurrence spans with body-relative offsets, context-deny matches, occurrence
-  embeddings, and pipeline state. Concepts are not stored; they are resolved from
-  rules when needed. Re-ingesting changed text or timestamps drops that document's
-  spans and vectors so it is rescanned.
+  embeddings, pipeline state and a record of each import. Concepts are not stored;
+  they are resolved from rules when needed. Re-ingesting changed text or timestamps
+  drops that document's spans and vectors so it is rescanned.
+- Ingestion runs in DuckDB. Corpus adapters are generators of staged batches;
+  `ingest_batches` validates and upserts each batch and advances the import's
+  checkpoint in one transaction. An interrupted import resumes from its last
+  committed batch when rerun with the same files and settings, and is refused for
+  other inputs until restarted. Replaying a complete import does nothing. Source
+  document IDs are required and must be unique across an import; later imports
+  may update them. Indexing, embedding and reports warn while the latest import
+  is incomplete.
 - `rules.py` parses target rules. `occurrences.py` indexes every span that any
   allow pattern matches, once and without a concept, plus the matches of context
   denies; it tracks changes per pattern. `resolution.py` resolves concepts from
@@ -161,7 +169,9 @@ python scripts/run_multilingual_senses.py --no-embedding
 python scripts/run_multilingual_senses.py --embedding-only --embedding-devices 0,1
 ```
 
-Ordinary runs preserve the database and reconcile changes. Use `--rebuild-db`
+Ordinary runs preserve the database and reconcile changes. The shards form one
+resumable import; after an interruption, rerun with the same inputs to continue,
+or pass `--restart-import` to abandon it and import other inputs. Use `--rebuild-db`
 only when you explicitly want to delete and reconstruct the complete database.
 Embedding runs reuse existing vectors when the model and context-window settings
 are unchanged, and encode only missing or incompatible canonical occurrences.
@@ -305,6 +315,7 @@ tracecc init-db --db trace.duckdb
 tracecc clean-corpus raw.parquet cleaned.parquet --text-col body
 tracecc ingest corpus.parquet --db trace.duckdb \
   --id-col document_id --text-col text --timestamp-col timestamp
+tracecc ingest part-1.csv part-2.csv --db trace.duckdb --restart
 tracecc sense-report --db trace.duckdb --out reports/sense_report.html
 ```
 

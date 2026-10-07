@@ -19,6 +19,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from tracecc.db import warn_if_import_incomplete
 from tracecc.embeddings import (
     DEFAULT_MAX_LENGTH,
     OccurrenceContext,
@@ -1404,6 +1405,7 @@ def _prepare_embedding_selection(
     Representatives come from the concept rules stored at indexing time, unless
     the caller already resolved concepts on this connection.
     """
+    warn_if_import_incomplete(connection)
     previous = load_step_state(connection, step_name="occurrence-embedding-cache")
     previous_config = dict(previous.config) if previous is not None else None
     if previous_config is not None:

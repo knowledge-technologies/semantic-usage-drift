@@ -35,6 +35,7 @@ ML_INDEX_SOURCES := \
 	src/tracecc/rules.py \
 	src/tracecc/matcher.py \
 	src/tracecc/indexing.py \
+	src/tracecc/ingest.py \
 	src/tracecc/lexical.py \
 	src/tracecc/occurrences.py \
 	src/tracecc/resolution.py \

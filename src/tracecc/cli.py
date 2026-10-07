@@ -6,8 +6,8 @@ from typing import Annotated
 import typer
 
 from tracecc.clean import clean_corpus_file
-from tracecc.db import connect
-from tracecc.ingest import ingest_corpus
+from tracecc.db import connect, warn_if_import_incomplete
+from tracecc.ingest import IngestError, ingest_corpus
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_MAX_LENGTH = 128
@@ -70,7 +70,9 @@ def clean_corpus(
 
 @app.command()
 def ingest(
-    corpus: Annotated[Path, typer.Argument(help="CSV or Parquet corpus file.")],
+    corpus: Annotated[
+        list[Path], typer.Argument(help="CSV, Parquet or JSON corpus files, in import order.")
+    ],
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     id_col: Annotated[str, typer.Option("--id-col", help="Document id column.")] = "document_id",
     text_col: Annotated[str, typer.Option("--text-col", help="Document text column.")] = "text",
@@ -82,8 +84,15 @@ def ingest(
         str | None,
         typer.Option("--metadata-cols", help="Comma-separated metadata columns to preserve."),
     ] = None,
+    restart: Annotated[
+        bool,
+        typer.Option(
+            "--restart",
+            help="Abandon an unfinished import of other inputs and start a new one.",
+        ),
+    ] = False,
 ) -> None:
-    """Ingest a CSV or Parquet corpus into DuckDB."""
+    """Ingest corpus files into DuckDB as one resumable import."""
     selected_metadata = (
         [column.strip() for column in metadata_cols.split(",") if column.strip()]
         if metadata_cols
@@ -91,17 +100,25 @@ def ingest(
     )
     connection = connect(db)
     try:
-        count = ingest_corpus(
+        result = ingest_corpus(
             connection,
             corpus,
             id_col=id_col,
             text_col=text_col,
             timestamp_col=timestamp_col,
             metadata_cols=selected_metadata,
+            restart=restart,
         )
+    except IngestError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(1) from error
     finally:
         connection.close()
-    typer.echo(f"Ingested {count} documents")
+    if result.already_complete:
+        typer.echo(f"Import {result.import_id} of these inputs is already complete")
+    else:
+        resumed = " (resumed)" if result.resumed else ""
+        typer.echo(f"Ingested {result.documents} documents in import {result.import_id}{resumed}")
 
 
 @app.command()
@@ -170,6 +187,7 @@ def sense_report(
 
     connection = connect(db)
     try:
+        warn_if_import_incomplete(connection)
         if targets is not None:
             from tracecc.rules import load_target_rules
 

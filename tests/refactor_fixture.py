@@ -35,7 +35,7 @@ if str(ROOT / "src") not in sys.path:
 from tracecc.db import ensure_schema  # noqa: E402
 from tracecc.embeddings import OccurrenceContext  # noqa: E402
 from tracecc.indexing import run_occurrence_indexing_pipeline  # noqa: E402
-from tracecc.ingest import ingest_corpus  # noqa: E402
+from tracecc.ingest import ImportResult, ingest_corpus  # noqa: E402
 from tracecc.occurrence_pipeline import embed_word_occurrences  # noqa: E402
 from tracecc.rules import load_target_rules  # noqa: E402
 
@@ -72,7 +72,9 @@ def input_order() -> dict[str, int]:
     return {row["document_id"]: index for index, row in enumerate(fixture_rows())}
 
 
-def ingest_fixture(connection: duckdb.DuckDBPyConnection, path: Path = CORPUS) -> object:
+def ingest_fixture(
+    connection: duckdb.DuckDBPyConnection, path: Path = CORPUS
+) -> ImportResult:
     return ingest_corpus(
         connection,
         path,

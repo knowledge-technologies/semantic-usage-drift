@@ -1,156 +1,500 @@
-"""Corpus ingestion for tabular diachronic corpora."""
+"""Resumable, DuckDB-native document ingestion.
 
+Adapters are plain generators. They read their sources in the same order on
+every run and yield batches ``(source_index, first_input_row, data)``, where
+``data`` is anything DuckDB can query (a relation, a pyarrow Table or
+RecordBatch, or a Polars frame) with the staged columns ``document_id, title,
+body, metadata, source_file, input_row, timestamp``. Input rows count the data
+rows of each source from 1.
+
+``ingest_batches`` validates and upserts each batch in SQL and advances the
+import's checkpoint in the same transaction, so an interrupted import loses at
+most the batch in progress and resumes after its last committed row.
+"""
+
+from __future__ import annotations
+
+import hashlib
 import json
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any
 
 import duckdb
-import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
 
 from tracecc.db import forget_document_occurrences
 
-SUPPORTED_SUFFIXES = {".csv", ".parquet"}
+SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
+DEFAULT_BATCH_ROWS = 50_000
+TABULAR_LOADER_VERSION = 1
+# Adapters may mark rows they read but do not import, so input rows stay
+# source row numbers.
+KEEP_COLUMN = "_tracecc_keep"
+STAGING_TABLE = "_tracecc_ingest_staging"
+
+Batch = tuple[int, int, Any]
+# Called with the position to resume from: a source index and its next input row.
+BatchSource = Callable[[int, int], Iterable[Batch]]
 
 
 class IngestError(ValueError):
     """Raised when a corpus file cannot be ingested."""
 
 
-def load_corpus_frame(path: Path) -> pd.DataFrame:
-    """Load a CSV or Parquet corpus file into a pandas data frame."""
-    suffix = path.suffix.lower()
-    if suffix == ".csv":
-        return pd.read_csv(path)
-    if suffix == ".parquet":
-        return pd.read_parquet(path)
-    raise IngestError(f"Unsupported corpus format {suffix!r}; expected one of {SUPPORTED_SUFFIXES}")
+@dataclass(frozen=True)
+class ImportSource:
+    path: str
+    sha256: str
+    size: int
+
+    def as_config(self) -> dict[str, Any]:
+        return {"path": self.path, "sha256": self.sha256, "size": self.size}
 
 
-def normalize_documents(
-    frame: pd.DataFrame,
-    *,
-    id_col: str,
-    text_col: str,
-    timestamp_col: str,
-    metadata_cols: list[str] | None = None,
-    source_file: Path | str,
-) -> pd.DataFrame:
-    """Validate and normalize corpus columns into the documents table shape."""
-    metadata_cols = metadata_cols or []
-    required_cols = [id_col, text_col, timestamp_col, *metadata_cols]
-    missing = [column for column in required_cols if column not in frame.columns]
-    if missing:
-        raise IngestError(f"Missing required corpus columns: {', '.join(missing)}")
+@dataclass(frozen=True)
+class ImportSpec:
+    """The ordered sources and loader configuration that identify an import."""
 
-    normalized = pd.DataFrame(
-        {
-            "document_id": frame[id_col].astype(str).astype(object),
-            "timestamp": pd.to_datetime(frame[timestamp_col], utc=False, errors="coerce"),
-            "title": pd.Series([None] * len(frame), dtype=object),
-            "body": frame[text_col].astype(str).astype(object),
-            "source_file": pd.Series([str(source_file)] * len(frame), dtype=object),
-        }
-    )
-    if normalized["document_id"].isna().any():
-        raise IngestError("Document ids must not be null")
-    if normalized["body"].isna().any():
-        raise IngestError("Document text must not be null")
-    if normalized["timestamp"].isna().any():
-        raise IngestError("Timestamps must be parseable")
+    sources: tuple[ImportSource, ...]
+    config: Mapping[str, Any]
 
-    if metadata_cols:
-        raw_metadata = frame.loc[:, metadata_cols]
-        metadata_frame = cast(
-            pd.DataFrame,
-            raw_metadata.astype(object).where(pd.notna(raw_metadata), None),
+    @classmethod
+    def from_files(cls, paths: Sequence[Path], config: Mapping[str, Any]) -> ImportSpec:
+        return cls(
+            tuple(
+                ImportSource(str(path), file_digest(path), path.stat().st_size)
+                for path in paths
+            ),
+            dict(config),
         )
-        metadata_values = [
-            json.dumps(record, default=str, ensure_ascii=False)
-            for record in metadata_frame.to_dict("records")
-        ]
-    else:
-        metadata_values = ["{}"] * len(frame)
-    normalized["metadata"] = pd.Series(metadata_values, dtype=object)
-
-    duplicate_mask = normalized["document_id"].duplicated()
-    duplicates = list(normalized.loc[duplicate_mask, "document_id"].drop_duplicates().astype(str))
-    if duplicates:
-        duplicate_text = ", ".join(str(value) for value in duplicates[:5])
-        raise IngestError(f"Duplicate document ids in input: {duplicate_text}")
-
-    return cast(
-        pd.DataFrame,
-        normalized.loc[
-            :, [
-                "document_id",
-                "timestamp",
-                "title",
-                "body",
-                "metadata",
-                "source_file",
-            ]
-        ].copy(),
-    )
 
 
-def ingest_corpus(
+@dataclass(frozen=True)
+class ImportResult:
+    import_id: int
+    documents: int
+    resumed: bool = False
+    already_complete: bool = False
+
+
+def file_digest(path: Path) -> str:
+    """Return a SHA-256 digest for one file."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ingest_batches(
     connection: duckdb.DuckDBPyConnection,
-    path: Path,
+    import_spec: ImportSpec,
+    batches: BatchSource,
     *,
-    id_col: str,
-    text_col: str,
-    timestamp_col: str,
-    metadata_cols: list[str] | None = None,
-) -> int:
-    """Load documents from a tabular file into DuckDB."""
-    frame = load_corpus_frame(path)
-    documents = normalize_documents(
-        frame,
-        id_col=id_col,
-        text_col=text_col,
-        timestamp_col=timestamp_col,
-        metadata_cols=metadata_cols,
-        source_file=path,
+    restart: bool = False,
+) -> ImportResult:
+    """Upsert batches as one resumable import of ``import_spec``.
+
+    An incomplete import of the same sources and configuration resumes from its
+    checkpoint; one of other inputs is refused unless ``restart`` abandons it.
+    Replaying a complete import is a no-op. Document IDs must be unique across
+    the whole import; later imports may update them.
+    """
+    import_id, (start_source, start_row), resumed, complete = _open_import(
+        connection, import_spec, restart=restart
     )
-    connection.register("_tracecc_documents", documents)
+    if complete:
+        return ImportResult(import_id, 0, already_complete=True)
+    written = 0
+    previous: tuple[int, int] | None = None
+    try:
+        for source_index, first_row, data in batches(start_source, start_row):
+            if not 0 <= source_index < len(import_spec.sources):
+                raise IngestError(f"Batch names unknown source index {source_index}")
+            if previous is not None and (source_index, first_row) <= previous:
+                raise IngestError("Batches must follow the source and input-row order")
+            previous = (source_index, first_row)
+            if source_index < start_source:
+                continue
+            # Rows up to the checkpoint were committed by an earlier run.
+            written += _ingest_batch(
+                connection,
+                import_id,
+                source_index,
+                data,
+                skip_through=start_row - 1 if source_index == start_source else 0,
+            )
+    except BaseException:
+        _set_import_status(connection, import_id, "failed")
+        raise
+    _set_import_status(connection, import_id, "complete")
+    return ImportResult(import_id, written, resumed=resumed)
+
+
+def _open_import(
+    connection: duckdb.DuckDBPyConnection, spec: ImportSpec, *, restart: bool
+) -> tuple[int, tuple[int, int], bool, bool]:
+    """Return (import id, resume position, resumed, already complete)."""
+    sources = [source.as_config() for source in spec.sources]
+    config = json.loads(json.dumps(spec.config))
     connection.execute("BEGIN TRANSACTION")
     try:
+        latest = connection.execute(
+            """
+            SELECT import_id, sources, config, status, checkpoint_source, checkpoint_row
+            FROM imports ORDER BY import_id DESC LIMIT 1
+            """
+        ).fetchone()
+        if latest is not None:
+            import_id, stored_sources, stored_config, status = latest[:4]
+            same = json.loads(stored_sources) == sources and json.loads(stored_config) == config
+            if status in ("running", "failed"):
+                if restart:
+                    _set_import_status(connection, import_id, "abandoned")
+                elif same:
+                    _set_import_status(connection, import_id, "running")
+                    connection.execute("COMMIT")
+                    if latest[4] is None:
+                        return int(import_id), (0, 1), True, False
+                    return int(import_id), (int(latest[4]), int(latest[5]) + 1), True, False
+                else:
+                    raise IngestError(
+                        f"Import {import_id} of other sources or settings is {status}; rerun "
+                        "it with the same inputs to resume, or restart to abandon it"
+                    )
+            elif status == "complete" and same and not restart:
+                connection.execute("COMMIT")
+                return int(import_id), (len(sources), 1), False, True
+        import_id = int(
+            connection.execute("SELECT coalesce(max(import_id), 0) + 1 FROM imports").fetchone()[0]
+        )
         connection.execute(
             """
-            CREATE OR REPLACE TEMP TABLE _tracecc_changed_documents AS
-            SELECT d.document_id
-            FROM documents d
-            JOIN _tracecc_documents incoming USING (document_id)
-            WHERE d.title IS DISTINCT FROM incoming.title
-               OR d.body IS DISTINCT FROM incoming.body
-               OR d.timestamp IS DISTINCT FROM incoming.timestamp
-               OR d.metadata IS DISTINCT FROM incoming.metadata::JSON
-            """
+            INSERT INTO imports (import_id, sources, config, status)
+            VALUES (?, ?::JSON, ?::JSON, 'running')
+            """,
+            [import_id, json.dumps(sources), json.dumps(config, sort_keys=True)],
         )
-        forget_document_occurrences(
-            connection, "SELECT document_id FROM _tracecc_changed_documents"
-        )
-        connection.execute(
-            """
-            INSERT INTO documents (
-                document_id, timestamp, title, body, metadata, source_file
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+    connection.execute("COMMIT")
+    return import_id, (0, 1), False, False
+
+
+def _set_import_status(
+    connection: duckdb.DuckDBPyConnection, import_id: int, status: str
+) -> None:
+    connection.execute(
+        "UPDATE imports SET status = ?, updated_at = now() WHERE import_id = ?",
+        [status, import_id],
+    )
+
+
+def _ingest_batch(
+    connection: duckdb.DuckDBPyConnection,
+    import_id: int,
+    source_index: int,
+    data: Any,
+    *,
+    skip_through: int,
+) -> int:
+    """Validate, upsert and checkpoint one batch in a single transaction."""
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        connection.register("_tracecc_ingest_batch", data)
+        try:
+            connection.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE {STAGING_TABLE} AS
+                SELECT
+                    CAST(document_id AS TEXT) AS document_id,
+                    CAST(title AS TEXT) AS title,
+                    CAST(body AS TEXT) AS body,
+                    CAST(metadata AS JSON) AS metadata,
+                    CAST(source_file AS TEXT) AS source_file,
+                    CAST(input_row AS BIGINT) AS input_row,
+                    CAST(timestamp AS TIMESTAMP) AS timestamp
+                FROM _tracecc_ingest_batch
+                WHERE input_row > ?
+                """,
+                [skip_through],
             )
-            SELECT document_id, timestamp, title, body, metadata::JSON, source_file
-            FROM _tracecc_documents
+        finally:
+            connection.unregister("_tracecc_ingest_batch")
+        _validate_staged(connection, import_id)
+        connection.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _tracecc_changed_documents AS
+            SELECT current.document_id
+            FROM documents current
+            JOIN {STAGING_TABLE} incoming USING (document_id)
+            WHERE current.title IS DISTINCT FROM incoming.title
+               OR current.body IS DISTINCT FROM incoming.body
+               OR current.timestamp IS DISTINCT FROM incoming.timestamp
+               OR current.metadata IS DISTINCT FROM incoming.metadata
+            """
+        )
+        if connection.execute("SELECT count(*) FROM _tracecc_changed_documents").fetchone()[0]:
+            forget_document_occurrences(
+                connection, "SELECT document_id FROM _tracecc_changed_documents"
+            )
+        connection.execute(
+            f"""
+            INSERT INTO documents (
+                document_id, timestamp, title, body, metadata, source_file, import_id
+            )
+            SELECT document_id, timestamp, title, body, metadata, source_file, ?
+            FROM {STAGING_TABLE}
+            ORDER BY input_row
             ON CONFLICT (document_id) DO UPDATE SET
                 timestamp = excluded.timestamp,
                 title = excluded.title,
                 body = excluded.body,
                 metadata = excluded.metadata,
-                source_file = excluded.source_file
-            """
+                source_file = excluded.source_file,
+                import_id = excluded.import_id
+            """,
+            [import_id],
         )
+        source_rows = connection.execute(
+            f"SELECT count(*), max(input_row) FROM {STAGING_TABLE}"
+        ).fetchone()
+        count = int(source_rows[0])
+        if count:
+            connection.execute(
+                """
+                UPDATE imports
+                SET checkpoint_source = ?, checkpoint_row = ?, updated_at = now()
+                WHERE import_id = ?
+                """,
+                [source_index, source_rows[1], import_id],
+            )
+        connection.execute(f"DROP TABLE {STAGING_TABLE}")
         connection.execute("DROP TABLE _tracecc_changed_documents")
-    except Exception:
+    except BaseException:
         connection.execute("ROLLBACK")
         raise
-    else:
-        connection.execute("COMMIT")
-    finally:
-        connection.unregister("_tracecc_documents")
-    return len(documents)
+    connection.execute("COMMIT")
+    return count
+
+
+def _validate_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> None:
+    """Reject the batch before any write if its IDs, text or timestamps are invalid."""
+    checks = [
+        ("document_id IS NULL", "document ids must not be null"),
+        ("body IS NULL", "document text must not be null"),
+        ("timestamp IS NULL", "timestamps must be present and parseable"),
+    ]
+    for condition, message in checks:
+        rows = connection.execute(
+            f"""
+            SELECT source_file, list(input_row ORDER BY input_row)[:5]
+            FROM {STAGING_TABLE} WHERE {condition}
+            GROUP BY source_file
+            """
+        ).fetchall()
+        if rows:
+            source, input_rows = rows[0]
+            raise IngestError(f"{source}: {message} (input rows {_rows(input_rows)})")
+    duplicates = connection.execute(
+        f"""
+        SELECT document_id, source_file, list(input_row ORDER BY input_row)
+        FROM {STAGING_TABLE}
+        GROUP BY document_id, source_file
+        HAVING count(*) > 1
+        ORDER BY min(input_row)
+        LIMIT 5
+        """
+    ).fetchall()
+    if duplicates:
+        listed = ", ".join(
+            f"{document_id!r} (input rows {_rows(input_rows)})"
+            for document_id, _source, input_rows in duplicates
+        )
+        raise IngestError(f"{duplicates[0][1]}: duplicate document ids: {listed}")
+    repeated = connection.execute(
+        f"""
+        SELECT incoming.document_id, incoming.source_file, incoming.input_row,
+               current.source_file
+        FROM {STAGING_TABLE} incoming
+        JOIN documents current USING (document_id)
+        WHERE current.import_id = ?
+        ORDER BY incoming.input_row
+        LIMIT 5
+        """,
+        [import_id],
+    ).fetchall()
+    if repeated:
+        document_id, source, input_row, previous = repeated[0]
+        raise IngestError(
+            f"{source}: document id {document_id!r} (input row {input_row}) was already "
+            f"imported from {previous} in this import; ids must be unique across an import"
+        )
+
+
+def _rows(input_rows: Sequence[int]) -> str:
+    return ", ".join(str(row) for row in input_rows)
+
+
+def query_batches(
+    reader: duckdb.DuckDBPyConnection,
+    source_index: int,
+    query: str,
+    *,
+    first_row: int,
+    rows_per_batch: int,
+) -> Iterator[Batch]:
+    """Stream one source's staged rows from ``query`` in input order.
+
+    ``reader`` must be a cursor of its own, since writes happen on the main
+    connection while the result streams. Rows before ``first_row`` are read and
+    dropped. A ``_tracecc_keep`` column, if present, drops rows that are read
+    but not imported without renumbering the others.
+    """
+    stream = reader.execute(query).to_arrow_reader(rows_per_batch)
+    row = 1
+    for batch in stream:
+        start = row
+        row += batch.num_rows
+        if row <= first_row:
+            continue
+        table = pa.Table.from_batches([batch])
+        if start < first_row:
+            table = table.slice(first_row - start)
+            start = first_row
+        table = table.append_column(
+            "input_row", pa.array(range(start, start + table.num_rows), type=pa.int64())
+        )
+        if KEEP_COLUMN in table.column_names:
+            table = table.filter(pc.field(KEEP_COLUMN)).drop_columns([KEEP_COLUMN])
+        yield source_index, start, table
+
+
+def source_reader_sql(path: Path) -> str:
+    """A DuckDB table function reading one source file."""
+    suffix = path.suffix.lower()
+    literal = sql_literal(str(path))
+    if suffix == ".csv":
+        return (
+            f"read_csv({literal}, header=true, strict_mode=false, sample_size=-1, "
+            "max_line_size=100000000)"
+        )
+    if suffix == ".parquet":
+        return f"read_parquet({literal})"
+    if suffix == ".json":
+        return f"read_json({literal})"
+    if suffix in {".jsonl", ".ndjson"}:
+        return f"read_json({literal}, format='newline_delimited')"
+    raise IngestError(
+        f"Unsupported corpus format {suffix!r}; expected one of {sorted(SUPPORTED_SUFFIXES)}"
+    )
+
+
+def source_columns(connection: duckdb.DuckDBPyConnection, reader_sql: str) -> list[str]:
+    """Column names of a table function such as ``source_reader_sql`` returns."""
+    return [
+        str(row[0])
+        for row in connection.execute(f"DESCRIBE SELECT * FROM {reader_sql}").fetchall()
+    ]
+
+
+def file_batches(
+    connection: duckdb.DuckDBPyConnection,
+    paths: Sequence[Path],
+    staging_sql: Callable[[Path], str],
+    *,
+    rows_per_batch: int = DEFAULT_BATCH_ROWS,
+) -> BatchSource:
+    """Batches of files staged by ``staging_sql``, a SELECT over one file."""
+    if rows_per_batch <= 0:
+        raise ValueError("rows_per_batch must be positive")
+
+    def generate(start_source: int, start_row: int) -> Iterator[Batch]:
+        reader = connection.cursor()
+        try:
+            for source_index in range(start_source, len(paths)):
+                yield from query_batches(
+                    reader,
+                    source_index,
+                    staging_sql(paths[source_index]),
+                    first_row=start_row if source_index == start_source else 1,
+                    rows_per_batch=rows_per_batch,
+                )
+        finally:
+            reader.close()
+
+    return generate
+
+
+def ingest_corpus(
+    connection: duckdb.DuckDBPyConnection,
+    paths: Path | Sequence[Path],
+    *,
+    id_col: str,
+    text_col: str,
+    timestamp_col: str,
+    metadata_cols: list[str] | None = None,
+    restart: bool = False,
+    rows_per_batch: int = DEFAULT_BATCH_ROWS,
+) -> ImportResult:
+    """Import documents from CSV, Parquet or JSON files as one resumable import."""
+    paths = [paths] if isinstance(paths, Path) else list(paths)
+    metadata_cols = metadata_cols or []
+    for path in paths:
+        columns = source_columns(connection, source_reader_sql(path))
+        missing = [
+            column
+            for column in [id_col, text_col, timestamp_col, *metadata_cols]
+            if column not in columns
+        ]
+        if missing:
+            raise IngestError(f"{path}: missing required corpus columns: {', '.join(missing)}")
+
+    def staging_sql(path: Path) -> str:
+        metadata = (
+            "json_object("
+            + ", ".join(f"{sql_literal(column)}, {quote(column)}" for column in metadata_cols)
+            + ")"
+            if metadata_cols
+            else "'{}'::JSON"
+        )
+        return f"""
+            SELECT
+                CAST({quote(id_col)} AS TEXT) AS document_id,
+                NULL::TEXT AS title,
+                CAST({quote(text_col)} AS TEXT) AS body,
+                {metadata} AS metadata,
+                {sql_literal(str(path))} AS source_file,
+                TRY_CAST({quote(timestamp_col)} AS TIMESTAMP) AS timestamp
+            FROM {source_reader_sql(path)}
+        """
+
+    spec = ImportSpec.from_files(
+        paths,
+        {
+            "loader": "tabular",
+            "version": TABULAR_LOADER_VERSION,
+            "id_col": id_col,
+            "text_col": text_col,
+            "timestamp_col": timestamp_col,
+            "metadata_cols": metadata_cols,
+        },
+    )
+    return ingest_batches(
+        connection,
+        spec,
+        file_batches(connection, paths, staging_sql, rows_per_batch=rows_per_batch),
+        restart=restart,
+    )
+
+
+def quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"

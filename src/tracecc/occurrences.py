@@ -18,7 +18,7 @@ from typing import Literal
 import duckdb
 import pandas as pd
 
-from tracecc.db import invalidate_concept_occurrences
+from tracecc.db import invalidate_concept_occurrences, warn_if_import_incomplete
 from tracecc.dedup import DEDUP_CONFIG, group_occurrences
 from tracecc.lexical import slovene_lemma
 from tracecc.matcher import _matches, _surface_target_regex
@@ -404,6 +404,7 @@ def index_occurrences(
     """
     if chunk_size <= 0 or index_workers <= 0:
         raise ValueError("chunk_size and index_workers must be positive")
+    warn_if_import_incomplete(connection)
     patterns = scan_patterns(rule_set, language=language)
     keys = {pattern.key for pattern in patterns}
     settings = {"language": language, "version": INDEX_VERSION}
