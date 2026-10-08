@@ -118,7 +118,7 @@ def test_a_failed_grouping_leaves_spans_ungrouped_and_is_retried(
     _ingest_and_index(connection, CORPUS)
 
     with monkeypatch.context() as broken:
-        broken.setattr(dedup._Grouper, "classify", lambda *args: 1 / 0)
+        broken.setattr(dedup._Grouper, "classify", lambda *args, **kwargs: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             ensure_grouped(connection)
     assert connection.execute(

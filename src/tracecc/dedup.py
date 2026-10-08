@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -104,23 +103,9 @@ def _iter_document_contexts(
     while documents := cursor.fetchmany(1000):
         for document in documents:
             document_id, body, occurrences = document
-            starts: list[int] = []
-            ends: list[int] = []
-            for token in WORD_PATTERN.finditer(body):
-                starts.append(token.start())
-                ends.append(token.end())
             for occurrence in occurrences:
                 char_start, char_end = occurrence["char_start"], occurrence["char_end"]
-                first = bisect_right(ends, char_start)
-                stop = bisect_left(starts, char_end)
-                if not starts:
-                    window_start, window_end = 0, len(body)
-                elif first >= stop:
-                    window_start = max(char_start - 256, 0)
-                    window_end = min(char_end + 256, len(body))
-                else:
-                    window_start = starts[max(first - CONTEXT_WORDS, 0)]
-                    window_end = ends[min(stop + CONTEXT_WORDS, len(ends)) - 1]
+                window_start, window_end = context_window(body, char_start, char_end)
                 yield OccurrenceForDedup(
                     occurrence_id=occurrence["occurrence_id"],
                     document_id=document_id,
@@ -129,6 +114,64 @@ def _iter_document_contexts(
                     text=body[window_start:window_end],
                     context_span=TextSpan(char_start - window_start, char_end - window_start),
                 )
+
+
+_NON_SPACE = re.compile(r"\S")
+_LAST_NON_SPACE = re.compile(r"\S(?=\s*\Z)")
+_FIRST_RADIUS = 512
+
+
+def context_window(body: str, char_start: int, char_end: int) -> tuple[int, int]:
+    """The dedup context of a span: CONTEXT_WORDS whitespace tokens on each side.
+
+    Equivalent to tokenizing the whole body, but scans only the neighbourhood
+    of the span, widening it until enough complete tokens are found. A span
+    covering no token gets 256 characters on each side, and a body without
+    tokens is its own context.
+    """
+    if _NON_SPACE.search(body, char_start, char_end) is None:
+        if _NON_SPACE.search(body) is None:
+            return 0, len(body)
+        return max(char_start - 256, 0), min(char_end + 256, len(body))
+    radius = _FIRST_RADIUS
+    while True:
+        start = max(0, char_start - radius)
+        before = [match.span() for match in WORD_PATTERN.finditer(body, start, char_start)]
+        # A token running into the span is not before it; one cut by the
+        # search start is incomplete.
+        if before and before[-1][1] == char_start and _NON_SPACE.match(body, char_start):
+            before.pop()
+        if before and start > 0 and before[0][0] == start and _NON_SPACE.match(body, start - 1):
+            before.pop(0)
+        if len(before) >= CONTEXT_WORDS or start == 0:
+            break
+        radius *= 4
+    if len(before) >= CONTEXT_WORDS:
+        window_start = before[-CONTEXT_WORDS][0]
+    elif before:
+        window_start = before[0][0]
+    else:
+        window_start = _NON_SPACE.search(body).start()
+    radius = _FIRST_RADIUS
+    while True:
+        end = min(len(body), char_end + radius)
+        after = [match.span() for match in WORD_PATTERN.finditer(body, char_end, end)]
+        if after and after[0][0] == char_end and char_end > 0 and _NON_SPACE.match(
+            body, char_end - 1
+        ):
+            after.pop(0)
+        if after and end < len(body) and after[-1][1] == end and _NON_SPACE.match(body, end):
+            after.pop()
+        if len(after) >= CONTEXT_WORDS or end == len(body):
+            break
+        radius *= 4
+    if len(after) >= CONTEXT_WORDS:
+        window_end = after[CONTEXT_WORDS - 1][1]
+    elif after:
+        window_end = after[-1][1]
+    else:
+        window_end = _LAST_NON_SPACE.search(body).end()
+    return window_start, window_end
 
 
 class GroupingRequiredError(RuntimeError):
@@ -143,6 +186,13 @@ class GroupingResult:
 
 
 Signature = tuple[int, ...]
+
+
+def _normalized_context(text: str, span: TextSpan) -> str:
+    """The normalized context the fuzzy check compares; signatures are not needed."""
+    left = normalize_ocr_side(text[: span.start])
+    right = normalize_ocr_side(text[span.end :])
+    return f"{left} target {right}".strip()
 
 
 def _contexts_and_signatures(text: str, span: TextSpan) -> tuple[str, Signature, Signature]:
@@ -165,6 +215,52 @@ def _unpack_signature(packed: bytes) -> Signature:
     return tuple(int(value) for value in np.frombuffer(packed, dtype="<u2"))
 
 
+Sidecar = dict[int, list[int]]
+# Loose band keys of one span, per (side, family): left/0, left/1, right/0, right/1.
+SpanKeys = tuple[list[int], ...]
+
+
+def _span_keys(left: Signature, right: Signature) -> SpanKeys:
+    return tuple(
+        _loose_keys(signature, side=side, family=family)
+        for side, signature in enumerate((left, right))
+        for family in range(2)
+    )
+
+
+def _shortlist(
+    left: Signature,
+    right: Signature,
+    keys: SpanKeys,
+    sidecar: Sidecar,
+    signatures: dict[int, tuple[Signature, Signature]],
+) -> set[int]:
+    """Earlier spans in ``sidecar`` whose signatures make them candidates."""
+    found: set[int] = set()
+    if not sidecar:
+        return found
+    for family in range(2):
+        left_hits = {c for key in keys[family] for c in sidecar.get(key, ())}
+        right_hits = {c for key in keys[2 + family] for c in sidecar.get(key, ())}
+        if not left_hits and not right_hits:
+            continue
+        both = left_hits & right_hits
+        found |= both
+        for candidate in (left_hits | right_hits) - both - found:
+            candidate_left, candidate_right = signatures[candidate]
+            if _strict_match(left, candidate_left, family) or _strict_match(
+                right, candidate_right, family
+            ):
+                found.add(candidate)
+    return found
+
+
+def _index_keys(sidecar: Sidecar, occurrence_id: int, keys: SpanKeys) -> None:
+    for side_keys in keys:
+        for key in side_keys:
+            sidecar[key].append(occurrence_id)
+
+
 class _Grouper:
     """Classify spans in canonical order against earlier anchors (group heads).
 
@@ -175,43 +271,25 @@ class _Grouper:
     """
 
     def __init__(self) -> None:
-        self.sidecar: dict[tuple[int, int, int, int, int], list[int]] = defaultdict(list)
+        self.sidecar: Sidecar = defaultdict(list)
         self.signatures: dict[int, tuple[Signature, Signature]] = {}
         self.rank: dict[int, int] = {}
 
-    def add_anchor(self, occurrence_id: int, rank: int, left: Signature, right: Signature) -> None:
-        self.signatures[occurrence_id] = (left, right)
-        self.rank[occurrence_id] = rank
-        _index_signature(self.sidecar, occurrence_id, left, right)
-
-    def candidates(
+    def add_anchor(
         self,
+        occurrence_id: int,
+        rank: int,
         left: Signature,
         right: Signature,
-        *,
-        sidecar: dict[tuple[int, int, int, int, int], list[int]] | None = None,
-        signatures: dict[int, tuple[Signature, Signature]] | None = None,
-    ) -> set[int]:
-        sidecar = self.sidecar if sidecar is None else sidecar
-        signatures = self.signatures if signatures is None else signatures
-        found: set[int] = set()
-        for family in range(2):
-            loose = [
-                {
-                    candidate
-                    for key in _loose_keys(signature, side=side, family=family)
-                    for candidate in sidecar.get(key, ())
-                }
-                for side, signature in enumerate((left, right))
-            ]
-            both = loose[0] & loose[1]
-            for candidate in loose[0] | loose[1]:
-                candidate_left, candidate_right = signatures[candidate]
-                if (candidate in both
-                    or _strict_match(left, candidate_left, family)
-                    or _strict_match(right, candidate_right, family)):
-                    found.add(candidate)
-        return found
+        keys: SpanKeys | None = None,
+    ) -> None:
+        keys = _span_keys(left, right) if keys is None else keys
+        self.signatures[occurrence_id] = (left, right)
+        self.rank[occurrence_id] = rank
+        _index_keys(self.sidecar, occurrence_id, keys)
+
+    def shortlist(self, left: Signature, right: Signature, keys: SpanKeys) -> set[int]:
+        return _shortlist(left, right, keys, self.sidecar, self.signatures)
 
     def classify(
         self,
@@ -220,9 +298,22 @@ class _Grouper:
         left: Signature,
         right: Signature,
         text_of: Callable[[int], str],
+        *,
+        keys: SpanKeys | None = None,
+        shortlisted: tuple[set[int], set[int]] | None = None,
     ) -> int | None:
-        """Return the anchor the span duplicates, or None after making it an anchor."""
-        candidates = self.candidates(left, right)
+        """Return the anchor the span duplicates, or None after making it an anchor.
+
+        ``shortlisted`` is the span's precomputed shortlist: among the anchors
+        before its chunk, and among the earlier spans of its chunk, of which
+        only those that became anchors count.
+        """
+        keys = _span_keys(left, right) if keys is None else keys
+        if shortlisted is None:
+            candidates = self.shortlist(left, right, keys)
+        else:
+            earlier, within = shortlisted
+            candidates = earlier | {span for span in within if span in self.rank}
         if candidates:
             normalized = text_of(occurrence_id)
             verified = [
@@ -231,20 +322,8 @@ class _Grouper:
             ]
             if verified:
                 return min(verified, key=self.rank.__getitem__)
-        self.add_anchor(occurrence_id, rank, left, right)
+        self.add_anchor(occurrence_id, rank, left, right, keys)
         return None
-
-
-def _index_signature(
-    sidecar: dict[tuple[int, int, int, int, int], list[int]],
-    occurrence_id: int,
-    left: Signature,
-    right: Signature,
-) -> None:
-    for side, signature in enumerate((left, right)):
-        for family in range(2):
-            for key in _loose_keys(signature, side=side, family=family):
-                sidecar[key].append(occurrence_id)
 
 
 def classify_occurrences(rows: Iterable[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:
@@ -395,10 +474,20 @@ def group_occurrences(
                 [start, start + chunk_rows],
             ).fetchall()
         ]
-        _load_candidate_texts(connection, grouper, rows, texts)
+        shortlists = _shortlist_chunk(connection, grouper, rows, texts)
         labels = []
-        for occurrence_id, rank, left, right in rows:
-            anchor = grouper.classify(occurrence_id, rank, left, right, texts.__getitem__)
+        for (occurrence_id, rank, left, right), (keys, earlier, within) in zip(
+            rows, shortlists, strict=True
+        ):
+            anchor = grouper.classify(
+                occurrence_id,
+                rank,
+                left,
+                right,
+                texts.__getitem__,
+                keys=keys,
+                shortlisted=(earlier, within),
+            )
             labels.append((occurrence_id, occurrence_id if anchor is None else anchor))
         # Only anchors' contexts can be needed again.
         for occurrence_id, label in labels:
@@ -474,32 +563,36 @@ def _store_missing_signatures(connection: duckdb.DuckDBPyConnection) -> dict[int
     return texts
 
 
-def _load_candidate_texts(
+def _shortlist_chunk(
     connection: duckdb.DuckDBPyConnection,
     grouper: _Grouper,
     rows: list[tuple[int, int, Signature, Signature]],
     texts: dict[int, str],
-) -> None:
-    """Load the contexts the fuzzy check of this chunk can need, and no others.
+) -> list[tuple[SpanKeys, set[int], set[int]]]:
+    """Shortlist a chunk against earlier anchors and load the contexts it can need.
 
-    Every earlier span of the chunk is treated as a possible anchor, so the
-    shortlist is a superset of what classification will compare.
+    Returns each span's band keys, its shortlist among the anchors that
+    precede the chunk, and its shortlist among the chunk's earlier spans, any
+    of which may become an anchor. The loaded contexts cover both.
     """
-    sidecar: dict[tuple[int, int, int, int, int], list[int]] = defaultdict(list)
+    sidecar: Sidecar = defaultdict(list)
     signatures: dict[int, tuple[Signature, Signature]] = {}
     needed: set[int] = set()
+    shortlists: list[tuple[SpanKeys, set[int], set[int]]] = []
     for occurrence_id, _rank, left, right in rows:
-        shortlisted = grouper.candidates(left, right) | grouper.candidates(
-            left, right, sidecar=sidecar, signatures=signatures
-        )
-        if shortlisted:
+        keys = _span_keys(left, right)
+        earlier = grouper.shortlist(left, right, keys)
+        within = _shortlist(left, right, keys, sidecar, signatures)
+        if earlier or within:
             needed.add(occurrence_id)
-            needed.update(shortlisted)
+            needed.update(earlier)
+            needed.update(within)
+        shortlists.append((keys, earlier, within))
         signatures[occurrence_id] = (left, right)
-        _index_signature(sidecar, occurrence_id, left, right)
+        _index_keys(sidecar, occurrence_id, keys)
     missing = sorted(needed - texts.keys())
     if not missing:
-        return
+        return shortlists
     connection.register(
         "_tracecc_text_spans_ids", pd.DataFrame({"occurrence_id": missing})
     )
@@ -514,8 +607,9 @@ def _load_candidate_texts(
     finally:
         connection.unregister("_tracecc_text_spans_ids")
     for row in list(iter_occurrence_contexts(connection, "_tracecc_text_spans")):
-        texts[row.occurrence_id] = _contexts_and_signatures(*_row_context(row))[0]
+        texts[row.occurrence_id] = _normalized_context(*_row_context(row))
     connection.execute("DROP TABLE _tracecc_text_spans")
+    return shortlists
 
 
 def normalize_ocr_side(text: str) -> str:
@@ -573,15 +667,17 @@ def _feature_signature(features: Iterable[str]) -> tuple[int, ...]:
     return tuple(int(value) & MAX_HASH16 for value in hashes.min(axis=1))
 
 
-def _loose_keys(
-    signature: tuple[int, ...], *, side: int, family: int
-) -> Iterable[tuple[int, int, int, int, int]]:
+def _loose_keys(signature: tuple[int, ...], *, side: int, family: int) -> list[int]:
+    """Paired two-value bands, packed with their side, family and band into one int."""
     start = family * HASHES_PER_FEATURE
+    prefix = (side * 2 + family) * (HASHES_PER_FEATURE // 2)
+    keys = []
     for band in range(HASHES_PER_FEATURE // 2):
         offset = start + band * 2
-        first, second = signature[offset : offset + 2]
-        if (first, second) != (MAX_HASH16, MAX_HASH16):
-            yield side, family, band, first, second
+        first, second = signature[offset], signature[offset + 1]
+        if first != MAX_HASH16 or second != MAX_HASH16:
+            keys.append(((prefix + band) << 32) | (first << 16) | second)
+    return keys
 
 
 def _strict_match(left: tuple[int, ...], right: tuple[int, ...], family: int) -> bool:

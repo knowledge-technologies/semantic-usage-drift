@@ -1,3 +1,5 @@
+import random
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 
 import duckdb
@@ -10,6 +12,7 @@ from tracecc.dedup import (
     MAX_HASH16,
     _feature_signature,
     classify_occurrences,
+    context_window,
     iter_occurrence_contexts,
 )
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
@@ -149,3 +152,27 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
         assert [
             (item.left_minhash, item.right_minhash, item.duplicate_of) for item in compact_results
         ] == [(item.left_minhash, item.right_minhash, item.duplicate_of) for item in full_results]
+
+
+def _reference_context_window(body: str, char_start: int, char_end: int) -> tuple[int, int]:
+    """Context bounds from tokenizing the whole body (the original definition)."""
+    starts = [token.start() for token in WORD_PATTERN.finditer(body)]
+    ends = [token.end() for token in WORD_PATTERN.finditer(body)]
+    first = bisect_right(ends, char_start)
+    stop = bisect_left(starts, char_end)
+    if not starts:
+        return 0, len(body)
+    if first >= stop:
+        return max(char_start - 256, 0), min(char_end + 256, len(body))
+    return starts[max(first - CONTEXT_WORDS, 0)], ends[min(stop + CONTEXT_WORDS, len(ends)) - 1]
+
+
+def test_local_context_windows_equal_whole_body_tokenization() -> None:
+    rng = random.Random(7)
+    pieces = ["a", "bb", "žeton", "x-y", " ", "  ", "\n", chr(0x2003), chr(0xA0), "\t", "."]
+    for _ in range(3000):
+        size = rng.choice([1, 3, 20, 200, 3000])
+        body = "".join(rng.choice(pieces) for _ in range(size))
+        start = rng.randrange(len(body))
+        end = rng.randrange(start + 1, len(body) + 1)
+        assert context_window(body, start, end) == _reference_context_window(body, start, end)
