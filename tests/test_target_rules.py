@@ -202,7 +202,6 @@ def test_nested_concept_variants_count_once(
     ensure_schema(connection)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date"
     )
     run_occurrence_indexing_pipeline(connection, rules, index_workers=index_workers)
     resolve_concepts(connection, rules)
@@ -252,7 +251,6 @@ def test_category_filter_is_opt_in_and_needs_no_reindexing(
     ensure_schema(connection)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date",
         metadata_cols=["categories"],
     )
     # Native JSON arrays and serialized list literals follow the same policy.
@@ -294,7 +292,6 @@ def test_disabled_category_filter_ignores_malformed_metadata(tmp_path: Path) -> 
     ensure_schema(connection)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date",
         metadata_cols=["categories"],
     )
     rules = rules_from_lines(["+Tesla:concept=zda"])
@@ -320,7 +317,6 @@ def test_rule_changes_keep_existing_vectors(tmp_path: Path) -> None:
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+alpha", "+beta"]))
     connection.execute(
@@ -564,7 +560,6 @@ def test_resolution_groups_occurrences_by_concept(tmp_path: Path) -> None:
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [
@@ -611,7 +606,6 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [
@@ -720,7 +714,6 @@ def test_fast_surface_index_applies_scoped_phrase_denies(tmp_path: Path) -> None
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [
@@ -768,7 +761,6 @@ def test_fast_surface_index_applies_document_scope_denies(tmp_path: Path) -> Non
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [
@@ -814,7 +806,6 @@ def test_fast_surface_index_accepts_token_denies(tmp_path: Path) -> None:
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [

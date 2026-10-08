@@ -30,6 +30,7 @@ ML_SENSE_REPORT_ARGS = \
 	--context-words $(ML_SENSE_CONTEXT_WORDS) \
 	--ranking-bin $(ML_SENSE_RANKING_BIN) \
 	--null-permutations $(ML_SENSE_NULL_PERMUTATIONS) \
+	--ordering '$$.canonical_date:date' \
 	$(foreach field,$(ML_SENSE_SHOW_FIELDS),--show-field '$(field)') \
 	--title "$(ML_SENSE_REPORT_TITLE)"
 ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
@@ -154,8 +155,7 @@ $(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML
 >   --db $(ML_DB) \
 >   --id-col uuid \
 >   --title-col title \
->   --text-col body \
->   --default-ordering '$$.canonical_date:date'
+>   --text-col body
 > python -m tracecc.cli index \
 >   --db $(ML_DB) \
 >   --targets $(ML_TARGETS) \

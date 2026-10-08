@@ -8,7 +8,7 @@ import pytest
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.inventory.manual import analyze_manual_selection, merge_intervals
-from tracecc.ordering import parse_ordering, store_default_ordering
+from tracecc.ordering import parse_ordering
 from tracecc.report_data import prepare_report_inputs
 from tracecc.rules import rules_from_lines
 
@@ -37,7 +37,6 @@ def _manual_connection() -> duckdb.DuckDBPyConnection:
         """,
         documents,
     )
-    store_default_ordering(connection, parse_ordering("$.date:date"))
     run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+val:concept=val"]))
     connection.execute(
         """
@@ -56,7 +55,7 @@ def test_manual_selection_compares_balanced_period_samples() -> None:
 
     analysis = analyze_manual_selection(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
         concept_id="val",
         baseline_periods=BASELINE,
         current_periods=CURRENT,
@@ -80,7 +79,7 @@ def test_manual_selection_compares_balanced_period_samples() -> None:
 
 def test_manual_selection_validates_periods() -> None:
     connection = _manual_connection()
-    inputs = prepare_report_inputs(connection)
+    inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.date:date"))
 
     with pytest.raises(ValueError, match="must not overlap"):
         analyze_manual_selection(

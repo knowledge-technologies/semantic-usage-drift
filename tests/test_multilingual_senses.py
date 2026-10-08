@@ -17,7 +17,7 @@ from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ImportResult, ingest_corpus
 from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, embed_word_occurrences
-from tracecc.ordering import default_ordering, parse_ordering, store_default_ordering
+from tracecc.ordering import parse_ordering
 from tracecc.report_data import (
     occurrence_context_examples,
     prepare_report_inputs,
@@ -64,7 +64,6 @@ def _index_documents(
         """,
         documents,
     )
-    store_default_ordering(connection, parse_ordering("$.date:date"))
     run_occurrence_indexing_pipeline(connection, rules_from_lines(rule_lines))
     for document_id, vector in (vectors or {}).items():
         connection.execute(
@@ -267,11 +266,10 @@ def test_duckdb_cleanup_drops_large_date_gaps_and_empty_bodies(
         "kept-exact": pd.Timestamp("2020-01-01 00:00:00"),
         "kept-missing": pd.Timestamp("2024-05-22 05:17:33.877"),
     }
-    # Make ingests the cleaned file with canonical_date as the default ordering.
+    # Make ingests the cleaned file and reports order by canonical_date.
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    _ingest_keyword(connection, output, default_ordering="$.canonical_date:date")
-    assert default_ordering(connection).spec == "$.canonical_date:date"
+    _ingest_keyword(connection, output)
     assert connection.execute(
         "SELECT document_id, metadata->>'canonical_date' FROM documents ORDER BY position"
     ).fetchall() == [
@@ -487,7 +485,6 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
         )
         """
     )
-    store_default_ordering(connection, parse_ordering("$.date:date"))
     run_occurrence_indexing_pipeline(
         connection,
         rules_from_lines(["-*", "+globalno segrevanje:concept=global_warming"]),
@@ -504,7 +501,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     )
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
         concept_id="global_warming",
         start=pd.Timestamp("2020-01-01"),
         end=pd.Timestamp("2020-01-02"),
@@ -603,7 +600,7 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
 
     inventory = timeline_sense_inventory_for_concept(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
         concept_id="global_warming",
         context_words=4,
         max_sample=10,
@@ -678,7 +675,7 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
 
     result = timeline_sense_inventory_for_concept(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
         concept_id="target",
         max_sample=40,
         seed=13,

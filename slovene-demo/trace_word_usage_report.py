@@ -28,6 +28,7 @@ from tracecc.occurrence_pipeline import (  # noqa: E402
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
 )
+from tracecc.ordering import parse_ordering  # noqa: E402
 from tracecc.progress import progress_iter  # noqa: E402
 from tracecc.report_data import concepts_observed_in_periods, prepare_report_inputs  # noqa: E402
 from tracecc.rules import rules_from_lines  # noqa: E402
@@ -307,7 +308,6 @@ def run_occurrence_pipeline(
             metadata_cols=[
                 "timestamp", "lemma", "source_year", "matched_form", "similarity", "row_id",
             ],
-            default_ordering="$.timestamp:date",
         )
         run_occurrence_indexing_pipeline(connection, rules_from_lines(rule_lines))
         embedder = TransformerSpanEmbedder(
@@ -338,7 +338,7 @@ def build_comparisons(
 ) -> list[ManualSenseAnalysis]:
     connection = connect(db_path)
     try:
-        inputs = prepare_report_inputs(connection)
+        inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"))
         lemmas = concepts_observed_in_periods(
             connection,
             inputs,

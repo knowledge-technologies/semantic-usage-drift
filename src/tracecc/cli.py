@@ -90,15 +90,6 @@ def ingest(
             "(default: all but the ID, title and text).",
         ),
     ] = None,
-    default_ordering: Annotated[
-        str | None,
-        typer.Option(
-            "--default-ordering",
-            help="Store the database's default report ordering: 'position' (ingestion "
-            "order) or a metadata JSON path with an optional :date or :category type, "
-            "for example '$.published:date'. Kept until changed; position if never set.",
-        ),
-    ] = None,
     restart: Annotated[
         bool,
         typer.Option(
@@ -126,7 +117,6 @@ def ingest(
             text_col=text_col,
             title_col=title_col,
             metadata_cols=selected_metadata,
-            default_ordering=default_ordering,
             restart=restart,
         )
     except IngestError as error:
@@ -405,7 +395,7 @@ def sense_report(
         typer.Option(
             "--ordering",
             help="Report ordering, a metadata JSON path such as '$.published:date'. "
-            "Default: the ordering stored at ingestion.",
+            "Default: position (ingestion order), which reports do not support yet.",
         ),
     ] = None,
 ) -> None:
@@ -557,7 +547,7 @@ def sense_report(
                 concept_count=len(sections),
                 hero_meta=_hero_meta(
                     db=db,
-                    ordering=f"{inputs.ordering.spec} ({inputs.ordering_source})",
+                    ordering=inputs.ordering.spec,
                     ranking_bin=ranking_bin,
                     max_sample=max_sample,
                     null_permutations=null_permutations,

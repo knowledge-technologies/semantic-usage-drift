@@ -150,8 +150,8 @@ make ml-run      # run all of the above
 ```
 
 The cleaner drops rows whose published and created dates are more than six
-months apart and adds `canonical_date` (published, else created). Ingestion
-stores `$.canonical_date:date` as the database's default report ordering.
+months apart and adds `canonical_date` (published, else created). The report
+target passes `--ordering '$.canonical_date:date'`.
 
 Important defaults can be overridden on the command line or in `.config.mk`:
 
@@ -187,12 +187,12 @@ The Make targets run the generic commands; the stages can also be run directly:
 
 ```bash
 tracecc ingest data/ml-kw-match.duckdb-fast.cleaned.parquet --db data/ml_keyword_senses.duckdb \
-  --id-col uuid --title-col title --text-col body \
-  --default-ordering '$.canonical_date:date'
+  --id-col uuid --title-col title --text-col body
 tracecc index --db data/ml_keyword_senses.duckdb --targets data/ml_kw_targets.txt
 tracecc embed --db data/ml_keyword_senses.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
   --embedding-devices 0,1
 tracecc sense-report --db data/ml_keyword_senses.duckdb --out report.html \
+  --ordering '$.canonical_date:date' \
   --show-field '$.media_name' --show-field '$.language'
 ```
 
@@ -341,20 +341,21 @@ and report generation:
 tracecc init-db --db trace.duckdb
 tracecc clean-corpus raw.parquet cleaned.parquet --text-col body
 tracecc ingest corpus.parquet --db trace.duckdb \
-  --id-col document_id --text-col text --default-ordering '$.published:date'
+  --id-col document_id --text-col text
 tracecc ingest part-1.csv part-2.csv --db trace.duckdb --restart
 tracecc index --db trace.duckdb --targets targets.txt
 tracecc embed --db trace.duckdb --model /path/to/model
-tracecc sense-report --db trace.duckdb --out reports/sense_report.html
+tracecc sense-report --db trace.duckdb --out reports/sense_report.html \
+  --ordering '$.published:date'
 ```
 
 `--title-col` names an optional title column, which is model input like the text.
 Every other column is kept as metadata under its original name; dates are not
 parsed at ingestion. Each new document ID gets the next ingestion position, kept
-when the ID is updated. `--default-ordering` stores the ordering reports use
-unless `sense-report --ordering` overrides it: `position` (the default if none is
-stored) or a metadata JSON path such as `'$.published:date'`, whose values are
-read wall-clock, ignoring offsets. Reports support date orderings only for now.
+when the ID is updated. Ordering is a report setting: `sense-report --ordering`
+takes `position` (the default) or a metadata JSON path such as
+`'$.published:date'`, whose values are read wall-clock, ignoring offsets.
+Reports support date orderings only for now, so pass one.
 Every ingested document is processed; drop unwanted rows when preparing the
 corpus. A document whose text or title changes loses its spans, scan state and
 vectors and is rescanned as new input.

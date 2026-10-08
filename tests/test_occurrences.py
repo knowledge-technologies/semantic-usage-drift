@@ -238,7 +238,7 @@ def test_changed_documents_are_rescanned_for_every_pattern(tmp_path: Path) -> No
     pd.DataFrame(
         {"id": ["a", "b"], "text": ["Tesla.", "IKEA."], "ts": ["2020-01-01", "2020-01-02"]}
     ).to_csv(corpus, index=False)
-    ingest_corpus(connection, corpus, id_col="id", text_col="text", default_ordering="$.ts:date")
+    ingest_corpus(connection, corpus, id_col="id", text_col="text")
     rules = rules_from_lines(["-*", "+tesla:concept=tesla", "+ikea:concept=ikea"])
     index_occurrences(connection, rules)
     untouched = _occurrence_ids(connection)[("b", 0, 4)]
@@ -250,7 +250,7 @@ def test_changed_documents_are_rescanned_for_every_pattern(tmp_path: Path) -> No
             "ts": ["2020-01-01", "2020-01-02"],
         }
     ).to_csv(corpus, index=False)
-    ingest_corpus(connection, corpus, id_col="id", text_col="text", default_ordering="$.ts:date")
+    ingest_corpus(connection, corpus, id_col="id", text_col="text")
     result = index_occurrences(connection, rules)
 
     assert result.scanned_documents == 1

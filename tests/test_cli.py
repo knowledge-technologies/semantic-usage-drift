@@ -24,7 +24,6 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
 
     from tracecc.db import ensure_schema
     from tracecc.indexing import run_occurrence_indexing_pipeline
-    from tracecc.ordering import parse_ordering, store_default_ordering
     from tracecc.resolution import store_concept_rules
     from tracecc.rules import rules_from_lines
 
@@ -48,7 +47,6 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
         ORDER BY timestamp
         """
     )
-    store_default_ordering(connection, parse_ordering("$.date:date"))
     rules = ["-*", "+tesla:concept=tesla", "-Nikola Tesla:concept=tesla,scope=document"]
     run_occurrence_indexing_pipeline(connection, rules_from_lines(rules))
     # Embedding used rules without the deny, so only the earlier reprint in "a" has a vector.
@@ -68,7 +66,7 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
     result = CliRunner().invoke(
         app,
         ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html"),
-         "--targets", str(targets)],
+         "--targets", str(targets), "--ordering", "$.date:date"],
     )
 
     assert result.exit_code == 1
@@ -111,11 +109,16 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
         app,
         [
             "ingest", str(corpus), "--db", str(db), "--id-col", "uuid", "--title-col", "title",
-            "--text-col", "body", "--default-ordering", "$.created:date",
+            "--text-col", "body",
         ],
     )
     bad_ordering = runner.invoke(
-        app, ["ingest", str(corpus), "--db", str(db), "--default-ordering", "$.x:weekday"]
+        app,
+        ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html"),
+         "--ordering", "$.x:weekday"],
+    )
+    position_report = runner.invoke(
+        app, ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html")]
     )
     unchecked = runner.invoke(app, ["index", "--db", str(db), "--targets", str(targets),
                                     "--check-config"])
@@ -135,8 +138,8 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
 
     assert ingested.exit_code == 0, ingested.output
     assert "Ingested 3 documents" in ingested.output
-    assert bad_ordering.exit_code == 1
-    assert "Unknown ordering type 'weekday'" in bad_ordering.output
+    assert bad_ordering.exit_code == 2
+    assert "Unknown ordering type" in bad_ordering.output
     assert unchecked.output.strip() == "index config: missing"
     assert indexed.exit_code == 0, indexed.output
     assert current.output.strip() == "index config: current"
@@ -158,10 +161,11 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
         "categories": "[]",
         "media_name": None,
     }
-    assert connection.execute(
-        "SELECT config_json->>'ordering' FROM pipeline_step_state "
-        "WHERE step_name = 'default-ordering'"
-    ).fetchone() == ("$.created:date",)
+    connection.close()
+    # Without --ordering a report uses position, which reports do not support yet.
+    assert position_report.exit_code == 1
+    assert "'position' ordering" in position_report.output
+    connection = duckdb.connect(str(db))
     ensure_concept_occurrences(connection)
     # The stored category field keeps only documents listing the concept.
     assert connection.execute(

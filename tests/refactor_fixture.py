@@ -66,7 +66,6 @@ def ingest_fixture(
         path,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
         metadata_cols=METADATA_COLS,
     )
 

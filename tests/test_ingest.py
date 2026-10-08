@@ -43,7 +43,6 @@ def _ingest(connection, path, **kwargs):
         path,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
         **kwargs,
     )
 

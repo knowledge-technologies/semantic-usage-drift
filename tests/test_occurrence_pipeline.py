@@ -21,6 +21,7 @@ from tracecc.occurrence_pipeline import (
     slovene_lemma,
 )
 from tracecc.occurrences import index_occurrences
+from tracecc.ordering import parse_ordering
 from tracecc.pipeline_state import (
     load_step_state,
     record_step_state,
@@ -396,7 +397,6 @@ def test_occurrence_embedding_encodes_each_occupied_window_once(tmp_path: Path) 
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     connection.execute("UPDATE documents SET title = 'A useful headline'")
     _index(connection, ["-*", "+alpha", "+beta"])
@@ -437,7 +437,6 @@ def _ingest_small_corpus(connection: duckdb.DuckDBPyConnection, tmp_path: Path) 
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
 
 
@@ -594,7 +593,6 @@ def test_dedup_recipe_change_regroups_without_rescanning_or_reembedding(
     }).to_csv(corpus, index=False)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date"
     )
     rules = rules_from_lines(["-*", "+alpha:concept=alpha"])
     with monkeypatch.context() as legacy:
@@ -683,7 +681,6 @@ def test_occurrence_embeddings_keep_multiple_occurrences_in_one_document(
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     index_word_occurrences(connection)
 
@@ -722,7 +719,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     )
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
         concept_id="alpha",
         start="2020-01-03",
         end="2020-01-05",
@@ -773,7 +770,6 @@ def test_occurrence_embedding_uses_only_canonical_target_contexts(tmp_path: Path
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
     embedder = CountingOccurrenceEmbedder()
@@ -820,7 +816,6 @@ def test_occurrence_embedding_drops_near_duplicate_target_contexts(
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
     embedder = CountingOccurrenceEmbedder()
@@ -864,7 +859,6 @@ def test_occurrence_embedding_drops_near_duplicate_document_context_groups(
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
     embedder = CountingOccurrenceEmbedder()
@@ -915,7 +909,6 @@ def test_reindex_preserves_ids_and_a_later_ingested_reprint_joins_the_group(
     }).to_csv(corpus, index=False)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date"
     )
     rules = rules_from_lines(["-*", "+alpha:concept=alpha"])
     _index(connection, rules)
@@ -933,7 +926,6 @@ def test_reindex_preserves_ids_and_a_later_ingested_reprint_joins_the_group(
     }).to_csv(corpus, index=False)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date"
     )
     _index(connection, rules)
     rows = connection.execute(
@@ -967,7 +959,6 @@ def test_convenience_indexers_remove_exact_duplicate_documents(tmp_path: Path, k
     }).to_csv(corpus, index=False)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date"
     )
     if kind == "words":
         assert index_word_occurrences(connection) == 2
@@ -1003,7 +994,6 @@ def test_shared_indexing_pipeline_deduplicates_documents_and_reconciles(
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
 
     rules = rules_from_lines(["-*", "+alpha:concept=alpha", "+beta:concept=beta"])
@@ -1047,7 +1037,6 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
         title_col="title",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
@@ -1055,7 +1044,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
 
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-01-02",
@@ -1072,7 +1061,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
     assert contexts.iloc[0]["$.language"] == "sl"
     assert "media_name" not in sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-01-02",
@@ -1098,7 +1087,6 @@ def test_occurrence_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: P
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
 
     occurrence_count = _index(connection, ["-*", "+val:match=lemma"], language="sl")
@@ -1136,7 +1124,6 @@ def test_ordered_rules_allow_exact_slovene_override(tmp_path: Path) -> None:
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
 
     occurrence_count = _index(connection, ["-*", "+val:match=lemma"], language="sl")
@@ -1163,7 +1150,6 @@ def test_ordered_rules_skip_matching_slovene_lemmas(
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
 
     _index(
@@ -1195,7 +1181,6 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
 
     occurrence_count = index_mwe_occurrences(connection, terms=["socialno varstvo"])
@@ -1209,7 +1194,7 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
     (lemma,) = {row[0] for row in _concept_rows(connection)}
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
         concept_id=lemma,
         start="2020-01-01",
         end="2020-01-03",
@@ -1244,7 +1229,6 @@ def test_mwe_occurrences_can_be_filtered_with_target_rules(
         corpus,
         id_col="document_id",
         text_col="text",
-        default_ordering="$.timestamp:date",
     )
 
     occurrence_count = _index(connection, ["+socialno varstvo:concept=socialno varstvo"])
@@ -1328,7 +1312,6 @@ def test_denying_a_groups_earliest_copy_embeds_the_next_included_copy(
     }).to_csv(corpus, index=False)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date"
     )
     _index(connection, ["-*", "+Tesla:concept=tesla"])
     early_id, late_id = [row[0] for row in connection.execute(
@@ -1366,7 +1349,6 @@ def test_rule_edits_embed_only_new_representatives_and_keep_vectors(
     ).to_csv(corpus, index=False)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date"
     )
     rules = rules_from_lines(["-*", "+Tesla:concept=tesla", "+NATO:concept=nato"])
     _index(connection, rules)
@@ -1427,7 +1409,6 @@ def test_mwe_terms_with_rule_syntax_characters_match_literally(tmp_path: Path) -
     }).to_csv(corpus, index=False)
     ingest_corpus(
         connection, corpus, id_col="document_id", text_col="text",
-        default_ordering="$.timestamp:date"
     )
 
     assert index_mwe_occurrences(connection, terms=["kdo? zakaj", "{in tako}"]) == 2

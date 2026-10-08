@@ -9,7 +9,7 @@ Report time comes from two prepared inputs; documents store no date:
   document that supplies the group's coordinate.
 
 ``prepare_report_inputs`` builds both with a minimal resolver: the report
-ordering (explicit, or the database default) names a scalar JSON metadata path
+ordering (a report setting; position without one) names a scalar JSON metadata path
 whose values are cast to timestamps, wall-clock, ignoring any offset. Within a
 group the earliest usable member coordinate dates the observation, ties broken
 by ingestion position; groups without one are left out and counted.
@@ -29,7 +29,7 @@ import numpy as np
 import pandas as pd
 
 from tracecc.db import warn_if_import_incomplete
-from tracecc.ordering import Ordering, default_ordering
+from tracecc.ordering import POSITION_ORDERING, Ordering
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.text import TextSpan, context_slice, context_window
 
@@ -59,7 +59,6 @@ class ReportInputs:
     """Prepared coordinate and observation tables on one connection."""
 
     ordering: Ordering
-    ordering_source: str
     coordinates: str = DOCUMENT_COORDINATES
     observations: str = REPORT_OBSERVATIONS
     undated_groups: int = 0
@@ -73,8 +72,8 @@ def prepare_report_inputs(
 ) -> ReportInputs:
     """Resolve document coordinates and per-group observations for reports.
 
-    ``ordering`` overrides the database's stored default ordering without
-    changing it. Its path is a JSON path into document metadata, passed as a
+    ``ordering`` defaults to position. Its path is a JSON path into document
+    metadata, passed as a
     query parameter, so ``$."pub.date"`` quoting works. ``concepts`` limits
     observations to those concepts. Concepts are resolved with the stored rules
     unless the caller already resolved them on this connection. Raises
@@ -82,14 +81,12 @@ def prepare_report_inputs(
     ``MissingVectorsError`` when an observation's embedding occurrence has no
     vector.
     """
-    source = "option"
     if ordering is None:
-        ordering, source = default_ordering(connection), "database default"
+        ordering = POSITION_ORDERING
     if ordering.path is None or ordering.kind == "category":
         raise ReportOrderingError(
             f"Reports cannot use the {ordering.spec!r} ordering yet; pass a date "
-            "ordering such as '$.published:date', or store one with "
-            "tracecc ingest --default-ordering"
+            "ordering such as --ordering '$.published:date'"
         )
     warn_if_import_incomplete(connection)
     ensure_concept_occurrences(connection)
@@ -147,7 +144,7 @@ def prepare_report_inputs(
     if missing:
         raise MissingVectorsError(missing)
     connection.execute(f"DELETE FROM {REPORT_OBSERVATIONS} WHERE coordinate IS NULL")
-    return ReportInputs(ordering, source, undated_groups=undated)
+    return ReportInputs(ordering, undated_groups=undated)
 
 
 def missing_observation_vectors(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:

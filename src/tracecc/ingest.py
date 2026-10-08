@@ -27,7 +27,6 @@ import duckdb
 import pyarrow as pa
 
 from tracecc.db import forget_document_occurrences, invalidate_concept_occurrences
-from tracecc.ordering import Ordering, parse_ordering, store_default_ordering
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
 DEFAULT_BATCH_ROWS = 50_000
@@ -504,7 +503,6 @@ def ingest_corpus(
     text_col: str,
     title_col: str | None = None,
     metadata_cols: list[str] | None = None,
-    default_ordering: Ordering | str | None = None,
     restart: bool = False,
     rows_per_batch: int = DEFAULT_BATCH_ROWS,
 ) -> ImportResult:
@@ -515,16 +513,8 @@ def ingest_corpus(
     written, as text; Parquet and JSON values keep their native types. A missing
     text is stored as empty and a missing or empty title as none.
 
-    ``default_ordering`` (``position`` or ``PATH[:type]``), when given, becomes
-    the database's default report ordering once the import is complete; it is
-    not part of the import's identity.
     """
     paths = [paths] if isinstance(paths, Path) else list(paths)
-    if isinstance(default_ordering, str):
-        try:
-            default_ordering = parse_ordering(default_ordering)
-        except ValueError as error:
-            raise IngestError(str(error)) from error
     model_cols = {id_col, text_col, *([title_col] if title_col else [])}
     metadata_by_path: dict[Path, list[str]] = {}
     for path in paths:
@@ -568,15 +558,12 @@ def ingest_corpus(
             "metadata_cols": metadata_cols,
         },
     )
-    result = ingest_batches(
+    return ingest_batches(
         connection,
         spec,
         file_batches(connection, paths, staging_sql, rows_per_batch=rows_per_batch),
         restart=restart,
     )
-    if default_ordering is not None:
-        store_default_ordering(connection, default_ordering)
-    return result
 
 
 def json_object_sql(columns: Sequence[str]) -> str:
