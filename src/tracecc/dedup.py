@@ -592,7 +592,6 @@ def _link_components(connection: duckdb.DuckDBPyConnection) -> None:
         FROM _tracecc_links l
         JOIN _tracecc_nodes nx ON nx.id = l.x
         JOIN _tracecc_nodes ny ON ny.id = l.y
-        WHERE nx.rank <> ny.rank
         """
     ).fetchnumpy()
     x = np.asarray(edges["x"], dtype=np.int64)
@@ -601,6 +600,8 @@ def _link_components(connection: duckdb.DuckDBPyConnection) -> None:
     graph = coo_matrix(
         (np.ones(len(x), dtype=np.int8), (x, y)), shape=(count, count)
     ).tocsr()
+    # Self-links (a span and its group's label) are harmless here; filtering
+    # them in SQL tempts the optimizer into a cross join.
     _components, labels = connected_components(graph, directed=False)
     # Nodes are in canonical order, so a component's first node is its earliest.
     _unique, first = np.unique(labels, return_index=True)
