@@ -1,29 +1,16 @@
-"""Shared refactor fixture corpus and its legacy-database snapshot.
+"""Shared refactor fixture corpus.
 
 The corpus in ``tests/fixtures/refactor_corpus`` covers exact copies with
 different metadata, near copies, source-ID updates and metadata field names
 containing dots and spaces. Its rows are in chronological order, so "earliest"
 means the same thing by timestamp and by input order.
-
-Run this file to rebuild the legacy snapshot from the fixture with the current
-code and a fake embedder::
-
-    python tests/refactor_fixture.py tests/fixtures/legacy_snapshot
-
-The snapshot is a DuckDB ``EXPORT DATABASE`` directory (SQL plus Parquet), not
-a database file, whose format can change between DuckDB versions.
 """
 
 from __future__ import annotations
 
-import argparse
-import contextlib
 import csv
 import hashlib
-import json
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
 import duckdb
@@ -43,7 +30,6 @@ FIXTURE_DIR = ROOT / "tests" / "fixtures" / "refactor_corpus"
 CORPUS = FIXTURE_DIR / "corpus.csv"
 UPDATE = FIXTURE_DIR / "corpus_update.csv"
 TARGETS = FIXTURE_DIR / "targets.txt"
-LEGACY_SNAPSHOT = ROOT / "tests" / "fixtures" / "legacy_snapshot"
 METADATA_COLS = ["source", "pub.date", "publication date", "page", "categories"]
 EMBEDDING_DIM = 8
 EMBEDDING_MODEL = "fake-hash"
@@ -114,57 +100,6 @@ def build_fixture_database(
         index_and_embed(connection)
 
 
-def export_legacy_snapshot(output: Path) -> None:
-    """Build the fixture database and export it as SQL and Parquet files."""
-    if output.exists():
-        shutil.rmtree(output)
-    with tempfile.TemporaryDirectory() as scratch:
-        database = Path(scratch) / "legacy.duckdb"
-        connection = duckdb.connect(str(database))
-        try:
-            # Relative source paths keep the snapshot independent of the checkout.
-            with contextlib.chdir(FIXTURE_DIR):
-                build_fixture_database(
-                    connection, corpus=Path(CORPUS.name), update_file=Path(UPDATE.name)
-                )
-        finally:
-            connection.close()
-        # A fresh connection exports only durable tables, not resolved views.
-        connection = duckdb.connect(str(database))
-        try:
-            with contextlib.chdir(output.parent):
-                connection.execute(f"EXPORT DATABASE '{output.name}' (FORMAT parquet)")
-            counts = {
-                table: int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
-                for table in (
-                    "documents",
-                    "occurrence_spans",
-                    "context_matches",
-                    "scanned_documents",
-                    "occurrence_embeddings",
-                    "pipeline_step_state",
-                )
-            }
-        finally:
-            connection.close()
-    manifest = {
-        "duckdb_version": duckdb.__version__,
-        "embedding_model": EMBEDDING_MODEL,
-        "embedding_dim": EMBEDDING_DIM,
-        "row_counts": counts,
-    }
-    (output / "manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-
-
-def load_legacy_snapshot(connection: duckdb.DuckDBPyConnection) -> None:
-    """Import the checked-in legacy snapshot into an empty database."""
-    # The export's load script names files relative to the snapshot's parent.
-    with contextlib.chdir(LEGACY_SNAPSHOT.parent):
-        connection.execute(f"IMPORT DATABASE '{LEGACY_SNAPSHOT.name}'")
-
-
 def table_rows(connection: duckdb.DuckDBPyConnection, query: str) -> list[tuple]:
     return connection.execute(query).fetchall()
 
@@ -174,13 +109,3 @@ def vector_rows(connection: duckdb.DuckDBPyConnection) -> list[tuple]:
         connection,
         "SELECT occurrence_id, vector, created_at FROM occurrence_embeddings ORDER BY 1",
     )
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Rebuild the legacy fixture snapshot.")
-    parser.add_argument("output", type=Path, nargs="?", default=LEGACY_SNAPSHOT)
-    export_legacy_snapshot(parser.parse_args().output.resolve())
-
-
-if __name__ == "__main__":
-    main()

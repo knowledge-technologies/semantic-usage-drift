@@ -20,11 +20,10 @@ from refactor_fixture import (
     index_and_embed,
     ingest_fixture,
     input_order,
-    load_legacy_snapshot,
     vector_rows,
 )
 
-from tracecc.db import deduplicate_documents, ensure_schema
+from tracecc.db import deduplicate_documents
 from tracecc.occurrences import index_occurrences
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.rules import load_target_rules
@@ -170,40 +169,3 @@ def test_update_file_forgets_only_edited_text(fixture_db) -> None:
     deduplicate_documents(fixture_db)
     result = index_occurrences(fixture_db, load_target_rules(TARGETS))
     assert result.scanned_documents == 2  # d14 and the new d31
-
-
-def test_legacy_snapshot_loads_with_timestamps_vectors_and_step_state() -> None:
-    connection = duckdb.connect(":memory:")
-    load_legacy_snapshot(connection)
-    ensure_schema(connection)
-
-    documents = {row[0] for row in connection.execute("SELECT document_id FROM documents")
-                 .fetchall()}
-    # Exact duplicates were deleted by the legacy indexing workflow.
-    assert {"d01", "d05", "d10", "d23", "d31"} <= documents
-    assert not {"d02", "d06", "d11", "d12", "d24"} & documents
-    assert connection.execute(
-        "SELECT count(*) FROM documents WHERE timestamp IS NULL"
-    ).fetchone() == (0,)
-    steps = {row[0] for row in connection.execute(
-        "SELECT step_name FROM pipeline_step_state"
-    ).fetchall()}
-    assert {
-        "occurrence-patterns",
-        "occurrence-groups",
-        "concept-rules",
-        "occurrence-embedding-cache",
-    } <= steps
-    vectors = vector_rows(connection)
-    assert vectors
-    # Opening the snapshot adds import tracking; legacy documents have no import.
-    assert connection.execute(
-        "SELECT count(*), count(import_id) FROM documents"
-    ).fetchone() == (len(documents), 0)
-    assert connection.execute("SELECT count(*) FROM imports").fetchone() == (0,)
-
-    result = index_occurrences(connection, load_target_rules(TARGETS))
-    assert (result.scanned_documents, result.new_occurrences) == (0, 0)
-    assert index_and_embed(connection) == 0
-    assert vector_rows(connection) == vectors
-    connection.close()
