@@ -184,11 +184,27 @@ def test_editing_the_last_copy_keeps_the_record_and_settles(
     connection = _connection()
     rows = _copies(tmp_path, connection)
     _index_and_embed(connection)
+    d_occurrences = [
+        row[0]
+        for row in connection.execute(
+            "SELECT occurrence_id FROM occurrence_spans WHERE document_id = 'd'"
+        ).fetchall()
+    ]
 
     _ingest(connection, tmp_path / "edit.csv", [{**rows[3], "text": "Nothing relevant."}])
 
     assert connection.execute("SELECT count(*) FROM documents").fetchone() == (4,)
     assert {row[0] for row in _spans(connection)} == {"a"}
+    # The edited copy's derived rows are gone; its source record stays.
+    assert d_occurrences
+    for table in ("context_matches", "scanned_documents"):
+        assert connection.execute(
+            f"SELECT count(*) FROM {table} WHERE document_id = 'd'"
+        ).fetchone() == (0,)
+    assert connection.execute(
+        "SELECT count(*) FROM occurrence_embeddings WHERE list_contains(?, occurrence_id)",
+        [d_occurrences],
+    ).fetchone() == (0,)
     calls: list[int] = []
     real_group = dedup_module.group_occurrences
 
@@ -201,3 +217,73 @@ def test_editing_the_last_copy_keeps_the_record_and_settles(
     calls.clear()
     assert _index_and_embed(connection) == 0
     assert calls == []
+
+
+NEAR = (
+    "Scientists presented new climate measurements from the polar stations showing "
+    "faster warming than the models had predicted for the decade."
+)
+NEAR_REPRINT = NEAR.replace("stations showing", "stations, showing")
+
+
+def test_a_category_rule_change_selects_and_embeds_a_new_representative(
+    tmp_path: Path,
+) -> None:
+    connection = _connection()
+    _ingest(
+        connection,
+        tmp_path / "corpus.csv",
+        [
+            {"document_id": "x", "text": NEAR, "date": "2020-01-01", "categories": "['energy']"},
+            {"document_id": "y", "text": NEAR_REPRINT, "date": "2020-02-01",
+             "categories": "['climate']"},
+        ],
+    )
+    assert _index_and_embed(connection) == 1
+    vectors = connection.execute(
+        "SELECT occurrence_id, created_at FROM occurrence_embeddings"
+    ).fetchall()
+
+    # Restricting concepts to categories makes y's occurrence the climate representative.
+    assert _index_and_embed(connection, category_field="$.categories") == 1
+    embedded = connection.execute(
+        """
+        SELECT o.document_id FROM occurrence_embeddings e JOIN occurrence_spans o
+        USING (occurrence_id) ORDER BY 1
+        """
+    ).fetchall()
+    assert embedded == [("x",), ("y",)]
+    # The earlier vector is kept, not recomputed.
+    assert set(vectors) <= set(
+        connection.execute("SELECT occurrence_id, created_at FROM occurrence_embeddings").fetchall()
+    )
+
+
+def test_a_title_edit_on_the_representative_promotes_the_next_copy(tmp_path: Path) -> None:
+    connection = _connection()
+    rows = [
+        {"document_id": "a", "title": "Climate", "text": TEXT},
+        {"document_id": "b", "title": "Climate", "text": TEXT},
+    ]
+
+    def ingest(name: str, batch: list[dict[str, str]]) -> None:
+        pd.DataFrame(batch).to_csv(tmp_path / name, index=False)
+        ingest_corpus(
+            connection, tmp_path / name, id_col="document_id", text_col="text",
+            title_col="title",
+        )
+
+    ingest("corpus.csv", rows)
+    _index_and_embed(connection)
+    assert {row[0] for row in _spans(connection)} == {"a"}
+
+    ingest("edit.csv", [{**rows[0], "title": "Weather"}])
+
+    # b now represents the old input and is scanned; the edited a is new input,
+    # still the earliest near duplicate, so it keeps embedding the group.
+    assert _labels(connection) == [("a", "a"), ("b", "b")]
+    assert _index_and_embed(connection) == 2
+    assert _spans(connection) == [
+        ("a", "climate", True), ("a", "energy", True), ("b", "climate", False),
+        ("b", "energy", False),
+    ]

@@ -266,8 +266,16 @@ def _coordinates(connection) -> list[tuple]:
     ).fetchall()
 
 
-def _state(connection) -> tuple[list[tuple], list[tuple]]:
+def _state(connection) -> tuple[list[tuple], ...]:
+    """Processing state: embedding and scan representatives, groups and vectors."""
     return (
+        connection.execute(
+            "SELECT document_id, exact_duplicate_id FROM documents ORDER BY ALL"
+        ).fetchall(),
+        connection.execute("SELECT * FROM scanned_documents ORDER BY ALL").fetchall(),
+        connection.execute(
+            "SELECT occurrence_id, near_duplicate_id FROM occurrence_spans ORDER BY ALL"
+        ).fetchall(),
         connection.execute(
             f"""
             SELECT concept_id, near_duplicate_id, occurrence_id FROM {CONCEPT_OCCURRENCES}
@@ -412,7 +420,7 @@ def test_a_corrected_date_reimported_under_its_id_keeps_vectors(tmp_path: Path) 
     connection = _reprint_connection(tmp_path)
     prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
     assert [row[1] for row in _observations(connection)] == ["original"]
-    vectors = _state(connection)[1]
+    vectors = _state(connection)[-1]
 
     corrected = tmp_path / "corrected.csv"
     pd.DataFrame(
@@ -430,7 +438,7 @@ def test_a_corrected_date_reimported_under_its_id_keeps_vectors(tmp_path: Path) 
         ("original", "reprint", "2019-12"),
         ("lone", "lone", "2020-02"),
     ]
-    assert _state(connection)[1] == vectors
+    assert _state(connection)[-1] == vectors
 
 
 def test_date_axis_shows_only_the_bins_included_concepts_reach(tmp_path: Path) -> None:
@@ -449,3 +457,22 @@ def test_date_axis_shows_only_the_bins_included_concepts_reach(tmp_path: Path) -
     assert inputs.axis.keys == (2020 * 4, 2020 * 4 + 1, 2020 * 4 + 2)
     # Position axes keep every bin over the documents passing the filters.
     assert len(prepare_report_inputs(connection, bins="4").axis.keys) == 4
+
+
+def test_a_later_import_with_an_earlier_date_moves_the_group(tmp_path: Path) -> None:
+    connection = _reprint_connection(tmp_path)
+    prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
+    assert _observations(connection)[0][1:] == ("original", "original", "2020-01")
+    vectors = _state(connection)[-1]
+
+    later = tmp_path / "later.csv"
+    pd.DataFrame(
+        {"document_id": ["late-reprint"], "text": [REPRINT], "timestamp": ["2019-11-03"]}
+    ).to_csv(later, index=False)
+    ingest_corpus(connection, later, id_col="document_id", text_col="text")
+    run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+climate:concept=c"]))
+
+    prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
+    # The group keeps its vector-bearing original and is now dated by the new copy.
+    assert _observations(connection)[0][1:] == ("original", "late-reprint", "2019-11")
+    assert _state(connection)[-1] == vectors

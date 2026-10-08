@@ -467,6 +467,9 @@ def test_cli_ingest_restart_and_errors(tmp_path: Path) -> None:
     runner = CliRunner()
 
     failed = runner.invoke(app, ["ingest", str(bad), "--db", str(db)])
+    # The batch with a null ID is rejected before any document is written.
+    with duckdb.connect(str(db)) as check:
+        assert check.execute("SELECT count(*) FROM documents").fetchone() == (0,)
     refused = runner.invoke(app, ["ingest", str(good), "--db", str(db)])
     restarted = runner.invoke(app, ["ingest", str(good), "--db", str(db), "--restart"])
     replayed = runner.invoke(app, ["ingest", str(good), "--db", str(db)])
@@ -657,3 +660,69 @@ def test_databases_without_positions_must_be_rebuilt() -> None:
 
     with pytest.raises(RuntimeError, match="rebuild the database"):
         ensure_schema(connection)
+
+
+def test_resume_refuses_a_source_edited_in_place_after_a_crash(tmp_path: Path) -> None:
+    corpus = _corpus(tmp_path, count=5)
+    connection = _connection()
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _ingest(_CrashingConnection(connection, crash_at=2), corpus, rows_per_batch=2)
+
+    # Same path, different content: the fingerprint no longer matches.
+    _write(
+        corpus,
+        {
+            "document_id": [f"corpus.csv-{index}" for index in range(5)],
+            "text": [f"edited {index}" for index in range(5)],
+            "timestamp": ["2020-01-01"] * 5,
+        },
+    )
+
+    with pytest.raises(IngestError, match="is failed"):
+        _ingest(connection, corpus, rows_per_batch=2)
+    assert len(_documents(connection)) == 2
+
+
+def test_indexing_between_batches_of_an_unfinished_import_keeps_earlier_groups(
+    tmp_path: Path,
+) -> None:
+    from tracecc.indexing import run_occurrence_indexing_pipeline
+    from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
+
+    original = (
+        "Scientists presented new climate measurements from the polar stations showing "
+        "faster warming than the models had predicted for the decade."
+    )
+    reprint = original.replace("stations showing", "stations, showing")
+    corpus = _write(
+        tmp_path / "corpus.csv",
+        {
+            "document_id": ["a", "b", "c", "d"],
+            "text": [original, "The climate of the valley is mild.", reprint, "No keyword."],
+        },
+    )
+    connection = _connection()
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _ingest(_CrashingConnection(connection, crash_at=2), corpus, rows_per_batch=2)
+    with pytest.warns(UserWarning, match="results cover only the documents committed"):
+        run_occurrence_indexing_pipeline(connection, CLIMATE_RULES)
+
+    def groups() -> list[tuple]:
+        connection.execute(f"DROP TABLE IF EXISTS {CONCEPT_OCCURRENCES}")
+        ensure_concept_occurrences(connection)
+        return connection.execute(
+            f"""
+            SELECT document_id, near_duplicate_id, representative FROM {CONCEPT_OCCURRENCES}
+            ORDER BY document_id
+            """
+        ).fetchall()
+
+    before = groups()
+    _ingest(connection, corpus, rows_per_batch=2)  # Resumes and finishes the import.
+    run_occurrence_indexing_pipeline(connection, CLIMATE_RULES)
+    after = groups()
+
+    assert [row[0] for row in before] == ["a", "b"]
+    assert after[:2] == before
+    # The later reprint joins the earlier group without becoming its representative.
+    assert after[2] == ("c", before[0][1], False)
