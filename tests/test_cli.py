@@ -211,3 +211,31 @@ def test_legacy_category_flag_must_name_a_field(tmp_path) -> None:
 
     with pytest.raises(ResolutionError, match="without naming the field"):
         load_concept_rules(connection)
+
+
+def test_sense_report_states_its_ordering_filters_and_exclusions(tmp_path) -> None:
+    import duckdb
+    from refactor_fixture import build_fixture_database
+
+    db = tmp_path / "fixture.duckdb"
+    connection = duckdb.connect(str(db))
+    build_fixture_database(connection)
+    connection.close()
+    out = tmp_path / "report.html"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sense-report", "--db", str(db), "--out", str(out),
+            "--ordering", '$."publication date"', "--ranking-bin", "quarter",
+            "--filter", "$.source=Morning Post,Daily Echo,Evening Herald",
+            "--null-permutations", "0",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "date (detected): 100% of" in result.output
+    assert "year-only value in a finer-binned report: 1 of" in result.output
+    html = out.read_text(encoding="utf-8")
+    assert "Report settings" in html
+    assert "Filters: $.source=Morning Post,Daily Echo,Evening Herald" in html

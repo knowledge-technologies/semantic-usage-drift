@@ -17,7 +17,7 @@ from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ImportResult, ingest_corpus
 from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, embed_word_occurrences
-from tracecc.ordering import parse_ordering
+from tracecc.ordering import parse_ordering, resolve_document_coordinates
 from tracecc.report_data import (
     occurrence_context_examples,
     prepare_report_inputs,
@@ -276,6 +276,13 @@ def test_duckdb_cleanup_drops_large_date_gaps_and_empty_bodies(
         ("kept-exact", "2020-01-01 00:00:00"),
         ("kept-missing", "2024-05-22 05:17:33.877"),
     ]
+    coordinates = resolve_document_coordinates(
+        connection, parse_ordering("$.canonical_date:date")
+    )
+    assert coordinates.usable == 2
+    assert connection.execute(
+        "SELECT precision, bin_label FROM report_document_coordinates ORDER BY position"
+    ).fetchall() == [("datetime", "2020-01"), ("datetime", "2024-05")]
 
 
 def test_duckdb_native_ingestion_preserves_text_and_raw_metadata(tmp_path: Path) -> None:
@@ -504,7 +511,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
         prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
         concept_id="global_warming",
         start=pd.Timestamp("2020-01-01"),
-        end=pd.Timestamp("2020-01-02"),
+        end=pd.Timestamp("2020-02-01"),
         limit=1,
         context_words=4,
     )
@@ -544,7 +551,7 @@ def test_inventory_snippet_renders_exact_span() -> None:
     from tracecc.inventory.rendering import _render_example
 
     example = CommunityExample(
-        timestamp="2006-11-09",
+        label="2006-11-09",
         context_text="odnose z Rusijo. ZDA pa namerava sporočiti, da",
         highlight_start=17,
         highlight_end=20,
@@ -565,7 +572,7 @@ def test_inventory_snippet_offsets_survive_whitespace() -> None:
     context = "odnose z Rusijo.\nZDA pa namerava sporočiti"
     start = context.index("ZDA")
     example = CommunityExample(
-        timestamp="2006-11-09",
+        label="2006-11-09",
         context_text=context,
         highlight_start=start,
         highlight_end=start + len("ZDA"),

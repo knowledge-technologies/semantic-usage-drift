@@ -107,3 +107,34 @@ def test_merge_intervals_merges_overlapping_inclusive_days() -> None:
         (pd.Timestamp("2020-02-01"), pd.Timestamp("2020-02-02")),
     ]
     assert merged[0].display_end == "2020-01-10"
+
+
+def test_manual_selection_on_positions_never_uses_dates() -> None:
+    connection = _manual_connection()
+    inputs = prepare_report_inputs(connection)
+
+    analysis = analyze_manual_selection(
+        connection,
+        inputs,
+        concept_id="val",
+        baseline_periods=[{"start_position": 1, "end_position": 6}],
+        current_periods=[{"start_position": 7, "end_position": 12}],
+        sample_fraction=1.0,
+        min_sample=1,
+        max_sample=100,
+        snippet_top=1,
+    )
+
+    assert analysis.baseline.occurrence_count == analysis.current.occurrence_count == 6
+    assert analysis.baseline.intervals[0].display_end == "6"
+    assert "timestamp" not in analysis.snippets.columns
+    assert analysis.snippets["bin_label"].str.startswith("position").all()
+    assert analysis.snippets["passage_value"].tolist() == analysis.snippets[
+        "coordinate_value"
+    ].tolist()
+    with pytest.raises(ValueError, match="baseline selection is empty"):
+        analyze_manual_selection(
+            connection, inputs, concept_id="val", baseline_periods=BASELINE,
+            current_periods=CURRENT,
+        )
+    connection.close()

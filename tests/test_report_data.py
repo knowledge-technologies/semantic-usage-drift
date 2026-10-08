@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import duckdb
@@ -10,16 +11,17 @@ from refactor_fixture import build_fixture_database
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
-from tracecc.ordering import parse_ordering
+from tracecc.inventory.communities import _example_label
+from tracecc.ordering import ReportOrderingError, parse_filter, parse_ordering
 from tracecc.report_data import (
     MissingVectorsError,
-    ReportOrderingError,
     concepts_observed_in_periods,
     observed_concepts,
     occurrence_context_examples,
     occurrence_vectors,
     prepare_report_inputs,
     sample_occurrence_contexts,
+    sampled_observations,
 )
 from tracecc.resolution import CONCEPT_OCCURRENCES
 from tracecc.rules import rules_from_lines
@@ -37,8 +39,8 @@ REPRINT = (
 def _observations(connection) -> list[tuple]:
     return connection.execute(
         """
-        SELECT concept_id, embedding_document_id, coordinate_document_id, coordinate
-        FROM report_observations ORDER BY concept_id, coordinate
+        SELECT concept_id, embedding_document_id, coordinate_document_id, bin_label
+        FROM report_observations ORDER BY concept_id, bin
         """
     ).fetchall()
 
@@ -84,8 +86,8 @@ def test_date_ordering_dates_each_group_by_its_representative(tmp_path: Path) ->
         ("c", "lone", "lone"),
     ]
     assert connection.execute(
-        "SELECT DISTINCT precision, path FROM report_document_coordinates"
-    ).fetchall() == [("datetime", "$.timestamp")]
+        "SELECT DISTINCT precision FROM report_document_coordinates"
+    ).fetchall() == [("day",)]
     vectors = occurrence_vectors(
         connection,
         inputs,
@@ -104,10 +106,11 @@ def test_metadata_path_dates_groups_by_earliest_member_but_keeps_the_vector(
     inputs = prepare_report_inputs(connection, ordering=PUB_DATE)
 
     # The reprint's earlier date dates the group; the original keeps supplying the vector.
-    assert _observations(connection) == [
-        ("c", "original", "reprint", pd.Timestamp("2019-12-30").to_pydatetime()),
-    ]
-    assert inputs.undated_groups == 1
+    assert _observations(connection) == [("c", "original", "reprint", "2019-12")]
+    assert inputs.groups_without_value == 1
+    assert inputs.coordinates.kind_reason == (
+        "date (detected): 67% of 3 non-empty values parsed as dates"
+    )
     contexts = sample_occurrence_contexts(
         connection, inputs, concept_id="c", start="2019-12-01", end="2020-01-01"
     )
@@ -149,7 +152,7 @@ def test_reports_refuse_representatives_without_vectors(tmp_path: Path) -> None:
         prepare_report_inputs(connection, ordering=TIMESTAMP, concepts=["c"])
     assert prepare_report_inputs(
         connection, ordering=TIMESTAMP, concepts=["other"]
-    ).undated_groups == 0
+    ).groups_without_value == 0
 
 
 def test_fixture_reports_count_each_group_once() -> None:
@@ -206,7 +209,8 @@ def test_dates_are_read_wall_clock_from_metadata_at_report_time(tmp_path: Path) 
         {
             "document_id": ["a", "b"],
             "text": ["climate one", "the climate two"],
-            "published": ["2020-03-01T23:30:00.250+05:00", "2020-03-02T01:00:00Z"],
+            # In UTC, a would fall in April and b in March.
+            "published": ["2020-03-31T23:30:00.250-05:00", "2020-04-01T01:00:00+02:00"],
         }
     ).to_csv(corpus, index=False)
     connection = duckdb.connect(":memory:")
@@ -220,13 +224,206 @@ def test_dates_are_read_wall_clock_from_metadata_at_report_time(tmp_path: Path) 
         """
     )
 
-    # Without an ordering, reports use position, which they cannot use yet.
-    with pytest.raises(ReportOrderingError, match="'position' ordering"):
-        prepare_report_inputs(connection)
-    prepare_report_inputs(connection, ordering=parse_ordering("$.published"))
+    # Without an ordering, reports use position.
+    assert prepare_report_inputs(connection).kind == "position"
+    inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.published"))
 
-    # Offsets are ignored and fractional seconds kept.
-    assert [row[3] for row in _observations(connection)] == [
-        pd.Timestamp("2020-03-01 23:30:00.250").to_pydatetime(),
-        pd.Timestamp("2020-03-02 01:00:00").to_pydatetime(),
+    assert [row[2:] for row in _observations(connection)] == [("a", "2020-03"), ("b", "2020-04")]
+    assert "Timezone: dates are read wall-clock" in "\n".join(inputs.summary_lines())
+
+
+def _corpus(rows: list[dict[str, object]], *, embed: bool = True) -> duckdb.DuckDBPyConnection:
+    """Documents in position order: an ID, a text and any metadata fields."""
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    for position, row in enumerate(rows, start=1):
+        metadata = {key: value for key, value in row.items() if key not in {"id", "text"}}
+        connection.execute(
+            """
+            INSERT INTO documents (document_id, position, body, metadata, source_file)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [row["id"], position, row["text"], json.dumps(metadata), "test"],
+        )
+    run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+climate:concept=c"]))
+    if embed:
+        connection.execute(
+            """
+            INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+            SELECT occurrence_id, 'fake', 2, [1.0, 0.0] FROM occurrence_spans
+            """
+        )
+    return connection
+
+
+def _coordinates(connection) -> list[tuple]:
+    return connection.execute(
+        """
+        SELECT embedding_document_id, coordinate_document_id, bin_label, coordinate_raw,
+               embedding_raw, embedding_passes_filters
+        FROM report_observations ORDER BY bin, coordinate_position
+        """
+    ).fetchall()
+
+
+def _state(connection) -> tuple[list[tuple], list[tuple]]:
+    return (
+        connection.execute(
+            f"""
+            SELECT concept_id, near_duplicate_id, occurrence_id FROM {CONCEPT_OCCURRENCES}
+            WHERE representative ORDER BY ALL
+            """
+        ).fetchall(),
+        connection.execute(
+            "SELECT occurrence_id, vector, created_at FROM occurrence_embeddings ORDER BY 1"
+        ).fetchall(),
+    )
+
+
+def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path) -> None:
+    connection = _corpus(
+        [
+            {"id": "a", "text": ORIGINAL, "date": "2020-05-20", "source": "x"},
+            {"id": "b", "text": ORIGINAL, "date": "2020-05-03", "source": "y"},
+            {"id": "c", "text": REPRINT, "date": "2020-06-01T08:00:00", "source": "y"},
+            {"id": "d", "text": ORIGINAL, "date": "2020", "source": "y"},
+        ]
+    )
+    # Within May, a is earlier by position than b although b has the earlier day.
+    month = prepare_report_inputs(connection, ordering=parse_ordering("$.date"))
+    assert _coordinates(connection) == [("a", "a", "2020-05", "2020-05-20", "2020-05-20", True)]
+    assert month.groups_without_value == 0
+    before = _state(connection)
+    assert "year-only value in a finer-binned report: 1 of 4" in "\n".join(
+        month.summary_lines()
+    )
+    # A year report uses the year-only copy; position still breaks the tie.
+    prepare_report_inputs(connection, ordering=parse_ordering("$.date"), date_bin="year")
+    assert _coordinates(connection) == [("a", "a", "2020", "2020-05-20", "2020-05-20", True)]
+    # A filter excluding the embedded member keeps its vector; an eligible
+    # member supplies the coordinate and the passage keeps its own value.
+    filtered = prepare_report_inputs(
+        connection, ordering=parse_ordering("$.date"), filters=[parse_filter("$.source=y")]
+    )
+    assert _coordinates(connection) == [("a", "b", "2020-05", "2020-05-03", "2020-05-20", False)]
+    assert "Filters: $.source=y (3 documents pass)" in "\n".join(filtered.summary_lines())
+    # Examples show the passage's own raw value and the coordinate's source.
+    sampled = sampled_observations(connection, filtered, concept_id="c", sample_indices=[0])
+    assert _example_label(sampled.iloc[0]) == "2020-05-20 (group dated 2020-05-03 by b)"
+    members = connection.execute(
+        """
+        SELECT document_id, embedded, passes_filters, usable, bin_label
+        FROM report_group_members ORDER BY position
+        """
+    ).fetchall()
+    assert members == [
+        ("a", True, False, False, None),
+        ("b", False, True, True, "2020-05"),
+        ("c", False, True, True, "2020-06"),
+        ("d", False, True, False, None),
     ]
+    # Position orderings date the group by its earliest eligible member.
+    prepare_report_inputs(connection, filters=[parse_filter("$.source=y")], position_bins=2)
+    assert connection.execute(
+        "SELECT embedding_document_id, coordinate_document_id, coordinate_position, bin_label "
+        "FROM report_observations"
+    ).fetchall() == [("a", "b", 2, "positions 2-3")]
+    # No report setting changes the embedding representatives or vectors.
+    assert _state(connection) == before
+
+
+def test_filters_drop_groups_without_an_eligible_member(tmp_path: Path) -> None:
+    connection = _corpus(
+        [
+            {"id": "a", "text": ORIGINAL, "date": "2020-01-10", "source": "x"},
+            {"id": "b", "text": "A note on the climate of the valley.", "date": "2020-02-01",
+             "source": "y"},
+            {"id": "c", "text": "The climate of the coast.", "date": "unknown", "source": "y"},
+        {"id": "e", "text": "Nothing to see.", "date": "2020-03-01", "source": "z"},
+        ]
+    )
+
+    inputs = prepare_report_inputs(
+        connection, ordering=parse_ordering("$.date:date"), filters=[parse_filter("$.source=y")]
+    )
+
+    assert [row[:2] for row in _coordinates(connection)] == [("b", "b")]
+    assert (inputs.groups, inputs.filtered_groups, inputs.groups_without_value) == (3, 1, 1)
+    summary = "\n".join(inputs.summary_lines())
+    assert (
+        "value not parseable as a date: 1 of 2 passing the filters; for example c ('unknown')"
+        in summary
+    )
+    assert "Excluded concept groups without a usable value: 1 of 3." in summary
+    assert "Concept groups with no member passing the filters: 1 of 3." in summary
+    with pytest.raises(ReportOrderingError, match="of 3 groups, 3 have no member passing"):
+        prepare_report_inputs(
+            connection, ordering=parse_ordering("$.date:date"),
+            filters=[parse_filter("$.source=z")],
+        )
+
+
+def test_position_bins_do_not_depend_on_the_included_concepts(tmp_path: Path) -> None:
+    connection = _corpus(
+        [{"id": f"d{index}", "text": f"Entry {index} without the keyword."} for index in range(8)]
+        + [{"id": "late", "text": "Finally the climate."}]
+    )
+
+    everything = prepare_report_inputs(connection, position_bins=3)
+    other = prepare_report_inputs(connection, position_bins=3, concepts=["other"])
+
+    edges = (1, 4, 7, 10)
+    assert everything.coordinates.position_edges == other.coordinates.position_edges == edges
+    assert connection.execute("SELECT count(*) FROM report_observations").fetchone() == (0,)
+    prepare_report_inputs(connection, position_bins=3)
+    assert connection.execute(
+        "SELECT coordinate_position, bin, bin_label, bin_start FROM report_observations"
+    ).fetchall() == [(9, 2, "positions 7-9", None)]
+    summary = "\n".join(everything.summary_lines())
+    assert "3 equal-width position bins" in summary and "edges 1, 4, 7, 10" in summary
+    assert "Timezone" not in summary
+
+
+def test_position_periods_select_positions_and_date_periods_whole_bins(tmp_path: Path) -> None:
+    connection = _reprint_connection(tmp_path)
+
+    inputs = prepare_report_inputs(connection)
+    contexts = sample_occurrence_contexts(connection, inputs, concept_id="c", start=1, end=3)
+    assert contexts["document_id"].tolist() == ["original"]
+    assert contexts["timestamp"].isna().all()
+    with pytest.raises(ValueError, match="select positions, not dates"):
+        occurrence_vectors(
+            connection, inputs, concept_id="c",
+            start=pd.Timestamp("2020-01-01"), end=pd.Timestamp("2020-02-01"),
+        )
+    dated = prepare_report_inputs(connection, ordering=TIMESTAMP, date_bin="quarter")
+    with pytest.raises(ValueError, match="not a quarter boundary"):
+        occurrence_vectors(connection, dated, concept_id="c", start="2020-02-01", end="2020-04-01")
+    assert occurrence_vectors(
+        connection, dated, concept_id="c", start="2020-01-01", end="2020-04-01"
+    )["document_id"].tolist() == ["original", "lone"]
+
+
+def test_a_corrected_date_reimported_under_its_id_keeps_vectors(tmp_path: Path) -> None:
+    connection = _reprint_connection(tmp_path)
+    prepare_report_inputs(connection, ordering=PUB_DATE)
+    assert [row[1] for row in _observations(connection)] == ["original"]
+    vectors = _state(connection)[1]
+
+    corrected = tmp_path / "corrected.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["lone"],
+            "text": ["A short note on the climate of the valley."],
+            "timestamp": ["2020-02-01"],
+            "pub.date": ["2020-02-01"],
+        }
+    ).to_csv(corrected, index=False)
+    ingest_corpus(connection, corrected, id_col="document_id", text_col="text")
+
+    prepare_report_inputs(connection, ordering=PUB_DATE)
+    assert [row[1:] for row in _observations(connection)] == [
+        ("original", "reprint", "2019-12"),
+        ("lone", "lone", "2020-02"),
+    ]
+    assert _state(connection)[1] == vectors

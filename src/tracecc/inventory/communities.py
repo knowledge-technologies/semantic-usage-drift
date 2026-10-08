@@ -166,7 +166,7 @@ def _community_examples(
         occurrence_id = str(row.get("occurrence_id", ""))
         document_id = str(row.get("document_id", ""))
         loaded = context_examples.get(occurrence_id, {}) if context_examples is not None else {}
-        timestamp = _format_date(_timestamp(row["timestamp"]))
+        label = _example_label(row)
         term = str(loaded.get("term", row.get("term", fallback_term)))
         context_text = str(loaded.get("context_text", row.get("context_text", term)))
         highlight_start = _optional_int(loaded.get("highlight_start", row.get("highlight_start")))
@@ -177,7 +177,7 @@ def _community_examples(
         )
         examples.append(
             CommunityExample(
-                timestamp=timestamp,
+                label=label,
                 context_text=context_text,
                 highlight_start=highlight_start,
                 highlight_end=highlight_end,
@@ -201,9 +201,31 @@ def _optional_int(value: object) -> int | None:
     return int(cast(Any, value))
 
 
-def _timestamp(value: object) -> pd.Timestamp:
-    return cast(pd.Timestamp, pd.Timestamp(cast(Any, value)))
+def _example_label(row: pd.Series) -> str:
+    """The passage's own ordering value, and the coordinate source when it differs.
+
+    Rows from the report data layer carry raw values and positions; bare
+    frames with only a timestamp show its date.
+    """
+    if "coordinate_document_id" not in row.index:
+        return cast(pd.Timestamp, pd.Timestamp(cast(Any, row["timestamp"]))).strftime("%Y-%m-%d")
+    dated = "embedding_raw" in row.index and not _missing(row.get("coordinate_raw"))
+    if dated:
+        own = "no date" if _missing(row["embedding_raw"]) else str(row["embedding_raw"])
+        source = str(row["coordinate_raw"])
+    else:
+        own = f"position {int(row['embedding_position']):,}"
+        source = f"position {int(row['coordinate_position']):,}"
+    if str(row["coordinate_document_id"]) == str(row.get("document_id", "")):
+        return own
+    verb = "dated" if dated else "placed"
+    return f"{own} (group {verb} {source} by {row['coordinate_document_id']})"
 
 
-def _format_date(value: pd.Timestamp) -> str:
-    return value.strftime("%Y-%m-%d")
+def _missing(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(cast(Any, value)))
+    except (TypeError, ValueError):
+        return False

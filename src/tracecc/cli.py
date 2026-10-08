@@ -1,7 +1,8 @@
 """Command line interface for tracecc."""
 
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
 import typer
 
@@ -356,7 +357,8 @@ def sense_report(
         str,
         typer.Option(
             "--ranking-bin",
-            help="Shared calendar bin resolution for ranking: month, quarter, or year.",
+            help="Calendar bin dates are compared and ranked at: month, quarter, or year. "
+            "Year-only dates are excluded from month and quarter reports.",
         ),
     ] = "quarter",
     null_permutations: Annotated[
@@ -393,10 +395,23 @@ def sense_report(
         str | None,
         typer.Option(
             "--ordering",
-            help="Report ordering, a metadata JSON path such as '$.published:date'. "
-            "Default: position (ingestion order), which reports do not support yet.",
+            help="Report ordering: 'position' or a metadata JSON path, optionally typed, "
+            "such as '$.published:date'. A path's kind is detected from its values. "
+            "Default: position (ingestion order), which sense reports do not support yet.",
         ),
     ] = None,
+    filters: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--filter",
+            help="Equality filter 'PATH=V1,V2' on document metadata; values are OR-ed, "
+            "repeated filters AND-ed. A group counts if any qualifying member passes.",
+        ),
+    ] = None,
+    position_bins: Annotated[
+        int,
+        typer.Option("--position-bins", help="Equal-width bins for position orderings."),
+    ] = 20,
 ) -> None:
     """Render a whole-timeline sense-cluster report from occurrence embeddings."""
     from tracecc.inventory.rendering import render_timeline_sense_inventory_html
@@ -411,12 +426,23 @@ def sense_report(
         raise typer.BadParameter("--ranking-bin must be one of: month, quarter, year")
     if null_permutations < 0:
         raise typer.BadParameter("--null-permutations must be non-negative")
-    from tracecc.ordering import parse_ordering
+    if position_bins <= 0:
+        raise typer.BadParameter("--position-bins must be positive")
+    from tracecc.ordering import POSITION_ORDERING, DateBin, parse_filter, parse_ordering
 
     try:
-        explicit_ordering = None if ordering is None else parse_ordering(ordering)
+        report_ordering = POSITION_ORDERING if ordering is None else parse_ordering(ordering)
+        report_filters = [parse_filter(value) for value in filters or []]
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
+    if report_ordering.is_position:
+        # The HTML analysis still plots calendar bins only.
+        typer.echo(
+            "Error: sense reports cannot use the 'position' ordering yet; pass a date "
+            "ordering such as --ordering '$.published:date'",
+            err=True,
+        )
+        raise typer.Exit(1)
 
     from tracecc.report_data import (
         MissingVectorsError,
@@ -435,8 +461,11 @@ def sense_report(
         try:
             inputs = prepare_report_inputs(
                 connection,
-                ordering=explicit_ordering,
+                ordering=report_ordering,
                 concepts=None if concept_id is None else [concept_id],
+                date_bin=cast(DateBin, ranking_bin),
+                position_bins=position_bins,
+                filters=report_filters,
             )
         except ReportOrderingError as error:
             typer.echo(f"Error: {error}", err=True)
@@ -449,6 +478,9 @@ def sense_report(
                 err=True,
             )
             raise typer.Exit(1) from error
+        summary = inputs.summary_lines()
+        for line in summary:
+            typer.echo(line)
         concepts = observed_concepts(connection, inputs)
         inventories = []
         for index, concept in enumerate(concepts, start=1):
@@ -554,6 +586,7 @@ def sense_report(
                 ),
                 overview_rows=overview_rows,
                 sections=sections,
+                settings=summary,
             ),
             encoding="utf-8",
         )
@@ -600,6 +633,7 @@ def _sense_report_html(
     hero_meta: str,
     overview_rows: list[str],
     sections: list[str],
+    settings: Sequence[str] = (),
 ) -> str:
     from tracecc.report_styles import REPORT_CSS
 
@@ -645,6 +679,7 @@ def _sense_report_html(
             f"<p>{concept_count} concepts.</p>",
             f'<p class="heroMeta">{_html_escape(hero_meta)}</p>',
             "</header>",
+            _settings_html(settings),
             overview,
             *body,
             "</main>",
@@ -652,6 +687,13 @@ def _sense_report_html(
             "</html>",
         ]
     )
+
+
+def _settings_html(settings: Sequence[str]) -> str:
+    if not settings:
+        return ""
+    items = "".join(f"<li>{_html_escape(line)}</li>" for line in settings)
+    return f'<section class="legend"><h2>Report settings</h2><ul>{items}</ul></section>'
 
 
 def _html_escape(value: object) -> str:

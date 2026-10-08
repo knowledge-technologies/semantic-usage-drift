@@ -281,7 +281,7 @@ def _render_example(example: CommunityExample) -> str:
         )
     else:
         snippet = _centered_snippet(example.context_text, example.term)
-    label = " · ".join([example.timestamp, *example.fields])
+    label = " · ".join([example.label, *example.fields])
     timestamp = f'<span class="exampleTimestamp">{html_escape(label)}</span>'
     return f"{timestamp}{snippet}"
 

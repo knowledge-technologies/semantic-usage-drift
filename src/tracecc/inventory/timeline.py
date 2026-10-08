@@ -27,6 +27,7 @@ from tracecc.inventory.model import (
 from tracecc.inventory.scoring import _timeline_change_score
 from tracecc.report_data import (
     ReportInputs,
+    ReportOrderingError,
     observation_count,
     occurrence_context_examples,
     sampled_observations,
@@ -174,6 +175,10 @@ def timeline_sense_inventory_for_concept(
 
     ``show_fields`` are metadata JSON paths whose values label each example.
     """
+    if inputs.is_position:
+        raise ReportOrderingError(
+            "sense inventories cannot use the 'position' ordering yet; pass a date ordering"
+        )
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
         return None

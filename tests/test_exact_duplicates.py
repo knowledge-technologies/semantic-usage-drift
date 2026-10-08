@@ -61,8 +61,8 @@ def _spans(connection) -> list[tuple]:
 def _observations(connection) -> list[tuple]:
     return connection.execute(
         """
-        SELECT concept_id, embedding_document_id, coordinate_document_id, coordinate::DATE::TEXT
-        FROM report_observations ORDER BY concept_id, coordinate
+        SELECT concept_id, embedding_document_id, coordinate_document_id, coordinate_raw
+        FROM report_observations ORDER BY concept_id, bin
         """
     ).fetchall()
 

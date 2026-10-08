@@ -9,7 +9,9 @@ import numpy as np
 
 @dataclass(frozen=True)
 class CommunityExample:
-    timestamp: str
+    # Where the passage sits on the report ordering: its own raw value, and the
+    # group's coordinate source when another member supplies it.
+    label: str
     context_text: str
     highlight_start: int | None = None
     highlight_end: int | None = None

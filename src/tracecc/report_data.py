@@ -1,20 +1,22 @@
 """Report data layer: every query that reports read occurrences through.
 
-Report time comes from two prepared inputs; documents store no date:
+Report coordinates come from two prepared layers; documents store no date:
 
-- document coordinates (``document_id -> coordinate, precision, path``), and
+- document coordinates (``tracecc.ordering``): every document passing the
+  report filters with its raw value, precision and bin on the report ordering;
 - observations keyed by ``(concept_id, near_duplicate_id)``: one per concept and
-  near-duplicate group, carrying the embedding occurrence (the group's
-  concept representative, whose vector the group contributes) and the
-  document that supplies the group's coordinate.
+  near-duplicate group, carrying the embedding occurrence (the group's concept
+  representative, whose vector the group contributes, fixed before any report
+  setting applies) and the document that supplies the group's coordinate, with
+  provenance for both. ``report_group_members`` exposes every retained member.
 
-``prepare_report_inputs`` builds both with a minimal resolver: the report
-ordering (a report setting; position without one) names a scalar JSON metadata path
-whose values are cast to timestamps, wall-clock, ignoring any offset. Within a
-group the earliest usable member coordinate dates the observation, ties broken
-by ingestion position; groups without one are left out and counted.
-Representatives without a vector stop preparation, so no report silently drops
-them. Position and category orderings are not supported by reports yet.
+A group is observed when one of its qualifying members passes the filters and
+has a usable value. Its bin is the earliest bin among those members, ties
+broken by ingestion position, then span offsets and occurrence ID; that member
+is the coordinate document. Category eligibility is decided by concept
+resolution, so one physical occurrence can carry different coordinates for
+different concepts. Representatives without a vector stop preparation, so no
+report silently drops them.
 """
 
 from __future__ import annotations
@@ -29,7 +31,19 @@ import numpy as np
 import pandas as pd
 
 from tracecc.db import warn_if_import_incomplete
-from tracecc.ordering import POSITION_ORDERING, Ordering
+from tracecc.ordering import (
+    DEFAULT_DATE_BIN,
+    DEFAULT_POSITION_BINS,
+    DOCUMENT_COORDINATES,
+    POSITION_ORDERING,
+    TIMEZONE_POLICY,
+    DateBin,
+    DocumentCoordinates,
+    Ordering,
+    ReportFilter,
+    ReportOrderingError,
+    resolve_document_coordinates,
+)
 from tracecc.resolution import (
     CONCEPT_MEMBERS,
     CONCEPT_OCCURRENCES,
@@ -37,12 +51,19 @@ from tracecc.resolution import (
 )
 from tracecc.text import TextSpan, context_slice, context_window
 
-DOCUMENT_COORDINATES = "report_document_coordinates"
 REPORT_OBSERVATIONS = "report_observations"
+REPORT_GROUP_MEMBERS = "report_group_members"
+NEAR_DUPLICATE_POLICY = (
+    "each near-duplicate group counts once per concept; its vector comes from one fixed "
+    "embedded occurrence (the earliest by position), while members passing the filters "
+    "decide inclusion and the coordinate, so a filtered report does not promise that "
+    "the vector came from a member passing the filters"
+)
 
-
-class ReportOrderingError(ValueError):
-    """Raised when reports cannot use the requested ordering yet."""
+# A date period is a half-open (start, end) pair of timestamps and selects the
+# observations whose whole bin lies inside it; a position period is a half-open
+# (start, end) pair of positions and selects by the coordinate document's position.
+Period = tuple[pd.Timestamp, pd.Timestamp] | tuple[int, int]
 
 
 class MissingVectorsError(ValueError):
@@ -60,12 +81,93 @@ class MissingVectorsError(ValueError):
 
 @dataclass(frozen=True)
 class ReportInputs:
-    """Prepared coordinate and observation tables on one connection."""
+    """Prepared coordinate and observation tables on one connection.
 
-    ordering: Ordering
-    coordinates: str = DOCUMENT_COORDINATES
+    ``groups`` counts concept groups considered, ``filtered_groups`` those with
+    no member passing the filters and ``groups_without_value`` those whose
+    members pass the filters but have no usable value; neither is observed.
+    """
+
+    coordinates: DocumentCoordinates
+    groups: int = 0
+    filtered_groups: int = 0
+    groups_without_value: int = 0
+    incomplete_import: bool = False
     observations: str = REPORT_OBSERVATIONS
-    undated_groups: int = 0
+    members: str = REPORT_GROUP_MEMBERS
+
+    @property
+    def ordering(self) -> Ordering:
+        return self.coordinates.ordering
+
+    @property
+    def kind(self) -> str:
+        return self.coordinates.kind
+
+    @property
+    def is_position(self) -> bool:
+        return self.coordinates.kind == "position"
+
+    def summary_lines(self) -> list[str]:
+        """The report settings and exclusions, one plain-text statement per line."""
+        coordinates = self.coordinates
+        lines = [f"Ordering {coordinates.ordering.spec}: {coordinates.kind_reason}."]
+        if coordinates.kind == "position":
+            edges = ", ".join(f"{edge:,}" for edge in coordinates.position_edges)
+            lines.append(
+                f"Bins: {coordinates.bin_description} over the positions of the "
+                f"documents passing the filters; edges {edges}."
+            )
+            if coordinates.source_files > 1:
+                lines.append(
+                    f"Warning: corpus order mixes {coordinates.source_files} source files; "
+                    "file order can be arbitrary and is not evidence of chronology. "
+                    "Prefer a date ordering or reorder positions by a field."
+                )
+        else:
+            lines.append(
+                f"Bins: {coordinates.bin_description}; a group's bin is the earliest bin "
+                "among its members passing the filters, ties broken by position."
+            )
+            lines.append(f"Timezone: {TIMEZONE_POLICY}.")
+        if coordinates.filters:
+            listed = " AND ".join(item.spec for item in coordinates.filters)
+            lines.append(
+                f"Filters: {listed} ({coordinates.documents:,} documents pass); a group "
+                "counts if any of its qualifying members passes."
+            )
+        else:
+            lines.append("Filters: none.")
+        for item in coordinates.excluded:
+            examples = ", ".join(
+                document_id if raw is None else f"{document_id} ({raw!r})"
+                for document_id, raw in item.examples
+            )
+            lines.append(
+                f"Excluded documents, {_EXCLUSIONS[item.reason]}: {item.count:,} of "
+                f"{coordinates.documents:,} passing the filters; for example {examples}."
+            )
+        if self.groups_without_value:
+            lines.append(
+                f"Excluded concept groups without a usable value: "
+                f"{self.groups_without_value:,} of {self.groups:,}."
+            )
+        if self.filtered_groups:
+            lines.append(
+                f"Concept groups with no member passing the filters: "
+                f"{self.filtered_groups:,} of {self.groups:,}."
+            )
+        lines.append(f"Near duplicates: {NEAR_DUPLICATE_POLICY}.")
+        if self.incomplete_import:
+            lines.append("Warning: the latest import is incomplete.")
+        return lines
+
+
+_EXCLUSIONS = {
+    "missing": "missing value",
+    "unparseable": "value not parseable as a date",
+    "year only": "year-only value in a finer-binned report",
+}
 
 
 def prepare_report_inputs(
@@ -73,106 +175,158 @@ def prepare_report_inputs(
     *,
     ordering: Ordering | None = None,
     concepts: Collection[str] | None = None,
+    date_bin: DateBin = DEFAULT_DATE_BIN,
+    position_bins: int = DEFAULT_POSITION_BINS,
+    filters: Sequence[ReportFilter] = (),
 ) -> ReportInputs:
-    """Resolve document coordinates and per-group observations for reports.
+    """Resolve document coordinates and per-group observations for a report.
 
-    ``ordering`` defaults to position. Its path is a JSON path into document
-    metadata, passed as a
-    query parameter, so ``$."pub.date"`` quoting works. ``concepts`` limits
+    ``ordering`` defaults to position. ``date_bin`` (month, quarter or year) is
+    the bin dates are compared at; ``position_bins`` the number of equal-width
+    position bins. ``filters`` select eligible members. ``concepts`` limits
     observations to those concepts. Concepts are resolved with the stored rules
     unless the caller already resolved them on this connection. Raises
-    ``ReportOrderingError`` for orderings reports cannot use yet and
+    ``ReportOrderingError`` for orderings reports cannot use and
     ``MissingVectorsError`` when an observation's embedding occurrence has no
     vector.
     """
     if ordering is None:
         ordering = POSITION_ORDERING
-    if ordering.path is None or ordering.kind == "category":
-        raise ReportOrderingError(
-            f"Reports cannot use the {ordering.spec!r} ordering yet; pass a date "
-            "ordering such as --ordering '$.published:date'"
-        )
-    warn_if_import_incomplete(connection)
+    incomplete = warn_if_import_incomplete(connection)
     ensure_concept_occurrences(connection)
-    connection.execute(
-        f"""
-        CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
-        SELECT d.document_id,
-               TRY_CAST(json_extract_string(d.metadata, ?) AS TIMESTAMP) AS coordinate,
-               'datetime' AS precision, ? AS path
-        FROM documents d
-        WHERE d.document_id IN (SELECT DISTINCT document_id FROM {CONCEPT_MEMBERS})
-        """,
-        [ordering.path, ordering.path],
+    coordinates = resolve_document_coordinates(
+        connection,
+        ordering,
+        date_bin=date_bin,
+        position_bins=position_bins,
+        filters=filters,
     )
     wanted = None if concepts is None else sorted(set(concepts))
-    # Members (every qualifying exact copy of every occurrence in the group) are
-    # ordered as the representative is chosen; the earliest dated member
-    # supplies the group's coordinate.
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {REPORT_GROUP_MEMBERS} AS
+        SELECT c.concept_id, c.near_duplicate_id, c.occurrence_id, c.char_start, c.char_end,
+               c.representative AND m.document_id = c.document_id AS embedded,
+               m.document_id, m.position,
+               k.document_id IS NOT NULL AS passes_filters,
+               coalesce(k.status = 'usable', false) AS usable,
+               k.raw, k.precision, k.bin, k.bin_label, k.bin_start, k.bin_end
+        FROM {CONCEPT_OCCURRENCES} c
+        JOIN {CONCEPT_MEMBERS} m USING (concept_id, occurrence_id)
+        LEFT JOIN {DOCUMENT_COORDINATES} k ON k.document_id = m.document_id
+        WHERE $concepts::TEXT[] IS NULL OR list_contains($concepts::TEXT[], c.concept_id)
+        """,
+        {"concepts": wanted},
+    )
+    # The representative row (the embedded occurrence) exists for every group;
+    # the earliest usable member at the report's bin supplies the coordinate.
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE {REPORT_OBSERVATIONS} AS
-        WITH occurrences AS (
-            SELECT * FROM {CONCEPT_OCCURRENCES}
-            WHERE ?::TEXT[] IS NULL OR list_contains(?::TEXT[], concept_id)
+        WITH coordinate AS (
+            SELECT * FROM {REPORT_GROUP_MEMBERS}
+            WHERE usable
+            QUALIFY row_number() OVER (
+                PARTITION BY concept_id, near_duplicate_id
+                ORDER BY bin, position, char_start, char_end, occurrence_id
+            ) = 1
         ),
-        members AS (
-            SELECT c.concept_id, c.near_duplicate_id, c.occurrence_id, c.char_start,
-                   c.char_end, m.document_id, m.position, k.coordinate
-            FROM occurrences c
-            JOIN {CONCEPT_MEMBERS} m USING (concept_id, occurrence_id)
-            LEFT JOIN {DOCUMENT_COORDINATES} k ON k.document_id = m.document_id
-        ),
-        dated AS (
-            SELECT concept_id, near_duplicate_id, document_id, coordinate,
-                   row_number() OVER (
-                       PARTITION BY concept_id, near_duplicate_id
-                       ORDER BY coordinate, position, char_start, char_end, occurrence_id
-                   ) AS rank
-            FROM members
-            WHERE coordinate IS NOT NULL
+        reach AS (
+            SELECT concept_id, near_duplicate_id, bool_or(passes_filters) AS passes_filters
+            FROM {REPORT_GROUP_MEMBERS}
+            GROUP BY ALL
         )
-        SELECT r.concept_id, r.near_duplicate_id,
+        SELECT r.concept_id, r.near_duplicate_id, $kind AS ordering_kind,
+               k.bin, k.bin_label, k.bin_start, k.bin_end,
                r.occurrence_id AS embedding_occurrence_id,
                r.document_id AS embedding_document_id,
-               dated.document_id AS coordinate_document_id,
-               dated.coordinate
-        FROM occurrences r
-        LEFT JOIN dated
-          ON dated.concept_id = r.concept_id AND dated.near_duplicate_id = r.near_duplicate_id
-         AND dated.rank = 1
+               d.position AS embedding_position,
+               CASE WHEN $path IS NOT NULL
+                    THEN json_extract_string(d.metadata, $path) END AS embedding_raw,
+               coalesce(e.passes_filters, false) AS embedding_passes_filters,
+               k.document_id AS coordinate_document_id,
+               k.position AS coordinate_position,
+               k.raw AS coordinate_raw,
+               k.precision AS coordinate_precision,
+               reach.passes_filters
+        FROM {CONCEPT_OCCURRENCES} r
+        JOIN documents d ON d.document_id = r.document_id
+        JOIN reach USING (concept_id, near_duplicate_id)
+        LEFT JOIN coordinate k USING (concept_id, near_duplicate_id)
+        LEFT JOIN {REPORT_GROUP_MEMBERS} e
+          ON e.concept_id = r.concept_id AND e.occurrence_id = r.occurrence_id
+         AND e.document_id = r.document_id
         WHERE r.representative
+          AND ($concepts::TEXT[] IS NULL OR list_contains($concepts::TEXT[], r.concept_id))
         """,
-        [wanted, wanted],
+        {"concepts": wanted, "kind": coordinates.kind, "path": ordering.path},
     )
-    undated = int(
-        connection.execute(
-            f"SELECT count(*) FROM {REPORT_OBSERVATIONS} WHERE coordinate IS NULL"
-        ).fetchone()[0]
-    )
+    groups, filtered, without_value = connection.execute(
+        f"""
+        SELECT count(*), count(*) FILTER (WHERE NOT passes_filters),
+               count(*) FILTER (WHERE passes_filters AND bin IS NULL)
+        FROM {REPORT_OBSERVATIONS}
+        """
+    ).fetchone()
+    connection.execute(f"DELETE FROM {REPORT_OBSERVATIONS} WHERE bin IS NULL")
+    connection.execute(f"ALTER TABLE {REPORT_OBSERVATIONS} DROP COLUMN passes_filters")
+    if groups and filtered + without_value == groups:
+        raise ReportOrderingError(
+            f"No concept group has a member passing the filters with a usable value on "
+            f"the ordering {ordering.spec!r}: of {groups:,} groups, {filtered:,} have no "
+            f"member passing the filters and {without_value:,} no usable value"
+        )
     missing = missing_observation_vectors(connection)
     if missing:
         raise MissingVectorsError(missing)
-    connection.execute(f"DELETE FROM {REPORT_OBSERVATIONS} WHERE coordinate IS NULL")
-    return ReportInputs(ordering, undated_groups=undated)
+    return ReportInputs(
+        coordinates,
+        groups=int(groups),
+        filtered_groups=int(filtered),
+        groups_without_value=int(without_value),
+        incomplete_import=incomplete,
+    )
 
 
 def missing_observation_vectors(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:
     """Count prepared observations whose embedding occurrence has no vector, per concept.
 
-    Groups without a usable coordinate need no vector and are not counted.
+    Groups without a usable coordinate are not observations and need no vector.
     """
     rows = connection.execute(
         f"""
         SELECT o.concept_id, count(*)
         FROM {REPORT_OBSERVATIONS} o
         ANTI JOIN occurrence_embeddings e ON e.occurrence_id = o.embedding_occurrence_id
-        WHERE o.coordinate IS NOT NULL
         GROUP BY o.concept_id
         ORDER BY count(*) DESC, o.concept_id
         """
     ).fetchall()
     return {str(concept): int(count) for concept, count in rows}
+
+
+def _period_clause(inputs: ReportInputs, alias: str = "") -> str:
+    """SQL selecting observations in the half-open period ``[?, ?)``."""
+    if inputs.is_position:
+        return f"{alias}coordinate_position >= ? AND {alias}coordinate_position < ?"
+    return f"{alias}bin_start >= ? AND {alias}bin_end <= ?"
+
+
+def _period_values(inputs: ReportInputs, period: Sequence[object]) -> list[object]:
+    start, end = period
+    if inputs.is_position:
+        if isinstance(start, pd.Timestamp) or isinstance(end, pd.Timestamp):
+            raise ValueError("position orderings select positions, not dates")
+        return [int(cast(int, start)), int(cast(int, end))]
+    bounds = [pd.Timestamp(cast(str, start)), pd.Timestamp(cast(str, end))]
+    date_bin = inputs.coordinates.date_bin
+    months = {"month": 1, "quarter": 3, "year": 12}[date_bin or "month"]
+    for bound in bounds:
+        if bound != bound.normalize() or bound.day != 1 or (bound.month - 1) % months:
+            raise ValueError(
+                f"{bound} is not a {date_bin} boundary; date periods select whole bins"
+            )
+    return list(bounds)
 
 
 def observed_concepts(connection: duckdb.DuckDBPyConnection, inputs: ReportInputs) -> list[str]:
@@ -191,14 +345,14 @@ def concepts_observed_in_periods(
     connection: duckdb.DuckDBPyConnection,
     inputs: ReportInputs,
     *,
-    periods: Sequence[tuple[pd.Timestamp, pd.Timestamp]],
+    periods: Sequence[Period],
     min_observations: int,
 ) -> list[str]:
     """Concepts with at least ``min_observations`` in every half-open period."""
     if not periods:
         return []
     counts = ", ".join(
-        f"count(*) FILTER (WHERE coordinate >= ? AND coordinate < ?) AS period_{index}"
+        f"count(*) FILTER (WHERE {_period_clause(inputs)}) AS period_{index}"
         for index in range(len(periods))
     )
     having = " AND ".join(f"period_{index} >= ?" for index in range(len(periods)))
@@ -211,7 +365,7 @@ def concepts_observed_in_periods(
         ORDER BY concept_id
         """,
         [
-            *[value for start, end in periods for value in (start, end)],
+            *[value for period in periods for value in _period_values(inputs, period)],
             *[min_observations] * len(periods),
         ],
     ).fetchall()
@@ -229,6 +383,17 @@ def observation_count(
     )
 
 
+_ORDER = "bin, coordinate_position, embedding_occurrence_id"
+# Coordinate and provenance columns every observation query returns. For date
+# orderings ``timestamp`` is the start of the observation's bin (a bin
+# boundary, never a filled-in date); position orderings have none.
+_COORDINATE_COLUMNS = """
+    {r}bin, {r}bin_label, {r}bin_start AS timestamp,
+    {r}coordinate_document_id, {r}coordinate_position, {r}coordinate_raw,
+    {r}embedding_position, {r}embedding_raw, {r}embedding_passes_filters
+"""
+
+
 def sampled_observations(
     connection: duckdb.DuckDBPyConnection,
     inputs: ReportInputs,
@@ -236,35 +401,30 @@ def sampled_observations(
     concept_id: str,
     sample_indices: Sequence[int],
 ) -> pd.DataFrame:
-    """Observations at the given positions in coordinate order, with vectors.
+    """Observations at the given indices in ordering order, with vectors.
 
-    ``timestamp`` is the observation's coordinate; ``document_id`` is the
-    embedding occurrence's document.
+    ``document_id`` is the embedding occurrence's document; the coordinate
+    columns describe the group's coordinate and its source.
     """
     connection.register(
-        "_tracecc_timeline_sample_indices", pd.DataFrame({"idx": list(sample_indices)})
+        "_tracecc_sample_indices", pd.DataFrame({"idx": list(sample_indices)})
     )
     try:
         frame = connection.execute(
             f"""
             WITH ordered AS (
-                SELECT
-                    row_number() OVER (
-                        ORDER BY coordinate, embedding_document_id, embedding_occurrence_id
-                    ) - 1 AS idx,
-                    *
+                SELECT row_number() OVER (ORDER BY {_ORDER}) - 1 AS idx, *
                 FROM {inputs.observations}
                 WHERE concept_id = ?
             )
             SELECT
                 ordered.embedding_occurrence_id AS occurrence_id,
                 ordered.embedding_document_id AS document_id,
-                ordered.coordinate AS timestamp,
-                ordered.coordinate_document_id,
+                {_COORDINATE_COLUMNS.format(r="ordered.")},
                 e.vector,
                 o.matched_text AS term
             FROM ordered
-            JOIN _tracecc_timeline_sample_indices s USING (idx)
+            JOIN _tracecc_sample_indices s USING (idx)
             JOIN occurrence_embeddings e ON e.occurrence_id = ordered.embedding_occurrence_id
             JOIN occurrence_spans o ON o.occurrence_id = ordered.embedding_occurrence_id
             ORDER BY ordered.idx
@@ -272,7 +432,7 @@ def sampled_observations(
             [concept_id],
         ).fetchdf()
     finally:
-        connection.unregister("_tracecc_timeline_sample_indices")
+        connection.unregister("_tracecc_sample_indices")
     return frame
 
 
@@ -281,28 +441,29 @@ def occurrence_vectors(
     inputs: ReportInputs,
     *,
     concept_id: str,
-    start: pd.Timestamp,
-    end: pd.Timestamp,
+    start: object,
+    end: object,
 ) -> pd.DataFrame:
-    """A concept's observations dated in ``[start, end)``, with vectors and text."""
-    frame = connection.execute(
+    """A concept's observations in the period ``[start, end)``, with vectors and text.
+
+    Dates select observations whose bin lies inside the period; positions select
+    by the coordinate document's position.
+    """
+    return connection.execute(
         f"""
         SELECT r.embedding_occurrence_id AS occurrence_id,
-            r.embedding_document_id AS document_id, r.coordinate AS timestamp,
-            r.coordinate_document_id, o.matched_text AS term, d.body AS context_text, e.vector
+            r.embedding_document_id AS document_id,
+            {_COORDINATE_COLUMNS.format(r="r.")},
+            o.matched_text AS term, d.body AS context_text, e.vector
         FROM {inputs.observations} r
         JOIN occurrence_spans o ON o.occurrence_id = r.embedding_occurrence_id
         JOIN occurrence_embeddings e ON e.occurrence_id = r.embedding_occurrence_id
         JOIN documents d ON d.document_id = r.embedding_document_id
-        WHERE r.concept_id = ? AND r.coordinate >= ? AND r.coordinate < ?
-        ORDER BY r.coordinate, r.embedding_occurrence_id
+        WHERE r.concept_id = ? AND {_period_clause(inputs, "r.")}
+        ORDER BY {", ".join(f"r.{column.strip()}" for column in _ORDER.split(","))}
         """,
-        [concept_id, start, end],
+        [concept_id, *_period_values(inputs, (start, end))],
     ).fetchdf()
-    if frame.empty:
-        return frame
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"])
-    return frame
 
 
 def occurrence_context_examples(
@@ -371,15 +532,16 @@ def sample_occurrence_contexts(
     inputs: ReportInputs,
     *,
     concept_id: str,
-    start: pd.Timestamp | str,
-    end: pd.Timestamp | str,
+    start: object,
+    end: object,
     limit: int = 20,
     context_words: int = 8,
     show_fields: Sequence[str] = (),
 ) -> pd.DataFrame:
-    """Sample a concept's observations dated in ``[start, end)`` with their contexts.
+    """Sample a concept's observations in the period ``[start, end)`` with their contexts.
 
-    Each ``show_fields`` metadata path adds a column named after the path.
+    Periods select as in ``occurrence_vectors``. Each ``show_fields`` metadata
+    path adds a column named after the path.
     """
     if limit <= 0:
         raise ValueError("limit must be positive")
@@ -390,8 +552,7 @@ def sample_occurrence_contexts(
             r.concept_id,
             substring(d.body, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
             o.document_id,
-            r.coordinate AS timestamp,
-            r.coordinate_document_id,
+            {_COORDINATE_COLUMNS.format(r="r.")},
             o.char_start,
             o.char_end,
             d.title,
@@ -400,24 +561,16 @@ def sample_occurrence_contexts(
         FROM {inputs.observations} r
         JOIN occurrence_spans o ON o.occurrence_id = r.embedding_occurrence_id
         JOIN documents d ON d.document_id = o.document_id
-        WHERE r.concept_id = ? AND r.coordinate >= ? AND r.coordinate < ?
-        ORDER BY r.coordinate, o.occurrence_id
+        WHERE r.concept_id = ? AND {_period_clause(inputs, "r.")}
+        ORDER BY {", ".join(f"r.{column.strip()}" for column in _ORDER.split(","))}
         LIMIT ?
         """,
-        [list(show_fields), concept_id, pd.Timestamp(start), pd.Timestamp(end), limit],
+        [list(show_fields), concept_id, *_period_values(inputs, (start, end)), limit],
     ).fetchdf()
     if rows.empty:
         return pd.DataFrame(
             columns=[
-                "occurrence_id",
-                "concept_id",
-                "matched_text",
-                "document_id",
-                "timestamp",
-                "coordinate_document_id",
-                "char_start",
-                "char_end",
-                "title",
+                *[column for column in rows.columns if column not in {"text", "fields"}],
                 *show_fields,
                 "snippet",
                 "display_snippet",

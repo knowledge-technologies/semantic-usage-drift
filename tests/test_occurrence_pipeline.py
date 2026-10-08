@@ -723,9 +723,9 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
         connection,
         prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
         concept_id="alpha",
-        start="2020-01-03",
-        end="2020-01-05",
-        limit=5,
+        start="2020-01-01",
+        end="2020-02-01",
+        limit=20,
     )
     representatives = connection.execute(
         f"SELECT count(DISTINCT occurrence_id) FROM {CONCEPT_OCCURRENCES} WHERE representative"
@@ -1050,7 +1050,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
         prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
         concept_id="alpha",
         start="2020-01-01",
-        end="2020-01-02",
+        end="2020-02-01",
         limit=1,
         context_words=2,
         show_fields=["$.media_name", "$.language"],
@@ -1067,7 +1067,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
         prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
         concept_id="alpha",
         start="2020-01-01",
-        end="2020-01-02",
+        end="2020-02-01",
     ).columns.str.cat()
 
 
@@ -1200,7 +1200,7 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
         prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
         concept_id=lemma,
         start="2020-01-01",
-        end="2020-01-03",
+        end="2020-02-01",
         limit=10,
     )
 

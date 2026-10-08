@@ -378,7 +378,7 @@ def render_report(analyses: list[ManualSenseAnalysis]) -> str:
         )
         snippets = "".join(
             f"<li><strong>{html.escape(str(row.side))}</strong> "
-            f"({html.escape(str(row.timestamp))}): {html.escape(str(row.snippet))}</li>"
+            f"({html.escape(str(row.passage_value))}): {html.escape(str(row.snippet))}</li>"
             for row in analysis.snippets.itertuples(index=False)
         )
         sections.append(
