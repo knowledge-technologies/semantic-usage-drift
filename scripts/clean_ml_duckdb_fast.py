@@ -69,6 +69,7 @@ NOT (
     ) + INTERVAL 6 MONTH
 )
 """
+EMPTY_BODY_SQL = "regexp_full_match(COALESCE(body, ''), '\\s*')"
 
 
 def default_input_paths() -> list[Path]:
@@ -197,8 +198,12 @@ def load_all_shards(
     return int(connection.execute("SELECT count(*) FROM _ml_clean_raw").fetchone()[0])
 
 
-def clean_loaded_shards(connection: duckdb.DuckDBPyConnection) -> None:
-    """Materialize cleaned rows for all loaded shards."""
+def clean_loaded_shards(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:
+    """Materialize cleaned rows for all loaded shards and return dropped counts.
+
+    Rows are dropped when published and created are more than six months apart,
+    or when the body is missing or blank after cleaning.
+    """
     connection.execute(
         "CREATE OR REPLACE TEMP TABLE _ml_cleaned AS "
         + cleaned_select_sql(
@@ -207,8 +212,19 @@ def clean_loaded_shards(connection: duckdb.DuckDBPyConnection) -> None:
             include_internal=True,
             clean_text=True,
         )
-        + f" WHERE {PUBLISHED_CREATED_GAP_FILTER_SQL}"
     )
+    dropped = {}
+    for reason, condition in (
+        ("published/created gap over six months", f"NOT ({PUBLISHED_CREATED_GAP_FILTER_SQL})"),
+        ("empty body", EMPTY_BODY_SQL),
+    ):
+        dropped[reason] = int(
+            connection.execute(
+                f"SELECT count(*) FROM _ml_cleaned WHERE {condition}"
+            ).fetchone()[0]
+        )
+        connection.execute(f"DELETE FROM _ml_cleaned WHERE {condition}")
+    return dropped
 
 
 def export_cleaned(
@@ -266,8 +282,10 @@ def main() -> None:
         )
 
         clean_started = time.perf_counter()
-        clean_loaded_shards(connection)
+        dropped = clean_loaded_shards(connection)
         print(f"Materialized cleaned rows in {time.perf_counter() - clean_started:.1f}s")
+        for reason, count in dropped.items():
+            print(f"Dropped {count} rows: {reason}")
 
         export_started = time.perf_counter()
         exported_rows = export_cleaned(connection, args.output)

@@ -203,7 +203,7 @@ def test_default_target_file_excludes_tesla_document_blacklist_variants() -> Non
         assert resolve_text_occurrences(text, rule_set) == []
 
 
-def test_duckdb_cleanup_drops_rows_when_published_created_gap_exceeds_six_months(
+def test_duckdb_cleanup_drops_large_date_gaps_and_empty_bodies(
     tmp_path: Path,
 ) -> None:
     source = tmp_path / "ml-kw-match-00.csv"
@@ -234,12 +234,26 @@ def test_duckdb_cleanup_drops_rows_when_published_created_gap_exceeds_six_months
                 "body": "Body",
                 "created": "2020-07-02T00:00:00.000Z",
             },
+            *[
+                {
+                    "uuid": f"empty-{index}",
+                    "published": "2020-01-01T00:00:00.000Z",
+                    "categories": "['zda']",
+                    "title": "Title",
+                    "body": body,
+                }
+                # Missing, blank, and left empty once OCR artifacts are removed.
+                for index, body in enumerate([None, " \t\n ", "\u00a0[]{}<>"])
+            ],
         ]
     ).to_csv(source, index=False)
     connection = duckdb.connect(":memory:")
     try:
         ml_clean_script.load_all_shards(connection, [source])
-        ml_clean_script.clean_loaded_shards(connection)
+        assert ml_clean_script.clean_loaded_shards(connection) == {
+            "published/created gap over six months": 1,
+            "empty body": 3,
+        }
         assert ml_clean_script.export_cleaned(connection, output) == 2
     finally:
         connection.close()
