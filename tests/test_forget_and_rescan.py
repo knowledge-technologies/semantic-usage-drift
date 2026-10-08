@@ -9,7 +9,7 @@ import duckdb
 import pandas as pd
 from refactor_fixture import HashEmbedder
 
-import tracecc.occurrences as occurrences_module
+import tracecc.dedup as dedup_module
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
@@ -94,13 +94,13 @@ def test_editing_a_group_anchor_forgets_its_rows_and_regroups_once(
         "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
     ).fetchone() == (1,)
     calls: list[int] = []
-    real_group = occurrences_module.group_occurrences
+    real_group = dedup_module.group_occurrences
 
     def counting_group(*args, **kwargs):
         calls.append(1)
         return real_group(*args, **kwargs)
 
-    monkeypatch.setattr(occurrences_module, "group_occurrences", counting_group)
+    monkeypatch.setattr(dedup_module, "group_occurrences", counting_group)
     # The edited document is scanned as new input; the copy now represents the old group.
     assert _index_and_embed(connection, rules) == 2
     assert _representatives(connection) == ["first", "second"]

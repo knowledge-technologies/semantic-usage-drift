@@ -9,8 +9,8 @@ import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
+import tracecc.dedup as dedup_module
 import tracecc.ingest as ingest_module
-import tracecc.occurrences as occurrences_module
 from tracecc.cli import app
 from tracecc.db import ensure_schema
 from tracecc.ingest import (
@@ -628,13 +628,13 @@ def test_date_update_is_an_ordinary_metadata_edit(tmp_path: Path, monkeypatch) -
         "SELECT metadata->>'timestamp' FROM documents WHERE document_id = 'b'"
     ).fetchone() == ("2019-12-31",)
     calls: list[int] = []
-    real_group = occurrences_module.group_occurrences
+    real_group = dedup_module.group_occurrences
 
     def counting_group(*args, **kwargs):
         calls.append(1)
         return real_group(*args, **kwargs)
 
-    monkeypatch.setattr(occurrences_module, "group_occurrences", counting_group)
+    monkeypatch.setattr(dedup_module, "group_occurrences", counting_group)
     assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 0
     assert calls == []
 

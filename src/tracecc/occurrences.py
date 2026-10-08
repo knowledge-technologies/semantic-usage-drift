@@ -23,7 +23,6 @@ from tracecc.db import (
     update_exact_membership,
     warn_if_import_incomplete,
 )
-from tracecc.dedup import DEDUP_CONFIG, group_occurrences
 from tracecc.lexical import slovene_lemma
 from tracecc.matcher import _matches, _surface_target_regex
 from tracecc.pipeline_state import load_step_state, record_step_state
@@ -34,7 +33,6 @@ from tracecc.text import normalize_for_match, normalize_for_match_with_offsets
 ScanKind = Literal["occurrence", "context"]
 ScanMode = Literal["regex", "token_surface", "token_lemma"]
 INDEX_STEP = "occurrence-patterns"
-GROUPS_STEP = "occurrence-groups"
 INDEX_VERSION = "occurrence-scan-v1"
 
 
@@ -60,7 +58,6 @@ class OccurrenceIndexResult:
     scanned_documents: int
     new_patterns: int
     new_occurrences: int
-    groups: int
 
 
 def is_context_rule(rule: TargetRule) -> bool:
@@ -399,7 +396,11 @@ def index_occurrences(
     index_workers: int = 1,
     show_progress: bool = False,
 ) -> OccurrenceIndexResult:
-    """Index occurrences for every pattern of the rule set, then regroup duplicates.
+    """Index occurrences for every pattern of the rule set.
+
+    Only exact-duplicate representatives are scanned. New spans are stored
+    ungrouped; near-duplicate grouping runs lazily before concepts are resolved
+    (``tracecc.dedup.ensure_grouped``).
 
     New and changed documents are scanned for all patterns; already scanned
     documents only for patterns added since the last run. Concept names, deny
@@ -482,9 +483,6 @@ def index_occurrences(
                     for future in done:
                         store(future.result())
 
-        dirty = int(connection.execute(
-            "SELECT count(*) FROM _tracecc_scan_ids WHERE dirty"
-        ).fetchone()[0])
         connection.execute(
             """
             INSERT INTO scanned_documents
@@ -492,18 +490,6 @@ def index_occurrences(
             """
         )
         after = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
-        ungrouped = int(connection.execute(
-            "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
-        ).fetchone()[0])
-        grouped_with = load_step_state(connection, step_name=GROUPS_STEP)
-        recipe_changed = grouped_with is None or grouped_with.config != DEDUP_CONFIG
-        if after != before or dirty or ungrouped or recipe_changed:
-            groups = group_occurrences(connection)
-            record_step_state(connection, step_name=GROUPS_STEP, config=DEDUP_CONFIG)
-        else:
-            groups = int(connection.execute(
-                "SELECT count(DISTINCT near_duplicate_id) FROM occurrence_spans"
-            ).fetchone()[0])
         record_step_state(
             connection,
             step_name=INDEX_STEP,
@@ -515,7 +501,7 @@ def index_occurrences(
         connection.execute("ROLLBACK")
         raise
     connection.execute("COMMIT")
-    return OccurrenceIndexResult(count, len(new_keys), after - before, groups)
+    return OccurrenceIndexResult(count, len(new_keys), after - before)
 
 
 def _store_scan(

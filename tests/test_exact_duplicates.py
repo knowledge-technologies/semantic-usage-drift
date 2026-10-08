@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 from refactor_fixture import HashEmbedder
 
-import tracecc.occurrences as occurrences_module
+import tracecc.dedup as dedup_module
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
@@ -190,13 +190,13 @@ def test_editing_the_last_copy_keeps_the_record_and_settles(
     assert connection.execute("SELECT count(*) FROM documents").fetchone() == (4,)
     assert {row[0] for row in _spans(connection)} == {"a"}
     calls: list[int] = []
-    real_group = occurrences_module.group_occurrences
+    real_group = dedup_module.group_occurrences
 
     def counting_group(*args, **kwargs):
         calls.append(1)
         return real_group(*args, **kwargs)
 
-    monkeypatch.setattr(occurrences_module, "group_occurrences", counting_group)
+    monkeypatch.setattr(dedup_module, "group_occurrences", counting_group)
     _index_and_embed(connection)
     calls.clear()
     assert _index_and_embed(connection) == 0

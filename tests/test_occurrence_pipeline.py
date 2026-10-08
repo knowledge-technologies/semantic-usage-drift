@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from tracecc.db import ensure_schema
+from tracecc.dedup import ensure_grouped
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
@@ -38,10 +39,12 @@ from tracecc.target_rules import (
 
 
 def _index(connection, rules: TargetRuleSet | list[str], **kwargs) -> int:
-    """Run the shared indexing pipeline and return the number of new spans."""
+    """Run the shared indexing pipeline, group, and return the number of new spans."""
     if isinstance(rules, list):
         rules = rules_from_lines(rules)
-    return run_occurrence_indexing_pipeline(connection, rules, **kwargs).indexed_occurrences
+    indexed = run_occurrence_indexing_pipeline(connection, rules, **kwargs).indexed_occurrences
+    ensure_grouped(connection)
+    return indexed
 
 
 def _concept_rows(connection, concept: str | None = None) -> list[tuple]:
@@ -577,7 +580,6 @@ def test_dedup_recipe_change_regroups_without_rescanning_or_reembedding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import tracecc.dedup as dedup
-    import tracecc.occurrences as occurrences
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -597,7 +599,7 @@ def test_dedup_recipe_change_regroups_without_rescanning_or_reembedding(
     rules = rules_from_lines(["-*", "+alpha:concept=alpha"])
     with monkeypatch.context() as legacy:
         # A stricter legacy recipe keeps the OCR reprint in its own group.
-        legacy.setattr(occurrences, "DEDUP_CONFIG", {**dedup.DEDUP_CONFIG, "feature_hash": "x"})
+        legacy.setattr(dedup, "DEDUP_CONFIG", {**dedup.DEDUP_CONFIG, "feature_hash": "x"})
         legacy.setattr(dedup, "RAPIDFUZZ_THRESHOLD", 101.0)
         _index(connection, rules)
         assert embed_word_occurrences(
@@ -886,7 +888,8 @@ def test_occurrence_embedding_drops_near_duplicate_document_context_groups(
     first_id = int(occurrence_rows[0][0])
     assert occurrence_rows == [
         (first_id, "d1", first_id, 24, 24),
-        (int(occurrence_rows[1][0]), "d2", first_id, None, None),
+        # Every span stores its signatures, duplicates included.
+        (int(occurrence_rows[1][0]), "d2", first_id, 24, 24),
         (int(occurrence_rows[2][0]), "d3", int(occurrence_rows[2][0]), 24, 24),
     ]
     assert [row[4] for row in _concept_rows(connection, "alpha")] == [True, False, True]

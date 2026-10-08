@@ -369,20 +369,27 @@ they need no new patterns. Other rules can make a different near-duplicate the
 representative of a concept; if any representative has no vector yet, the report
 stops and lists the affected concepts instead of silently leaving them out.
 
-Occurrence deduplication runs during target indexing, before embedding. The target
+Near-duplicate grouping runs lazily, before concepts are resolved for embedding
+or a report; indexing only scans and leaves new spans ungrouped. The target
 itself is excluded and the left and right contexts are normalized separately for
 OCR noise (Unicode NFKC, soft-hyphen removal, line-break dehyphenation, casefolding,
 and Unicode letter/number filtering). Each side stores a 24-byte signature: six
 16-bit token-bigram MinHashes plus six 16-bit character-fivegram MinHashes. Each
 feature is hashed once with xxHash64, then six rankings are derived with
 vectorized SplitMix64 mixing. Minima are taken at 64 bits before storage at 16
-bits. The temporary sidecar uses strict three-value or paired two-value bands to
-generate candidates, and RapidFuzz verifies them at 80% similarity. Grouping
+bits. Spans are classified in ingestion order (position, offsets, occurrence ID)
+against earlier group anchors: strict three-value or paired two-value bands
+shortlist candidates and RapidFuzz verifies them at 80% similarity. Grouping
 ignores the matched word, so OCR or inflection variants of a reprinted passage
-share a group. Each span stores its `group_id`, the id of the group's oldest
-member, and group anchors keep their signatures. The dedup recipe is versioned:
-when it changes, the next indexing run regroups existing spans without
-rescanning documents or deleting vectors.
+share a group. Each span stores its `near_duplicate_id`, the id of the group's
+first member, and its signatures, computed once. Document text is read only to
+sign new spans and for the shortlisted pairs. When new spans all come after the
+grouped ones (an import adding new IDs), only they are classified against the
+stored anchors; edits, removals and recipe changes regroup everything from the
+stored signatures. The recipe is versioned: when it changes, every signature is
+recomputed and spans are regrouped without rescanning documents or deleting
+vectors. A read-only connection that would need to group stops with a message
+instead of using stale groups.
 
 The project is pre-release and does not maintain schema compatibility. Rebuild an
 older database when the schema changes; unrelated durable tables are not dropped.

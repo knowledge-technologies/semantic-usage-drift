@@ -17,6 +17,7 @@ import duckdb
 import pandas as pd
 
 from tracecc.db import invalidate_concept_occurrences
+from tracecc.dedup import ensure_grouped
 from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _parse_categories, _surface_target_regex
 from tracecc.occurrences import (
     INDEX_STEP,
@@ -147,6 +148,7 @@ def resolve_concepts(
     earliest included member of each (concept, near-duplicate group) by document
     position, span offsets and occurrence ID. Returns the row count.
     """
+    ensure_grouped(connection)
     needed = {pattern.key for pattern in scan_patterns(rule_set, language=language)}
     missing = needed - indexed_pattern_keys(connection, language=language)
     if missing:
