@@ -1,7 +1,6 @@
 """Report data layer: every query that reports read occurrences through.
 
-Report time comes from two prepared inputs rather than from the stored
-occurrence timestamp:
+Report time comes from two prepared inputs; documents store no date:
 
 - document coordinates (``document_id -> coordinate, precision, path``), and
 - observations keyed by ``(concept_id, group_id)``: one per concept and
@@ -9,11 +8,13 @@ occurrence timestamp:
   concept representative, whose vector the group contributes) and the
   document that supplies the group's coordinate.
 
-``prepare_report_inputs`` builds both with a minimal resolver: the legacy
-``documents.timestamp``, or a scalar JSON metadata path cast to a timestamp.
-Within a group the earliest usable member coordinate dates the observation;
-groups without one are left out and counted. Representatives without a vector
-stop preparation, so no report silently drops them.
+``prepare_report_inputs`` builds both with a minimal resolver: the report
+ordering (explicit, or the database default) names a scalar JSON metadata path
+whose values are cast to timestamps, wall-clock, ignoring any offset. Within a
+group the earliest usable member coordinate dates the observation, ties broken
+by ingestion position; groups without one are left out and counted.
+Representatives without a vector stop preparation, so no report silently drops
+them. Position and category orderings are not supported by reports yet.
 """
 
 from __future__ import annotations
@@ -28,12 +29,16 @@ import numpy as np
 import pandas as pd
 
 from tracecc.db import warn_if_import_incomplete
+from tracecc.ordering import Ordering, default_ordering
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.text import TextSpan, context_slice, context_window
 
 DOCUMENT_COORDINATES = "report_document_coordinates"
 REPORT_OBSERVATIONS = "report_observations"
-LEGACY_TIME_PATH = "documents.timestamp"
+
+
+class ReportOrderingError(ValueError):
+    """Raised when reports cannot use the requested ordering yet."""
 
 
 class MissingVectorsError(ValueError):
@@ -53,7 +58,8 @@ class MissingVectorsError(ValueError):
 class ReportInputs:
     """Prepared coordinate and observation tables on one connection."""
 
-    time_path: str
+    ordering: Ordering
+    ordering_source: str
     coordinates: str = DOCUMENT_COORDINATES
     observations: str = REPORT_OBSERVATIONS
     undated_groups: int = 0
@@ -62,35 +68,41 @@ class ReportInputs:
 def prepare_report_inputs(
     connection: duckdb.DuckDBPyConnection,
     *,
-    time_path: str | None = None,
+    ordering: Ordering | None = None,
     concepts: Collection[str] | None = None,
 ) -> ReportInputs:
     """Resolve document coordinates and per-group observations for reports.
 
-    ``time_path`` is a JSON path into document metadata (passed as a query
-    parameter, so ``$."pub.date"`` quoting works); by default the legacy
-    timestamp is used. ``concepts`` limits observations to those concepts.
-    Concepts are resolved with the stored rules unless the caller already
-    resolved them on this connection. Raises ``MissingVectorsError`` when an
-    observation's embedding occurrence has no vector.
+    ``ordering`` overrides the database's stored default ordering without
+    changing it. Its path is a JSON path into document metadata, passed as a
+    query parameter, so ``$."pub.date"`` quoting works. ``concepts`` limits
+    observations to those concepts. Concepts are resolved with the stored rules
+    unless the caller already resolved them on this connection. Raises
+    ``ReportOrderingError`` for orderings reports cannot use yet and
+    ``MissingVectorsError`` when an observation's embedding occurrence has no
+    vector.
     """
+    source = "option"
+    if ordering is None:
+        ordering, source = default_ordering(connection), "database default"
+    if ordering.path is None or ordering.kind == "category":
+        raise ReportOrderingError(
+            f"Reports cannot use the {ordering.spec!r} ordering yet; pass a date "
+            "ordering such as '$.published:date', or store one with "
+            "tracecc ingest --default-ordering"
+        )
     warn_if_import_incomplete(connection)
     ensure_concept_occurrences(connection)
-    if time_path is None:
-        coordinate = "d.timestamp"
-        parameters: list[object] = []
-    else:
-        coordinate = "TRY_CAST(json_extract_string(d.metadata, ?) AS TIMESTAMP)"
-        parameters = [time_path]
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
-        SELECT d.document_id, {coordinate} AS coordinate,
+        SELECT d.document_id,
+               TRY_CAST(json_extract_string(d.metadata, ?) AS TIMESTAMP) AS coordinate,
                'datetime' AS precision, ? AS path
         FROM documents d
         WHERE d.document_id IN (SELECT DISTINCT document_id FROM {CONCEPT_OCCURRENCES})
         """,
-        [*parameters, time_path or LEGACY_TIME_PATH],
+        [ordering.path, ordering.path],
     )
     wanted = None if concepts is None else sorted(set(concepts))
     # Members are ordered as the representative is chosen; the earliest dated
@@ -135,7 +147,7 @@ def prepare_report_inputs(
     if missing:
         raise MissingVectorsError(missing)
     connection.execute(f"DELETE FROM {REPORT_OBSERVATIONS} WHERE coordinate IS NULL")
-    return ReportInputs(time_path or LEGACY_TIME_PATH, undated_groups=undated)
+    return ReportInputs(ordering, source, undated_groups=undated)
 
 
 def missing_observation_vectors(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:

@@ -120,7 +120,10 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
             """
         ).fetchall()
     }
-    if document_columns and not {"title", "body", "position"}.issubset(document_columns):
+    if document_columns and (
+        not {"title", "body", "position"}.issubset(document_columns)
+        or "timestamp" in document_columns
+    ):
         # No schema conversion: older databases are rebuilt from their sources.
         raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
     obsolete_tables = {
@@ -183,7 +186,6 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             -- when an ID is first imported and kept when it is updated.
             -- Ingestion assigns it explicitly in input order.
             position BIGINT NOT NULL UNIQUE DEFAULT nextval('document_position_sequence'),
-            timestamp TIMESTAMP NOT NULL,
             title TEXT,
             body TEXT NOT NULL,
             metadata JSON,
@@ -219,7 +221,6 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             document_id TEXT NOT NULL,
             char_start INTEGER NOT NULL,
             char_end INTEGER NOT NULL,
-            timestamp TIMESTAMP NOT NULL,
             matched_text TEXT NOT NULL,
             hyphen_joined BOOLEAN NOT NULL,
             lemma TEXT,

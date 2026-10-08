@@ -30,7 +30,7 @@ FIXTURE_DIR = ROOT / "tests" / "fixtures" / "refactor_corpus"
 CORPUS = FIXTURE_DIR / "corpus.csv"
 UPDATE = FIXTURE_DIR / "corpus_update.csv"
 TARGETS = FIXTURE_DIR / "targets.txt"
-METADATA_COLS = ["source", "pub.date", "publication date", "page", "categories"]
+METADATA_COLS = ["timestamp", "source", "pub.date", "publication date", "page", "categories"]
 EMBEDDING_DIM = 8
 EMBEDDING_MODEL = "fake-hash"
 
@@ -66,7 +66,7 @@ def ingest_fixture(
         path,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
+        default_ordering="$.timestamp:date",
         metadata_cols=METADATA_COLS,
     )
 

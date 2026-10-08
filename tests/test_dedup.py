@@ -57,7 +57,7 @@ def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
         connection.execute(
             "CREATE TEMP TABLE spans AS "
             "SELECT i * 2 + j AS occurrence_id, "
-            "i::VARCHAR AS document_id, TIMESTAMP '2020-01-01' AS timestamp, "
+            "i::VARCHAR AS document_id, "
             "7 AS char_start, 13 AS char_end "
             "FROM range(1001) AS t(i) CROSS JOIN range(2) AS u(j)"
         )
@@ -91,7 +91,7 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
         connection.execute(
             "CREATE TEMP TABLE spans "
             "(occurrence_id BIGINT, document_id TEXT, "
-            "timestamp TIMESTAMP, char_start INTEGER, char_end INTEGER)"
+            "char_start INTEGER, char_end INTEGER)"
         )
         tokens = list(WORD_PATTERN.finditer(body))
         spans = [token.span() for token in tokens]
@@ -112,21 +112,22 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
                 "INSERT INTO documents VALUES (?, ?, ?)",
                 [document_id, 2 - document_index, body],
             )
-            timestamp = "2021-01-01" if document_id == "later" else "2020-01-01"
             for index, (start, end) in reversed(list(enumerate(spans))):
                 row_id = document_index * len(spans) + index
                 original[row_id] = (start, end)
                 connection.execute(
-                    "INSERT INTO spans VALUES (?, ?, ?, ?, ?)",
-                    [row_id, document_id, timestamp, start, end],
+                    "INSERT INTO spans VALUES (?, ?, ?, ?)",
+                    [row_id, document_id, start, end],
                 )
 
         compact = list(iter_occurrence_contexts(connection, "spans"))
+        # "earlier" has the earlier position although it was inserted second.
+        position = {"earlier": 1, "later": 2}
         assert [
-            (row.timestamp, row.document_id, row.char_start, row.char_end, row.occurrence_id)
+            (position[row.document_id], row.char_start, row.char_end, row.occurrence_id)
             for row in compact
         ] == sorted(
-            (row.timestamp, row.document_id, row.char_start, row.char_end, row.occurrence_id)
+            (position[row.document_id], row.char_start, row.char_end, row.occurrence_id)
             for row in compact
         )
         for row in compact:

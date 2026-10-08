@@ -51,7 +51,6 @@ DEDUP_CONFIG: dict[str, object] = {
 class OccurrenceForDedup:
     occurrence_id: int
     document_id: str
-    timestamp: object
     char_start: int
     char_end: int
     text: str
@@ -71,21 +70,21 @@ def iter_occurrence_contexts(
 ) -> Iterator[OccurrenceForDedup]:
     """Yield dedup context windows in canonical order, reading each body once.
 
-    ``table`` needs occurrence_id, document_id, timestamp, char_start and char_end.
+    ``table`` needs occurrence_id, document_id, char_start and char_end.
     Documents are read in ingestion order (position).
     """
     cursor = connection.execute(
         f"""
         WITH grouped AS (
-            SELECT document_id, timestamp,
+            SELECT document_id,
                    list(struct_pack(
                        occurrence_id := occurrence_id,
                        char_start := char_start, char_end := char_end
                    ) ORDER BY char_start, char_end, occurrence_id) AS occurrences
             FROM {table}
-            GROUP BY document_id, timestamp
+            GROUP BY document_id
         )
-        SELECT g.document_id, g.timestamp, d.body, g.occurrences
+        SELECT g.document_id, d.body, g.occurrences
         FROM grouped g JOIN documents d USING (document_id)
         ORDER BY d.position
         """
@@ -96,10 +95,10 @@ def iter_occurrence_contexts(
 def _iter_document_contexts(
     cursor: duckdb.DuckDBPyConnection,
 ) -> Iterator[OccurrenceForDedup]:
-    """Turn (document, timestamp, body, occurrences) rows into context windows."""
+    """Turn (document, body, occurrences) rows into context windows."""
     while documents := cursor.fetchmany(1000):
         for document in documents:
-            document_id, timestamp, body, occurrences = document
+            document_id, body, occurrences = document
             starts: list[int] = []
             ends: list[int] = []
             for token in WORD_PATTERN.finditer(body):
@@ -120,7 +119,6 @@ def _iter_document_contexts(
                 yield OccurrenceForDedup(
                     occurrence_id=occurrence["occurrence_id"],
                     document_id=document_id,
-                    timestamp=timestamp,
                     char_start=char_start,
                     char_end=char_end,
                     text=body[window_start:window_end],

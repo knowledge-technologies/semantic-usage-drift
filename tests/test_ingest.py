@@ -43,7 +43,7 @@ def _ingest(connection, path, **kwargs):
         path,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
+        default_ordering="$.timestamp:date",
         **kwargs,
     )
 
@@ -87,7 +87,6 @@ def _staged(source: str, first_row: int, ids: list[str]) -> pa.Table:
             "metadata": ["{}"] * len(ids),
             "source_file": [source] * len(ids),
             "input_row": list(range(first_row, first_row + len(ids))),
-            "timestamp": ["2020-01-01"] * len(ids),
         }
     )
 
@@ -115,17 +114,21 @@ def test_ingest_corpus_preserves_selected_metadata(tmp_path: Path) -> None:
     ]
 
 
-def test_ingest_corpus_rejects_bad_timestamp(tmp_path: Path) -> None:
+def test_ingestion_keeps_dates_as_written_without_parsing(tmp_path: Path) -> None:
     corpus = _write(
         tmp_path / "corpus.csv",
         {"document_id": ["a", "b"], "text": ["A", "B"], "timestamp": ["2020-01-01", "nope"]},
     )
     connection = _connection()
 
-    with pytest.raises(IngestError, match=r"timestamps .* \(input rows 2\)"):
-        _ingest(connection, corpus)
+    _ingest(connection, corpus)
 
-    assert _documents(connection) == []
+    assert connection.execute(
+        "SELECT document_id, metadata->>'timestamp' FROM documents ORDER BY position"
+    ).fetchall() == [("a", "2020-01-01"), ("b", "nope")]
+    assert "timestamp" not in {
+        row[0] for row in connection.execute("DESCRIBE documents").fetchall()
+    }
 
 
 def test_ingest_corpus_upserts_documents(tmp_path: Path) -> None:
@@ -198,7 +201,7 @@ def test_ingest_batches_accepts_arrow_polars_and_relations() -> None:
     relation = connection.sql(
         """
         SELECT 'r' AS document_id, NULL AS title, 'body of r' AS body, '{}' AS metadata,
-               'c' AS source_file, 1 AS input_row, '2020-01-01' AS timestamp
+               'c' AS source_file, 1 AS input_row
         """
     )
 
@@ -583,8 +586,7 @@ def _indexed_with_vectors(tmp_path: Path) -> duckdb.DuckDBPyConnection:
 def _spans(connection) -> list[tuple]:
     return connection.execute(
         """
-        SELECT o.occurrence_id, o.document_id, o.timestamp, o.group_id,
-               e.occurrence_id IS NOT NULL
+        SELECT o.occurrence_id, o.document_id, o.group_id, e.occurrence_id IS NOT NULL
         FROM occurrence_spans o LEFT JOIN occurrence_embeddings e USING (occurrence_id)
         ORDER BY o.occurrence_id
         """
@@ -613,19 +615,19 @@ def test_metadata_only_update_keeps_spans_and_vectors(tmp_path: Path) -> None:
     assert (result.scanned_documents, result.new_occurrences) == (0, 0)
 
 
-def test_timestamp_update_keeps_vectors_and_marks_grouping_dirty(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_date_update_is_an_ordinary_metadata_edit(tmp_path: Path, monkeypatch) -> None:
     connection = _indexed_with_vectors(tmp_path)
     before = _spans(connection)
+    positions = _positions(connection)
 
     _update(connection, tmp_path, "b", "more climate", "2019-12-31", source="book")
 
-    after = _spans(connection)
-    assert [row[0] for row in after] == [row[0] for row in before]
-    assert all(row[4] for row in after)
-    moved = next(row for row in after if row[1] == "b")
-    assert (str(moved[2]), moved[3]) == ("2019-12-31 00:00:00", None)
+    # Spans, groups, vectors and positions stay; only the raw date changes.
+    assert _spans(connection) == before
+    assert _positions(connection) == positions
+    assert connection.execute(
+        "SELECT metadata->>'timestamp' FROM documents WHERE document_id = 'b'"
+    ).fetchone() == ("2019-12-31",)
     calls: list[int] = []
     real_group = occurrences_module.group_occurrences
 
@@ -635,11 +637,7 @@ def test_timestamp_update_keeps_vectors_and_marks_grouping_dirty(
 
     monkeypatch.setattr(occurrences_module, "group_occurrences", counting_group)
     assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 0
-    assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 0
-    assert calls == [1]
-    assert connection.execute(
-        "SELECT count(*) FROM occurrence_spans WHERE group_id IS NULL"
-    ).fetchone() == (0,)
+    assert calls == []
 
 
 def test_body_update_forgets_only_that_document(tmp_path: Path) -> None:

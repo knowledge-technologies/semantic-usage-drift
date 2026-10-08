@@ -201,7 +201,8 @@ def test_nested_concept_variants_count_once(
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
+        default_ordering="$.timestamp:date"
     )
     run_occurrence_indexing_pipeline(connection, rules, index_workers=index_workers)
     resolve_concepts(connection, rules)
@@ -250,7 +251,8 @@ def test_category_filter_is_opt_in_and_needs_no_reindexing(
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp",
+        connection, corpus, id_col="document_id", text_col="text",
+        default_ordering="$.timestamp:date",
         metadata_cols=["categories"],
     )
     # Native JSON arrays and serialized list literals follow the same policy.
@@ -291,7 +293,8 @@ def test_disabled_category_filter_ignores_malformed_metadata(tmp_path: Path) -> 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp",
+        connection, corpus, id_col="document_id", text_col="text",
+        default_ordering="$.timestamp:date",
         metadata_cols=["categories"],
     )
     rules = rules_from_lines(["+Tesla:concept=zda"])
@@ -317,7 +320,7 @@ def test_rule_changes_keep_existing_vectors(tmp_path: Path) -> None:
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
+        default_ordering="$.timestamp:date",
     )
     run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+alpha", "+beta"]))
     connection.execute(
@@ -561,7 +564,7 @@ def test_resolution_groups_occurrences_by_concept(tmp_path: Path) -> None:
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
+        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [
@@ -608,7 +611,7 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
+        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [
@@ -640,7 +643,7 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
             c.document_id,
             c.char_start,
             c.char_end,
-            c.timestamp,
+            c.position,
             o.matched_text
         FROM concept_occurrences c
         JOIN occurrence_spans o USING (occurrence_id)
@@ -652,23 +655,23 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
     assert count == len(expected) == 8
     assert actual == expected
     assert rows == [
-        ("zda", "d1", 0, 3, pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(), "ZDA"),
-        ("zda", "d1", 8, 14, pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(), "U.S.A."),
+        ("zda", "d1", 0, 3, 1, "ZDA"),
+        ("zda", "d1", 8, 14, 1, "U.S.A."),
         (
             "zda",
             "d1",
             19,
             32,
-            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            1,
             "United States",
         ),
-        ("nato", "d1", 34, 38, pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(), "NATO"),
+        ("nato", "d1", 34, 38, 1, "NATO"),
         (
             "nato",
             "d1",
             43,
             65,
-            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            1,
             "северноатлантски савез",
         ),
         (
@@ -676,7 +679,7 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
             "d1",
             81,
             100,
-            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            1,
             "globalno segrevanje",
         ),
         (
@@ -684,7 +687,7 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
             "d1",
             109,
             119,
-            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            1,
             "Volkswagen",
         ),
         (
@@ -692,7 +695,7 @@ def test_fast_surface_regex_indexes_required_occurrence_fields(tmp_path: Path) -
             "d1",
             124,
             129,
-            pd.Timestamp("2020-01-01T12:34:56").to_pydatetime(),
+            1,
             "Тесла",
         ),
     ]
@@ -717,7 +720,7 @@ def test_fast_surface_index_applies_scoped_phrase_denies(tmp_path: Path) -> None
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
+        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [
@@ -765,7 +768,7 @@ def test_fast_surface_index_applies_document_scope_denies(tmp_path: Path) -> Non
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
+        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [
@@ -811,7 +814,7 @@ def test_fast_surface_index_accepts_token_denies(tmp_path: Path) -> None:
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
+        default_ordering="$.timestamp:date",
     )
     rule_set = rules_from_lines(
         [

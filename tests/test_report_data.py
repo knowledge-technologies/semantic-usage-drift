@@ -10,8 +10,10 @@ from refactor_fixture import build_fixture_database
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
+from tracecc.ordering import default_ordering, parse_ordering
 from tracecc.report_data import (
     MissingVectorsError,
+    ReportOrderingError,
     concepts_observed_in_periods,
     observed_concepts,
     occurrence_context_examples,
@@ -55,7 +57,8 @@ def _reprint_connection(tmp_path: Path, *, embed: bool = True) -> duckdb.DuckDBP
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
+        default_ordering="$.timestamp:date"
     )
     run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+climate:concept=c"]))
     if embed:
@@ -69,19 +72,25 @@ def _reprint_connection(tmp_path: Path, *, embed: bool = True) -> duckdb.DuckDBP
     return connection
 
 
-def test_legacy_coordinates_date_each_group_by_its_representative(tmp_path: Path) -> None:
+PUB_DATE = parse_ordering('$."pub.date"')
+
+
+def test_default_ordering_dates_each_group_by_its_representative(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
 
     inputs = prepare_report_inputs(connection)
 
-    assert inputs.time_path == "documents.timestamp"
+    assert (inputs.ordering.spec, inputs.ordering_source) == (
+        "$.timestamp:date",
+        "database default",
+    )
     assert [row[:3] for row in _observations(connection)] == [
         ("c", "original", "original"),
         ("c", "lone", "lone"),
     ]
     assert connection.execute(
         "SELECT DISTINCT precision, path FROM report_document_coordinates"
-    ).fetchall() == [("datetime", "documents.timestamp")]
+    ).fetchall() == [("datetime", "$.timestamp")]
     vectors = occurrence_vectors(
         connection,
         inputs,
@@ -97,8 +106,11 @@ def test_metadata_path_dates_groups_by_earliest_member_but_keeps_the_vector(
 ) -> None:
     connection = _reprint_connection(tmp_path)
 
-    inputs = prepare_report_inputs(connection, time_path='$."pub.date"')
+    inputs = prepare_report_inputs(connection, ordering=PUB_DATE)
 
+    # An explicit ordering overrides the stored default without changing it.
+    assert (inputs.ordering, inputs.ordering_source) == (PUB_DATE, "option")
+    assert default_ordering(connection).spec == "$.timestamp:date"
     # The reprint's earlier date dates the group; the original keeps supplying the vector.
     assert _observations(connection) == [
         ("c", "original", "reprint", pd.Timestamp("2019-12-30").to_pydatetime()),
@@ -139,7 +151,7 @@ def test_reports_refuse_representatives_without_vectors(tmp_path: Path) -> None:
         WHERE document_id = 'original'
         """
     )
-    inputs = prepare_report_inputs(connection, time_path='$."pub.date"')
+    inputs = prepare_report_inputs(connection, ordering=PUB_DATE)
     assert observed_concepts(connection, inputs) == ["c"]
     with pytest.raises(MissingVectorsError):
         prepare_report_inputs(connection, concepts=["c"])
@@ -192,3 +204,36 @@ def test_examples_show_only_requested_metadata_fields(tmp_path: Path) -> None:
 
     assert fields([]) == []
     assert fields(['$."pub.date"', "$.missing"]) == ["2020-01-10"]
+
+
+def test_dates_are_read_wall_clock_from_metadata_at_report_time(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    pd.DataFrame(
+        {
+            "document_id": ["a", "b"],
+            "text": ["climate one", "the climate two"],
+            "published": ["2020-03-01T23:30:00.250+05:00", "2020-03-02T01:00:00Z"],
+        }
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(connection, corpus, id_col="document_id", text_col="text")
+    run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+climate:concept=c"]))
+    connection.execute(
+        """
+        INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+        SELECT occurrence_id, 'fake', 2, [1.0, 0.0] FROM occurrence_spans
+        """
+    )
+
+    # Without a stored default, reports order by position, which they cannot use yet.
+    assert default_ordering(connection).is_position
+    with pytest.raises(ReportOrderingError, match="'position' ordering"):
+        prepare_report_inputs(connection)
+    prepare_report_inputs(connection, ordering=parse_ordering("$.published"))
+
+    # Offsets are ignored and fractional seconds kept.
+    assert [row[3] for row in _observations(connection)] == [
+        pd.Timestamp("2020-03-01 23:30:00.250").to_pydatetime(),
+        pd.Timestamp("2020-03-02 01:00:00").to_pydatetime(),
+    ]

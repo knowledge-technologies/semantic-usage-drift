@@ -17,6 +17,7 @@ from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ImportResult, ingest_corpus
 from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, embed_word_occurrences
+from tracecc.ordering import default_ordering, parse_ordering, store_default_ordering
 from tracecc.report_data import (
     occurrence_context_examples,
     prepare_report_inputs,
@@ -58,11 +59,12 @@ def _index_documents(
     """Insert documents, index them with the rules, and attach vectors by document."""
     connection.executemany(
         """
-        INSERT INTO documents (document_id, timestamp, body, metadata, source_file)
-        VALUES (?, ?, ?, '{}'::JSON, 'test')
+        INSERT INTO documents (document_id, metadata, body, source_file)
+        VALUES (?, json_object('date', CAST(? AS TEXT)), ?, 'test')
         """,
         documents,
     )
+    store_default_ordering(connection, parse_ordering("$.date:date"))
     run_occurrence_indexing_pipeline(connection, rules_from_lines(rule_lines))
     for document_id, vector in (vectors or {}).items():
         connection.execute(
@@ -84,7 +86,6 @@ def _ingest_keyword(
         id_col="uuid",
         title_col="title",
         text_col="body",
-        timestamp_col=["published", "created"],
         **kwargs,
     )
 
@@ -258,12 +259,28 @@ def test_duckdb_cleanup_drops_large_date_gaps_and_empty_bodies(
     finally:
         connection.close()
 
-    rows = pd.read_parquet(output)
+    rows = pd.read_parquet(output).set_index("uuid")
 
-    assert sorted(rows["uuid"]) == ["kept-exact", "kept-missing"]
+    assert sorted(rows.index) == ["kept-exact", "kept-missing"]
+    # Published, else created; the offset is ignored (wall-clock).
+    assert rows["canonical_date"].to_dict() == {
+        "kept-exact": pd.Timestamp("2020-01-01 00:00:00"),
+        "kept-missing": pd.Timestamp("2024-05-22 05:17:33.877"),
+    }
+    # Make ingests the cleaned file with canonical_date as the default ordering.
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    _ingest_keyword(connection, output, default_ordering="$.canonical_date:date")
+    assert default_ordering(connection).spec == "$.canonical_date:date"
+    assert connection.execute(
+        "SELECT document_id, metadata->>'canonical_date' FROM documents ORDER BY position"
+    ).fetchall() == [
+        ("kept-exact", "2020-01-01 00:00:00"),
+        ("kept-missing", "2024-05-22 05:17:33.877"),
+    ]
 
 
-def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path: Path) -> None:
+def test_duckdb_native_ingestion_preserves_text_and_raw_metadata(tmp_path: Path) -> None:
     shard = tmp_path / "ml-kw-match.cleaned.csv"
     _keyword_frame(
         [
@@ -284,7 +301,7 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
     assert _ingest_keyword(connection, shard).documents == 1
     row = connection.execute(
         """
-        SELECT document_id, timestamp, title, body,
+        SELECT document_id, title, body,
                metadata->>'media_name', metadata->>'categories'
         FROM documents
         """
@@ -292,7 +309,6 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
 
     assert row == (
         "d1",
-        pd.Timestamp("2024-05-22T05:17:33.877").to_pydatetime(),
         "Volkswagen",
         "Body",
         "Delo",
@@ -462,16 +478,16 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     ensure_schema(connection)
     connection.execute(
         """
-        INSERT INTO documents (document_id, timestamp, body, metadata, source_file)
+        INSERT INTO documents (document_id, body, metadata, source_file)
         VALUES (
             'd1',
-            '2020-01-01',
             'Straße omenja globalno segrevanje v Evropi.',
-            '{"categories":["global_warming"]}'::JSON,
+            '{"categories":["global_warming"],"date":"2020-01-01"}'::JSON,
             'test'
         )
         """
     )
+    store_default_ordering(connection, parse_ordering("$.date:date"))
     run_occurrence_indexing_pipeline(
         connection,
         rules_from_lines(["-*", "+globalno segrevanje:concept=global_warming"]),

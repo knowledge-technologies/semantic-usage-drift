@@ -69,6 +69,14 @@ NOT (
     ) + INTERVAL 6 MONTH
 )
 """
+# The report date: published, else created. Values parse as DuckDB timestamps;
+# a supplied offset (including Z) is ignored, keeping the wall-clock time.
+CANONICAL_DATE_SQL = """
+COALESCE(
+    TRY_CAST(NULLIF(published, '') AS TIMESTAMP),
+    TRY_CAST(NULLIF(created, '') AS TIMESTAMP)
+)
+"""
 EMPTY_BODY_SQL = "regexp_full_match(COALESCE(body, ''), '\\s*')"
 
 
@@ -202,16 +210,18 @@ def clean_loaded_shards(connection: duckdb.DuckDBPyConnection) -> dict[str, int]
     """Materialize cleaned rows for all loaded shards and return dropped counts.
 
     Rows are dropped when published and created are more than six months apart,
-    or when the body is missing or blank after cleaning.
+    or when the body is missing or blank after cleaning. Kept rows gain
+    ``canonical_date``, the date reports order by.
     """
+    cleaned = cleaned_select_sql(
+        connection,
+        source_table="_ml_clean_raw",
+        include_internal=True,
+        clean_text=True,
+    )
     connection.execute(
         "CREATE OR REPLACE TEMP TABLE _ml_cleaned AS "
-        + cleaned_select_sql(
-            connection,
-            source_table="_ml_clean_raw",
-            include_internal=True,
-            clean_text=True,
-        )
+        f"SELECT *, {CANONICAL_DATE_SQL} AS canonical_date FROM ({cleaned})"
     )
     dropped = {}
     for reason, condition in (

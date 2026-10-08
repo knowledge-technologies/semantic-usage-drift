@@ -39,7 +39,6 @@ class OccurrenceContext:
     occurrence_id: str
     document_id: str
     concept_id: str
-    timestamp: object
     text: str
     target_span: TextSpan
 
@@ -51,7 +50,6 @@ class TokenWindowContext:
     occurrence_id: str
     document_id: str
     concept_id: str
-    timestamp: object
     window_id: int
     input_ids: list[int]
     attention_mask: list[int]

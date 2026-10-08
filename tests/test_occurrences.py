@@ -14,6 +14,7 @@ from tracecc.rules import rules_from_lines
 
 
 def _connection(documents: list[tuple[str, str, str, list[str] | None]]):
+    """Documents (id, date, body, categories), positioned in date order."""
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     frame = pd.DataFrame(
@@ -32,8 +33,10 @@ def _connection(documents: list[tuple[str, str, str, list[str] | None]]):
     connection.register("frame", frame)
     connection.execute(
         """
-        INSERT INTO documents (document_id, timestamp, title, body, metadata, source_file)
-        SELECT document_id, timestamp, title, body, metadata::JSON, source_file FROM frame
+        INSERT INTO documents (document_id, position, title, body, metadata, source_file)
+        SELECT document_id, row_number() OVER (ORDER BY timestamp, document_id),
+               title, body, metadata::JSON, source_file
+        FROM frame
         """
     )
     connection.unregister("frame")
@@ -235,7 +238,7 @@ def test_changed_documents_are_rescanned_for_every_pattern(tmp_path: Path) -> No
     pd.DataFrame(
         {"id": ["a", "b"], "text": ["Tesla.", "IKEA."], "ts": ["2020-01-01", "2020-01-02"]}
     ).to_csv(corpus, index=False)
-    ingest_corpus(connection, corpus, id_col="id", text_col="text", timestamp_col="ts")
+    ingest_corpus(connection, corpus, id_col="id", text_col="text", default_ordering="$.ts:date")
     rules = rules_from_lines(["-*", "+tesla:concept=tesla", "+ikea:concept=ikea"])
     index_occurrences(connection, rules)
     untouched = _occurrence_ids(connection)[("b", 0, 4)]
@@ -247,7 +250,7 @@ def test_changed_documents_are_rescanned_for_every_pattern(tmp_path: Path) -> No
             "ts": ["2020-01-01", "2020-01-02"],
         }
     ).to_csv(corpus, index=False)
-    ingest_corpus(connection, corpus, id_col="id", text_col="text", timestamp_col="ts")
+    ingest_corpus(connection, corpus, id_col="id", text_col="text", default_ordering="$.ts:date")
     result = index_occurrences(connection, rules)
 
     assert result.scanned_documents == 1

@@ -82,19 +82,21 @@ def ingest(
         str | None,
         typer.Option("--title-col", help="Optional document title column (model input)."),
     ] = None,
-    timestamp_cols: Annotated[
-        list[str] | None,
-        typer.Option(
-            "--timestamp-col",
-            help="Timestamp column; repeat to fall back to later columns in order.",
-        ),
-    ] = None,
     metadata_cols: Annotated[
         str | None,
         typer.Option(
             "--metadata-cols",
             help="Comma-separated metadata columns to keep "
             "(default: all but the ID, title and text).",
+        ),
+    ] = None,
+    default_ordering: Annotated[
+        str | None,
+        typer.Option(
+            "--default-ordering",
+            help="Store the database's default report ordering: 'position' (ingestion "
+            "order) or a metadata JSON path with an optional :date or :category type, "
+            "for example '$.published:date'. Kept until changed; position if never set.",
         ),
     ] = None,
     restart: Annotated[
@@ -105,7 +107,11 @@ def ingest(
         ),
     ] = False,
 ) -> None:
-    """Ingest corpus files into DuckDB as one resumable import."""
+    """Ingest corpus files into DuckDB as one resumable import.
+
+    Every column but the ID, title and text is kept as metadata under its
+    original name; dates are interpreted only when a report is prepared.
+    """
     selected_metadata = (
         [column.strip() for column in metadata_cols.split(",") if column.strip()]
         if metadata_cols
@@ -119,8 +125,8 @@ def ingest(
             id_col=id_col,
             text_col=text_col,
             title_col=title_col,
-            timestamp_col=timestamp_cols or ["timestamp"],
             metadata_cols=selected_metadata,
+            default_ordering=default_ordering,
             restart=restart,
         )
     except IngestError as error:
@@ -389,6 +395,14 @@ def sense_report(
             "'$.media_name'; repeatable. Nothing is shown by default.",
         ),
     ] = None,
+    ordering: Annotated[
+        str | None,
+        typer.Option(
+            "--ordering",
+            help="Report ordering, a metadata JSON path such as '$.published:date'. "
+            "Default: the ordering stored at ingestion.",
+        ),
+    ] = None,
 ) -> None:
     """Render a whole-timeline sense-cluster report from occurrence embeddings."""
     from tracecc.inventory.rendering import render_timeline_sense_inventory_html
@@ -403,8 +417,19 @@ def sense_report(
         raise typer.BadParameter("--ranking-bin must be one of: month, quarter, year")
     if null_permutations < 0:
         raise typer.BadParameter("--null-permutations must be non-negative")
+    from tracecc.ordering import parse_ordering
 
-    from tracecc.report_data import MissingVectorsError, observed_concepts, prepare_report_inputs
+    try:
+        explicit_ordering = None if ordering is None else parse_ordering(ordering)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    from tracecc.report_data import (
+        MissingVectorsError,
+        ReportOrderingError,
+        observed_concepts,
+        prepare_report_inputs,
+    )
     from tracecc.resolution import ensure_concept_occurrences
 
     connection = connect(db)
@@ -415,8 +440,13 @@ def sense_report(
             ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
         try:
             inputs = prepare_report_inputs(
-                connection, concepts=None if concept_id is None else [concept_id]
+                connection,
+                ordering=explicit_ordering,
+                concepts=None if concept_id is None else [concept_id],
             )
+        except ReportOrderingError as error:
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(1) from error
         except MissingVectorsError as error:
             typer.echo(
                 f"{error}. Index and embed occurrences with "
@@ -522,6 +552,7 @@ def sense_report(
                 concept_count=len(sections),
                 hero_meta=_hero_meta(
                     db=db,
+                    ordering=f"{inputs.ordering.spec} ({inputs.ordering_source})",
                     ranking_bin=ranking_bin,
                     max_sample=max_sample,
                     null_permutations=null_permutations,
@@ -546,6 +577,7 @@ def _score_bar_percent(score: float, top_score: float) -> float:
 def _hero_meta(
     *,
     db: Path,
+    ordering: str,
     ranking_bin: str,
     max_sample: int,
     null_permutations: int,
@@ -558,6 +590,7 @@ def _hero_meta(
         [
             f"generated {generated}",
             f"database {db.name}",
+            f"ordering {ordering}",
             f"{ranking_bin} bins",
             f"sample cap {max_sample:,}",
             f"{null_permutations} permutations",

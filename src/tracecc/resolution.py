@@ -134,7 +134,7 @@ def resolve_concepts(
     ``$.categories``, a concept only keeps occurrences in documents whose list
     at that path contains the concept ID exactly.
 
-    Columns: concept_id, occurrence_id, document_id, position, timestamp,
+    Columns: concept_id, occurrence_id, document_id, position,
     char_start, char_end, group_id and representative, which is true for the
     earliest included member of each (concept, near-duplicate group) by document
     position, span offsets and occurrence ID. Returns the row count.
@@ -183,7 +183,7 @@ def resolve_concepts(
         connection.execute(
             """
             CREATE OR REPLACE TEMP TABLE _tracecc_candidates AS
-            SELECT f.concept_id, o.occurrence_id, o.document_id, d.position, o.timestamp,
+            SELECT f.concept_id, o.occurrence_id, o.document_id, d.position,
                    o.char_start, o.char_end, coalesce(o.group_id, o.occurrence_id) AS group_id
             FROM occurrence_spans o
             JOIN documents d USING (document_id)

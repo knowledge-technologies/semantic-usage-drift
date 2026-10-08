@@ -358,7 +358,7 @@ def _scan_chunk(
     new_patterns = tuple(item for item in all_patterns if item.pattern.key in new_keys)
     occurrences: list[dict[str, object]] = []
     contexts: list[dict[str, object]] = []
-    for document_id, timestamp, body, dirty in chunk:
+    for document_id, body, dirty in chunk:
         text = str(body)
         found, context_found = scan_document(text, all_patterns if dirty else new_patterns)
         for start, end, lemma in found:
@@ -366,7 +366,6 @@ def _scan_chunk(
                 "document_id": str(document_id),
                 "char_start": start,
                 "char_end": end,
-                "timestamp": timestamp,
                 "matched_text": text[start:end],
                 # Single-word rules never match a word joined by a hyphen.
                 "hyphen_joined": (start > 0 and text[start - 1] == "-")
@@ -448,7 +447,7 @@ def index_occurrences(
             ):
                 yield connection.execute(
                     """
-                    SELECT d.document_id, d.timestamp, d.body, i.dirty
+                    SELECT d.document_id, d.body, i.dirty
                     FROM _tracecc_scan_ids i JOIN documents d USING (document_id)
                     WHERE i.rn > ? AND i.rn <= ? ORDER BY i.rn
                     """,
@@ -526,10 +525,10 @@ def _store_scan(
             connection.execute(
                 """
                 INSERT INTO occurrence_spans (
-                    document_id, char_start, char_end, timestamp, matched_text,
+                    document_id, char_start, char_end, matched_text,
                     hyphen_joined, lemma
                 )
-                SELECT document_id, char_start, char_end, timestamp, matched_text,
+                SELECT document_id, char_start, char_end, matched_text,
                        hyphen_joined, lemma
                 FROM _tracecc_scanned_occurrences
                 ON CONFLICT (document_id, char_start, char_end) DO UPDATE SET

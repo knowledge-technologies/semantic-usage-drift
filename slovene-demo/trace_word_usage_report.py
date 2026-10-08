@@ -304,8 +304,10 @@ def run_occurrence_pipeline(
             corpus_path,
             id_col="document_id",
             text_col="text",
-            timestamp_col="timestamp",
-            metadata_cols=["lemma", "source_year", "matched_form", "similarity", "row_id"],
+            metadata_cols=[
+                "timestamp", "lemma", "source_year", "matched_form", "similarity", "row_id",
+            ],
+            default_ordering="$.timestamp:date",
         )
         run_occurrence_indexing_pipeline(connection, rules_from_lines(rule_lines))
         embedder = TransformerSpanEmbedder(

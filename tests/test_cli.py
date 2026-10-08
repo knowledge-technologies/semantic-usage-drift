@@ -24,6 +24,7 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
 
     from tracecc.db import ensure_schema
     from tracecc.indexing import run_occurrence_indexing_pipeline
+    from tracecc.ordering import parse_ordering, store_default_ordering
     from tracecc.resolution import store_concept_rules
     from tracecc.rules import rules_from_lines
 
@@ -42,10 +43,12 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
     connection.register("frame", frame)
     connection.execute(
         """
-        INSERT INTO documents (document_id, timestamp, title, body, metadata, source_file)
-        SELECT document_id, timestamp, NULL, body, '{}'::JSON, 'test' FROM frame
+        INSERT INTO documents (document_id, title, body, metadata, source_file)
+        SELECT document_id, NULL, body, json_object('date', timestamp), 'test' FROM frame
+        ORDER BY timestamp
         """
     )
+    store_default_ordering(connection, parse_ordering("$.date:date"))
     rules = ["-*", "+tesla:concept=tesla", "-Nikola Tesla:concept=tesla,scope=document"]
     run_occurrence_indexing_pipeline(connection, rules_from_lines(rules))
     # Embedding used rules without the deny, so only the earlier reprint in "a" has a vector.
@@ -108,8 +111,11 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
         app,
         [
             "ingest", str(corpus), "--db", str(db), "--id-col", "uuid", "--title-col", "title",
-            "--text-col", "body", "--timestamp-col", "published", "--timestamp-col", "created",
+            "--text-col", "body", "--default-ordering", "$.created:date",
         ],
+    )
+    bad_ordering = runner.invoke(
+        app, ["ingest", str(corpus), "--db", str(db), "--default-ordering", "$.x:weekday"]
     )
     unchecked = runner.invoke(app, ["index", "--db", str(db), "--targets", str(targets),
                                     "--check-config"])
@@ -129,6 +135,8 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
 
     assert ingested.exit_code == 0, ingested.output
     assert "Ingested 3 documents" in ingested.output
+    assert bad_ordering.exit_code == 1
+    assert "Unknown ordering type 'weekday'" in bad_ordering.output
     assert unchecked.output.strip() == "index config: missing"
     assert indexed.exit_code == 0, indexed.output
     assert current.output.strip() == "index config: current"
@@ -136,15 +144,24 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
     assert embed_check.output.strip() == "embedding config: missing"
     connection = duckdb.connect(str(db))
     rows = connection.execute(
-        "SELECT document_id, title, body, timestamp, metadata FROM documents ORDER BY 1"
+        "SELECT document_id, position, title, body, metadata FROM documents ORDER BY 1"
     ).fetchall()
-    # Published wins, created is the fallback; ID, title and text stay out of metadata.
-    assert [(row[0], row[1], row[2], str(row[3])) for row in rows] == [
-        ("a", "Tesla", "Tesla in Europe.", "2020-01-01 10:00:00"),
-        ("b", None, "Tesla again.", "2020-02-02 00:00:00"),
-        ("c", None, "", "2020-03-03 00:00:00"),
+    # Dates stay raw in metadata; ID, title and text stay out of it.
+    assert [row[:4] for row in rows] == [
+        ("a", 1, "Tesla", "Tesla in Europe."),
+        ("b", 2, None, "Tesla again."),
+        ("c", 3, None, ""),
     ]
-    assert set(json.loads(rows[0][4])) == {"published", "created", "categories", "media_name"}
+    assert json.loads(rows[2][4]) == {
+        "published": "not a date",
+        "created": "2020-03-03",
+        "categories": "[]",
+        "media_name": None,
+    }
+    assert connection.execute(
+        "SELECT config_json->>'ordering' FROM pipeline_step_state "
+        "WHERE step_name = 'default-ordering'"
+    ).fetchone() == ("$.created:date",)
     ensure_concept_occurrences(connection)
     # The stored category field keeps only documents listing the concept.
     assert connection.execute(

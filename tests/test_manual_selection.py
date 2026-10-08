@@ -8,6 +8,7 @@ import pytest
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.inventory.manual import analyze_manual_selection, merge_intervals
+from tracecc.ordering import parse_ordering, store_default_ordering
 from tracecc.report_data import prepare_report_inputs
 from tracecc.rules import rules_from_lines
 
@@ -31,11 +32,12 @@ def _manual_connection() -> duckdb.DuckDBPyConnection:
     documents.append(("1997-reprint", "1997-09-01", documents[0][2]))
     connection.executemany(
         """
-        INSERT INTO documents (document_id, timestamp, body, metadata, source_file)
-        VALUES (?, ?, ?, '{}'::JSON, 'test')
+        INSERT INTO documents (document_id, metadata, body, source_file)
+        VALUES (?, json_object('date', CAST(? AS TEXT)), ?, 'test')
         """,
         documents,
     )
+    store_default_ordering(connection, parse_ordering("$.date:date"))
     run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+val:concept=val"]))
     connection.execute(
         """

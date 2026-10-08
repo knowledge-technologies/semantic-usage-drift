@@ -5,7 +5,7 @@ terms vary over time. The maintained workflow is multilingual and occurrence
 oriented:
 
 1. clean source documents;
-2. ingest timestamped documents into DuckDB;
+2. ingest documents with their raw metadata into DuckDB;
 3. resolve ordered target rules into exact source-text occurrences;
 4. embed each target span in context;
 5. optionally suppress near-duplicate occurrence embeddings; and
@@ -40,8 +40,7 @@ The core package lives under `src/tracecc`:
   text is kept as JSON metadata under its original name (CSV values as written, Parquet
   and JSON values with their types) unless `--metadata-cols` selects columns.
   Re-ingesting a changed body or title drops that document's spans and vectors so
-  it is rescanned; a changed timestamp only updates the spans and regroups them on
-  the next indexing run, and other metadata changes keep everything.
+  it is rescanned; metadata changes, dates included, keep everything.
 - Ingestion runs in DuckDB. Corpus adapters are generators of staged batches;
   `ingest_batches` validates and upserts each batch and advances the import's
   checkpoint in one transaction. An interrupted import resumes from its last
@@ -103,7 +102,7 @@ The core package lives under `src/tracecc`:
 - `report_data.py` holds every query reports read occurrences through. It
   prepares document coordinates and one observation per concept and
   near-duplicate group (the vector-bearing representative plus the document that
-  dates the group), from the legacy timestamp or a JSON metadata path, and stops
+  dates the group), from the report's date ordering (a JSON metadata path), and stops
   when a representative has no vector instead of silently leaving it out.
 - `inventory/manual.py` implements balanced baseline/current period comparisons,
   used by the Slovene demo.
@@ -150,6 +149,10 @@ make ml-report   # write the HTML sense report
 make ml-run      # run all of the above
 ```
 
+The cleaner drops rows whose published and created dates are more than six
+months apart and adds `canonical_date` (published, else created). Ingestion
+stores `$.canonical_date:date` as the database's default report ordering.
+
 Important defaults can be overridden on the command line or in `.config.mk`:
 
 ```make
@@ -185,7 +188,7 @@ The Make targets run the generic commands; the stages can also be run directly:
 ```bash
 tracecc ingest data/ml-kw-match.duckdb-fast.cleaned.parquet --db data/ml_keyword_senses.duckdb \
   --id-col uuid --title-col title --text-col body \
-  --timestamp-col published --timestamp-col created
+  --default-ordering '$.canonical_date:date'
 tracecc index --db data/ml_keyword_senses.duckdb --targets data/ml_kw_targets.txt
 tracecc embed --db data/ml_keyword_senses.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
   --embedding-devices 0,1
@@ -338,7 +341,7 @@ and report generation:
 tracecc init-db --db trace.duckdb
 tracecc clean-corpus raw.parquet cleaned.parquet --text-col body
 tracecc ingest corpus.parquet --db trace.duckdb \
-  --id-col document_id --text-col text --timestamp-col timestamp
+  --id-col document_id --text-col text --default-ordering '$.published:date'
 tracecc ingest part-1.csv part-2.csv --db trace.duckdb --restart
 tracecc index --db trace.duckdb --targets targets.txt
 tracecc embed --db trace.duckdb --model /path/to/model
@@ -346,8 +349,13 @@ tracecc sense-report --db trace.duckdb --out reports/sense_report.html
 ```
 
 `--title-col` names an optional title column, which is model input like the text.
-`--timestamp-col` can be repeated: the first parseable value wins. Report
-examples show only metadata named with `--show-field` JSON paths.
+Every other column is kept as metadata under its original name; dates are not
+parsed at ingestion. Each new document ID gets the next ingestion position, kept
+when the ID is updated. `--default-ordering` stores the ordering reports use
+unless `sense-report --ordering` overrides it: `position` (the default if none is
+stored) or a metadata JSON path such as `'$.published:date'`, whose values are
+read wall-clock, ignoring offsets. Reports support date orderings only for now.
+Report examples show only metadata named with `--show-field` JSON paths.
 
 `sense-report` resolves concepts with the rules stored at indexing time; pass
 `--targets other_rules.txt` to try different rules without re-indexing, as long as

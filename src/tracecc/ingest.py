@@ -4,8 +4,9 @@ Adapters are plain generators. They read their sources in the same order on
 every run and yield batches ``(source_index, first_input_row, data)``, where
 ``data`` is anything DuckDB can query (a relation, a pyarrow Table or
 RecordBatch, or a Polars frame) with the staged columns ``document_id, title,
-body, metadata, source_file, input_row, timestamp``. Input rows count the data
-rows of each source from 1.
+body, metadata, source_file, input_row``. Input rows count the data rows of
+each source from 1. Dates and other source fields stay in ``metadata`` as
+written; reports interpret them.
 
 ``ingest_batches`` validates and upserts each batch in SQL and advances the
 import's checkpoint in the same transaction, so an interrupted import loses at
@@ -25,10 +26,11 @@ import duckdb
 import pyarrow as pa
 
 from tracecc.db import forget_document_occurrences, invalidate_concept_occurrences
+from tracecc.ordering import Ordering, parse_ordering, store_default_ordering
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
 DEFAULT_BATCH_ROWS = 50_000
-TABULAR_LOADER_VERSION = 4
+TABULAR_LOADER_VERSION = 5
 STAGING_TABLE = "_tracecc_ingest_staging"
 
 Batch = tuple[int, int, Any]
@@ -222,8 +224,7 @@ def _ingest_batch(
                     CAST(body AS TEXT) AS body,
                     CAST(metadata AS JSON) AS metadata,
                     CAST(source_file AS TEXT) AS source_file,
-                    CAST(input_row AS BIGINT) AS input_row,
-                    CAST(timestamp AS TIMESTAMP) AS timestamp
+                    CAST(input_row AS BIGINT) AS input_row
                 FROM _tracecc_ingest_batch
                 WHERE input_row > ?
                 """,
@@ -265,7 +266,7 @@ def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> Non
     connection.execute(
         f"""
         UPDATE documents d
-        SET timestamp = s.timestamp, title = s.title, body = s.body,
+        SET title = s.title, body = s.body,
             metadata = s.metadata, source_file = s.source_file, import_id = ?
         FROM {STAGING_TABLE} s
         WHERE d.document_id = s.document_id
@@ -294,11 +295,9 @@ def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> Non
         connection.execute(
             """
             INSERT INTO documents (
-                document_id, position, timestamp, title, body, metadata, source_file,
-                import_id
+                document_id, position, title, body, metadata, source_file, import_id
             )
-            SELECT n.document_id, p.position, n.timestamp, n.title, n.body, n.metadata,
-                   n.source_file, ?
+            SELECT n.document_id, p.position, n.title, n.body, n.metadata, n.source_file, ?
             FROM _tracecc_new_documents n JOIN _tracecc_new_positions p USING (rank)
             ORDER BY n.input_row
             """,
@@ -312,49 +311,33 @@ def _apply_changes(connection: duckdb.DuckDBPyConnection) -> None:
     """Invalidate what staged updates of existing documents make stale.
 
     Only a changed body or title (the model input; a missing title equals an
-    empty one) forgets a document's spans,
-    scan state and vectors. A changed timestamp updates the spans' copy and
-    marks them ungrouped, so the next indexing run regroups without rescanning.
-    Metadata changes leave derived rows intact. Resolved concepts are always
-    dropped, since metadata can change category restrictions.
+    empty one) forgets a document's spans, scan state and vectors. Metadata
+    changes leave derived rows intact. Resolved concepts are always dropped,
+    since metadata can change category restrictions.
     """
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _tracecc_changed_documents AS
-        SELECT current.document_id,
-               coalesce(current.title, '') IS DISTINCT FROM coalesce(incoming.title, '')
-               OR current.body IS DISTINCT FROM incoming.body AS text_changed,
-               incoming.timestamp
+        SELECT current.document_id
         FROM documents current
         JOIN {STAGING_TABLE} incoming USING (document_id)
         WHERE coalesce(current.title, '') IS DISTINCT FROM coalesce(incoming.title, '')
            OR current.body IS DISTINCT FROM incoming.body
-           OR current.timestamp IS DISTINCT FROM incoming.timestamp
         """
     )
     if connection.execute("SELECT count(*) FROM _tracecc_changed_documents").fetchone()[0]:
         forget_document_occurrences(
-            connection,
-            "SELECT document_id FROM _tracecc_changed_documents WHERE text_changed",
-        )
-        connection.execute(
-            """
-            UPDATE occurrence_spans o
-            SET timestamp = changed.timestamp, group_id = NULL
-            FROM _tracecc_changed_documents changed
-            WHERE o.document_id = changed.document_id AND NOT changed.text_changed
-            """
+            connection, "SELECT document_id FROM _tracecc_changed_documents"
         )
     connection.execute("DROP TABLE _tracecc_changed_documents")
     invalidate_concept_occurrences(connection)
 
 
 def _validate_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> None:
-    """Reject the batch before any write if its IDs, text or timestamps are invalid."""
+    """Reject the batch before any write if its IDs or text are invalid."""
     checks = [
         ("document_id IS NULL", "document ids must not be null"),
         ("body IS NULL", "document text must not be null"),
-        ("timestamp IS NULL", "timestamps must be present and parseable"),
     ]
     for condition, message in checks:
         rows = connection.execute(
@@ -504,37 +487,42 @@ def ingest_corpus(
     *,
     id_col: str,
     text_col: str,
-    timestamp_col: str | Sequence[str],
     title_col: str | None = None,
     metadata_cols: list[str] | None = None,
+    default_ordering: Ordering | str | None = None,
     restart: bool = False,
     rows_per_batch: int = DEFAULT_BATCH_ROWS,
 ) -> ImportResult:
     """Import documents from CSV, Parquet or JSON files as one resumable import.
 
     Without ``metadata_cols`` every column except the ID, title and text is kept
-    as metadata under its original name. CSV values are kept as written, as
-    text; Parquet and JSON values keep their native types. Several timestamp
-    columns are tried in order, the first parseable value winning. A missing
+    as metadata under its original name, dates included. CSV values are kept as
+    written, as text; Parquet and JSON values keep their native types. A missing
     text is stored as empty and a missing or empty title as none.
+
+    ``default_ordering`` (``position`` or ``PATH[:type]``), when given, becomes
+    the database's default report ordering once the import is complete; it is
+    not part of the import's identity.
     """
     paths = [paths] if isinstance(paths, Path) else list(paths)
-    timestamp_cols = [timestamp_col] if isinstance(timestamp_col, str) else list(timestamp_col)
-    if not timestamp_cols:
-        raise IngestError("at least one timestamp column is required")
+    if isinstance(default_ordering, str):
+        try:
+            default_ordering = parse_ordering(default_ordering)
+        except ValueError as error:
+            raise IngestError(str(error)) from error
     model_cols = {id_col, text_col, *([title_col] if title_col else [])}
     metadata_by_path: dict[Path, list[str]] = {}
     for path in paths:
         columns = source_columns(connection, source_reader_sql(path))
         missing = [
             column
-            for column in [*model_cols, *timestamp_cols, *(metadata_cols or [])]
+            for column in [*model_cols, *(metadata_cols or [])]
             if column not in columns
         ]
         if missing:
             raise IngestError(f"{path}: missing required corpus columns: {', '.join(missing)}")
-        # Raw source fields, including the date columns, stay in metadata; the
-        # ID, title and text are already document columns.
+        # Raw source fields, including dates, stay in metadata; the ID, title
+        # and text are already document columns.
         metadata_by_path[path] = (
             [column for column in columns if column not in model_cols]
             if metadata_cols is None
@@ -542,9 +530,6 @@ def ingest_corpus(
         )
 
     title = f"NULLIF(CAST({quote(title_col)} AS TEXT), '')" if title_col else "NULL::TEXT"
-    timestamp = "COALESCE(" + ", ".join(
-        f"TRY_CAST({quote(column)} AS TIMESTAMP)" for column in timestamp_cols
-    ) + ")"
 
     def staging_sql(path: Path) -> str:
         return f"""
@@ -553,8 +538,7 @@ def ingest_corpus(
                 {title} AS title,
                 COALESCE(CAST({quote(text_col)} AS TEXT), '') AS body,
                 {json_object_sql(metadata_by_path[path])} AS metadata,
-                {sql_literal(str(path))} AS source_file,
-                {timestamp} AS timestamp
+                {sql_literal(str(path))} AS source_file
             FROM {source_reader_sql(path)}
         """
 
@@ -566,16 +550,18 @@ def ingest_corpus(
             "id_col": id_col,
             "text_col": text_col,
             "title_col": title_col,
-            "timestamp_cols": timestamp_cols,
             "metadata_cols": metadata_cols,
         },
     )
-    return ingest_batches(
+    result = ingest_batches(
         connection,
         spec,
         file_batches(connection, paths, staging_sql, rows_per_batch=rows_per_batch),
         restart=restart,
     )
+    if default_ordering is not None:
+        store_default_ordering(connection, default_ordering)
+    return result
 
 
 def json_object_sql(columns: Sequence[str]) -> str:

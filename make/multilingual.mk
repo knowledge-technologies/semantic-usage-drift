@@ -155,8 +155,7 @@ $(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML
 >   --id-col uuid \
 >   --title-col title \
 >   --text-col body \
->   --timestamp-col published \
->   --timestamp-col created
+>   --default-ordering '$$.canonical_date:date'
 > python -m tracecc.cli index \
 >   --db $(ML_DB) \
 >   --targets $(ML_TARGETS) \
