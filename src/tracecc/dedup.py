@@ -39,8 +39,7 @@ DEDUP_CONFIG: dict[str, object] = {
     "candidate_rule": "strict-3-either-side-or-loose-2-both-sides",
     "rapidfuzz_threshold": RAPIDFUZZ_THRESHOLD,
     "canonical_order": [
-        "timestamp",
-        "document_id",
+        "position",
         "char_start",
         "char_end",
         "occurrence_id",
@@ -73,6 +72,7 @@ def iter_occurrence_contexts(
     """Yield dedup context windows in canonical order, reading each body once.
 
     ``table`` needs occurrence_id, document_id, timestamp, char_start and char_end.
+    Documents are read in ingestion order (position).
     """
     cursor = connection.execute(
         f"""
@@ -87,7 +87,7 @@ def iter_occurrence_contexts(
         )
         SELECT g.document_id, g.timestamp, d.body, g.occurrences
         FROM grouped g JOIN documents d USING (document_id)
-        ORDER BY g.timestamp, g.document_id
+        ORDER BY d.position
         """
     )
     return _iter_document_contexts(cursor)
@@ -168,7 +168,7 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> int:
 
 
 def classify_occurrences(rows: Iterable[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:
-    """Classify timestamp-ordered rows against canonical rows only."""
+    """Classify rows in canonical (ingestion) order against canonical rows only."""
     sidecar: dict[tuple[int, int, int, int, int], list[int]] = defaultdict(list)
     signatures: dict[int, tuple[tuple[int, ...], tuple[int, ...]]] = {}
     texts: dict[int, str] = {}

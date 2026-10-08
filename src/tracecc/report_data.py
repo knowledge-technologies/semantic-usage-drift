@@ -108,8 +108,7 @@ def prepare_report_inputs(
             SELECT concept_id, group_id, document_id, coordinate,
                    row_number() OVER (
                        PARTITION BY concept_id, group_id
-                       ORDER BY coordinate, timestamp, document_id, char_start, char_end,
-                                occurrence_id
+                       ORDER BY coordinate, position, char_start, char_end, occurrence_id
                    ) AS rank
             FROM members
             WHERE coordinate IS NOT NULL

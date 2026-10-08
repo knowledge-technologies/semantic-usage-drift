@@ -134,9 +134,10 @@ def resolve_concepts(
     ``$.categories``, a concept only keeps occurrences in documents whose list
     at that path contains the concept ID exactly.
 
-    Columns: concept_id, occurrence_id, document_id, timestamp, char_start,
-    char_end, group_id and representative, which is true for the earliest
-    included member of each (concept, near-duplicate group). Returns the row count.
+    Columns: concept_id, occurrence_id, document_id, position, timestamp,
+    char_start, char_end, group_id and representative, which is true for the
+    earliest included member of each (concept, near-duplicate group) by document
+    position, span offsets and occurrence ID. Returns the row count.
     """
     needed = {pattern.key for pattern in scan_patterns(rule_set, language=language)}
     missing = needed - indexed_pattern_keys(connection, language=language)
@@ -182,9 +183,10 @@ def resolve_concepts(
         connection.execute(
             """
             CREATE OR REPLACE TEMP TABLE _tracecc_candidates AS
-            SELECT f.concept_id, o.occurrence_id, o.document_id, o.timestamp,
+            SELECT f.concept_id, o.occurrence_id, o.document_id, d.position, o.timestamp,
                    o.char_start, o.char_end, coalesce(o.group_id, o.occurrence_id) AS group_id
             FROM occurrence_spans o
+            JOIN documents d USING (document_id)
             JOIN _tracecc_form_concepts f
               ON f.matched_text = o.matched_text
              AND f.lemma IS NOT DISTINCT FROM o.lemma
@@ -255,7 +257,7 @@ def resolve_concepts(
         SELECT *,
                row_number() OVER (
                    PARTITION BY concept_id, group_id
-                   ORDER BY timestamp, document_id, char_start, char_end, occurrence_id
+                   ORDER BY position, char_start, char_end, occurrence_id
                ) = 1 AS representative
         FROM _tracecc_candidates
         """

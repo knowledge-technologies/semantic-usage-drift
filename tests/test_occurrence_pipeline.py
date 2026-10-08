@@ -53,7 +53,7 @@ def _concept_rows(connection, concept: str | None = None) -> list[tuple]:
         FROM {CONCEPT_OCCURRENCES} c
         LEFT JOIN occurrence_embeddings e USING (occurrence_id)
         WHERE ? IS NULL OR c.concept_id = ?
-        ORDER BY c.concept_id, c.timestamp, c.document_id, c.char_start, c.char_end
+        ORDER BY c.concept_id, c.position, c.char_start, c.char_end
         """,
         [concept, concept],
     ).fetchall()
@@ -900,7 +900,7 @@ def test_occurrence_embedding_drops_near_duplicate_document_context_groups(
     assert [row[4] for row in _concept_rows(connection, "alpha")] == [True, False, True]
 
 
-def test_reindex_preserves_ids_and_a_late_older_reprint_becomes_representative(
+def test_reindex_preserves_ids_and_a_later_ingested_reprint_joins_the_group(
     tmp_path: Path,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -937,17 +937,22 @@ def test_reindex_preserves_ids_and_a_late_older_reprint_becomes_representative(
     )
     _index(connection, rules)
     rows = connection.execute(
-        "SELECT occurrence_id, document_id, group_id FROM occurrence_spans ORDER BY timestamp"
+        """
+        SELECT o.occurrence_id, o.document_id, o.group_id
+        FROM occurrence_spans o JOIN documents d USING (document_id)
+        ORDER BY d.position
+        """
     ).fetchall()
-    older_id = int(rows[0][0])
-    assert rows == [(older_id, "older", older_id), (later_id, "later", older_id)]
-    # The older reprint now represents the group; the later copy keeps its vector.
+    older_id = int(rows[1][0])
+    assert rows == [(later_id, "later", later_id), (older_id, "older", later_id)]
+    # Earliest means first ingested: an older date arriving later never moves
+    # the representative, so no new vector is needed.
     assert [(row[1], row[4]) for row in _concept_rows(connection, "alpha")] == [
-        ("older", True),
-        ("later", False),
+        ("later", True),
+        ("older", False),
     ]
-    assert embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake") == 1
-    assert {row[0] for row in _vectors(connection)} == {older_id, later_id}
+    assert embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake") == 0
+    assert {row[0] for row in _vectors(connection)} == {later_id}
 
 
 @pytest.mark.parametrize("kind", ["words", "mwe"])
@@ -967,10 +972,11 @@ def test_convenience_indexers_remove_exact_duplicate_documents(tmp_path: Path, k
         assert index_word_occurrences(connection) == 2
     else:
         assert index_mwe_occurrences(connection, terms=["socialno varstvo"]) == 1
-    assert connection.execute("SELECT document_id FROM documents").fetchall() == [("early",)]
+    # The first ingested copy is kept, whatever the dates say.
+    assert connection.execute("SELECT document_id FROM documents").fetchall() == [("late",)]
     assert connection.execute(
         "SELECT DISTINCT document_id FROM occurrence_spans"
-    ).fetchall() == [("early",)]
+    ).fetchall() == [("late",)]
 
 
 @pytest.mark.parametrize("preindex", [False, True])
@@ -1012,7 +1018,7 @@ def test_shared_indexing_pipeline_deduplicates_documents_and_reconciles(
     assert connection.execute(
         "SELECT document_id FROM documents ORDER BY document_id"
     ).fetchall() == [
-        ("d2",),
+        ("d1",),
         ("d3",),
     ]
     assert connection.execute("SELECT count(*) FROM occurrence_spans").fetchone() == (2,)

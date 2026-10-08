@@ -68,7 +68,7 @@ def warn_if_import_incomplete(connection: duckdb.DuckDBPyConnection) -> bool:
 
 
 def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
-    """Delete exact duplicate article texts, keeping the earliest stable row."""
+    """Delete exact duplicate article texts, keeping the earliest by position."""
     connection.execute("BEGIN TRANSACTION")
     try:
         connection.execute(
@@ -80,7 +80,7 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
                 document_id,
                 row_number() OVER (
                     PARTITION BY title, body
-                    ORDER BY timestamp, document_id
+                    ORDER BY position
                 ) AS duplicate_rank
             FROM documents
         )

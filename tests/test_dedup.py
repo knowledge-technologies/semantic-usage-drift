@@ -51,7 +51,7 @@ def test_derived_signatures_track_set_similarity() -> None:
 def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
     with duckdb.connect(":memory:") as connection:
         connection.execute(
-            "CREATE TABLE documents AS SELECT i::VARCHAR AS document_id, "
+            "CREATE TABLE documents AS SELECT i::VARCHAR AS document_id, i AS position, "
             "'before target after' AS body FROM range(1001) AS t(i)"
         )
         connection.execute(
@@ -65,7 +65,8 @@ def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
         rows = list(iter_occurrence_contexts(connection, "spans"))
         expected = [
             (document_id, int(document_id) * 2 + j)
-            for document_id in sorted(str(i) for i in range(1001))
+            # Documents follow their positions, not their IDs.
+            for document_id in (str(i) for i in range(1001))
             for j in range(2)
         ]
         assert [(row.document_id, row.occurrence_id) for row in rows] == expected
@@ -84,7 +85,9 @@ def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
 )
 def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: str) -> None:
     with duckdb.connect(":memory:") as connection:
-        connection.execute("CREATE TABLE documents (document_id TEXT, body TEXT)")
+        connection.execute(
+            "CREATE TABLE documents (document_id TEXT, position BIGINT, body TEXT)"
+        )
         connection.execute(
             "CREATE TEMP TABLE spans "
             "(occurrence_id BIGINT, document_id TEXT, "
@@ -105,7 +108,10 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
             spans = [(1, 2)]
         original: dict[int, tuple[int, int]] = {}
         for document_index, document_id in enumerate(["later", "earlier"]):
-            connection.execute("INSERT INTO documents VALUES (?, ?)", [document_id, body])
+            connection.execute(
+                "INSERT INTO documents VALUES (?, ?, ?)",
+                [document_id, 2 - document_index, body],
+            )
             timestamp = "2021-01-01" if document_id == "later" else "2020-01-01"
             for index, (start, end) in reversed(list(enumerate(spans))):
                 row_id = document_index * len(spans) + index
