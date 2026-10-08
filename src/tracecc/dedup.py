@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
 import unicodedata
 import warnings
-from collections.abc import Iterable, Iterator
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -77,8 +80,12 @@ def iter_occurrence_contexts(
     ``table`` needs occurrence_id, document_id, char_start and char_end.
     Documents are read in ingestion order (position).
     """
-    cursor = connection.execute(
-        f"""
+    cursor = connection.execute(_document_rows_sql(table))
+    return _iter_document_contexts(cursor)
+
+
+def _document_rows_sql(table: str) -> str:
+    return f"""
         WITH grouped AS (
             SELECT document_id,
                    list(struct_pack(
@@ -91,9 +98,7 @@ def iter_occurrence_contexts(
         SELECT g.document_id, d.body, g.occurrences
         FROM grouped g JOIN documents d USING (document_id)
         ORDER BY d.position
-        """
-    )
-    return _iter_document_contexts(cursor)
+    """
 
 
 def _iter_document_contexts(
@@ -101,19 +106,24 @@ def _iter_document_contexts(
 ) -> Iterator[OccurrenceForDedup]:
     """Turn (document, body, occurrences) rows into context windows."""
     while documents := cursor.fetchmany(1000):
-        for document in documents:
-            document_id, body, occurrences = document
-            for occurrence in occurrences:
-                char_start, char_end = occurrence["char_start"], occurrence["char_end"]
-                window_start, window_end = context_window(body, char_start, char_end)
-                yield OccurrenceForDedup(
-                    occurrence_id=occurrence["occurrence_id"],
-                    document_id=document_id,
-                    char_start=char_start,
-                    char_end=char_end,
-                    text=body[window_start:window_end],
-                    context_span=TextSpan(char_start - window_start, char_end - window_start),
-                )
+        yield from _document_contexts(documents)
+
+
+def _document_contexts(documents: Iterable[tuple]) -> Iterator[OccurrenceForDedup]:
+    """Context windows of fetched (document, body, occurrences) rows."""
+    for document in documents:
+        document_id, body, occurrences = document
+        for occurrence in occurrences:
+            char_start, char_end = occurrence["char_start"], occurrence["char_end"]
+            window_start, window_end = context_window(body, char_start, char_end)
+            yield OccurrenceForDedup(
+                occurrence_id=occurrence["occurrence_id"],
+                document_id=document_id,
+                char_start=char_start,
+                char_end=char_end,
+                text=body[window_start:window_end],
+                context_span=TextSpan(char_start - window_start, char_end - window_start),
+            )
 
 
 _NON_SPACE = re.compile(r"\S")
@@ -387,13 +397,55 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> GroupingResult:
     return GroupingResult(grouped, groups, incremental, candidates, verified, largest)
 
 
+def _band_keys_sql(classes: str) -> str:
+    """Band keys of the class representatives in ``classes``, one row per key.
+
+    Tags 0-11 are the loose two-hash bands (left words then right words, three
+    per signature family). Tags 12-19 are the strict three-hash bands, two per
+    side and family, packed into 48 bits. Bands made only of empty hashes are
+    skipped, as they match everything.
+    """
+    loose = (
+        "CASE WHEN t.tag < 6 THEN o.left_minhash[t.tag + 1] "
+        "ELSE o.right_minhash[t.tag - 5] END::UBIGINT"
+    )
+    strict_cases = []
+    for side, column in enumerate(("left_minhash", "right_minhash")):
+        for family in range(2):
+            w0, w1, w2 = (f"o.{column}[{3 * family + index}]::UBIGINT" for index in (1, 2, 3))
+            tag = 12 + 4 * side + 2 * family
+            strict_cases.append(
+                f"WHEN t.tag = {tag} AND NOT ({w0} = {EMPTY_BAND} AND ({w1} & 65535) = 65535) "
+                f"THEN ({w0} << 16) | ({w1} & 65535)"
+            )
+            strict_cases.append(
+                f"WHEN t.tag = {tag + 1} AND NOT (({w1} >> 16) = 65535 AND {w2} = {EMPTY_BAND}) "
+                f"THEN (({w1} >> 16) << 32) | {w2}"
+            )
+    return f"""
+        SELECT span, tag, key FROM (
+            SELECT o.occurrence_id AS span, t.tag,
+                   CASE WHEN t.tag < 12 THEN
+                            CASE WHEN {loose} <> {EMPTY_BAND} THEN {loose} END
+                        {" ".join(strict_cases)}
+                   END AS key
+            FROM occurrence_spans o
+            JOIN {classes} c ON c.representative = o.occurrence_id,
+            range(20) t(tag)
+        )
+        WHERE key IS NOT NULL
+    """
+
+
 def _candidate_pairs(connection: duckdb.DuckDBPyConnection) -> int:
     """Stage 1: shortlisted pairs of context classes, at least one of them ungrouped.
 
     Spans with the same context hash form a class represented by its earliest
     span; only representatives are compared. A pair is shortlisted, per
     signature family, when a loose two-hash band matches on both sides, or on
-    one side together with a strict three-hash band on either side.
+    one side together with a strict three-hash band on either side. Loose and
+    strict bands are both join keys, so the rule needs only the bit mask of
+    matching bands.
     """
     connection.execute(
         f"""
@@ -410,56 +462,42 @@ def _candidate_pairs(connection: duckdb.DuckDBPyConnection) -> int:
         SELECT representative FROM _tracecc_context_classes WHERE has_ungrouped
         """
     )
-    bands = f"""
-        SELECT span, tag - 1 AS tag, word FROM (
-            SELECT o.occurrence_id AS span,
-                   generate_subscripts(list_concat(o.left_minhash, o.right_minhash), 1) AS tag,
-                   unnest(list_concat(o.left_minhash, o.right_minhash)) AS word
-            FROM occurrence_spans o
-            JOIN {{classes}} c ON c.representative = o.occurrence_id
-        )
-        WHERE word <> {EMPTY_BAND}
-    """
-    strict = []
-    for family in range(2):
-        for side in ("left", "right"):
-            a = [f"a.{side}_minhash[{3 * family + index}]" for index in (1, 2, 3)]
-            b = [f"b.{side}_minhash[{3 * family + index}]" for index in (1, 2, 3)]
-            strict.append(
-                f"""(
-                    ({a[0]} = {b[0]} AND ({a[1]} & 65535) = ({b[1]} & 65535)
-                     AND NOT ({a[0]} = {EMPTY_BAND} AND ({a[1]} & 65535) = 65535))
-                    OR (({a[1]} >> 16) = ({b[1]} >> 16) AND {a[2]} = {b[2]}
-                        AND NOT (({a[1]} >> 16) = 65535 AND {a[2]} = {EMPTY_BAND}))
-                ) AS strict_{side}_{family}"""
-            )
+    connection.execute(
+        "CREATE OR REPLACE TEMP TABLE _tracecc_bands AS "
+        + _band_keys_sql("_tracecc_context_classes")
+    )
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_query_bands AS
+        SELECT b.* FROM _tracecc_bands b
+        SEMI JOIN _tracecc_query_classes q ON q.representative = b.span
+        """
+    )
+
+    def bits(first: int, count: int) -> str:
+        return f"((mask >> {first}) & {(1 << count) - 1}) <> 0"
+
+    rule = " OR ".join(
+        f"({bits(3 * family, 3)} AND {bits(6 + 3 * family, 3)}) OR "
+        f"(({bits(3 * family, 3)} OR {bits(6 + 3 * family, 3)}) AND "
+        f"({bits(12 + 2 * family, 2)} OR {bits(16 + 2 * family, 2)}))"
+        for family in range(2)
+    )
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _tracecc_candidate_pairs AS
-        WITH query_bands AS ({bands.format(classes="_tracecc_query_classes")}),
-        all_bands AS ({bands.format(classes="_tracecc_context_classes")}),
-        hits AS (
+        SELECT row_number() OVER () AS pair, a, b FROM (
             SELECT least(q.span, t.span) AS a, greatest(q.span, t.span) AS b,
                    bit_or((1::INTEGER) << q.tag) AS mask
-            FROM query_bands q
-            JOIN all_bands t ON t.tag = q.tag AND t.word = q.word AND t.span <> q.span
+            FROM _tracecc_query_bands q
+            JOIN _tracecc_bands t ON t.tag = q.tag AND t.key = q.key AND t.span <> q.span
             GROUP BY ALL
-        ),
-        scored AS (
-            SELECT h.a, h.b, h.mask, {", ".join(strict)}
-            FROM hits h
-            JOIN occurrence_spans a ON a.occurrence_id = h.a
-            JOIN occurrence_spans b ON b.occurrence_id = h.b
         )
-        SELECT row_number() OVER () AS pair, a, b FROM scored
-        WHERE {" OR ".join(
-            f"(((mask >> {3 * family}) & 7) <> 0 AND ((mask >> {6 + 3 * family}) & 7) <> 0)"
-            f" OR ((((mask >> {3 * family}) & 7) <> 0 OR ((mask >> {6 + 3 * family}) & 7) <> 0)"
-            f" AND (strict_left_{family} OR strict_right_{family}))"
-            for family in range(2)
-        )}
+        WHERE {rule}
         """
     )
+    connection.execute("DROP TABLE _tracecc_bands")
+    connection.execute("DROP TABLE _tracecc_query_bands")
     return int(
         connection.execute("SELECT count(*) FROM _tracecc_candidate_pairs").fetchone()[0]
     )
@@ -491,13 +529,14 @@ def _verify_pairs(connection: duckdb.DuckDBPyConnection) -> int:
     connection.execute(
         "CREATE OR REPLACE TEMP TABLE _tracecc_pair_contexts (occurrence_id BIGINT, context TEXT)"
     )
-    for rows in _context_chunks(connection, "_tracecc_pair_spans"):
+    for contexts in _map_documents(connection, "_tracecc_pair_spans", _contexts_task):
+        occurrence_ids, texts = zip(*contexts, strict=True) if contexts else ((), ())
         connection.register(
             "_tracecc_context_batch",
             pa.table(
                 {
-                    "occurrence_id": pa.array([row.occurrence_id for row in rows], pa.int64()),
-                    "context": pa.array([normalized_context(row) for row in rows], pa.string()),
+                    "occurrence_id": pa.array(occurrence_ids, pa.int64()),
+                    "context": pa.array(texts, pa.string()),
                 }
             ),
         )
@@ -644,26 +683,47 @@ def _store_missing_signatures(connection: duckdb.DuckDBPyConnection) -> int:
         """
     )
     count = 0
-    for rows in _context_chunks(connection, "_tracecc_unsigned_spans"):
-        records = []
-        for row in rows:
-            signature = _context_signature(row.text, row.context_span)
-            records.append(
-                (row.occurrence_id, signature.left, signature.right, signature.context_hash)
-            )
+    for records in _map_documents(connection, "_tracecc_unsigned_spans", _signatures_task):
         store_signatures(connection, records)
         count += len(records)
     connection.execute("DROP TABLE _tracecc_unsigned_spans")
     return count
 
 
-def _context_chunks(
-    connection: duckdb.DuckDBPyConnection, table: str, *, documents: int = 5_000
-) -> Iterator[list[OccurrenceForDedup]]:
-    """Context windows of the spans in ``table``, a bounded number of documents at a time.
+GROUPING_WORKERS = min(8, os.cpu_count() or 1)
+_PARALLEL_SPANS = 20_000
 
-    Each chunk is read completely before it is yielded, so the caller may
-    write on the same connection between chunks.
+
+def _contexts_task(documents: list[tuple]) -> list[tuple[int, str]]:
+    return [(row.occurrence_id, normalized_context(row)) for row in _document_contexts(documents)]
+
+
+def _signatures_task(documents: list[tuple]) -> list[tuple[int, list[int], list[int], bytes]]:
+    records = []
+    for row in _document_contexts(documents):
+        signature = _context_signature(row.text, row.context_span)
+        records.append((row.occurrence_id, signature.left, signature.right, signature.context_hash))
+    return records
+
+
+def document_rows(connection: duckdb.DuckDBPyConnection, table: str) -> list[tuple]:
+    """(document, body, occurrences) rows for the spans in ``table``, in position order."""
+    return connection.execute(_document_rows_sql(table)).fetchall()
+
+
+def _map_documents(
+    connection: duckdb.DuckDBPyConnection,
+    table: str,
+    task: Callable[[list[tuple]], list],
+    *,
+    documents: int = 2_000,
+) -> Iterator[list]:
+    """Apply ``task`` to the documents of the spans in ``table``, chunk by chunk.
+
+    Bodies are read a bounded number of documents at a time. Large inputs are
+    processed by a pool of worker processes while the next chunks are read;
+    each chunk is fully read before results are yielded, so the caller may
+    write on the same connection between results.
     """
     connection.execute(
         f"""
@@ -672,14 +732,13 @@ def _context_chunks(
         FROM {table} s JOIN documents d USING (document_id)
         """
     )
-    last = int(
-        connection.execute(
-            "SELECT coalesce(max(document_rank), 0) FROM _tracecc_chunked_spans"
-        ).fetchone()[0]
-    )
-    for start in range(1, last + 1, documents):
-        yield list(
-            iter_occurrence_contexts(
+    spans, last = connection.execute(
+        "SELECT count(*), coalesce(max(document_rank), 0) FROM _tracecc_chunked_spans"
+    ).fetchone()
+
+    def chunks() -> Iterator[list[tuple]]:
+        for start in range(1, int(last) + 1, documents):
+            yield document_rows(
                 connection,
                 f"""(
                     SELECT occurrence_id, document_id, char_start, char_end
@@ -687,8 +746,22 @@ def _context_chunks(
                     WHERE document_rank >= {start} AND document_rank < {start + documents}
                 ) AS chunk""",
             )
-        )
-    connection.execute("DROP TABLE _tracecc_chunked_spans")
+
+    try:
+        if GROUPING_WORKERS == 1 or int(spans) < _PARALLEL_SPANS:
+            for rows in chunks():
+                yield task(rows)
+            return
+        with ProcessPoolExecutor(max_workers=GROUPING_WORKERS) as executor:
+            pending: deque = deque()
+            for rows in chunks():
+                pending.append(executor.submit(task, rows))
+                if len(pending) >= 2 * GROUPING_WORKERS:
+                    yield pending.popleft().result()
+            while pending:
+                yield pending.popleft().result()
+    finally:
+        connection.execute("DROP TABLE IF EXISTS _tracecc_chunked_spans")
 
 
 def store_signatures(

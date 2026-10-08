@@ -210,14 +210,14 @@ def test_grouping_reads_text_only_for_candidate_spans(
     _ingest_and_index(connection, CORPUS)
     total = connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0]
     read: list[int] = []
-    real = dedup.iter_occurrence_contexts
+    real = dedup.document_rows
 
-    def counting(connection, table="occurrence_spans"):
-        rows = list(real(connection, table))
-        read.extend(row.occurrence_id for row in rows)
-        return iter(rows)
+    def counting(connection, table):
+        rows = real(connection, table)
+        read.extend(occurrence["occurrence_id"] for row in rows for occurrence in row[2])
+        return rows
 
-    monkeypatch.setattr(dedup, "iter_occurrence_contexts", counting)
+    monkeypatch.setattr(dedup, "document_rows", counting)
     result = ensure_grouped(connection)
 
     assert result is not None and result.candidate_pairs >= result.verified_pairs > 0
@@ -262,3 +262,24 @@ def test_read_only_connections_refuse_stale_groups(tmp_path: Path) -> None:
     reader = duckdb.connect(str(database), read_only=True)
     assert ensure_grouped(reader) is None
     reader.close()
+
+
+def test_parallel_context_loading_gives_the_same_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    serial = _connection()
+    _ingest_and_index(serial, CORPUS)
+    ensure_grouped(serial)
+    parallel = _connection()
+    _ingest_and_index(parallel, CORPUS)
+    monkeypatch.setattr(dedup, "_PARALLEL_SPANS", 0)
+    monkeypatch.setattr(dedup, "GROUPING_WORKERS", 2)
+    # Recomputing signatures exercises the signature task as well.
+    parallel.execute(
+        "UPDATE occurrence_spans SET left_minhash = NULL, right_minhash = NULL, "
+        "context_hash = NULL"
+    )
+
+    ensure_grouped(parallel)
+
+    assert _labels(parallel) == _labels(serial)
