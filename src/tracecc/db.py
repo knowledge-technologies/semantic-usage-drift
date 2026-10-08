@@ -151,7 +151,7 @@ def warn_if_import_incomplete(connection: duckdb.DuckDBPyConnection) -> bool:
 
 _REQUIRED_COLUMNS = {
     "documents": {"title", "body", "position", "exact_key", "exact_duplicate_id"},
-    "occurrence_spans": {"near_duplicate_id"},
+    "occurrence_spans": {"near_duplicate_id", "context_hash"},
 }
 _OBSOLETE_COLUMNS = {"documents": {"timestamp"}, "occurrence_spans": {"group_id", "timestamp"}}
 
@@ -276,9 +276,14 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             matched_text TEXT NOT NULL,
             hyphen_joined BOOLEAN NOT NULL,
             lemma TEXT,
+            -- Near-duplicate group label: the group's earliest span. NULL means
+            -- the span still needs grouping.
             near_duplicate_id BIGINT,
-            left_minhash BLOB,
-            right_minhash BLOB,
+            -- Grouping signatures, stored at scan time: six 32-bit band words
+            -- per side and a hash of the normalized context.
+            left_minhash UINTEGER[],
+            right_minhash UINTEGER[],
+            context_hash BLOB,
             UNIQUE (document_id, char_start, char_end),
             CHECK (char_start >= 0 AND char_end > char_start)
         )

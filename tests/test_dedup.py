@@ -11,9 +11,10 @@ from tracecc.dedup import (
     HASHES_PER_FEATURE,
     MAX_HASH16,
     _feature_signature,
-    classify_occurrences,
     context_window,
     iter_occurrence_contexts,
+    normalized_context,
+    span_signature,
 )
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
 
@@ -86,7 +87,7 @@ def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
     ],
     ids=["dense-unicode", "mixed-whitespace", "no-tokens"],
 )
-def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: str) -> None:
+def test_compact_dedup_contexts_preserve_spans_order_and_signatures(body: str) -> None:
     with duckdb.connect(":memory:") as connection:
         connection.execute(
             "CREATE TABLE documents (document_id TEXT, position BIGINT, body TEXT)"
@@ -146,12 +147,13 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
             ]
             assert max(len(row.text) for row in single_word_rows) < len(body) / 4
 
-        full = [replace(row, text=body, context_span=None) for row in compact]
-        compact_results = classify_occurrences(iter(compact))
-        full_results = classify_occurrences(full)
-        assert [
-            (item.left_minhash, item.right_minhash, item.duplicate_of) for item in compact_results
-        ] == [(item.left_minhash, item.right_minhash, item.duplicate_of) for item in full_results]
+        # Compact windows give the same fuzzy text and signatures as the full body.
+        for row in compact:
+            full = replace(row, text=body, context_span=None)
+            assert normalized_context(row) == normalized_context(full)
+            assert span_signature(body, row.char_start, row.char_end) == span_signature(
+                row.text, row.context_span.start, row.context_span.end
+            )
 
 
 def _reference_context_window(body: str, char_start: int, char_end: int) -> tuple[int, int]:

@@ -17,12 +17,14 @@ from typing import Literal
 
 import duckdb
 import pandas as pd
+import pyarrow as pa
 
 from tracecc.db import (
     invalidate_concept_occurrences,
     update_exact_membership,
     warn_if_import_incomplete,
 )
+from tracecc.dedup import DEDUP_CONFIG, SIGNATURES_STEP, span_signature
 from tracecc.lexical import slovene_lemma
 from tracecc.matcher import _matches, _surface_target_regex
 from tracecc.pipeline_state import load_step_state, record_step_state
@@ -30,6 +32,19 @@ from tracecc.progress import progress_iter
 from tracecc.rules import TargetRule, TargetRuleSet, target_words
 from tracecc.text import normalize_for_match, normalize_for_match_with_offsets
 
+_SCANNED_SPAN_SCHEMA = pa.schema(
+    [
+        ("document_id", pa.string()),
+        ("char_start", pa.int32()),
+        ("char_end", pa.int32()),
+        ("matched_text", pa.string()),
+        ("hyphen_joined", pa.bool_()),
+        ("lemma", pa.string()),
+        ("left_minhash", pa.list_(pa.uint32())),
+        ("right_minhash", pa.list_(pa.uint32())),
+        ("context_hash", pa.binary()),
+    ]
+)
 ScanKind = Literal["occurrence", "context"]
 ScanMode = Literal["regex", "token_surface", "token_lemma"]
 INDEX_STEP = "occurrence-patterns"
@@ -363,6 +378,9 @@ def _scan_chunk(
         text = str(body)
         found, context_found = scan_document(text, all_patterns if dirty else new_patterns)
         for start, end, lemma in found:
+            # Grouping signatures are computed here, in parallel and with the
+            # text in memory, and stored with the span.
+            signature = span_signature(text, start, end)
             occurrences.append({
                 "document_id": str(document_id),
                 "char_start": start,
@@ -372,6 +390,9 @@ def _scan_chunk(
                 "hyphen_joined": (start > 0 and text[start - 1] == "-")
                 or (end < len(text) and text[end] == "-"),
                 "lemma": lemma,
+                "left_minhash": signature.left,
+                "right_minhash": signature.right,
+                "context_hash": signature.context_hash,
             })
         for key, start, end in context_found:
             contexts.append({
@@ -495,6 +516,10 @@ def index_occurrences(
             step_name=INDEX_STEP,
             config={"settings": settings, "patterns": sorted(keys)},
         )
+        if load_step_state(connection, step_name=SIGNATURES_STEP) is None:
+            # New spans carry signatures of the current recipe. If older ones
+            # exist under another recipe, grouping recomputes all of them.
+            record_step_state(connection, step_name=SIGNATURES_STEP, config=DEDUP_CONFIG)
         connection.execute("DROP TABLE _tracecc_scan_ids")
         invalidate_concept_occurrences(connection)
     except Exception:
@@ -510,18 +535,17 @@ def _store_scan(
     contexts: list[dict[str, object]],
 ) -> None:
     if occurrences:
-        frame = pd.DataFrame.from_records(occurrences)
-        frame["lemma"] = frame["lemma"].astype(object)
-        connection.register("_tracecc_scanned_occurrences", frame)
+        table = pa.Table.from_pylist(occurrences, schema=_SCANNED_SPAN_SCHEMA)
+        connection.register("_tracecc_scanned_occurrences", table)
         try:
             connection.execute(
                 """
                 INSERT INTO occurrence_spans (
                     document_id, char_start, char_end, matched_text,
-                    hyphen_joined, lemma
+                    hyphen_joined, lemma, left_minhash, right_minhash, context_hash
                 )
                 SELECT document_id, char_start, char_end, matched_text,
-                       hyphen_joined, lemma
+                       hyphen_joined, lemma, left_minhash, right_minhash, context_hash
                 FROM _tracecc_scanned_occurrences
                 ON CONFLICT (document_id, char_start, char_end) DO UPDATE SET
                     lemma = coalesce(occurrence_spans.lemma, excluded.lemma)

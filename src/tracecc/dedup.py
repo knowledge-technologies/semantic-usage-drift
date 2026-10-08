@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator
+import warnings
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 
 import duckdb
 import numpy as np
-import pandas as pd
+import pyarrow as pa
 import xxhash
 from rapidfuzz import fuzz
+from rapidfuzz.process import cpdist
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
@@ -29,10 +32,15 @@ _HASH_OFFSETS = np.asarray(
 )[:, None]
 RAPIDFUZZ_THRESHOLD = 80.0
 GROUPS_STEP = "occurrence-groups"
+# The recipe the stored span signatures were computed with (set at scan time).
+SIGNATURES_STEP = "occurrence-signatures"
 DEDUP_CONFIG: dict[str, object] = {
-    # Version 2: ingestion-position order, signatures stored for every span,
-    # lazy grouping with an append fast path.
-    "grouping_version": 2,
+    # Version 4: connected components over verified pairs, signatures stored
+    # with every span at scan time, lazy incremental grouping, and the fuzzy
+    # check over the normalized window including the matched word.
+    "grouping_version": 4,
+    "fuzzy_text": "normalized-window-with-target",
+    "assignment": "connected-components",
     "context_words": CONTEXT_WORDS,
     "normalization": "nfkc-soft-hyphen-line-dehyphenate-unicode-alnum-v1",
     "left_right": True,
@@ -42,7 +50,7 @@ DEDUP_CONFIG: dict[str, object] = {
     "feature_hash": "xxh64-splitmix64-v1",
     "candidate_rule": "strict-3-either-side-or-loose-2-both-sides",
     "rapidfuzz_threshold": RAPIDFUZZ_THRESHOLD,
-    "canonical_order": [
+    "label_order": [
         "position",
         "char_start",
         "char_end",
@@ -59,14 +67,6 @@ class OccurrenceForDedup:
     char_end: int
     text: str
     context_span: TextSpan | None = None
-
-
-@dataclass(frozen=True)
-class ClassifiedOccurrence:
-    row: OccurrenceForDedup
-    left_minhash: bytes | None
-    right_minhash: bytes | None
-    duplicate_of: int | None
 
 
 def iter_occurrence_contexts(
@@ -182,179 +182,87 @@ class GroupingRequiredError(RuntimeError):
 class GroupingResult:
     grouped_spans: int
     groups: int
-    append_only: bool
+    incremental: bool
+    candidate_pairs: int
+    verified_pairs: int
+    largest_groups: tuple[int, ...]
 
 
-Signature = tuple[int, ...]
+@dataclass(frozen=True)
+class SpanSignature:
+    """What grouping stores per span: band words per side and a context hash."""
+
+    left: list[int]
+    right: list[int]
+    context_hash: bytes
 
 
-def _normalized_context(text: str, span: TextSpan) -> str:
-    """The normalized context the fuzzy check compares; signatures are not needed."""
-    left = normalize_ocr_side(text[: span.start])
-    right = normalize_ocr_side(text[span.end :])
-    return f"{left} target {right}".strip()
+def span_signature(body: str, char_start: int, char_end: int) -> SpanSignature:
+    """Signatures of one span, computed from its document's text.
 
-
-def _contexts_and_signatures(text: str, span: TextSpan) -> tuple[str, Signature, Signature]:
-    """The normalized context and the left and right signatures of one span."""
-    left = normalize_ocr_side(text[: span.start])
-    right = normalize_ocr_side(text[span.end :])
-    return f"{left} target {right}".strip(), side_signature(left), side_signature(right)
-
-
-def _row_context(row: OccurrenceForDedup) -> tuple[str, TextSpan]:
-    if row.context_span is not None:
-        return row.text, row.context_span
-    sliced = context_slice(
-        row.text, TextSpan(row.char_start, row.char_end), token_radius=CONTEXT_WORDS
-    )
-    return sliced.text, sliced.target_span
-
-
-def _unpack_signature(packed: bytes) -> Signature:
-    return tuple(int(value) for value in np.frombuffer(packed, dtype="<u2"))
-
-
-Sidecar = dict[int, list[int]]
-# Loose band keys of one span, per (side, family): left/0, left/1, right/0, right/1.
-SpanKeys = tuple[list[int], ...]
-
-
-def _span_keys(left: Signature, right: Signature) -> SpanKeys:
-    return tuple(
-        _loose_keys(signature, side=side, family=family)
-        for side, signature in enumerate((left, right))
-        for family in range(2)
-    )
-
-
-def _shortlist(
-    left: Signature,
-    right: Signature,
-    keys: SpanKeys,
-    sidecar: Sidecar,
-    signatures: dict[int, tuple[Signature, Signature]],
-) -> set[int]:
-    """Earlier spans in ``sidecar`` whose signatures make them candidates."""
-    found: set[int] = set()
-    if not sidecar:
-        return found
-    for family in range(2):
-        left_hits = {c for key in keys[family] for c in sidecar.get(key, ())}
-        right_hits = {c for key in keys[2 + family] for c in sidecar.get(key, ())}
-        if not left_hits and not right_hits:
-            continue
-        both = left_hits & right_hits
-        found |= both
-        for candidate in (left_hits | right_hits) - both - found:
-            candidate_left, candidate_right = signatures[candidate]
-            if _strict_match(left, candidate_left, family) or _strict_match(
-                right, candidate_right, family
-            ):
-                found.add(candidate)
-    return found
-
-
-def _index_keys(sidecar: Sidecar, occurrence_id: int, keys: SpanKeys) -> None:
-    for side_keys in keys:
-        for key in side_keys:
-            sidecar[key].append(occurrence_id)
-
-
-class _Grouper:
-    """Classify spans in canonical order against earlier anchors (group heads).
-
-    A span joins the earliest anchor whose signatures shortlist it and whose
-    normalized context passes the fuzzy check; otherwise it becomes an anchor.
-    Matching only looks backward, so classifying new spans against stored
-    anchors gives the same result as classifying everything again.
+    Each side's signature (six token-bigram and six character-fivegram 16-bit
+    MinHashes) is stored as six 32-bit words, each one loose band of two
+    hashes; the matched word is excluded. The context hash identifies spans
+    whose normalized sides and window are identical, so they have the same
+    signatures and pass the fuzzy check with each other; they are linked
+    without one.
     """
-
-    def __init__(self) -> None:
-        self.sidecar: Sidecar = defaultdict(list)
-        self.signatures: dict[int, tuple[Signature, Signature]] = {}
-        self.rank: dict[int, int] = {}
-
-    def add_anchor(
-        self,
-        occurrence_id: int,
-        rank: int,
-        left: Signature,
-        right: Signature,
-        keys: SpanKeys | None = None,
-    ) -> None:
-        keys = _span_keys(left, right) if keys is None else keys
-        self.signatures[occurrence_id] = (left, right)
-        self.rank[occurrence_id] = rank
-        _index_keys(self.sidecar, occurrence_id, keys)
-
-    def shortlist(self, left: Signature, right: Signature, keys: SpanKeys) -> set[int]:
-        return _shortlist(left, right, keys, self.sidecar, self.signatures)
-
-    def classify(
-        self,
-        occurrence_id: int,
-        rank: int,
-        left: Signature,
-        right: Signature,
-        text_of: Callable[[int], str],
-        *,
-        keys: SpanKeys | None = None,
-        shortlisted: tuple[set[int], set[int]] | None = None,
-    ) -> int | None:
-        """Return the anchor the span duplicates, or None after making it an anchor.
-
-        ``shortlisted`` is the span's precomputed shortlist: among the anchors
-        before its chunk, and among the earlier spans of its chunk, of which
-        only those that became anchors count.
-        """
-        keys = _span_keys(left, right) if keys is None else keys
-        if shortlisted is None:
-            candidates = self.shortlist(left, right, keys)
-        else:
-            earlier, within = shortlisted
-            candidates = earlier | {span for span in within if span in self.rank}
-        if candidates:
-            normalized = text_of(occurrence_id)
-            verified = [
-                candidate for candidate in candidates
-                if _verified_score(normalized, text_of(candidate)) >= RAPIDFUZZ_THRESHOLD
-            ]
-            if verified:
-                return min(verified, key=self.rank.__getitem__)
-        self.add_anchor(occurrence_id, rank, left, right, keys)
-        return None
+    window_start, window_end = context_window(body, char_start, char_end)
+    return _context_signature(
+        body[window_start:window_end],
+        TextSpan(char_start - window_start, char_end - window_start),
+    )
 
 
-def classify_occurrences(rows: Iterable[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:
-    """Classify rows given in canonical order, computing every context in memory."""
-    grouper = _Grouper()
-    texts: dict[int, str] = {}
-    result: list[ClassifiedOccurrence] = []
-    for rank, row in enumerate(rows):
-        normalized, left, right = _contexts_and_signatures(*_row_context(row))
-        texts[row.occurrence_id] = normalized
-        anchor = grouper.classify(row.occurrence_id, rank, left, right, texts.__getitem__)
-        result.append(
-            ClassifiedOccurrence(row, pack_signature(left), pack_signature(right), anchor)
-        )
-    return result
+def _context_signature(text: str, span: TextSpan) -> SpanSignature:
+    left = normalize_ocr_side(text[: span.start])
+    right = normalize_ocr_side(text[span.end :])
+    return SpanSignature(
+        _words(side_signature(left)),
+        _words(side_signature(right)),
+        xxhash.xxh3_128_digest(
+            "\x1f".join((left, right, normalize_ocr_side(text))).encode("utf-8")
+        ),
+    )
+
+
+def _words(signature: tuple[int, ...]) -> list[int]:
+    return [int(word) for word in np.frombuffer(pack_signature(signature), dtype="<u4")]
+
+
+def normalized_context(row: OccurrenceForDedup) -> str:
+    """The context window the fuzzy check compares: as it appears in the text,
+    matched word included, with the OCR normalization applied to all of it."""
+    text = row.text
+    if row.context_span is None:
+        text = context_slice(
+            row.text, TextSpan(row.char_start, row.char_end), token_radius=CONTEXT_WORDS
+        ).text
+    return normalize_ocr_side(text)
 
 
 _CANONICAL_KEY = "[d.position, o.char_start, o.char_end, o.occurrence_id]"
+EMPTY_BAND = (1 << 32) - 1
+LARGE_GROUP_WARNING = 10_000
+VERIFY_CHUNK = 200_000
 
 
-def ensure_grouped(connection: duckdb.DuckDBPyConnection) -> GroupingResult | None:
+def ensure_grouped(
+    connection: duckdb.DuckDBPyConnection, *, warn_above: int = LARGE_GROUP_WARNING
+) -> GroupingResult | None:
     """Group ungrouped spans before they are used; regroup all after a recipe change.
 
     Spans without a ``near_duplicate_id`` are the signal that grouping is needed.
     Grouping runs in its own transaction (or the caller's), so a failure leaves
     the spans ungrouped and the next run retries. A read-only connection that
     would need to group raises ``GroupingRequiredError`` instead of using stale
-    groups. Returns None when nothing needed grouping.
+    groups. Groups larger than ``warn_above`` spans are reported with a
+    warning. Returns None when nothing needed grouping.
     """
     stored = load_step_state(connection, step_name=GROUPS_STEP)
-    recipe_changed = stored is None or stored.config != DEDUP_CONFIG
+    signed = load_step_state(connection, step_name=SIGNATURES_STEP)
+    signatures_changed = signed is not None and signed.config != DEDUP_CONFIG
+    recipe_changed = stored is None or stored.config != DEDUP_CONFIG or signatures_changed
     ungrouped = int(
         connection.execute(
             "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
@@ -375,21 +283,31 @@ def ensure_grouped(connection: duckdb.DuckDBPyConnection) -> GroupingResult | No
     owns_transaction = _begin(connection)
     try:
         if recipe_changed:
-            # Signatures depend on the recipe, so all of them are recomputed.
+            connection.execute("UPDATE occurrence_spans SET near_duplicate_id = NULL")
+        if signatures_changed:
+            # Signatures computed with another recipe are all recomputed.
             connection.execute(
                 """
                 UPDATE occurrence_spans
-                SET near_duplicate_id = NULL, left_minhash = NULL, right_minhash = NULL
+                SET left_minhash = NULL, right_minhash = NULL, context_hash = NULL
                 """
             )
         result = group_occurrences(connection)
         record_step_state(connection, step_name=GROUPS_STEP, config=DEDUP_CONFIG)
+        record_step_state(connection, step_name=SIGNATURES_STEP, config=DEDUP_CONFIG)
     except BaseException:
         if owns_transaction:
             connection.execute("ROLLBACK")
         raise
     if owns_transaction:
         connection.execute("COMMIT")
+    if result.largest_groups and result.largest_groups[0] > warn_above:
+        sizes = ", ".join(f"{size:,}" for size in result.largest_groups)
+        warnings.warn(
+            f"Near-duplicate grouping produced very large groups ({sizes} spans); "
+            "chains through boilerplate may be joining unrelated passages",
+            stacklevel=2,
+        )
     return result
 
 
@@ -413,203 +331,396 @@ def _begin(connection: duckdb.DuckDBPyConnection) -> bool:
     return True
 
 
-def group_occurrences(
-    connection: duckdb.DuckDBPyConnection, *, chunk_rows: int = 20_000
-) -> GroupingResult:
-    """Assign ungrouped spans to near-duplicate groups. The caller owns the transaction.
+def group_occurrences(connection: duckdb.DuckDBPyConnection) -> GroupingResult:
+    """Link ungrouped spans into near-duplicate groups. The caller owns the transaction.
 
-    A group is labelled with its first member's occurrence ID. Grouping
-    ignores the matched word, so OCR or inflection variants of a reprinted
-    context share a group. Signatures are computed once per span and stored;
-    document text is read only to compute missing signatures and for the fuzzy
-    check of shortlisted pairs. When every ungrouped span comes after every
-    grouped one in canonical order (an append), only the new spans are
-    classified, against the stored anchors; otherwise all spans are regrouped
-    from their stored signatures.
+    Groups are connected components over verified pairs: two spans are linked
+    when their signatures shortlist them and their normalized contexts pass
+    the fuzzy check, and a group is everything linked directly or through other
+    spans, whatever the ingestion order. Each group is labelled with its
+    earliest span by position, offsets and occurrence ID. Grouping ignores the
+    matched word, so OCR or inflection variants of a reprinted context share a
+    group.
+
+    Three separate stages run over the database: candidate pairs from a
+    self-join on the stored band words (spans with identical contexts are
+    collapsed first and linked directly), a parallel fuzzy check of every
+    candidate pair, and connected components. Only pairs involving an
+    ungrouped span are generated; every already grouped group acts as one
+    node, so new spans can join or merge existing groups. Ungrouped spans are
+    new spans, or the remaining members of groups that lost spans, which are
+    thereby recomputed.
     """
-    texts = _store_missing_signatures(connection)
-    grouper = _Grouper()
-    append_only = _is_append(connection)
-    if append_only:
-        anchors = connection.execute(
-            f"""
-            SELECT o.occurrence_id, o.left_minhash, o.right_minhash
-            FROM occurrence_spans o JOIN documents d USING (document_id)
-            WHERE o.near_duplicate_id = o.occurrence_id
-            ORDER BY {_CANONICAL_KEY}
-            """
-        ).fetchall()
-        for rank, (occurrence_id, left, right) in enumerate(anchors):
-            grouper.add_anchor(
-                int(occurrence_id), rank, _unpack_signature(left), _unpack_signature(right)
-            )
-        selection = "o.near_duplicate_id IS NULL"
-        first_rank = len(anchors)
-    else:
-        connection.execute("UPDATE occurrence_spans SET near_duplicate_id = NULL")
-        selection = "true"
-        first_rank = 0
-    connection.execute(
-        f"""
-        CREATE OR REPLACE TEMP TABLE _tracecc_grouping_order AS
-        SELECT row_number() OVER (ORDER BY {_CANONICAL_KEY}) - 1 + ? AS rank,
-               o.occurrence_id, o.left_minhash, o.right_minhash
-        FROM occurrence_spans o JOIN documents d USING (document_id)
-        WHERE {selection}
-        ORDER BY rank
-        """,
-        [first_rank],
+    _store_missing_signatures(connection)
+    incremental = bool(
+        connection.execute(
+            "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NOT NULL"
+        ).fetchone()[0]
     )
-    total = int(
-        connection.execute("SELECT count(*) FROM _tracecc_grouping_order").fetchone()[0]
+    grouped = int(
+        connection.execute(
+            "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
+        ).fetchone()[0]
     )
-    for start in range(first_rank, first_rank + total, chunk_rows):
-        rows = [
-            (int(occurrence_id), int(rank), _unpack_signature(left), _unpack_signature(right))
-            for rank, occurrence_id, left, right in connection.execute(
-                """
-                SELECT rank, occurrence_id, left_minhash, right_minhash
-                FROM _tracecc_grouping_order WHERE rank >= ? AND rank < ? ORDER BY rank
-                """,
-                [start, start + chunk_rows],
-            ).fetchall()
-        ]
-        shortlists = _shortlist_chunk(connection, grouper, rows, texts)
-        labels = []
-        for (occurrence_id, rank, left, right), (keys, earlier, within) in zip(
-            rows, shortlists, strict=True
-        ):
-            anchor = grouper.classify(
-                occurrence_id,
-                rank,
-                left,
-                right,
-                texts.__getitem__,
-                keys=keys,
-                shortlisted=(earlier, within),
-            )
-            labels.append((occurrence_id, occurrence_id if anchor is None else anchor))
-        # Only anchors' contexts can be needed again.
-        for occurrence_id, label in labels:
-            if label != occurrence_id:
-                texts.pop(occurrence_id, None)
-        frame = pd.DataFrame.from_records(labels, columns=["occurrence_id", "near_duplicate_id"])
-        connection.register("_tracecc_occurrence_groups", frame)
-        try:
-            connection.execute(
-                """
-                UPDATE occurrence_spans o SET near_duplicate_id = g.near_duplicate_id
-                FROM _tracecc_occurrence_groups g
-                WHERE o.occurrence_id = g.occurrence_id
-                """
-            )
-        finally:
-            connection.unregister("_tracecc_occurrence_groups")
-    connection.execute("DROP TABLE _tracecc_grouping_order")
+    candidates = _candidate_pairs(connection)
+    verified = _verify_pairs(connection)
+    _link_components(connection)
+    for table in (
+        "_tracecc_context_classes", "_tracecc_query_classes", "_tracecc_candidate_pairs",
+        "_tracecc_verified_pairs",
+    ):
+        connection.execute(f"DROP TABLE IF EXISTS {table}")
     groups = int(
         connection.execute(
             "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id = occurrence_id"
         ).fetchone()[0]
     )
-    return GroupingResult(total, groups, append_only)
+    largest = tuple(
+        int(row[0])
+        for row in connection.execute(
+            """
+            SELECT count(*) AS size FROM occurrence_spans
+            GROUP BY near_duplicate_id ORDER BY size DESC LIMIT 5
+            """
+        ).fetchall()
+    )
+    return GroupingResult(grouped, groups, incremental, candidates, verified, largest)
 
 
-def _is_append(connection: duckdb.DuckDBPyConnection) -> bool:
-    """Whether every ungrouped span comes after every grouped span in canonical order."""
-    last_grouped, first_ungrouped = connection.execute(
+def _candidate_pairs(connection: duckdb.DuckDBPyConnection) -> int:
+    """Stage 1: shortlisted pairs of context classes, at least one of them ungrouped.
+
+    Spans with the same context hash form a class represented by its earliest
+    span; only representatives are compared. A pair is shortlisted, per
+    signature family, when a loose two-hash band matches on both sides, or on
+    one side together with a strict three-hash band on either side.
+    """
+    connection.execute(
         f"""
-        SELECT max({_CANONICAL_KEY}) FILTER (WHERE o.near_duplicate_id IS NOT NULL),
-               min({_CANONICAL_KEY}) FILTER (WHERE o.near_duplicate_id IS NULL)
+        CREATE OR REPLACE TEMP TABLE _tracecc_context_classes AS
+        SELECT o.context_hash, arg_min(o.occurrence_id, {_CANONICAL_KEY}) AS representative,
+               bool_or(o.near_duplicate_id IS NULL) AS has_ungrouped
         FROM occurrence_spans o JOIN documents d USING (document_id)
+        GROUP BY o.context_hash
         """
-    ).fetchone()
-    return last_grouped is not None and (
-        first_ungrouped is None or list(last_grouped) < list(first_ungrouped)
+    )
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_query_classes AS
+        SELECT representative FROM _tracecc_context_classes WHERE has_ungrouped
+        """
+    )
+    bands = f"""
+        SELECT span, tag - 1 AS tag, word FROM (
+            SELECT o.occurrence_id AS span,
+                   generate_subscripts(list_concat(o.left_minhash, o.right_minhash), 1) AS tag,
+                   unnest(list_concat(o.left_minhash, o.right_minhash)) AS word
+            FROM occurrence_spans o
+            JOIN {{classes}} c ON c.representative = o.occurrence_id
+        )
+        WHERE word <> {EMPTY_BAND}
+    """
+    strict = []
+    for family in range(2):
+        for side in ("left", "right"):
+            a = [f"a.{side}_minhash[{3 * family + index}]" for index in (1, 2, 3)]
+            b = [f"b.{side}_minhash[{3 * family + index}]" for index in (1, 2, 3)]
+            strict.append(
+                f"""(
+                    ({a[0]} = {b[0]} AND ({a[1]} & 65535) = ({b[1]} & 65535)
+                     AND NOT ({a[0]} = {EMPTY_BAND} AND ({a[1]} & 65535) = 65535))
+                    OR (({a[1]} >> 16) = ({b[1]} >> 16) AND {a[2]} = {b[2]}
+                        AND NOT (({a[1]} >> 16) = 65535 AND {a[2]} = {EMPTY_BAND}))
+                ) AS strict_{side}_{family}"""
+            )
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _tracecc_candidate_pairs AS
+        WITH query_bands AS ({bands.format(classes="_tracecc_query_classes")}),
+        all_bands AS ({bands.format(classes="_tracecc_context_classes")}),
+        hits AS (
+            SELECT least(q.span, t.span) AS a, greatest(q.span, t.span) AS b,
+                   bit_or((1::INTEGER) << q.tag) AS mask
+            FROM query_bands q
+            JOIN all_bands t ON t.tag = q.tag AND t.word = q.word AND t.span <> q.span
+            GROUP BY ALL
+        ),
+        scored AS (
+            SELECT h.a, h.b, h.mask, {", ".join(strict)}
+            FROM hits h
+            JOIN occurrence_spans a ON a.occurrence_id = h.a
+            JOIN occurrence_spans b ON b.occurrence_id = h.b
+        )
+        SELECT row_number() OVER () AS pair, a, b FROM scored
+        WHERE {" OR ".join(
+            f"(((mask >> {3 * family}) & 7) <> 0 AND ((mask >> {6 + 3 * family}) & 7) <> 0)"
+            f" OR ((((mask >> {3 * family}) & 7) <> 0 OR ((mask >> {6 + 3 * family}) & 7) <> 0)"
+            f" AND (strict_left_{family} OR strict_right_{family}))"
+            for family in range(2)
+        )}
+        """
+    )
+    return int(
+        connection.execute("SELECT count(*) FROM _tracecc_candidate_pairs").fetchone()[0]
     )
 
 
-def _store_missing_signatures(connection: duckdb.DuckDBPyConnection) -> dict[int, str]:
-    """Compute and store signatures of spans that have none; return their contexts."""
+def _verify_pairs(connection: duckdb.DuckDBPyConnection) -> int:
+    """Stage 2: fuzzy-check every candidate pair in parallel; keep those that pass.
+
+    Text is read only for spans in candidate pairs, document by document.
+    """
+    connection.execute(
+        "CREATE OR REPLACE TEMP TABLE _tracecc_verified_pairs (a BIGINT, b BIGINT)"
+    )
+    total = int(
+        connection.execute("SELECT count(*) FROM _tracecc_candidate_pairs").fetchone()[0]
+    )
+    if not total:
+        return 0
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_pair_spans AS
+        SELECT o.occurrence_id, o.document_id, o.char_start, o.char_end
+        FROM occurrence_spans o
+        WHERE o.occurrence_id IN (
+            SELECT a FROM _tracecc_candidate_pairs UNION SELECT b FROM _tracecc_candidate_pairs
+        )
+        """
+    )
+    connection.execute(
+        "CREATE OR REPLACE TEMP TABLE _tracecc_pair_contexts (occurrence_id BIGINT, context TEXT)"
+    )
+    for rows in _context_chunks(connection, "_tracecc_pair_spans"):
+        connection.register(
+            "_tracecc_context_batch",
+            pa.table(
+                {
+                    "occurrence_id": pa.array([row.occurrence_id for row in rows], pa.int64()),
+                    "context": pa.array([normalized_context(row) for row in rows], pa.string()),
+                }
+            ),
+        )
+        try:
+            connection.execute(
+                "INSERT INTO _tracecc_pair_contexts SELECT * FROM _tracecc_context_batch"
+            )
+        finally:
+            connection.unregister("_tracecc_context_batch")
+    for start in range(1, total + 1, VERIFY_CHUNK):
+        a, b, left, right = connection.execute(
+            """
+            SELECT p.a, p.b, ca.context, cb.context
+            FROM _tracecc_candidate_pairs p
+            JOIN _tracecc_pair_contexts ca ON ca.occurrence_id = p.a
+            JOIN _tracecc_pair_contexts cb ON cb.occurrence_id = p.b
+            WHERE p.pair >= ? AND p.pair < ?
+            """,
+            [start, start + VERIFY_CHUNK],
+        ).fetchnumpy().values()
+        scores = cpdist(
+            left.tolist(), right.tolist(), scorer=fuzz.ratio,
+            score_cutoff=RAPIDFUZZ_THRESHOLD, workers=-1,
+        )
+        keep = scores >= RAPIDFUZZ_THRESHOLD
+        if keep.any():
+            connection.register(
+                "_tracecc_verified_batch",
+                pa.table({"a": np.asarray(a)[keep], "b": np.asarray(b)[keep]}),
+            )
+            try:
+                connection.execute(
+                    "INSERT INTO _tracecc_verified_pairs SELECT * FROM _tracecc_verified_batch"
+                )
+            finally:
+                connection.unregister("_tracecc_verified_batch")
+    connection.execute("DROP TABLE _tracecc_pair_spans")
+    connection.execute("DROP TABLE _tracecc_pair_contexts")
+    return int(
+        connection.execute("SELECT count(*) FROM _tracecc_verified_pairs").fetchone()[0]
+    )
+
+
+def _link_components(connection: duckdb.DuckDBPyConnection) -> None:
+    """Stage 3: connected components over verified pairs; label each with its earliest span.
+
+    Nodes are the ungrouped spans and the existing groups (one node each,
+    named by its label, the group's earliest span). Links are the verified
+    pairs and each span's link to its context class representative.
+    Replaceable: it only reads ``_tracecc_verified_pairs``.
+    """
+    node = (
+        "CASE WHEN o.near_duplicate_id IS NULL THEN o.occurrence_id "
+        "ELSE o.near_duplicate_id END"
+    )
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _tracecc_links AS
+        WITH raw AS (
+            SELECT a AS x, b AS y FROM _tracecc_verified_pairs
+            UNION ALL
+            SELECT o.occurrence_id, c.representative
+            FROM occurrence_spans o
+            JOIN _tracecc_context_classes c USING (context_hash)
+            WHERE c.has_ungrouped AND o.occurrence_id <> c.representative
+        )
+        SELECT {node.replace("o.", "ox.")} AS x, {node.replace("o.", "oy.")} AS y
+        FROM raw
+        JOIN occurrence_spans ox ON ox.occurrence_id = raw.x
+        JOIN occurrence_spans oy ON oy.occurrence_id = raw.y
+        """
+    )
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _tracecc_nodes AS
+        WITH ids AS (
+            SELECT occurrence_id AS id FROM occurrence_spans WHERE near_duplicate_id IS NULL
+            UNION SELECT x FROM _tracecc_links
+            UNION SELECT y FROM _tracecc_links
+        )
+        SELECT row_number() OVER (ORDER BY {_CANONICAL_KEY}) - 1 AS rank, ids.id
+        FROM ids
+        JOIN occurrence_spans o ON o.occurrence_id = ids.id
+        JOIN documents d USING (document_id)
+        """
+    )
+    ids = connection.execute("SELECT id FROM _tracecc_nodes ORDER BY rank").fetchnumpy()["id"]
+    ids = np.asarray(ids, dtype=np.int64)
+    edges = connection.execute(
+        """
+        SELECT nx.rank AS x, ny.rank AS y
+        FROM _tracecc_links l
+        JOIN _tracecc_nodes nx ON nx.id = l.x
+        JOIN _tracecc_nodes ny ON ny.id = l.y
+        WHERE nx.rank <> ny.rank
+        """
+    ).fetchnumpy()
+    x = np.asarray(edges["x"], dtype=np.int64)
+    y = np.asarray(edges["y"], dtype=np.int64)
+    count = len(ids)
+    graph = coo_matrix(
+        (np.ones(len(x), dtype=np.int8), (x, y)), shape=(count, count)
+    ).tocsr()
+    _components, labels = connected_components(graph, directed=False)
+    # Nodes are in canonical order, so a component's first node is its earliest.
+    _unique, first = np.unique(labels, return_index=True)
+    label_ids = ids[first[labels]]
+    connection.register("_tracecc_assignment", pa.table({"id": ids, "label": label_ids}))
+    try:
+        # Existing groups that merged take the merged group's label.
+        connection.execute(
+            """
+            UPDATE occurrence_spans o SET near_duplicate_id = a.label
+            FROM _tracecc_assignment a
+            WHERE o.near_duplicate_id = a.id AND a.label <> a.id
+            """
+        )
+        connection.execute(
+            """
+            UPDATE occurrence_spans o SET near_duplicate_id = a.label
+            FROM _tracecc_assignment a
+            WHERE o.occurrence_id = a.id AND o.near_duplicate_id IS NULL
+            """
+        )
+    finally:
+        connection.unregister("_tracecc_assignment")
+    connection.execute("DROP TABLE _tracecc_links")
+    connection.execute("DROP TABLE _tracecc_nodes")
+
+
+def _store_missing_signatures(connection: duckdb.DuckDBPyConnection) -> int:
+    """Compute and store signatures of spans that have none (after a recipe change).
+
+    Scanning stores signatures with each span, so this reads text only when the
+    recipe changed.
+    """
     connection.execute(
         """
         CREATE OR REPLACE TEMP TABLE _tracecc_unsigned_spans AS
         SELECT occurrence_id, document_id, char_start, char_end
-        FROM occurrence_spans WHERE left_minhash IS NULL OR right_minhash IS NULL
+        FROM occurrence_spans
+        WHERE left_minhash IS NULL OR right_minhash IS NULL OR context_hash IS NULL
         """
     )
-    texts: dict[int, str] = {}
-    records: list[tuple[int, bytes, bytes]] = []
-    for row in iter_occurrence_contexts(connection, "_tracecc_unsigned_spans"):
-        normalized, left, right = _contexts_and_signatures(*_row_context(row))
-        texts[row.occurrence_id] = normalized
-        records.append((row.occurrence_id, pack_signature(left), pack_signature(right)))
-    connection.execute("DROP TABLE _tracecc_unsigned_spans")
-    if records:
-        frame = pd.DataFrame.from_records(
-            records, columns=["occurrence_id", "left_minhash", "right_minhash"]
-        )
-        connection.register("_tracecc_span_signatures", frame)
-        try:
-            connection.execute(
-                """
-                UPDATE occurrence_spans o
-                SET left_minhash = s.left_minhash, right_minhash = s.right_minhash
-                FROM _tracecc_span_signatures s
-                WHERE o.occurrence_id = s.occurrence_id
-                """
+    count = 0
+    for rows in _context_chunks(connection, "_tracecc_unsigned_spans"):
+        records = []
+        for row in rows:
+            signature = _context_signature(row.text, row.context_span)
+            records.append(
+                (row.occurrence_id, signature.left, signature.right, signature.context_hash)
             )
-        finally:
-            connection.unregister("_tracecc_span_signatures")
-    return texts
+        store_signatures(connection, records)
+        count += len(records)
+    connection.execute("DROP TABLE _tracecc_unsigned_spans")
+    return count
 
 
-def _shortlist_chunk(
-    connection: duckdb.DuckDBPyConnection,
-    grouper: _Grouper,
-    rows: list[tuple[int, int, Signature, Signature]],
-    texts: dict[int, str],
-) -> list[tuple[SpanKeys, set[int], set[int]]]:
-    """Shortlist a chunk against earlier anchors and load the contexts it can need.
+def _context_chunks(
+    connection: duckdb.DuckDBPyConnection, table: str, *, documents: int = 5_000
+) -> Iterator[list[OccurrenceForDedup]]:
+    """Context windows of the spans in ``table``, a bounded number of documents at a time.
 
-    Returns each span's band keys, its shortlist among the anchors that
-    precede the chunk, and its shortlist among the chunk's earlier spans, any
-    of which may become an anchor. The loaded contexts cover both.
+    Each chunk is read completely before it is yielded, so the caller may
+    write on the same connection between chunks.
     """
-    sidecar: Sidecar = defaultdict(list)
-    signatures: dict[int, tuple[Signature, Signature]] = {}
-    needed: set[int] = set()
-    shortlists: list[tuple[SpanKeys, set[int], set[int]]] = []
-    for occurrence_id, _rank, left, right in rows:
-        keys = _span_keys(left, right)
-        earlier = grouper.shortlist(left, right, keys)
-        within = _shortlist(left, right, keys, sidecar, signatures)
-        if earlier or within:
-            needed.add(occurrence_id)
-            needed.update(earlier)
-            needed.update(within)
-        shortlists.append((keys, earlier, within))
-        signatures[occurrence_id] = (left, right)
-        _index_keys(sidecar, occurrence_id, keys)
-    missing = sorted(needed - texts.keys())
-    if not missing:
-        return shortlists
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _tracecc_chunked_spans AS
+        SELECT s.*, dense_rank() OVER (ORDER BY d.position) AS document_rank
+        FROM {table} s JOIN documents d USING (document_id)
+        """
+    )
+    last = int(
+        connection.execute(
+            "SELECT coalesce(max(document_rank), 0) FROM _tracecc_chunked_spans"
+        ).fetchone()[0]
+    )
+    for start in range(1, last + 1, documents):
+        yield list(
+            iter_occurrence_contexts(
+                connection,
+                f"""(
+                    SELECT occurrence_id, document_id, char_start, char_end
+                    FROM _tracecc_chunked_spans
+                    WHERE document_rank >= {start} AND document_rank < {start + documents}
+                ) AS chunk""",
+            )
+        )
+    connection.execute("DROP TABLE _tracecc_chunked_spans")
+
+
+def store_signatures(
+    connection: duckdb.DuckDBPyConnection,
+    records: list[tuple[int, list[int], list[int], bytes]],
+) -> None:
+    """Write (occurrence_id, left words, right words, context hash) to spans."""
+    if not records:
+        return
+    occurrence_ids, left, right, hashes = zip(*records, strict=True)
     connection.register(
-        "_tracecc_text_spans_ids", pd.DataFrame({"occurrence_id": missing})
+        "_tracecc_span_signatures",
+        pa.table(
+            {
+                "occurrence_id": pa.array(occurrence_ids, pa.int64()),
+                "left_minhash": pa.array(left, pa.list_(pa.uint32())),
+                "right_minhash": pa.array(right, pa.list_(pa.uint32())),
+                "context_hash": pa.array(hashes, pa.binary()),
+            }
+        ),
     )
     try:
         connection.execute(
             """
-            CREATE OR REPLACE TEMP TABLE _tracecc_text_spans AS
-            SELECT o.occurrence_id, o.document_id, o.char_start, o.char_end
-            FROM occurrence_spans o SEMI JOIN _tracecc_text_spans_ids i USING (occurrence_id)
+            UPDATE occurrence_spans o
+            SET left_minhash = s.left_minhash, right_minhash = s.right_minhash,
+                context_hash = s.context_hash
+            FROM _tracecc_span_signatures s
+            WHERE o.occurrence_id = s.occurrence_id
             """
         )
     finally:
-        connection.unregister("_tracecc_text_spans_ids")
-    for row in list(iter_occurrence_contexts(connection, "_tracecc_text_spans")):
-        texts[row.occurrence_id] = _normalized_context(*_row_context(row))
-    connection.execute("DROP TABLE _tracecc_text_spans")
-    return shortlists
+        connection.unregister("_tracecc_span_signatures")
 
 
 def normalize_ocr_side(text: str) -> str:
@@ -665,36 +776,3 @@ def _feature_signature(features: Iterable[str]) -> tuple[int, ...]:
     hashes *= np.uint64(0x94D049BB133111EB)
     hashes ^= hashes >> 31
     return tuple(int(value) & MAX_HASH16 for value in hashes.min(axis=1))
-
-
-def _loose_keys(signature: tuple[int, ...], *, side: int, family: int) -> list[int]:
-    """Paired two-value bands, packed with their side, family and band into one int."""
-    start = family * HASHES_PER_FEATURE
-    prefix = (side * 2 + family) * (HASHES_PER_FEATURE // 2)
-    keys = []
-    for band in range(HASHES_PER_FEATURE // 2):
-        offset = start + band * 2
-        first, second = signature[offset], signature[offset + 1]
-        if first != MAX_HASH16 or second != MAX_HASH16:
-            keys.append(((prefix + band) << 32) | (first << 16) | second)
-    return keys
-
-
-def _strict_match(left: tuple[int, ...], right: tuple[int, ...], family: int) -> bool:
-    start = family * HASHES_PER_FEATURE
-    for band in range(HASHES_PER_FEATURE // 3):
-        offset = start + band * 3
-        values = left[offset : offset + 3]
-        if values != (MAX_HASH16,) * 3 and values == right[offset : offset + 3]:
-            return True
-    return False
-
-
-def _verified_score(left: str, right: str) -> float:
-    if left == right:
-        return 100.0
-    total = len(left) + len(right)
-    maximum = 100.0 if total == 0 else 200.0 * min(len(left), len(right)) / total
-    if maximum < RAPIDFUZZ_THRESHOLD:
-        return 0.0
-    return float(fuzz.ratio(left, right, score_cutoff=RAPIDFUZZ_THRESHOLD))

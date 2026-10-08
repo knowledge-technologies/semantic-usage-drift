@@ -370,26 +370,31 @@ representative of a concept; if any representative has no vector yet, the report
 stops and lists the affected concepts instead of silently leaving them out.
 
 Near-duplicate grouping runs lazily, before concepts are resolved for embedding
-or a report; indexing only scans and leaves new spans ungrouped. The target
-itself is excluded and the left and right contexts are normalized separately for
-OCR noise (Unicode NFKC, soft-hyphen removal, line-break dehyphenation, casefolding,
-and Unicode letter/number filtering). Each side stores a 24-byte signature: six
-16-bit token-bigram MinHashes plus six 16-bit character-fivegram MinHashes. Each
-feature is hashed once with xxHash64, then six rankings are derived with
-vectorized SplitMix64 mixing. Minima are taken at 64 bits before storage at 16
-bits. Spans are classified in ingestion order (position, offsets, occurrence ID)
-against earlier group anchors: strict three-value or paired two-value bands
-shortlist candidates and RapidFuzz verifies them at 80% similarity. Grouping
-ignores the matched word, so OCR or inflection variants of a reprinted passage
-share a group. Each span stores its `near_duplicate_id`, the id of the group's
-first member, and its signatures, computed once. Document text is read only to
-sign new spans and for the shortlisted pairs. When new spans all come after the
-grouped ones (an import adding new IDs), only they are classified against the
-stored anchors; edits, removals and recipe changes regroup everything from the
-stored signatures. The recipe is versioned: when it changes, every signature is
-recomputed and spans are regrouped without rescanning documents or deleting
-vectors. A read-only connection that would need to group stops with a message
-instead of using stale groups.
+or a report; indexing only scans. While scanning, each span stores its grouping
+signatures: the left and right contexts (ten whitespace tokens each, target
+excluded) are normalized for OCR noise (Unicode NFKC, soft-hyphen removal,
+line-break dehyphenation, casefolding, and Unicode letter/number filtering), and
+each side gets six 16-bit token-bigram plus six 16-bit character-fivegram
+MinHashes (xxHash64 features, SplitMix64-derived rankings), stored as six 32-bit
+band words, together with a hash of the normalized sides and window. Grouping
+then runs three stages in the database: candidate pairs from a DuckDB self-join
+on the band words (spans with identical normalized contexts are collapsed first
+and linked directly; a pair is shortlisted when a two-hash band matches on both
+sides, or on one side with a matching three-hash band), a RapidFuzz check of
+every candidate pair at 80% similarity over the normalized context window with
+the matched word included (batched and multithreaded, reading text only for
+candidate spans), and connected components (SciPy) over the verified pairs. A
+group is everything linked directly or through other spans, so membership does
+not depend on ingestion order; its `near_duplicate_id` is its earliest span by
+position, offsets and occurrence ID. Grouping ignores the matched word for
+candidates, so OCR or inflection variants of a reprinted passage share a group.
+Only pairs involving ungrouped spans are generated, with existing groups acting
+as single nodes, so new spans join or merge groups without a full regroup; when
+spans are forgotten, the remaining members of their groups are recomputed. The
+largest group sizes are reported, with a warning above 10,000 spans. The recipe
+is versioned: when it changes, signatures are recomputed and spans regrouped
+without rescanning documents or deleting vectors. A read-only connection that
+would need to group stops with a message instead of using stale groups.
 
 The project is pre-release and does not maintain schema compatibility. Rebuild an
 older database when the schema changes; unrelated durable tables are not dropped.

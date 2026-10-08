@@ -600,7 +600,7 @@ def test_dedup_recipe_change_regroups_without_rescanning_or_reembedding(
     with monkeypatch.context() as legacy:
         # A stricter legacy recipe keeps the OCR reprint in its own group.
         legacy.setattr(dedup, "DEDUP_CONFIG", {**dedup.DEDUP_CONFIG, "feature_hash": "x"})
-        legacy.setattr(dedup, "RAPIDFUZZ_THRESHOLD", 101.0)
+        legacy.setattr(dedup, "RAPIDFUZZ_THRESHOLD", 100.0)
         _index(connection, rules)
         assert embed_word_occurrences(
             connection, FakeOccurrenceEmbedder(), model_name="fake"
@@ -880,17 +880,17 @@ def test_occurrence_embedding_drops_near_duplicate_document_context_groups(
     occurrence_rows = connection.execute(
         """
         SELECT occurrence_id, document_id, near_duplicate_id,
-               octet_length(left_minhash), octet_length(right_minhash)
+               len(left_minhash), len(right_minhash)
         FROM occurrence_spans
         ORDER BY document_id
         """
     ).fetchall()
     first_id = int(occurrence_rows[0][0])
     assert occurrence_rows == [
-        (first_id, "d1", first_id, 24, 24),
+        (first_id, "d1", first_id, 6, 6),
         # Every span stores its signatures, duplicates included.
-        (int(occurrence_rows[1][0]), "d2", first_id, 24, 24),
-        (int(occurrence_rows[2][0]), "d3", int(occurrence_rows[2][0]), 24, 24),
+        (int(occurrence_rows[1][0]), "d2", first_id, 6, 6),
+        (int(occurrence_rows[2][0]), "d3", int(occurrence_rows[2][0]), 6, 6),
     ]
     assert [row[4] for row in _concept_rows(connection, "alpha")] == [True, False, True]
 
