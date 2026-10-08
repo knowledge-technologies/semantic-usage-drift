@@ -355,6 +355,12 @@ when the ID is updated. `--default-ordering` stores the ordering reports use
 unless `sense-report --ordering` overrides it: `position` (the default if none is
 stored) or a metadata JSON path such as `'$.published:date'`, whose values are
 read wall-clock, ignoring offsets. Reports support date orderings only for now.
+`--exclusion-col` names a column whose non-empty value excludes a document from
+processing, recording the value as the reason: excluded documents keep their
+text and metadata (see the `excluded_documents` view) but are never indexed,
+embedded or reported. A document whose text changes or that becomes excluded
+loses its spans, scan state and vectors; an eligible one is rescanned as new
+input.
 Report examples show only metadata named with `--show-field` JSON paths.
 
 `sense-report` resolves concepts with the rules stored at indexing time; pass

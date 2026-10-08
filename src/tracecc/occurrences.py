@@ -431,7 +431,7 @@ def index_occurrences(
             SELECT row_number() OVER (ORDER BY d.document_id) AS rn, d.document_id,
                    s.document_id IS NULL AS dirty
             FROM documents d LEFT JOIN scanned_documents s USING (document_id)
-            WHERE s.document_id IS NULL OR ?
+            WHERE d.processing_eligible AND (s.document_id IS NULL OR ?)
             """,
             [bool(new_keys)],
         )

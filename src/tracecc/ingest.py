@@ -4,9 +4,11 @@ Adapters are plain generators. They read their sources in the same order on
 every run and yield batches ``(source_index, first_input_row, data)``, where
 ``data`` is anything DuckDB can query (a relation, a pyarrow Table or
 RecordBatch, or a Polars frame) with the staged columns ``document_id, title,
-body, metadata, source_file, input_row``. Input rows count the data rows of
-each source from 1. Dates and other source fields stay in ``metadata`` as
-written; reports interpret them.
+body, metadata, source_file, input_row`` and optionally ``exclusion_reason``.
+Input rows count the data rows of each source from 1. Dates and other source
+fields stay in ``metadata`` as written; reports interpret them. A non-empty
+``exclusion_reason`` makes a document ineligible for processing: it is stored
+with its metadata but never scanned, grouped, embedded or used in reports.
 
 ``ingest_batches`` validates and upserts each batch in SQL and advances the
 import's checkpoint in the same transaction, so an interrupted import loses at
@@ -27,10 +29,15 @@ import pyarrow as pa
 
 from tracecc.db import forget_document_occurrences, invalidate_concept_occurrences
 from tracecc.ordering import Ordering, parse_ordering, store_default_ordering
+from tracecc.pipeline_state import record_step_state
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
 DEFAULT_BATCH_ROWS = 50_000
 TABULAR_LOADER_VERSION = 5
+# Version of the processing-eligibility policy: a non-empty value in the
+# configured exclusion column is the reason a document is not processed.
+ELIGIBILITY_POLICY_VERSION = 1
+PROCESSING_POLICY_STEP = "processing-policy"
 STAGING_TABLE = "_tracecc_ingest_staging"
 
 Batch = tuple[int, int, Any]
@@ -76,6 +83,9 @@ class ImportResult:
     documents: int
     resumed: bool = False
     already_complete: bool = False
+    # Updated documents whose spans, scan state and vectors were forgotten
+    # because their text changed or they became ineligible.
+    forgotten: int = 0
 
 
 def file_digest(path: Path) -> str:
@@ -108,7 +118,7 @@ def ingest_batches(
     )
     if complete:
         return ImportResult(import_id, 0, already_complete=True)
-    written = 0
+    written = forgotten = 0
     previous: tuple[int, int] | None = None
     try:
         for source_index, first_row, data in batches(start_source, start_row):
@@ -120,18 +130,20 @@ def ingest_batches(
             if source_index < start_source:
                 continue
             # Rows up to the checkpoint were committed by an earlier run.
-            written += _ingest_batch(
+            rows, forgot = _ingest_batch(
                 connection,
                 import_id,
                 source_index,
                 data,
                 skip_through=start_row - 1 if source_index == start_source else 0,
             )
+            written += rows
+            forgotten += forgot
     except BaseException:
         _set_import_status(connection, import_id, "failed")
         raise
     _set_import_status(connection, import_id, "complete")
-    return ImportResult(import_id, written, resumed=resumed)
+    return ImportResult(import_id, written, resumed=resumed, forgotten=forgotten)
 
 
 def _open_import(
@@ -209,12 +221,26 @@ def _ingest_batch(
     data: Any,
     *,
     skip_through: int,
-) -> int:
-    """Validate, upsert and checkpoint one batch in a single transaction."""
+) -> tuple[int, int]:
+    """Validate, upsert and checkpoint one batch in a single transaction.
+
+    Returns the batch's row count and the number of forgotten documents.
+    """
     connection.execute("BEGIN TRANSACTION")
     try:
         connection.register("_tracecc_ingest_batch", data)
         try:
+            columns = {
+                str(column[0])
+                for column in connection.execute(
+                    "SELECT * FROM _tracecc_ingest_batch LIMIT 0"
+                ).description
+            }
+            exclusion = (
+                "NULLIF(CAST(exclusion_reason AS TEXT), '')"
+                if "exclusion_reason" in columns
+                else "NULL::TEXT"
+            )
             connection.execute(
                 f"""
                 CREATE OR REPLACE TEMP TABLE {STAGING_TABLE} AS
@@ -224,7 +250,8 @@ def _ingest_batch(
                     CAST(body AS TEXT) AS body,
                     CAST(metadata AS JSON) AS metadata,
                     CAST(source_file AS TEXT) AS source_file,
-                    CAST(input_row AS BIGINT) AS input_row
+                    CAST(input_row AS BIGINT) AS input_row,
+                    {exclusion} AS exclusion_reason
                 FROM _tracecc_ingest_batch
                 WHERE input_row > ?
                 """,
@@ -233,7 +260,7 @@ def _ingest_batch(
         finally:
             connection.unregister("_tracecc_ingest_batch")
         _validate_staged(connection, import_id)
-        _apply_changes(connection)
+        forgotten = _apply_changes(connection)
         _upsert_staged(connection, import_id)
         source_rows = connection.execute(
             f"SELECT count(*), max(input_row) FROM {STAGING_TABLE}"
@@ -253,7 +280,7 @@ def _ingest_batch(
         connection.execute("ROLLBACK")
         raise
     connection.execute("COMMIT")
-    return count
+    return count, forgotten
 
 
 def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> None:
@@ -267,7 +294,9 @@ def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> Non
         f"""
         UPDATE documents d
         SET title = s.title, body = s.body,
-            metadata = s.metadata, source_file = s.source_file, import_id = ?
+            metadata = s.metadata, source_file = s.source_file, import_id = ?,
+            processing_eligible = s.exclusion_reason IS NULL,
+            exclusion_reason = s.exclusion_reason
         FROM {STAGING_TABLE} s
         WHERE d.document_id = s.document_id
         """,
@@ -295,9 +324,11 @@ def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> Non
         connection.execute(
             """
             INSERT INTO documents (
-                document_id, position, title, body, metadata, source_file, import_id
+                document_id, position, title, body, metadata, source_file, import_id,
+                processing_eligible, exclusion_reason
             )
-            SELECT n.document_id, p.position, n.title, n.body, n.metadata, n.source_file, ?
+            SELECT n.document_id, p.position, n.title, n.body, n.metadata, n.source_file, ?,
+                   n.exclusion_reason IS NULL, n.exclusion_reason
             FROM _tracecc_new_documents n JOIN _tracecc_new_positions p USING (rank)
             ORDER BY n.input_row
             """,
@@ -307,13 +338,15 @@ def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> Non
     connection.execute("DROP TABLE _tracecc_new_documents")
 
 
-def _apply_changes(connection: duckdb.DuckDBPyConnection) -> None:
+def _apply_changes(connection: duckdb.DuckDBPyConnection) -> int:
     """Invalidate what staged updates of existing documents make stale.
 
-    Only a changed body or title (the model input; a missing title equals an
-    empty one) forgets a document's spans, scan state and vectors. Metadata
-    changes leave derived rows intact. Resolved concepts are always dropped,
-    since metadata can change category restrictions.
+    Forget-and-rescan: a changed body or title (the model input; a missing
+    title equals an empty one), or a document becoming ineligible, forgets its
+    spans, context matches, scan state and vectors. An eligible document is then
+    scanned as new input by the next indexing run. Metadata changes leave
+    derived rows intact. Resolved concepts are always dropped, since metadata
+    can change category restrictions. Returns the number of forgotten documents.
     """
     connection.execute(
         f"""
@@ -321,16 +354,23 @@ def _apply_changes(connection: duckdb.DuckDBPyConnection) -> None:
         SELECT current.document_id
         FROM documents current
         JOIN {STAGING_TABLE} incoming USING (document_id)
-        WHERE coalesce(current.title, '') IS DISTINCT FROM coalesce(incoming.title, '')
-           OR current.body IS DISTINCT FROM incoming.body
+        WHERE current.processing_eligible AND (
+            coalesce(current.title, '') IS DISTINCT FROM coalesce(incoming.title, '')
+            OR current.body IS DISTINCT FROM incoming.body
+            OR incoming.exclusion_reason IS NOT NULL
+        )
         """
     )
-    if connection.execute("SELECT count(*) FROM _tracecc_changed_documents").fetchone()[0]:
+    forgotten = int(
+        connection.execute("SELECT count(*) FROM _tracecc_changed_documents").fetchone()[0]
+    )
+    if forgotten:
         forget_document_occurrences(
             connection, "SELECT document_id FROM _tracecc_changed_documents"
         )
     connection.execute("DROP TABLE _tracecc_changed_documents")
     invalidate_concept_occurrences(connection)
+    return forgotten
 
 
 def _validate_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> None:
@@ -489,6 +529,7 @@ def ingest_corpus(
     text_col: str,
     title_col: str | None = None,
     metadata_cols: list[str] | None = None,
+    exclusion_col: str | None = None,
     default_ordering: Ordering | str | None = None,
     restart: bool = False,
     rows_per_batch: int = DEFAULT_BATCH_ROWS,
@@ -499,6 +540,11 @@ def ingest_corpus(
     as metadata under its original name, dates included. CSV values are kept as
     written, as text; Parquet and JSON values keep their native types. A missing
     text is stored as empty and a missing or empty title as none.
+
+    ``exclusion_col`` names a column whose non-empty values exclude documents
+    from processing, the value being the recorded reason. The column also stays
+    in metadata. Excluded documents are kept and listed by the
+    ``excluded_documents`` view.
 
     ``default_ordering`` (``position`` or ``PATH[:type]``), when given, becomes
     the database's default report ordering once the import is complete; it is
@@ -516,7 +562,9 @@ def ingest_corpus(
         columns = source_columns(connection, source_reader_sql(path))
         missing = [
             column
-            for column in [*model_cols, *(metadata_cols or [])]
+            for column in [
+                *model_cols, *([exclusion_col] if exclusion_col else []), *(metadata_cols or [])
+            ]
             if column not in columns
         ]
         if missing:
@@ -530,6 +578,11 @@ def ingest_corpus(
         )
 
     title = f"NULLIF(CAST({quote(title_col)} AS TEXT), '')" if title_col else "NULL::TEXT"
+    exclusion = (
+        f"NULLIF(trim(CAST({quote(exclusion_col)} AS TEXT)), '')"
+        if exclusion_col
+        else "NULL::TEXT"
+    )
 
     def staging_sql(path: Path) -> str:
         return f"""
@@ -538,10 +591,12 @@ def ingest_corpus(
                 {title} AS title,
                 COALESCE(CAST({quote(text_col)} AS TEXT), '') AS body,
                 {json_object_sql(metadata_by_path[path])} AS metadata,
-                {sql_literal(str(path))} AS source_file
+                {sql_literal(str(path))} AS source_file,
+                {exclusion} AS exclusion_reason
             FROM {source_reader_sql(path)}
         """
 
+    policy = {"exclusion_col": exclusion_col, "version": ELIGIBILITY_POLICY_VERSION}
     spec = ImportSpec.from_files(
         paths,
         {
@@ -551,6 +606,7 @@ def ingest_corpus(
             "text_col": text_col,
             "title_col": title_col,
             "metadata_cols": metadata_cols,
+            "eligibility": policy,
         },
     )
     result = ingest_batches(
@@ -559,6 +615,7 @@ def ingest_corpus(
         file_batches(connection, paths, staging_sql, rows_per_batch=rows_per_batch),
         restart=restart,
     )
+    record_step_state(connection, step_name=PROCESSING_POLICY_STEP, config=policy)
     if default_ordering is not None:
         store_default_ordering(connection, default_ordering)
     return result
