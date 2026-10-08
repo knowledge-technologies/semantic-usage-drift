@@ -232,18 +232,11 @@ def best_fuzzy_token(sentence: str, lemma: str) -> tuple[re.Match[str] | None, f
 
 
 def build_trace_inputs(matches: list[Match]) -> tuple[pd.DataFrame, list[str]]:
-    totals = {year: sum(match.year == year for match in matches) for year in YEAR_COLUMNS}
-    ordinals = {year: 0 for year in YEAR_COLUMNS}
     records: list[dict[str, object]] = []
     for match in matches:
-        ordinal = ordinals[match.year]
-        ordinals[match.year] += 1
         records.append(
             {
                 "document_id": f"{match.row_id}:{match.year}",
-                "timestamp": synthetic_timestamp(
-                    year=int(match.year), ordinal=ordinal, total=totals[match.year]
-                ).strftime("%Y-%m-%d"),
                 "text": replace_span_with_marker(
                     match.sentence,
                     match.span,
@@ -257,7 +250,7 @@ def build_trace_inputs(matches: list[Match]) -> tuple[pd.DataFrame, list[str]]:
             }
         )
     corpus = pd.DataFrame.from_records(records).sort_values(
-        ["timestamp", "document_id"]
+        ["source_year", "document_id"]
     ).reset_index(drop=True)
     rules = [
         "-*",
@@ -275,13 +268,6 @@ def marker_for_lemma(lemma: str) -> str:
 
 def replace_span_with_marker(text: str, span: TextSpan, marker: str) -> str:
     return f"{text[:span.start]}{marker}{text[span.end:]}"
-
-
-def synthetic_timestamp(*, year: int, ordinal: int, total: int) -> pd.Timestamp:
-    start = pd.Timestamp(f"{year}-01-01")
-    if total <= 1:
-        return start
-    return start + pd.Timedelta(days=round((ordinal * 364) / (total - 1)))
 
 
 def run_occurrence_pipeline(
@@ -306,7 +292,7 @@ def run_occurrence_pipeline(
             id_col="document_id",
             text_col="text",
             metadata_cols=[
-                "timestamp", "lemma", "source_year", "matched_form", "similarity", "row_id",
+                "lemma", "source_year", "matched_form", "similarity", "row_id",
             ],
         )
         run_occurrence_indexing_pipeline(connection, rules_from_lines(rule_lines))
@@ -338,7 +324,10 @@ def build_comparisons(
 ) -> list[ManualSenseAnalysis]:
     connection = connect(db_path)
     try:
-        inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"))
+        # Each sentence is dated only by its year; year bins compare whole years.
+        inputs = prepare_report_inputs(
+            connection, ordering=parse_ordering("$.source_year:date"), bins="1Y"
+        )
         lemmas = concepts_observed_in_periods(
             connection,
             inputs,
