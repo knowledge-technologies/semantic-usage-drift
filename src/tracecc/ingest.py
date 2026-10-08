@@ -233,24 +233,7 @@ def _ingest_batch(
             connection.unregister("_tracecc_ingest_batch")
         _validate_staged(connection, import_id)
         _apply_changes(connection)
-        connection.execute(
-            f"""
-            INSERT INTO documents (
-                document_id, timestamp, title, body, metadata, source_file, import_id
-            )
-            SELECT document_id, timestamp, title, body, metadata, source_file, ?
-            FROM {STAGING_TABLE}
-            ORDER BY input_row
-            ON CONFLICT (document_id) DO UPDATE SET
-                timestamp = excluded.timestamp,
-                title = excluded.title,
-                body = excluded.body,
-                metadata = excluded.metadata,
-                source_file = excluded.source_file,
-                import_id = excluded.import_id
-            """,
-            [import_id],
-        )
+        _upsert_staged(connection, import_id)
         source_rows = connection.execute(
             f"SELECT count(*), max(input_row) FROM {STAGING_TABLE}"
         ).fetchone()
@@ -270,6 +253,59 @@ def _ingest_batch(
         raise
     connection.execute("COMMIT")
     return count
+
+
+def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> None:
+    """Update known IDs in place and insert new ones with fresh positions.
+
+    Updates keep a document's position. New IDs get positions in input order:
+    the reserved sequence values are sorted and matched to the rows by input
+    row, so the order never depends on how ``nextval`` is evaluated.
+    """
+    connection.execute(
+        f"""
+        UPDATE documents d
+        SET timestamp = s.timestamp, title = s.title, body = s.body,
+            metadata = s.metadata, source_file = s.source_file, import_id = ?
+        FROM {STAGING_TABLE} s
+        WHERE d.document_id = s.document_id
+        """,
+        [import_id],
+    )
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _tracecc_new_documents AS
+        SELECT s.*, row_number() OVER (ORDER BY s.input_row) AS rank
+        FROM {STAGING_TABLE} s ANTI JOIN documents d USING (document_id)
+        """
+    )
+    new_rows = int(
+        connection.execute("SELECT count(*) FROM _tracecc_new_documents").fetchone()[0]
+    )
+    if new_rows:
+        connection.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _tracecc_new_positions AS
+            SELECT row_number() OVER (ORDER BY position) AS rank, position
+            FROM (SELECT nextval('document_position_sequence') AS position FROM range(?))
+            """,
+            [new_rows],
+        )
+        connection.execute(
+            """
+            INSERT INTO documents (
+                document_id, position, timestamp, title, body, metadata, source_file,
+                import_id
+            )
+            SELECT n.document_id, p.position, n.timestamp, n.title, n.body, n.metadata,
+                   n.source_file, ?
+            FROM _tracecc_new_documents n JOIN _tracecc_new_positions p USING (rank)
+            ORDER BY n.input_row
+            """,
+            [import_id],
+        )
+        connection.execute("DROP TABLE _tracecc_new_positions")
+    connection.execute("DROP TABLE _tracecc_new_documents")
 
 
 def _apply_changes(connection: duckdb.DuckDBPyConnection) -> None:

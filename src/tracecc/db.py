@@ -120,7 +120,8 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
             """
         ).fetchall()
     }
-    if document_columns and not {"title", "body"}.issubset(document_columns):
+    if document_columns and not {"title", "body", "position"}.issubset(document_columns):
+        # No schema conversion: older databases are rebuilt from their sources.
         raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
     obsolete_tables = {
         str(row[0])
@@ -157,6 +158,14 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         connection.execute(
             f"CREATE SEQUENCE IF NOT EXISTS import_id_sequence START {next_import_id}"
         )
+        next_position = 1
+        if document_columns:
+            next_position = int(connection.execute(
+                "SELECT coalesce(max(position), 0) + 1 FROM documents"
+            ).fetchone()[0])
+        connection.execute(
+            f"CREATE SEQUENCE IF NOT EXISTS document_position_sequence START {next_position}"
+        )
         _create_schema(connection)
     except Exception:
         connection.execute("ROLLBACK")
@@ -170,6 +179,10 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
         """
         CREATE TABLE IF NOT EXISTS documents (
             document_id TEXT PRIMARY KEY,
+            -- Ingestion order: assigned once from document_position_sequence
+            -- when an ID is first imported and kept when it is updated.
+            -- Ingestion assigns it explicitly in input order.
+            position BIGINT NOT NULL UNIQUE DEFAULT nextval('document_position_sequence'),
             timestamp TIMESTAMP NOT NULL,
             title TEXT,
             body TEXT NOT NULL,
@@ -180,9 +193,6 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
         )
         """
     )
-    # Databases created before import tracking gain the column; their existing
-    # documents keep no import.
-    connection.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS import_id BIGINT")
     # One row per import: its ordered sources with fingerprints, loader settings,
     # status (running, complete or failed) and the last committed input row, so
     # an interrupted import can resume.

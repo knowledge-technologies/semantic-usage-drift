@@ -268,6 +268,57 @@ def test_a_later_import_may_update_an_id(tmp_path: Path) -> None:
     )
 
 
+def _positions(connection) -> list[tuple[str, int]]:
+    return connection.execute(
+        "SELECT document_id, position FROM documents ORDER BY position"
+    ).fetchall()
+
+
+def test_positions_follow_input_order_across_batches_files_and_reopening(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "positions.duckdb"
+    connection = duckdb.connect(str(database))
+    ensure_schema(connection)
+
+    def batches(start_source: int, start_row: int):
+        # IDs sort against input order, so positions cannot come from them.
+        yield 0, 1, _staged("a", 1, ["z", "m"])
+        yield 0, 3, pl.from_arrow(_staged("a", 3, ["a"]))
+        yield 1, 1, _staged("b", 1, ["k", "b"])
+
+    ingest_batches(connection, _spec("a", "b"), batches)
+    connection.close()
+    connection = duckdb.connect(str(database))
+    ensure_schema(connection)
+
+    def later(start_source: int, start_row: int):
+        yield 0, 1, _staged("c", 1, ["b", "y"])
+
+    ingest_batches(connection, _spec("c"), later)
+
+    assert _positions(connection) == [("z", 1), ("m", 2), ("a", 3), ("k", 4), ("b", 5), ("y", 6)]
+    assert connection.execute(
+        "SELECT body, source_file FROM documents WHERE document_id = 'b'"
+    ).fetchone() == ("body of b", "c")
+    connection.close()
+
+
+def test_positions_do_not_depend_on_staged_row_order() -> None:
+    connection = _connection()
+    staged = _staged("a", 1, [f"id{index:03d}" for index in range(200)])
+    shuffled = staged.take(pa.array(list(range(199, -1, -1))))
+
+    def batches(start_source: int, start_row: int):
+        yield 0, 1, shuffled
+
+    ingest_batches(connection, _spec("a"), batches)
+
+    assert [document for document, _position in _positions(connection)] == [
+        f"id{index:03d}" for index in range(200)
+    ]
+
+
 class _CrashingConnection:
     """Delegates to a connection but fails one checkpoint, after the batch's writes."""
 
@@ -599,3 +650,13 @@ def test_body_update_forgets_only_that_document(tmp_path: Path) -> None:
 
     assert _spans(connection) == [row for row in before if row[1] == "a"]
     assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 1
+
+
+def test_databases_without_positions_must_be_rebuilt() -> None:
+    connection = duckdb.connect(":memory:")
+    connection.execute(
+        "CREATE TABLE documents (document_id TEXT PRIMARY KEY, title TEXT, body TEXT)"
+    )
+
+    with pytest.raises(RuntimeError, match="rebuild the database"):
+        ensure_schema(connection)
