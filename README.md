@@ -9,7 +9,7 @@ oriented:
 3. resolve ordered target rules into exact source-text occurrences;
 4. embed each target span in context;
 5. optionally suppress near-duplicate occurrence embeddings; and
-6. cluster occurrences and render a whole-timeline HTML sense report.
+6. cluster occurrences and render an HTML sense report over a date or corpus-order axis.
 
 The older social-services, PELT segmentation, prototype-sketch, AUC, and heatmap
 workflow has been removed.
@@ -78,7 +78,7 @@ The core package lives under `src/tracecc`:
 - `dedup.py` groups occurrences whose surrounding text is a near duplicate,
   whatever word they match, using a temporary MinHash sidecar verified with
   RapidFuzz. A group is identified by its oldest member.
-- The `inventory` package builds whole-timeline sense inventories: `loading`
+- The `inventory` package builds sense inventories over the report's bins: `loading`
   queries vectors and contexts, `clustering`, `communities`, `scoring` and
   `geometry` hold the steps below, `rendering` writes the HTML, `model` holds the
   shared data classes and constants, and `timeline` assembles a concept's
@@ -94,7 +94,7 @@ The core package lives under `src/tracecc`:
   group by average centroid distance, and
   deterministic ordering makes the result independent of Leiden's numeric labels.
   It then selects representative contexts and measures how strongly the resulting
-  sense distribution depends on calendar time. Ranking
+  sense distribution depends on the report's bins (calendar or corpus-order). Ranking
   uses a reliability-gated, permutation-corrected normalized mutual-information
   score, with additional emergence and early-versus-late diagnostics. Change-type
   labels require a diagnostic at least two null standard deviations above its
@@ -103,7 +103,7 @@ The core package lives under `src/tracecc`:
   statistical significance.
 - `ordering.py` interprets corpus metadata for a report: it parses the ordering
   and filters and gives every document passing the filters its value and bin
-  (dates at month, quarter or year precision, or equal-width position bins).
+  (calendar bins of whole months or years, or equal-width position bins).
 - `report_data.py` holds every query reports read occurrences through. It
   prepares one observation per concept and near-duplicate group (the
   vector-bearing representative plus the member that supplies the group's bin),
@@ -167,7 +167,7 @@ ML_RESTRICT_TO_CATEGORIES = 0
 ML_EMBEDDING_DEVICES = 0,1
 ML_BATCH_SIZE = 512
 ML_SENSE_MAX_SAMPLE = 50000
-ML_SENSE_RANKING_BIN = quarter
+ML_SENSE_BINS = 3M
 ```
 
 Indexing defaults to one worker and runs in the main process. This avoids sending
@@ -361,13 +361,18 @@ when the ID is updated. Ordering is a report setting: `sense-report --ordering`
 takes `position` (the default) or a metadata JSON path such as `'$.published'`.
 A path is a date ordering when most of its non-empty values parse as dates
 (date-times, dates, `1923-05` or `1923`); `:date` forces it, and category
-orderings are not supported yet. Dates are read wall-clock, ignoring offsets,
-and compared at the `--ranking-bin` (month, quarter or year); a group falls in
-the earliest bin among its members, ties broken by position. Missing or
-unparseable dates, and year-only dates in finer bins, are left out and listed in
-the report settings. `--filter 'PATH=V1,V2'` (repeatable, equality only) keeps
-groups with a member passing every filter; the embedded passage never changes.
-Sense reports support date orderings only for now, so pass one.
+orderings are not supported yet. Dates are read wall-clock, ignoring offsets.
+`--bins` sets the analysis bins: for dates a size such as `1M`, `3M` (the
+default), `6M`, `1Y` or `2Y`, counted from a fixed calendar epoch so bins never
+shift with the data (`3M` are quarters, `2Y` are 2018-2019, 2020-2021, ...);
+for position a count of equal-width bins over the documents passing the filters
+(default 20). A group falls in the earliest bin among its members, ties broken
+by position. Missing or unparseable dates, and year-only dates in bins finer
+than a year, are left out and listed in the report settings. Scores, plots
+(sampled occurrences per bin) and PCA paths use these bins; position reports are
+labelled as corpus order and warn when that order mixes source files.
+`--filter 'PATH=V1,V2'` (repeatable, equality only) keeps groups with a member
+passing every filter; the embedded passage never changes.
 Every ingested document is processed; drop unwanted rows when preparing the
 corpus. A document whose text or title changes loses its spans, scan state and
 vectors and is rescanned as new input.
@@ -412,7 +417,9 @@ older database when the schema changes; unrelated durable tables are not dropped
 ## Slovene 1997/2018 demo
 
 The tracked demo uses RapidFuzz to resolve inflected forms, then runs the same
-occurrence embedding and sense-comparison path:
+occurrence embedding and sense-comparison path. Each sentence is dated only by
+its year (`source_year`), so the comparison orders by `$.source_year:date` with
+`1Y` bins:
 
 ```bash
 python slovene-demo/trace_word_usage_report.py --local-files-only
