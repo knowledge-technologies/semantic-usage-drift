@@ -15,32 +15,32 @@ import numpy as np
 import pandas as pd
 
 from tracecc.inventory.clustering import cluster_occurrences
-from tracecc.inventory.communities import _community_examples, _summarize_timeline_communities
+from tracecc.inventory.communities import _community_examples, _summarize_binned_communities
 from tracecc.inventory.geometry import (
-    _cluster_timeline_plot_uri,
+    _bin_sense_plot_uri,
+    _cluster_bin_plot_uri,
     _geometry_endpoint_selections,
     _geometry_pca_plot_uri,
-    _timeline_sense_plot_uri,
 )
 from tracecc.inventory.model import (
     DEFAULT_MUTUAL_K,
+    BinnedSenseInventory,
     GeometryEndpointExample,
     GeometryEndpointSelection,
-    TimelineSenseInventory,
     _ClusterResult,
 )
-from tracecc.inventory.scoring import _timeline_change_score
+from tracecc.inventory.scoring import _bin_change_score
 from tracecc.ordering import AnalysisAxis
 from tracecc.report_data import (
     ReportInputs,
     observation_count,
+    observation_sample_indices,
     occurrence_context_examples,
     sampled_observations,
-    timeline_sample_indices,
 )
 
 
-def build_timeline_sense_inventory(
+def build_binned_sense_inventory(
     frame: pd.DataFrame,
     *,
     concept_id: str,
@@ -51,7 +51,7 @@ def build_timeline_sense_inventory(
     axis: AnalysisAxis | None = None,
     null_permutations: int = 100,
     seed: int = 13,
-) -> TimelineSenseInventory | None:
+) -> BinnedSenseInventory | None:
     """Cluster a frame of observations (with ``bin`` and ``vector``) into an inventory.
 
     ``axis`` defaults to numbered bins spanning the frame's bins.
@@ -68,7 +68,7 @@ def build_timeline_sense_inventory(
         seed=seed,
     )
     working["vector"] = list(cluster_result.vectors)
-    return _build_clustered_timeline_sense_inventory(
+    return _build_clustered_binned_sense_inventory(
         working,
         cluster_result=cluster_result,
         concept_id=concept_id,
@@ -81,7 +81,7 @@ def build_timeline_sense_inventory(
     )
 
 
-def _build_clustered_timeline_sense_inventory(
+def _build_clustered_binned_sense_inventory(
     working: pd.DataFrame,
     *,
     cluster_result: _ClusterResult,
@@ -94,21 +94,21 @@ def _build_clustered_timeline_sense_inventory(
     fallback_term: str = "",
     context_examples: dict[str, dict[str, object]] | None = None,
     geometry_selections: list[GeometryEndpointSelection] | None = None,
-) -> TimelineSenseInventory:
-    communities = _summarize_timeline_communities(
+) -> BinnedSenseInventory:
+    communities = _summarize_binned_communities(
         working,
         cluster_result.labels,
         context_examples=context_examples,
         fallback_term=fallback_term,
     )
-    change_score = _timeline_change_score(
+    change_score = _bin_change_score(
         working,
         cluster_result.labels,
         bins=axis.description,
         null_permutations=null_permutations,
         seed=seed,
     )
-    plot_uri, smoothing_label = _timeline_sense_plot_uri(
+    plot_uri, smoothing_label = _bin_sense_plot_uri(
         working,
         cluster_result.labels,
         communities,
@@ -143,7 +143,7 @@ def _build_clustered_timeline_sense_inventory(
     communities = [
         replace(
             community,
-            plot_uri=_cluster_timeline_plot_uri(
+            plot_uri=_cluster_bin_plot_uri(
                 working,
                 cluster_result.labels,
                 axis,
@@ -154,7 +154,7 @@ def _build_clustered_timeline_sense_inventory(
         )
         for community in communities
     ]
-    return TimelineSenseInventory(
+    return BinnedSenseInventory(
         concept_id=concept_id,
         sampled_nodes=len(working),
         available_nodes=available_nodes,
@@ -172,7 +172,7 @@ def _build_clustered_timeline_sense_inventory(
     )
 
 
-def timeline_sense_inventory_for_concept(
+def binned_sense_inventory_for_concept(
     connection: duckdb.DuckDBPyConnection,
     inputs: ReportInputs,
     *,
@@ -182,7 +182,7 @@ def timeline_sense_inventory_for_concept(
     null_permutations: int = 100,
     seed: int = 13,
     show_fields: Sequence[str] = (),
-) -> TimelineSenseInventory | None:
+) -> BinnedSenseInventory | None:
     """Load sampled observations for one concept and build its inventory over the bins.
 
     The bins are the report's (``inputs.axis``), shared by every concept.
@@ -191,7 +191,7 @@ def timeline_sense_inventory_for_concept(
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
         return None
-    sample_indices = timeline_sample_indices(
+    sample_indices = observation_sample_indices(
         available_nodes,
         max_sample=max_sample,
         seed=seed,
@@ -209,7 +209,7 @@ def timeline_sense_inventory_for_concept(
         seed=seed,
     )
     working["vector"] = list(cluster_result.vectors)
-    preliminary_communities = _summarize_timeline_communities(
+    preliminary_communities = _summarize_binned_communities(
         working,
         cluster_result.labels,
         fallback_term=concept_id,
@@ -236,7 +236,7 @@ def timeline_sense_inventory_for_concept(
         context_words=context_words,
         show_fields=show_fields,
     )
-    return _build_clustered_timeline_sense_inventory(
+    return _build_clustered_binned_sense_inventory(
         working,
         cluster_result=cluster_result,
         concept_id=concept_id,

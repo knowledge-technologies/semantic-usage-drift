@@ -35,7 +35,7 @@ class CommunitySummary:
 
 
 @dataclass(frozen=True)
-class TimelineCommunitySummary:
+class BinnedCommunitySummary:
     label: str
     raw_label: int
     size: int
@@ -85,7 +85,7 @@ class ChangeScore:
 
 
 @dataclass(frozen=True)
-class TimelineSenseInventory:
+class BinnedSenseInventory:
     concept_id: str
     sampled_nodes: int
     available_nodes: int
@@ -95,7 +95,7 @@ class TimelineSenseInventory:
     geometry_plot_uri: str
     geometry_plot_caption: str
     geometry_examples: list[GeometryEndpointExample]
-    communities: list[TimelineCommunitySummary]
+    communities: list[BinnedCommunitySummary]
     realized_mutual_k: int
     graph_density: float
     resolution: float
@@ -132,7 +132,7 @@ EXAMPLE_SNIPPET_WIDTH = 200
 GEOMETRY_MIN_BIN_OCCURRENCES = 300
 GEOMETRY_MIN_FRAME_BIN_OCCURRENCES = 25
 GEOMETRY_MAX_PCA_PER_BIN = 300
-TIMELINE_CLUSTER_PALETTE = [
+SENSE_PALETTE = [
     "#2563eb",
     "#f97316",
     "#10b981",

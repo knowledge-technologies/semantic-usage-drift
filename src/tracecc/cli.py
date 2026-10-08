@@ -371,7 +371,7 @@ def sense_report(
     ] = 100,
     seed: Annotated[
         int,
-        typer.Option("--seed", help="Random seed for timeline sampling."),
+        typer.Option("--seed", help="Random seed for observation sampling."),
     ] = 13,
     title: Annotated[
         str,
@@ -411,9 +411,9 @@ def sense_report(
     ] = None,
 ) -> None:
     """Render a sense-cluster report over the report ordering from occurrence embeddings."""
-    from tracecc.inventory.rendering import render_timeline_sense_inventory_html
+    from tracecc.inventory.binned import binned_sense_inventory_for_concept
+    from tracecc.inventory.rendering import render_binned_sense_inventory_html
     from tracecc.inventory.scoring import score_band
-    from tracecc.inventory.timeline import timeline_sense_inventory_for_concept
 
     if max_sample <= 0:
         raise typer.BadParameter("--max-sample must be positive")
@@ -470,7 +470,7 @@ def sense_report(
         inventories = []
         for index, concept in enumerate(concepts, start=1):
             typer.echo(f"Building sense inventory {index} for {concept}...")
-            inventory = timeline_sense_inventory_for_concept(
+            inventory = binned_sense_inventory_for_concept(
                 connection,
                 inputs,
                 concept_id=concept,
@@ -518,7 +518,7 @@ def sense_report(
                             "</span>"
                             "</summary>"
                         ),
-                        render_timeline_sense_inventory_html(inventory),
+                        render_binned_sense_inventory_html(inventory),
                         "</details>",
                     ]
                 )

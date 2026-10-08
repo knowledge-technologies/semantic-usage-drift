@@ -585,9 +585,9 @@ def test_inventory_snippet_offsets_survive_whitespace() -> None:
     assert '<span class="exampleTimestamp">2006-11-09</span>' in rendered
 
 
-def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
-    from tracecc.inventory.rendering import render_timeline_sense_inventory_html
-    from tracecc.inventory.timeline import timeline_sense_inventory_for_concept
+def test_binned_sense_inventory_uses_occurrence_embeddings() -> None:
+    from tracecc.inventory.binned import binned_sense_inventory_for_concept
+    from tracecc.inventory.rendering import render_binned_sense_inventory_html
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -605,7 +605,7 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
         connection, documents, ["-*", "+globalno segrevanje:concept=global_warming"], vectors
     )
 
-    inventory = timeline_sense_inventory_for_concept(
+    inventory = binned_sense_inventory_for_concept(
         connection,
         prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
         concept_id="global_warming",
@@ -613,7 +613,7 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
         max_sample=10,
         seed=13,
     )
-    html = render_timeline_sense_inventory_html(inventory)
+    html = render_binned_sense_inventory_html(inventory)
 
     assert inventory is not None
     assert inventory.available_nodes == 6
@@ -631,12 +631,12 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
     assert "globalno segrevanje" in html
 
 
-def test_timeline_sense_inventory_fetches_only_representative_contexts(
+def test_binned_sense_inventory_fetches_only_representative_contexts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import tracecc.inventory.timeline as inventory_module
-    from tracecc.inventory.rendering import render_timeline_sense_inventory_html
-    from tracecc.inventory.timeline import timeline_sense_inventory_for_concept
+    import tracecc.inventory.binned as inventory_module
+    from tracecc.inventory.binned import binned_sense_inventory_for_concept
+    from tracecc.inventory.rendering import render_binned_sense_inventory_html
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -680,14 +680,14 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
 
     monkeypatch.setattr(inventory_module, "occurrence_context_examples", fake_context_examples)
 
-    result = timeline_sense_inventory_for_concept(
+    result = binned_sense_inventory_for_concept(
         connection,
         prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
         concept_id="target",
         max_sample=40,
         seed=13,
     )
-    html = render_timeline_sense_inventory_html(result)
+    html = render_binned_sense_inventory_html(result)
 
     assert result is not None
     assert len(requested_occurrence_ids) <= 15
@@ -698,7 +698,7 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
 def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None:
     from tracecc.inventory.communities import _community_examples
     from tracecc.inventory.geometry import _geometry_endpoint_selections
-    from tracecc.inventory.model import GeometryEndpointExample, TimelineCommunitySummary
+    from tracecc.inventory.model import BinnedCommunitySummary, GeometryEndpointExample
     from tracecc.inventory.rendering import _render_geometry_endpoint_examples
     from tracecc.ordering import AnalysisAxis, date_bin_label
 
@@ -717,7 +717,7 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
             })
     frame = pd.DataFrame(rows)
     labels = np.zeros(len(frame), dtype=int)
-    community = TimelineCommunitySummary(
+    community = BinnedCommunitySummary(
         label="S1", raw_label=0, size=len(frame), share=1.0,
         color="#2563eb", plot_uri="", examples=[],
     )
@@ -930,7 +930,7 @@ def test_partition_nmi_ignores_label_names_and_detects_disagreement() -> None:
 
 
 def test_change_score_ranks_dependence_of_senses_on_bins() -> None:
-    from tracecc.inventory.timeline import build_timeline_sense_inventory
+    from tracecc.inventory.binned import build_binned_sense_inventory
 
     changed_rows = []
     stable_rows = []
@@ -961,14 +961,14 @@ def test_change_score_ranks_dependence_of_senses_on_bins() -> None:
                 }
             )
 
-    changed = build_timeline_sense_inventory(
+    changed = build_binned_sense_inventory(
         pd.DataFrame(changed_rows),
         concept_id="changed",
         available_nodes=len(changed_rows),
         null_permutations=20,
         seed=7,
     )
-    stable = build_timeline_sense_inventory(
+    stable = build_binned_sense_inventory(
         pd.DataFrame(stable_rows),
         concept_id="stable",
         available_nodes=len(stable_rows),
@@ -1075,9 +1075,9 @@ def test_dominant_change_type_requires_null_significance() -> None:
 
 @pytest.mark.parametrize("effect", [0.0, 1e-6, 0.01])
 def test_disabled_null_permutations_require_minimum_change_effect(effect: float) -> None:
-    from tracecc.inventory.scoring import _dominant_change_type, _timeline_null_stats
+    from tracecc.inventory.scoring import _bin_null_stats, _dominant_change_type
 
-    null = _timeline_null_stats(
+    null = _bin_null_stats(
         bin_keys=np.array([0, 0, 1, 1]),
         cluster_labels=np.array([0, 1, 0, 1]),
         weights=np.ones(4),

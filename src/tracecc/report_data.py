@@ -612,7 +612,7 @@ def _debug_context_words(context_words: int) -> int:
     return max(context_words, math.ceil(context_words * 2.5))
 
 
-def timeline_sample_indices(total_count: int, *, max_sample: int, seed: int) -> list[int]:
+def observation_sample_indices(total_count: int, *, max_sample: int, seed: int) -> list[int]:
     """Sorted positions of a seeded sample of at most ``max_sample`` observations."""
     if max_sample <= 0:
         raise ValueError("max_sample must be positive")

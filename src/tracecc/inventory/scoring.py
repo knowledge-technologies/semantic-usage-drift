@@ -28,7 +28,7 @@ from tracecc.inventory.model import (
 )
 
 
-def _timeline_change_score(
+def _bin_change_score(
     frame: pd.DataFrame,
     labels: np.ndarray,
     *,
@@ -73,7 +73,7 @@ def _timeline_change_score(
     early_late_jsd = _early_late_jsd(counts)
     max_emergence = _max_emergence(counts)
     max_concentration = _max_cluster_concentration(counts)
-    null = _timeline_null_stats(
+    null = _bin_null_stats(
         bin_keys=binned,
         cluster_labels=score_labels,
         weights=weights,
@@ -96,7 +96,7 @@ def _timeline_change_score(
         supported_clusters=supported_clusters,
     )
     eligible = not ineligibility_reasons
-    reliability = _timeline_reliability(
+    reliability = _ranking_reliability(
         effective_docs=effective_docs,
         active_bins=active_bins,
         sense_entropy=sense_entropy,
@@ -185,7 +185,7 @@ def _normalized_bin_sense_mi(counts: np.ndarray) -> float:
     return float(np.clip(mutual_information / cluster_entropy, 0.0, 1.0))
 
 
-def _timeline_null_stats(
+def _bin_null_stats(
     *,
     bin_keys: np.ndarray,
     cluster_labels: np.ndarray,
@@ -294,7 +294,7 @@ def _ranking_ineligibility_reasons(
     return tuple(reasons)
 
 
-def _timeline_reliability(
+def _ranking_reliability(
     *,
     effective_docs: float,
     active_bins: int,

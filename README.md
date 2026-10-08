@@ -81,7 +81,7 @@ The core package lives under `src/tracecc`:
 - The `inventory` package builds sense inventories over the report's bins: `loading`
   queries vectors and contexts, `clustering`, `communities`, `scoring` and
   `geometry` hold the steps below, `rendering` writes the HTML, `model` holds the
-  shared data classes and constants, and `timeline` assembles a concept's
+  shared data classes and constants, and `binned` assembles a concept's
   inventory. It prepares framing vectors by removing frequent target-form
   centroids and applying partial PCA whitening, constructs an unweighted
   reciprocal nearest-neighbor graph, and stabilizes Leiden with edge consensus:

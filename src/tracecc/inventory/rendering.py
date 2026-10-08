@@ -8,15 +8,15 @@ from tracecc.inventory.model import (
     EXAMPLE_SNIPPET_WIDTH,
     MAX_DISPLAY_SENSES,
     VISIBLE_EXAMPLES,
+    BinnedCommunitySummary,
+    BinnedSenseInventory,
     CommunityExample,
     GeometryEndpointExample,
-    TimelineCommunitySummary,
-    TimelineSenseInventory,
 )
 from tracecc.inventory.scoring import score_band
 
 
-def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | None) -> str:
+def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -> str:
     if inventory is None:
         return ""
     change_score = inventory.change_score
@@ -88,12 +88,12 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
         "senses beyond the top 10 aggregate into an 'other' bucket."
     )
     community_rows = "\n".join(
-        _render_timeline_community_row(community)
+        _render_binned_community_row(community)
         for community in inventory.communities[:MAX_DISPLAY_SENSES]
     )
     return "\n".join(
         [
-            '<section class="senseInventory timelineSenseInventory">',
+            '<section class="senseInventory binnedSenseInventory">',
             "<h4>Sense mix over the ordering</h4>",
             '<div class="senseInventoryIntro">',
             f'<p class="inventorySampling">{html_escape(sampling_note)}</p>',
@@ -102,14 +102,14 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
             "</div>",
             status,
             "</div>",
-            '<div class="timelineSensePlot">',
+            '<div class="binnedSensePlot">',
             (
                 f'<img src="{inventory.plot_uri}" '
                 f'alt="Sense mix over the ordering for {html_escape(inventory.concept_id)}">'
             ),
             f'<p class="plotCaption">Plotted: {html_escape(inventory.bucket_label)}.</p>',
             "</div>",
-            '<div class="timelineSensePlot geometryPcaPlot">',
+            '<div class="binnedSensePlot geometryPcaPlot">',
             "<h4>Context geometry</h4>",
             (
                 f'<img src="{inventory.geometry_plot_uri}" '
@@ -122,7 +122,7 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
                 _render_geometry_endpoint_examples(inventory.geometry_examples)
                 if inventory.geometry_examples else ""
             ),
-            '<div class="timelineSenseClusters">',
+            '<div class="binnedSenseClusters">',
             community_rows or '<p class="inventoryEmpty">No communities were detected.</p>',
             "</div>",
             "</section>",
@@ -175,7 +175,7 @@ def _metric_chip(label: str, value: str, tooltip: str) -> str:
     )
 
 
-def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
+def _render_binned_community_row(community: BinnedCommunitySummary) -> str:
     visible_examples = community.examples[:VISIBLE_EXAMPLES]
     hidden_examples = community.examples[VISIBLE_EXAMPLES:]
     visible_lines = "\n".join(
@@ -199,7 +199,7 @@ def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
         )
     return "\n".join(
         [
-            '<div class="timelineSenseCluster">',
+            '<div class="binnedSenseCluster">',
             '<div class="inventoryCommunityHeader">',
             (
                 '<strong class="inventoryCommunityLabel">'
@@ -215,7 +215,7 @@ def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
                 f'<span style="width: {community.share * 100:.1f}%; '
                 f'background: {html_escape(community.color)}"></span></div>'
             ),
-            '<div class="timelineSensePlot">',
+            '<div class="binnedSensePlot">',
             (
                 f'<img src="{community.plot_uri}" '
                 f'alt="{html_escape(community.label)} over the ordering">'

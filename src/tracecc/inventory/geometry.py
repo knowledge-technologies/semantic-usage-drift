@@ -19,8 +19,8 @@ from tracecc.inventory.model import (
     GEOMETRY_MIN_BIN_OCCURRENCES,
     GEOMETRY_MIN_FRAME_BIN_OCCURRENCES,
     MAX_DISPLAY_SENSES,
+    BinnedCommunitySummary,
     GeometryEndpointSelection,
-    TimelineCommunitySummary,
 )
 from tracecc.ordering import AnalysisAxis
 
@@ -44,7 +44,7 @@ def _document_weights(bins: np.ndarray, document_ids: pd.Series) -> np.ndarray:
 def _geometry_endpoint_selections(
     frame: pd.DataFrame,
     labels: np.ndarray,
-    communities: list[TimelineCommunitySummary],
+    communities: list[BinnedCommunitySummary],
     axis: AnalysisAxis,
 ) -> list[GeometryEndpointSelection]:
     """Find the real occurrence nearest each plotted path endpoint in full vector space."""
@@ -133,7 +133,7 @@ def _draw_centroid_path(
 def _geometry_pca_plot_uri(
     frame: pd.DataFrame,
     labels: np.ndarray,
-    communities: list[TimelineCommunitySummary],
+    communities: list[BinnedCommunitySummary],
     axis: AnalysisAxis,
     *,
     seed: int,
@@ -248,10 +248,10 @@ def _draw_bin_axis(axis_plot: Any, axis: AnalysisAxis) -> None:
     axis_plot.set_xlabel(f"{axis.title}, {axis.description}")
 
 
-def _timeline_sense_plot_uri(
+def _bin_sense_plot_uri(
     frame: pd.DataFrame,
     labels: np.ndarray,
-    communities: list[TimelineCommunitySummary],
+    communities: list[BinnedCommunitySummary],
     axis: AnalysisAxis,
 ) -> tuple[str, str]:
     """Sampled occurrences of each displayed sense per report bin."""
@@ -306,7 +306,7 @@ def _timeline_sense_plot_uri(
     return f"data:image/png;base64,{encoded}", smoothing_label
 
 
-def _cluster_timeline_plot_uri(
+def _cluster_bin_plot_uri(
     frame: pd.DataFrame,
     labels: np.ndarray,
     axis: AnalysisAxis,

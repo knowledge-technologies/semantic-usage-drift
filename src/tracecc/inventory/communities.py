@@ -12,10 +12,10 @@ from tracecc.inventory.model import (
     EXAMPLE_POOL,
     MAX_DISPLAY_COMMUNITY_THRESHOLD,
     MAX_DISPLAY_SENSES,
-    TIMELINE_CLUSTER_PALETTE,
+    SENSE_PALETTE,
+    BinnedCommunitySummary,
     CommunityExample,
     CommunitySummary,
-    TimelineCommunitySummary,
 )
 
 
@@ -105,18 +105,18 @@ def _filter_display_communities(communities: list[dict[str, Any]]) -> list[dict[
     return ordered[:MAX_DISPLAY_SENSES]
 
 
-def _summarize_timeline_communities(
+def _summarize_binned_communities(
     frame: pd.DataFrame,
     labels: np.ndarray,
     *,
     context_examples: dict[str, dict[str, object]] | None = None,
     fallback_term: str = "",
-) -> list[TimelineCommunitySummary]:
+) -> list[BinnedCommunitySummary]:
     if frame.empty:
         return []
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
     total = len(frame)
-    summaries: list[TimelineCommunitySummary] = []
+    summaries: list[BinnedCommunitySummary] = []
     for index, label in enumerate(
         sorted(np.unique(labels), key=lambda value: (-int((labels == value).sum()), int(value))),
         start=1,
@@ -128,12 +128,12 @@ def _summarize_timeline_communities(
         centroid = _community_centroid(vectors[member_mask])
         size = int(member_mask.sum())
         summaries.append(
-            TimelineCommunitySummary(
+            BinnedCommunitySummary(
                 label=f"S{index}",
                 raw_label=int(label),
                 size=size,
                 share=size / float(total) if total else 0.0,
-                color=TIMELINE_CLUSTER_PALETTE[(index - 1) % len(TIMELINE_CLUSTER_PALETTE)],
+                color=SENSE_PALETTE[(index - 1) % len(SENSE_PALETTE)],
                 plot_uri="",
                 examples=_community_examples(
                     members,
