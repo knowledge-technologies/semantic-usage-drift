@@ -84,7 +84,12 @@ def iter_occurrence_contexts(
     return _iter_document_contexts(cursor)
 
 
-def _document_rows_sql(table: str) -> str:
+def _document_rows_sql(table: str, positions: tuple[int, int] | None = None) -> str:
+    # A position range lets DuckDB skip the bodies of other documents.
+    within = (
+        "" if positions is None
+        else f"WHERE d.position BETWEEN {int(positions[0])} AND {int(positions[1])}"
+    )
     return f"""
         WITH grouped AS (
             SELECT document_id,
@@ -97,6 +102,7 @@ def _document_rows_sql(table: str) -> str:
         )
         SELECT g.document_id, d.body, g.occurrences
         FROM grouped g JOIN documents d USING (document_id)
+        {within}
         ORDER BY d.position
     """
 
@@ -397,44 +403,105 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> GroupingResult:
     return GroupingResult(grouped, groups, incremental, candidates, verified, largest)
 
 
-def _band_keys_sql(classes: str) -> str:
-    """Band keys of the class representatives in ``classes``, one row per key.
-
-    Tags 0-11 are the loose two-hash bands (left words then right words, three
-    per signature family). Tags 12-19 are the strict three-hash bands, two per
-    side and family, packed into 48 bits. Bands made only of empty hashes are
-    skipped, as they match everything.
-    """
-    loose = (
-        "CASE WHEN t.tag < 6 THEN o.left_minhash[t.tag + 1] "
-        "ELSE o.right_minhash[t.tag - 5] END::UBIGINT"
-    )
-    strict_cases = []
-    for side, column in enumerate(("left_minhash", "right_minhash")):
-        for family in range(2):
-            w0, w1, w2 = (f"o.{column}[{3 * family + index}]::UBIGINT" for index in (1, 2, 3))
-            tag = 12 + 4 * side + 2 * family
-            strict_cases.append(
-                f"WHEN t.tag = {tag} AND NOT ({w0} = {EMPTY_BAND} AND ({w1} & 65535) = 65535) "
-                f"THEN ({w0} << 16) | ({w1} & 65535)"
-            )
-            strict_cases.append(
-                f"WHEN t.tag = {tag + 1} AND NOT (({w1} >> 16) = 65535 AND {w2} = {EMPTY_BAND}) "
-                f"THEN (({w1} >> 16) << 32) | {w2}"
-            )
+def _keys_sql(classes: str, cases: list[tuple[int, str]]) -> str:
+    """One (span, tag, key) row per non-NULL case for the representatives in ``classes``."""
+    when = " ".join(f"WHEN t.tag = {tag} THEN {expression}" for tag, expression in cases)
     return f"""
         SELECT span, tag, key FROM (
-            SELECT o.occurrence_id AS span, t.tag,
-                   CASE WHEN t.tag < 12 THEN
-                            CASE WHEN {loose} <> {EMPTY_BAND} THEN {loose} END
-                        {" ".join(strict_cases)}
-                   END AS key
+            SELECT o.occurrence_id AS span, t.tag, CASE {when} END AS key
             FROM occurrence_spans o
             JOIN {classes} c ON c.representative = o.occurrence_id,
-            range(20) t(tag)
+            range({len(cases)}) t(tag)
         )
         WHERE key IS NOT NULL
     """
+
+
+def _word(column: str, index: int, prefix: str = "o") -> str:
+    """The 1-based ``index``-th band word of a signature column, as UBIGINT."""
+    return f"{prefix}.{column}[{index}]::UBIGINT"
+
+
+def _both_sides_keys() -> list[tuple[int, str]]:
+    """A left and a right loose band of the same family, combined into one key.
+
+    Two spans share such a key exactly when a loose band matches on both
+    sides in that family. Bands made only of empty hashes are skipped.
+    """
+    cases = []
+    for family in range(2):
+        for i in range(3):
+            for j in range(3):
+                left = _word("left_minhash", 3 * family + i + 1)
+                right = _word("right_minhash", 3 * family + j + 1)
+                cases.append(
+                    (
+                        len(cases),
+                        f"CASE WHEN {left} <> {EMPTY_BAND} AND {right} <> {EMPTY_BAND} "
+                        f"THEN ({left} << 32) | {right} END",
+                    )
+                )
+    return cases
+
+
+def _strict_keys() -> list[tuple[int, str]]:
+    """Strict three-hash bands (two per side and family), packed into 48 bits."""
+    cases = []
+    for column in ("left_minhash", "right_minhash"):
+        for family in range(2):
+            w0, w1, w2 = (_word(column, 3 * family + index) for index in (1, 2, 3))
+            cases.append(
+                (
+                    len(cases),
+                    f"CASE WHEN NOT ({w0} = {EMPTY_BAND} AND ({w1} & 65535) = 65535) "
+                    f"THEN ({w0} << 16) | ({w1} & 65535) END",
+                )
+            )
+            cases.append(
+                (
+                    len(cases),
+                    f"CASE WHEN NOT (({w1} >> 16) = 65535 AND {w2} = {EMPTY_BAND}) "
+                    f"THEN (({w1} >> 16) << 32) | {w2} END",
+                )
+            )
+    return cases
+
+
+def _loose_hit_sql(family: int) -> str:
+    """Whether spans a and b share a non-empty loose band of ``family`` on either side."""
+    return " OR ".join(
+        f"({_word(column, 3 * family + index, 'x')} = {_word(column, 3 * family + index, 'y')}"
+        f" AND {_word(column, 3 * family + index, 'x')} <> {EMPTY_BAND})"
+        for column in ("left_minhash", "right_minhash")
+        for index in (1, 2, 3)
+    )
+
+
+def _pairs_on_keys(connection: duckdb.DuckDBPyConnection, keys_sql: str, name: str) -> None:
+    """Pairs of (query, any) representatives sharing a key, with the bit mask of tags."""
+    connection.execute(
+        "CREATE OR REPLACE TEMP TABLE _tracecc_keys AS "
+        + keys_sql.format(classes="_tracecc_context_classes")
+    )
+    connection.execute(
+        """
+        CREATE OR REPLACE TEMP TABLE _tracecc_query_keys AS
+        SELECT k.* FROM _tracecc_keys k
+        SEMI JOIN _tracecc_query_classes q ON q.representative = k.span
+        """
+    )
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {name} AS
+        SELECT least(q.span, t.span) AS a, greatest(q.span, t.span) AS b,
+               bit_or((1::INTEGER) << q.tag) AS mask
+        FROM _tracecc_query_keys q
+        JOIN _tracecc_keys t ON t.tag = q.tag AND t.key = q.key AND t.span <> q.span
+        GROUP BY ALL
+        """
+    )
+    connection.execute("DROP TABLE _tracecc_keys")
+    connection.execute("DROP TABLE _tracecc_query_keys")
 
 
 def _candidate_pairs(connection: duckdb.DuckDBPyConnection) -> int:
@@ -443,9 +510,11 @@ def _candidate_pairs(connection: duckdb.DuckDBPyConnection) -> int:
     Spans with the same context hash form a class represented by its earliest
     span; only representatives are compared. A pair is shortlisted, per
     signature family, when a loose two-hash band matches on both sides, or on
-    one side together with a strict three-hash band on either side. Loose and
-    strict bands are both join keys, so the rule needs only the bit mask of
-    matching bands.
+    one side together with a strict three-hash band on either side. Both
+    clauses are equality joins: the first on keys combining a left and a right
+    loose band, the second on strict bands, with the loose match then checked
+    on the (few) strict pairs. Pairs sharing a single loose band, which can
+    never qualify, are never formed.
     """
     connection.execute(
         f"""
@@ -462,42 +531,31 @@ def _candidate_pairs(connection: duckdb.DuckDBPyConnection) -> int:
         SELECT representative FROM _tracecc_context_classes WHERE has_ungrouped
         """
     )
-    connection.execute(
-        "CREATE OR REPLACE TEMP TABLE _tracecc_bands AS "
-        + _band_keys_sql("_tracecc_context_classes")
-    )
-    connection.execute(
-        """
-        CREATE OR REPLACE TEMP TABLE _tracecc_query_bands AS
-        SELECT b.* FROM _tracecc_bands b
-        SEMI JOIN _tracecc_query_classes q ON q.representative = b.span
-        """
-    )
-
-    def bits(first: int, count: int) -> str:
-        return f"((mask >> {first}) & {(1 << count) - 1}) <> 0"
-
-    rule = " OR ".join(
-        f"({bits(3 * family, 3)} AND {bits(6 + 3 * family, 3)}) OR "
-        f"(({bits(3 * family, 3)} OR {bits(6 + 3 * family, 3)}) AND "
-        f"({bits(12 + 2 * family, 2)} OR {bits(16 + 2 * family, 2)}))"
-        for family in range(2)
-    )
+    both_sides = _keys_sql("{classes}", _both_sides_keys())
+    strict = _keys_sql("{classes}", _strict_keys())
+    _pairs_on_keys(connection, both_sides, "_tracecc_both_side_pairs")
+    _pairs_on_keys(connection, strict, "_tracecc_strict_pairs")
+    # Strict tags 0-3 are left bands (family 0: tags 0-1, family 1: tags 2-3), 4-7 right.
+    strict_family = [f"((mask & {(3 << (2 * family)) | (3 << (4 + 2 * family))}) <> 0)"
+                     for family in range(2)]
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _tracecc_candidate_pairs AS
         SELECT row_number() OVER () AS pair, a, b FROM (
-            SELECT least(q.span, t.span) AS a, greatest(q.span, t.span) AS b,
-                   bit_or((1::INTEGER) << q.tag) AS mask
-            FROM _tracecc_query_bands q
-            JOIN _tracecc_bands t ON t.tag = q.tag AND t.key = q.key AND t.span <> q.span
-            GROUP BY ALL
+            SELECT a, b FROM _tracecc_both_side_pairs
+            UNION
+            SELECT s.a, s.b FROM _tracecc_strict_pairs s
+            JOIN occurrence_spans x ON x.occurrence_id = s.a
+            JOIN occurrence_spans y ON y.occurrence_id = s.b
+            WHERE {" OR ".join(
+                f"({strict_family[family]} AND ({_loose_hit_sql(family)}))"
+                for family in range(2)
+            )}
         )
-        WHERE {rule}
         """
     )
-    connection.execute("DROP TABLE _tracecc_bands")
-    connection.execute("DROP TABLE _tracecc_query_bands")
+    connection.execute("DROP TABLE _tracecc_both_side_pairs")
+    connection.execute("DROP TABLE _tracecc_strict_pairs")
     return int(
         connection.execute("SELECT count(*) FROM _tracecc_candidate_pairs").fetchone()[0]
     )
@@ -706,9 +764,16 @@ def _signatures_task(documents: list[tuple]) -> list[tuple[int, list[int], list[
     return records
 
 
-def document_rows(connection: duckdb.DuckDBPyConnection, table: str) -> list[tuple]:
-    """(document, body, occurrences) rows for the spans in ``table``, in position order."""
-    return connection.execute(_document_rows_sql(table)).fetchall()
+def document_rows(
+    connection: duckdb.DuckDBPyConnection,
+    table: str,
+    positions: tuple[int, int] | None = None,
+) -> list[tuple]:
+    """(document, body, occurrences) rows for the spans in ``table``, in position order.
+
+    ``positions`` optionally bounds the documents' positions (inclusive).
+    """
+    return connection.execute(_document_rows_sql(table, positions)).fetchall()
 
 
 def _map_documents(
@@ -728,27 +793,34 @@ def _map_documents(
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _tracecc_chunked_spans AS
-        SELECT s.*, dense_rank() OVER (ORDER BY d.position) AS document_rank
+        SELECT s.*, d.position,
+               (dense_rank() OVER (ORDER BY d.position) - 1) // {int(documents)} AS chunk
         FROM {table} s JOIN documents d USING (document_id)
         """
     )
-    spans, last = connection.execute(
-        "SELECT count(*), coalesce(max(document_rank), 0) FROM _tracecc_chunked_spans"
-    ).fetchone()
+    spans = int(
+        connection.execute("SELECT count(*) FROM _tracecc_chunked_spans").fetchone()[0]
+    )
+    bounds = connection.execute(
+        """
+        SELECT chunk, min(position), max(position) FROM _tracecc_chunked_spans
+        GROUP BY chunk ORDER BY chunk
+        """
+    ).fetchall()
 
     def chunks() -> Iterator[list[tuple]]:
-        for start in range(1, int(last) + 1, documents):
+        for chunk, first, last in bounds:
             yield document_rows(
                 connection,
                 f"""(
                     SELECT occurrence_id, document_id, char_start, char_end
-                    FROM _tracecc_chunked_spans
-                    WHERE document_rank >= {start} AND document_rank < {start + documents}
+                    FROM _tracecc_chunked_spans WHERE chunk = {int(chunk)}
                 ) AS chunk""",
+                (first, last),
             )
 
     try:
-        if GROUPING_WORKERS == 1 or int(spans) < _PARALLEL_SPANS:
+        if GROUPING_WORKERS == 1 or spans < _PARALLEL_SPANS:
             for rows in chunks():
                 yield task(rows)
             return

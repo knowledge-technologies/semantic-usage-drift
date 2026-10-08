@@ -212,8 +212,8 @@ def test_grouping_reads_text_only_for_candidate_spans(
     read: list[int] = []
     real = dedup.document_rows
 
-    def counting(connection, table):
-        rows = real(connection, table)
+    def counting(connection, table, positions=None):
+        rows = real(connection, table, positions)
         read.extend(occurrence["occurrence_id"] for row in rows for occurrence in row[2])
         return rows
 
