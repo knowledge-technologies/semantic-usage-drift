@@ -202,7 +202,7 @@ def _geometry_pca_plot_uri(
             )
     order = _order_words(axis)
     axes[0].set_title("Bin-balanced occurrence sample" if eligible_bins else "Occurrence sample")
-    axes[1].set_title(f"Frame centroids per bin ({axis.description}); {order['light']}")
+    axes[1].set_title(f"Per-bin frame centroids; {order['light']}")
     for plot in axes:
         plot.set_xlabel("PC1")
         plot.set_ylabel("PC2")
@@ -224,7 +224,7 @@ def _geometry_pca_plot_uri(
 
 def _order_words(axis: AnalysisAxis) -> dict[str, str]:
     if axis.is_position:
-        return {"sequence": "corpus order", "light": "earlier in corpus order light, later dark"}
+        return {"sequence": "corpus order", "light": "corpus order, earlier light"}
     return {"sequence": "chronological order", "light": "earlier light, later dark"}
 
 
