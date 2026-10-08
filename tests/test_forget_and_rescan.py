@@ -91,7 +91,7 @@ def test_editing_a_group_anchor_forgets_its_rows_and_regroups_once(
     ).fetchall() == [("second",), ("second",)]
     # The remaining member lost its anchor and is regrouped by the next run.
     assert connection.execute(
-        "SELECT count(*) FROM occurrence_spans WHERE group_id IS NULL"
+        "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
     ).fetchone() == (1,)
     calls: list[int] = []
     real_group = occurrences_module.group_occurrences

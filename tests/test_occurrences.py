@@ -304,7 +304,8 @@ def test_each_concept_is_represented_by_its_earliest_included_reprint() -> None:
     resolve_concepts(connection, rules)
 
     assert connection.execute(
-        "SELECT count(DISTINCT group_id) FROM occurrence_spans WHERE char_start = ?", [position]
+        "SELECT count(DISTINCT near_duplicate_id) FROM occurrence_spans WHERE char_start = ?",
+        [position],
     ).fetchone()[0] == 1
     representatives = connection.execute(
         """
@@ -325,7 +326,9 @@ def test_ocr_variants_of_a_reprint_share_a_group() -> None:
     connection = _connection(documents)
     index_occurrences(connection, rules)
 
-    groups = connection.execute("SELECT DISTINCT group_id FROM occurrence_spans").fetchall()
+    groups = connection.execute(
+        "SELECT DISTINCT near_duplicate_id FROM occurrence_spans"
+    ).fetchall()
     assert len(groups) == 1
     resolve_concepts(connection, rules)
     assert connection.execute(

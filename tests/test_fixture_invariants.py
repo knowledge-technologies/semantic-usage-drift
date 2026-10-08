@@ -66,7 +66,7 @@ def test_representatives_are_the_earliest_member(fixture_db) -> None:
     members: dict[tuple[str, int], list[tuple]] = {}
     for concept, group, occurrence, document, start, end, representative in fixture_db.execute(
         f"""
-        SELECT concept_id, group_id, occurrence_id, document_id, char_start, char_end,
+        SELECT concept_id, near_duplicate_id, occurrence_id, document_id, char_start, char_end,
                representative
         FROM {CONCEPT_OCCURRENCES}
         """
@@ -91,7 +91,7 @@ def test_each_group_counts_once_and_has_one_vector(fixture_db) -> None:
 
     rows = fixture_db.execute(
         f"""
-        SELECT c.concept_id, c.group_id,
+        SELECT c.concept_id, c.near_duplicate_id,
                count(*) FILTER (WHERE c.representative) AS representatives,
                count(e.occurrence_id) FILTER (WHERE c.representative) AS vectors
         FROM {CONCEPT_OCCURRENCES} c

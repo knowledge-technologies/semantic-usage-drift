@@ -139,7 +139,7 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> int:
     frame = pd.DataFrame.from_records([
         {
             "occurrence_id": item.row.occurrence_id,
-            "group_id": (
+            "near_duplicate_id": (
                 item.duplicate_of if item.duplicate_of is not None
                 else item.row.occurrence_id
             ),
@@ -153,7 +153,7 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> int:
         connection.execute(
             """
             UPDATE occurrence_spans o
-            SET group_id = g.group_id,
+            SET near_duplicate_id = g.near_duplicate_id,
                 left_minhash = g.left_minhash,
                 right_minhash = g.right_minhash
             FROM _tracecc_occurrence_groups g
@@ -162,7 +162,7 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> int:
         )
     finally:
         connection.unregister("_tracecc_occurrence_groups")
-    return int(frame["group_id"].nunique())
+    return int(frame["near_duplicate_id"].nunique())
 
 
 def classify_occurrences(rows: Iterable[OccurrenceForDedup]) -> list[ClassifiedOccurrence]:

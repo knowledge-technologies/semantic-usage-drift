@@ -585,7 +585,7 @@ def _indexed_with_vectors(tmp_path: Path) -> duckdb.DuckDBPyConnection:
 def _spans(connection) -> list[tuple]:
     return connection.execute(
         """
-        SELECT o.occurrence_id, o.document_id, o.group_id, e.occurrence_id IS NOT NULL
+        SELECT o.occurrence_id, o.document_id, o.near_duplicate_id, e.occurrence_id IS NOT NULL
         FROM occurrence_spans o LEFT JOIN occurrence_embeddings e USING (occurrence_id)
         ORDER BY o.occurrence_id
         """

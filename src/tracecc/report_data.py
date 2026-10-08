@@ -3,7 +3,7 @@
 Report time comes from two prepared inputs; documents store no date:
 
 - document coordinates (``document_id -> coordinate, precision, path``), and
-- observations keyed by ``(concept_id, group_id)``: one per concept and
+- observations keyed by ``(concept_id, near_duplicate_id)``: one per concept and
   near-duplicate group, carrying the embedding occurrence (the group's
   concept representative, whose vector the group contributes) and the
   document that supplies the group's coordinate.
@@ -114,22 +114,22 @@ def prepare_report_inputs(
             WHERE ?::TEXT[] IS NULL OR list_contains(?::TEXT[], c.concept_id)
         ),
         dated AS (
-            SELECT concept_id, group_id, document_id, coordinate,
+            SELECT concept_id, near_duplicate_id, document_id, coordinate,
                    row_number() OVER (
-                       PARTITION BY concept_id, group_id
+                       PARTITION BY concept_id, near_duplicate_id
                        ORDER BY coordinate, position, char_start, char_end, occurrence_id
                    ) AS rank
             FROM members
             WHERE coordinate IS NOT NULL
         )
-        SELECT r.concept_id, r.group_id,
+        SELECT r.concept_id, r.near_duplicate_id,
                r.occurrence_id AS embedding_occurrence_id,
                r.document_id AS embedding_document_id,
                dated.document_id AS coordinate_document_id,
                dated.coordinate
         FROM members r
         LEFT JOIN dated
-          ON dated.concept_id = r.concept_id AND dated.group_id = r.group_id
+          ON dated.concept_id = r.concept_id AND dated.near_duplicate_id = r.near_duplicate_id
          AND dated.rank = 1
         WHERE r.representative
         """,

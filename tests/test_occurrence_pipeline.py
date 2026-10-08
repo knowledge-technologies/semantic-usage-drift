@@ -606,7 +606,7 @@ def test_dedup_recipe_change_regroups_without_rescanning_or_reembedding(
 
     def groups() -> list[tuple[int, int]]:
         return connection.execute(
-            "SELECT occurrence_id, group_id FROM occurrence_spans ORDER BY occurrence_id"
+            "SELECT occurrence_id, near_duplicate_id FROM occurrence_spans ORDER BY occurrence_id"
         ).fetchall()
 
     before_groups = groups()
@@ -877,7 +877,7 @@ def test_occurrence_embedding_drops_near_duplicate_document_context_groups(
 
     occurrence_rows = connection.execute(
         """
-        SELECT occurrence_id, document_id, group_id,
+        SELECT occurrence_id, document_id, near_duplicate_id,
                octet_length(left_minhash), octet_length(right_minhash)
         FROM occurrence_spans
         ORDER BY document_id
@@ -930,7 +930,7 @@ def test_reindex_preserves_ids_and_a_later_ingested_reprint_joins_the_group(
     _index(connection, rules)
     rows = connection.execute(
         """
-        SELECT o.occurrence_id, o.document_id, o.group_id
+        SELECT o.occurrence_id, o.document_id, o.near_duplicate_id
         FROM occurrence_spans o JOIN documents d USING (document_id)
         ORDER BY d.position
         """
@@ -1318,7 +1318,7 @@ def test_denying_a_groups_earliest_copy_embeds_the_next_included_copy(
         "SELECT occurrence_id FROM occurrence_spans ORDER BY document_id"
     ).fetchall()]
     assert connection.execute(
-        "SELECT group_id FROM occurrence_spans WHERE occurrence_id = ?", [late_id]
+        "SELECT near_duplicate_id FROM occurrence_spans WHERE occurrence_id = ?", [late_id]
     ).fetchone() == (early_id,)
     embedder = CountingWindowEmbedder() if prepared_windows else CountingOccurrenceEmbedder()
     assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 1

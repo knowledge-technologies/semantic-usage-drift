@@ -487,7 +487,7 @@ def index_occurrences(
         )
         after = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
         ungrouped = int(connection.execute(
-            "SELECT count(*) FROM occurrence_spans WHERE group_id IS NULL"
+            "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
         ).fetchone()[0])
         grouped_with = load_step_state(connection, step_name=GROUPS_STEP)
         recipe_changed = grouped_with is None or grouped_with.config != DEDUP_CONFIG
@@ -496,7 +496,7 @@ def index_occurrences(
             record_step_state(connection, step_name=GROUPS_STEP, config=DEDUP_CONFIG)
         else:
             groups = int(connection.execute(
-                "SELECT count(DISTINCT group_id) FROM occurrence_spans"
+                "SELECT count(DISTINCT near_duplicate_id) FROM occurrence_spans"
             ).fetchone()[0])
         record_step_state(
             connection,

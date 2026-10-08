@@ -25,9 +25,9 @@ def forget_document_occurrences(
     """
     connection.execute(
         f"""
-        UPDATE occurrence_spans SET group_id = NULL
-        WHERE group_id IN (
-            SELECT group_id FROM occurrence_spans
+        UPDATE occurrence_spans SET near_duplicate_id = NULL
+        WHERE near_duplicate_id IN (
+            SELECT near_duplicate_id FROM occurrence_spans
             WHERE document_id IN ({document_ids_query})
         )
         AND document_id NOT IN ({document_ids_query})
@@ -121,23 +121,29 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
     return duplicate_count
 
 
+_REQUIRED_COLUMNS = {
+    "documents": {"title", "body", "position"},
+    "occurrence_spans": {"near_duplicate_id"},
+}
+_OBSOLETE_COLUMNS = {"documents": {"timestamp"}, "occurrence_spans": {"group_id", "timestamp"}}
+
+
 def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     """Create the current pre-release schema, rejecting obsolete layouts."""
-    document_columns = {
-        str(row[0])
-        for row in connection.execute(
-            """
-            SELECT column_name FROM duckdb_columns()
-            WHERE table_name = 'documents'
-            """
-        ).fetchall()
-    }
-    if document_columns and (
-        not {"title", "body", "position"}.issubset(document_columns)
-        or "timestamp" in document_columns
-    ):
-        # No schema conversion: older databases are rebuilt from their sources.
-        raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
+    columns: dict[str, set[str]] = {}
+    for table, column in connection.execute(
+        """
+        SELECT table_name, column_name FROM duckdb_columns()
+        WHERE table_name IN ('documents', 'occurrence_spans') AND NOT internal
+        """
+    ).fetchall():
+        columns.setdefault(str(table), set()).add(str(column))
+    document_columns = columns.get("documents", set())
+    for table, required in _REQUIRED_COLUMNS.items():
+        present = columns.get(table)
+        if present and (not required <= present or present & _OBSOLETE_COLUMNS[table]):
+            # No schema conversion: older databases are rebuilt from their sources.
+            raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
     obsolete_tables = {
         str(row[0])
         for row in connection.execute(
@@ -236,7 +242,7 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             matched_text TEXT NOT NULL,
             hyphen_joined BOOLEAN NOT NULL,
             lemma TEXT,
-            group_id BIGINT,
+            near_duplicate_id BIGINT,
             left_minhash BLOB,
             right_minhash BLOB,
             UNIQUE (document_id, char_start, char_end),

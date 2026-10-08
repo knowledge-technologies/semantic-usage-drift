@@ -161,7 +161,7 @@ def test_fixture_reports_count_each_group_once() -> None:
     groups = dict(
         connection.execute(
             f"""
-            SELECT concept_id, count(DISTINCT group_id) FROM {CONCEPT_OCCURRENCES}
+            SELECT concept_id, count(DISTINCT near_duplicate_id) FROM {CONCEPT_OCCURRENCES}
             GROUP BY concept_id
             """
         ).fetchall()

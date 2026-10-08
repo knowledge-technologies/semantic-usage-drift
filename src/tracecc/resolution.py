@@ -135,7 +135,7 @@ def resolve_concepts(
     at that path contains the concept ID exactly.
 
     Columns: concept_id, occurrence_id, document_id, position,
-    char_start, char_end, group_id and representative, which is true for the
+    char_start, char_end, near_duplicate_id and representative, which is true for the
     earliest included member of each (concept, near-duplicate group) by document
     position, span offsets and occurrence ID. Returns the row count.
     """
@@ -184,7 +184,8 @@ def resolve_concepts(
             """
             CREATE OR REPLACE TEMP TABLE _tracecc_candidates AS
             SELECT f.concept_id, o.occurrence_id, o.document_id, d.position,
-                   o.char_start, o.char_end, coalesce(o.group_id, o.occurrence_id) AS group_id
+                   o.char_start, o.char_end,
+                   coalesce(o.near_duplicate_id, o.occurrence_id) AS near_duplicate_id
             FROM occurrence_spans o
             JOIN documents d USING (document_id)
             JOIN _tracecc_form_concepts f
@@ -256,7 +257,7 @@ def resolve_concepts(
         CREATE OR REPLACE TEMP TABLE {table} AS
         SELECT *,
                row_number() OVER (
-                   PARTITION BY concept_id, group_id
+                   PARTITION BY concept_id, near_duplicate_id
                    ORDER BY position, char_start, char_end, occurrence_id
                ) = 1 AS representative
         FROM _tracecc_candidates
