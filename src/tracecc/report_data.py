@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 import duckdb
@@ -282,6 +282,16 @@ def prepare_report_inputs(
     missing = missing_observation_vectors(connection)
     if missing:
         raise MissingVectorsError(missing)
+    if not coordinates.axis.is_position:
+        # Show only the calendar bins the included concepts reach; the bins
+        # themselves stay fixed, and every concept shares the clipped axis.
+        first, last = connection.execute(
+            f"SELECT min(bin), max(bin) FROM {REPORT_OBSERVATIONS}"
+        ).fetchone()
+        if first is not None:
+            coordinates = replace(
+                coordinates, axis=coordinates.axis.clipped(int(first), int(last))
+            )
     return ReportInputs(
         coordinates,
         groups=int(groups),

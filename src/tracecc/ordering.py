@@ -210,6 +210,15 @@ class AnalysisAxis:
     def is_position(self) -> bool:
         return self.kind == "position"
 
+    def clipped(self, first: int, last: int) -> AnalysisAxis:
+        """The same bins, displayed only from key ``first`` to ``last``."""
+        kept = [index for index, key in enumerate(self.keys) if first <= key <= last]
+        return replace(
+            self,
+            keys=tuple(self.keys[index] for index in kept),
+            labels=tuple(self.labels[index] for index in kept),
+        )
+
     @classmethod
     def numbered(cls, keys: Sequence[int], *, kind: OrderingKind = "position") -> AnalysisAxis:
         """An axis over consecutive integer keys labelled by number (for tests and tools)."""

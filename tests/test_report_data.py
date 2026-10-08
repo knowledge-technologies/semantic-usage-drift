@@ -431,3 +431,21 @@ def test_a_corrected_date_reimported_under_its_id_keeps_vectors(tmp_path: Path) 
         ("lone", "lone", "2020-02"),
     ]
     assert _state(connection)[1] == vectors
+
+
+def test_date_axis_shows_only_the_bins_included_concepts_reach(tmp_path: Path) -> None:
+    connection = _corpus(
+        [
+            {"id": "early", "text": "An unrelated note from long ago.", "date": "1990-01-01"},
+            {"id": "a", "text": ORIGINAL, "date": "2020-02-10"},
+            {"id": "b", "text": "A note on the climate of the valley.", "date": "2020-08-01"},
+            {"id": "late", "text": "Another unrelated note.", "date": "2030-01-01"},
+        ]
+    )
+
+    inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.date"), bins="3M")
+
+    assert inputs.axis.labels == ("2020-Q1", "2020-Q2", "2020-Q3")
+    assert inputs.axis.keys == (2020 * 4, 2020 * 4 + 1, 2020 * 4 + 2)
+    # Position axes keep every bin over the documents passing the filters.
+    assert len(prepare_report_inputs(connection, bins="4").axis.keys) == 4
