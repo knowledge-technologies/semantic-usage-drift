@@ -284,7 +284,8 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             left_minhash UINTEGER[],
             right_minhash UINTEGER[],
             context_hash BLOB,
-            UNIQUE (document_id, char_start, char_end),
+            -- (document_id, char_start, char_end) is unique by construction;
+            -- a uniqueness index would make label updates very slow.
             CHECK (char_start >= 0 AND char_end > char_start)
         )
         """

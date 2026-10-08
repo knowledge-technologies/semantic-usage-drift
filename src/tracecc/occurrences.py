@@ -465,6 +465,14 @@ def index_occurrences(
         )
         count = int(connection.execute("SELECT count(*) FROM _tracecc_scan_ids").fetchone()[0])
         before = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
+        connection.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _tracecc_scanned_spans AS
+            SELECT document_id, char_start, char_end, matched_text, hyphen_joined, lemma,
+                   left_minhash, right_minhash, context_hash
+            FROM occurrence_spans LIMIT 0
+            """
+        )
 
         def chunks() -> Iterable[list[tuple[object, ...]]]:
             for start in progress_iter(
@@ -510,6 +518,7 @@ def index_occurrences(
             SELECT document_id FROM _tracecc_scan_ids WHERE dirty
             """
         )
+        _merge_scanned_spans(connection)
         after = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
         record_step_state(
             connection,
@@ -529,6 +538,34 @@ def index_occurrences(
     return OccurrenceIndexResult(count, len(new_keys), after - before)
 
 
+def _merge_scanned_spans(connection: duckdb.DuckDBPyConnection) -> None:
+    """Add the run's new spans; spans found again by a new pattern only gain a lemma.
+
+    One anti-join per indexing run instead of a uniqueness index on the span
+    table, which would make every later label update slow.
+    """
+    connection.execute(
+        """
+        INSERT INTO occurrence_spans (
+            document_id, char_start, char_end, matched_text,
+            hyphen_joined, lemma, left_minhash, right_minhash, context_hash
+        )
+        SELECT n.* FROM _tracecc_scanned_spans n
+        ANTI JOIN occurrence_spans o USING (document_id, char_start, char_end)
+        ORDER BY n.document_id, n.char_start, n.char_end
+        """
+    )
+    connection.execute(
+        """
+        UPDATE occurrence_spans o SET lemma = n.lemma
+        FROM _tracecc_scanned_spans n
+        WHERE o.document_id = n.document_id AND o.char_start = n.char_start
+          AND o.char_end = n.char_end AND o.lemma IS NULL AND n.lemma IS NOT NULL
+        """
+    )
+    connection.execute("DROP TABLE _tracecc_scanned_spans")
+
+
 def _store_scan(
     connection: duckdb.DuckDBPyConnection,
     occurrences: list[dict[str, object]],
@@ -539,17 +576,7 @@ def _store_scan(
         connection.register("_tracecc_scanned_occurrences", table)
         try:
             connection.execute(
-                """
-                INSERT INTO occurrence_spans (
-                    document_id, char_start, char_end, matched_text,
-                    hyphen_joined, lemma, left_minhash, right_minhash, context_hash
-                )
-                SELECT document_id, char_start, char_end, matched_text,
-                       hyphen_joined, lemma, left_minhash, right_minhash, context_hash
-                FROM _tracecc_scanned_occurrences
-                ON CONFLICT (document_id, char_start, char_end) DO UPDATE SET
-                    lemma = coalesce(occurrence_spans.lemma, excluded.lemma)
-                """
+                "INSERT INTO _tracecc_scanned_spans SELECT * FROM _tracecc_scanned_occurrences"
             )
         finally:
             connection.unregister("_tracecc_scanned_occurrences")
