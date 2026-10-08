@@ -31,6 +31,7 @@ from tracecc.rules import TargetRule, TargetRuleSet, target_words
 from tracecc.text import normalize_for_match_with_offsets
 
 CONCEPT_OCCURRENCES = "concept_occurrences"
+CONCEPT_MEMBERS = "concept_members"
 CONCEPT_RULES_STEP = "concept-rules"
 
 
@@ -130,9 +131,16 @@ def resolve_concepts(
 ) -> int:
     """Create a temporary table of (concept, occurrence) rows for the rules.
 
+    Occurrences are the physical spans of exact-duplicate representatives. A
+    second table, ``concept_members`` (``{table}_members`` for other tables), expands
+    each (concept, occurrence) to the retained member documents of its exact
+    group that qualify: columns concept_id, occurrence_id, document_id and
+    position. These rows are views of the physical span, not new spans.
+
     With ``category_field``, a JSON path into document metadata such as
-    ``$.categories``, a concept only keeps occurrences in documents whose list
-    at that path contains the concept ID exactly.
+    ``$.categories``, a member qualifies for a concept only if its list at that
+    path contains the concept ID exactly, and an occurrence is kept for a
+    concept when any member qualifies, whatever the representative's own list.
 
     Columns: concept_id, occurrence_id, document_id, position,
     char_start, char_end, near_duplicate_id and representative, which is true for the
@@ -224,14 +232,23 @@ def resolve_concepts(
         """
     )
 
+    members = CONCEPT_MEMBERS if table == CONCEPT_OCCURRENCES else f"{table}_members"
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {members} AS
+        SELECT c.concept_id, c.occurrence_id, d.document_id, d.position
+        FROM _tracecc_candidates c
+        JOIN documents d ON d.exact_duplicate_id = c.document_id
+        """
+    )
     if category_field is not None:
         labels = [
             {"document_id": str(document_id), "concept_id": label}
             for document_id, categories in connection.execute(
-                """
+                f"""
                 SELECT d.document_id, json_extract_string(d.metadata, ?)
                 FROM documents d
-                WHERE d.document_id IN (SELECT DISTINCT document_id FROM _tracecc_candidates)
+                WHERE d.document_id IN (SELECT DISTINCT document_id FROM {members})
                 """,
                 [category_field],
             ).fetchall()
@@ -242,15 +259,22 @@ def resolve_concepts(
         connection.register("_tracecc_category_labels", allowed)
         try:
             connection.execute(
-                """
-                CREATE OR REPLACE TEMP TABLE _tracecc_candidates AS
-                SELECT c.* FROM _tracecc_candidates c
+                f"""
+                CREATE OR REPLACE TEMP TABLE {members} AS
+                SELECT m.* FROM {members} m
                 SEMI JOIN _tracecc_category_labels l
-                  ON l.document_id = c.document_id AND l.concept_id = c.concept_id
+                  ON l.document_id = m.document_id AND l.concept_id = m.concept_id
                 """
             )
         finally:
             connection.unregister("_tracecc_category_labels")
+        connection.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _tracecc_candidates AS
+            SELECT c.* FROM _tracecc_candidates c
+            SEMI JOIN {members} m USING (concept_id, occurrence_id)
+            """
+        )
 
     connection.execute(
         f"""

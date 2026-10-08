@@ -948,7 +948,9 @@ def test_reindex_preserves_ids_and_a_later_ingested_reprint_joins_the_group(
 
 
 @pytest.mark.parametrize("kind", ["words", "mwe"])
-def test_convenience_indexers_remove_exact_duplicate_documents(tmp_path: Path, kind: str) -> None:
+def test_convenience_indexers_scan_only_exact_duplicate_representatives(
+    tmp_path: Path, kind: str
+) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "duplicates.csv"
@@ -964,15 +966,17 @@ def test_convenience_indexers_remove_exact_duplicate_documents(tmp_path: Path, k
         assert index_word_occurrences(connection) == 2
     else:
         assert index_mwe_occurrences(connection, terms=["socialno varstvo"]) == 1
-    # The first ingested copy is kept, whatever the dates say.
-    assert connection.execute("SELECT document_id FROM documents").fetchall() == [("late",)]
+    # Both copies are kept; the first ingested represents them, whatever the dates say.
+    assert connection.execute(
+        "SELECT document_id, exact_duplicate_id FROM documents ORDER BY position"
+    ).fetchall() == [("late", "late"), ("early", "late")]
     assert connection.execute(
         "SELECT DISTINCT document_id FROM occurrence_spans"
     ).fetchall() == [("late",)]
 
 
 @pytest.mark.parametrize("preindex", [False, True])
-def test_shared_indexing_pipeline_deduplicates_documents_and_reconciles(
+def test_shared_indexing_pipeline_keeps_exact_duplicates_and_reconciles(
     tmp_path: Path, preindex: bool,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -998,23 +1002,19 @@ def test_shared_indexing_pipeline_deduplicates_documents_and_reconciles(
 
     rules = rules_from_lines(["-*", "+alpha:concept=alpha", "+beta:concept=beta"])
     if preindex:
-        # The lower-level indexer retains documents; the pipeline deletes them.
-        assert index_occurrences(connection, rules).new_occurrences == 3
-        assert connection.execute(
-            "SELECT document_id FROM documents ORDER BY document_id"
-        ).fetchall() == [("d1",), ("d2",), ("d3",)]
+        assert index_occurrences(connection, rules).new_occurrences == 2
     result = run_occurrence_indexing_pipeline(connection, rules)
-    assert result.removed_documents == 1
     assert result.indexed_occurrences == (0 if preindex else 2)
+    # Nothing is deleted; d2 is an exact copy of d1 and owns no spans.
     assert connection.execute(
-        "SELECT document_id FROM documents ORDER BY document_id"
+        "SELECT document_id, exact_duplicate_id FROM documents ORDER BY document_id"
     ).fetchall() == [
-        ("d1",),
-        ("d3",),
+        ("d1", "d1"),
+        ("d2", "d1"),
+        ("d3", "d3"),
     ]
     assert connection.execute("SELECT count(*) FROM occurrence_spans").fetchone() == (2,)
     repeated = run_occurrence_indexing_pipeline(connection, rules)
-    assert repeated.removed_documents == 0
     assert repeated.indexed_occurrences == 0
 
 

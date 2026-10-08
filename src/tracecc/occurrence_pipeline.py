@@ -76,7 +76,7 @@ def index_word_occurrences(
     chunk_size: int = 1000,
     language: str | None = None,
 ) -> int:
-    """Deduplicate documents, then write context-free word occurrence rows."""
+    """Write context-free word occurrence rows."""
     return run_occurrence_indexing_pipeline(
         connection,
         rules_from_lines(["+*:match=lemma"]),
@@ -91,7 +91,7 @@ def index_mwe_occurrences(
     terms: Sequence[str],
     chunk_size: int = 1000,
 ) -> int:
-    """Deduplicate documents, then index exact multiword expressions."""
+    """Index exact multiword expressions."""
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
 

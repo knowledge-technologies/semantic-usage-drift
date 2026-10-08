@@ -164,7 +164,7 @@ def index(
         typer.Option("--progress/--no-progress", help="Show progress bars."),
     ] = True,
 ) -> None:
-    """Delete exact duplicate documents, index target occurrences and store the rules."""
+    """Index target occurrences of exact-duplicate representatives and store the rules."""
     from tracecc.indexing import run_occurrence_indexing_pipeline
     from tracecc.pipeline_state import record_step_state, step_state_status
     from tracecc.rules import load_target_rules, target_rules_config
@@ -193,7 +193,6 @@ def index(
         record_step_state(connection, step_name=INDEX_STATE_STEP, config=config)
     finally:
         connection.close()
-    typer.echo(f"Removed {result.removed_documents} exact duplicate documents")
     typer.echo(f"Indexed {result.indexed_occurrences} new occurrences")
 
 

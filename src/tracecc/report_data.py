@@ -30,7 +30,11 @@ import pandas as pd
 
 from tracecc.db import warn_if_import_incomplete
 from tracecc.ordering import POSITION_ORDERING, Ordering
-from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
+from tracecc.resolution import (
+    CONCEPT_MEMBERS,
+    CONCEPT_OCCURRENCES,
+    ensure_concept_occurrences,
+)
 from tracecc.text import TextSpan, context_slice, context_window
 
 DOCUMENT_COORDINATES = "report_document_coordinates"
@@ -97,21 +101,27 @@ def prepare_report_inputs(
                TRY_CAST(json_extract_string(d.metadata, ?) AS TIMESTAMP) AS coordinate,
                'datetime' AS precision, ? AS path
         FROM documents d
-        WHERE d.document_id IN (SELECT DISTINCT document_id FROM {CONCEPT_OCCURRENCES})
+        WHERE d.document_id IN (SELECT DISTINCT document_id FROM {CONCEPT_MEMBERS})
         """,
         [ordering.path, ordering.path],
     )
     wanted = None if concepts is None else sorted(set(concepts))
-    # Members are ordered as the representative is chosen; the earliest dated
-    # member supplies the group's coordinate.
+    # Members (every qualifying exact copy of every occurrence in the group) are
+    # ordered as the representative is chosen; the earliest dated member
+    # supplies the group's coordinate.
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE {REPORT_OBSERVATIONS} AS
-        WITH members AS (
-            SELECT c.*, k.coordinate
-            FROM {CONCEPT_OCCURRENCES} c
-            LEFT JOIN {DOCUMENT_COORDINATES} k USING (document_id)
-            WHERE ?::TEXT[] IS NULL OR list_contains(?::TEXT[], c.concept_id)
+        WITH occurrences AS (
+            SELECT * FROM {CONCEPT_OCCURRENCES}
+            WHERE ?::TEXT[] IS NULL OR list_contains(?::TEXT[], concept_id)
+        ),
+        members AS (
+            SELECT c.concept_id, c.near_duplicate_id, c.occurrence_id, c.char_start,
+                   c.char_end, m.document_id, m.position, k.coordinate
+            FROM occurrences c
+            JOIN {CONCEPT_MEMBERS} m USING (concept_id, occurrence_id)
+            LEFT JOIN {DOCUMENT_COORDINATES} k ON k.document_id = m.document_id
         ),
         dated AS (
             SELECT concept_id, near_duplicate_id, document_id, coordinate,
@@ -127,7 +137,7 @@ def prepare_report_inputs(
                r.document_id AS embedding_document_id,
                dated.document_id AS coordinate_document_id,
                dated.coordinate
-        FROM members r
+        FROM occurrences r
         LEFT JOIN dated
           ON dated.concept_id = r.concept_id AND dated.near_duplicate_id = r.near_duplicate_id
          AND dated.rank = 1

@@ -18,7 +18,11 @@ from typing import Literal
 import duckdb
 import pandas as pd
 
-from tracecc.db import invalidate_concept_occurrences, warn_if_import_incomplete
+from tracecc.db import (
+    invalidate_concept_occurrences,
+    update_exact_membership,
+    warn_if_import_incomplete,
+)
 from tracecc.dedup import DEDUP_CONFIG, group_occurrences
 from tracecc.lexical import slovene_lemma
 from tracecc.matcher import _matches, _surface_target_regex
@@ -416,6 +420,8 @@ def index_occurrences(
 
     connection.execute("BEGIN TRANSACTION")
     try:
+        # Documents written without ingestion get their exact-duplicate labels.
+        update_exact_membership(connection)
         if full_rebuild:
             for table in ("occurrence_embeddings", "occurrence_spans", "context_matches"):
                 connection.execute(f"DELETE FROM {table}")
@@ -431,7 +437,7 @@ def index_occurrences(
             SELECT row_number() OVER (ORDER BY d.document_id) AS rn, d.document_id,
                    s.document_id IS NULL AS dirty
             FROM documents d LEFT JOIN scanned_documents s USING (document_id)
-            WHERE s.document_id IS NULL OR ?
+            WHERE d.exact_duplicate_id = d.document_id AND (s.document_id IS NULL OR ?)
             """,
             [bool(new_keys)],
         )

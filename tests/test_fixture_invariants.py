@@ -23,7 +23,6 @@ from refactor_fixture import (
     vector_rows,
 )
 
-from tracecc.db import deduplicate_documents
 from tracecc.occurrences import index_occurrences
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.rules import load_target_rules
@@ -133,8 +132,6 @@ def test_metadata_only_update_deletes_no_vectors(fixture_db, tmp_path: Path) -> 
     after = _state(fixture_db)
     assert after["vectors"] == before["vectors"]
     assert after["spans"] == before["spans"]
-    # Re-imported exact copies are deleted again until duplicates are kept.
-    deduplicate_documents(fixture_db)
     assert index_occurrences(fixture_db, load_target_rules(TARGETS)).scanned_documents == 0
 
 
@@ -173,6 +170,5 @@ def test_update_file_forgets_only_edited_text(fixture_db) -> None:
         document: position for document, position in positions.items() if document in updated
     }
     assert updated["d31"] > max(positions.values())
-    deduplicate_documents(fixture_db)
     result = index_occurrences(fixture_db, load_target_rules(TARGETS))
     assert result.scanned_documents == 2  # d14 and the new d31

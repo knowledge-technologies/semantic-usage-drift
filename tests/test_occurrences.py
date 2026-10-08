@@ -44,10 +44,14 @@ def _connection(documents: list[tuple[str, str, str, list[str] | None]]):
 
 
 def _resolved(connection, rules, **kwargs) -> set[tuple[str, str, int, int]]:
+    """Resolved occurrences expanded to the exact-duplicate members that qualify."""
     resolve_concepts(connection, rules, **kwargs)
     return set(
         connection.execute(
-            "SELECT concept_id, document_id, char_start, char_end FROM concept_occurrences"
+            """
+            SELECT c.concept_id, m.document_id, c.char_start, c.char_end
+            FROM concept_occurrences c JOIN concept_members m USING (concept_id, occurrence_id)
+            """
         ).fetchall()
     )
 
@@ -160,6 +164,10 @@ def test_category_restriction_matches_the_document_matcher() -> None:
     assert _resolved(connection, rules, category_field="$.categories") == _matcher(
         documents, rules, restrict_to_categories=True
     ) == {("tesla", "a", 0, 5), ("ikea", "b", 9, 13)}
+    # Exact copies are scanned once: b's category selects the physical span on a.
+    assert connection.execute(
+        "SELECT concept_id, document_id, representative FROM concept_occurrences ORDER BY 1"
+    ).fetchall() == [("ikea", "a", True), ("tesla", "a", True)]
 
 
 def test_context_denies_always_win_regardless_of_position() -> None:

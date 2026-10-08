@@ -58,8 +58,10 @@ The core package lives under `src/tracecc`:
   same rule semantics. `indexing.py` is the shared indexing workflow and
   `target_rules.py` re-exports the public API for existing callers. `lexical.py`
   provides optional language lemmatization. Only article bodies create
-  occurrences. The shared workflow removes exact duplicate articles before
-  indexing; the indexer itself never deletes documents.
+  occurrences. Nothing is deleted: documents with the same title and body form
+  an exact-duplicate group (`documents.exact_duplicate_id`, the earliest member
+  by position), only its representative is scanned, and resolution expands its
+  occurrences to every member, whose metadata decides categories and dates.
 - `embeddings.py` tokenizes each complete article body once, then derives
   overlapping windows of at most 128 model tokens with an approximately 64-token
   stride adjusted to whitespace-word boundaries. Windows without a target are
@@ -308,14 +310,14 @@ entry point used by both multilingual pipelines:
 from tracecc.indexing import run_occurrence_indexing_pipeline
 
 result = run_occurrence_indexing_pipeline(connection, rule_set)
-print(result.removed_documents, result.indexed_occurrences)
+print(result.indexed_occurrences)
 ```
 
-It deletes exact duplicate documents, keeping the earliest article, indexes the
-remaining corpus and stores the rules and category field. Reports and embedding
+It indexes the exact-duplicate representatives and stores the rules and
+category field. Reports and embedding
 resolve concepts with the stored rules unless given others. The steps commit
-independently. `tracecc.occurrences.index_occurrences` indexes without deleting
-documents. The convenience helpers `index_word_occurrences` and
+independently. `tracecc.occurrences.index_occurrences` indexes without storing
+the rules. The convenience helpers `index_word_occurrences` and
 `index_mwe_occurrences`, and the Slovene demo, use the shared workflow. Importing
 `tracecc.indexing` does not load the embedding models or their Torch/Transformers
 dependencies.

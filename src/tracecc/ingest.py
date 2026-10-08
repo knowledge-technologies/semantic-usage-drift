@@ -26,7 +26,12 @@ from typing import Any
 import duckdb
 import pyarrow as pa
 
-from tracecc.db import forget_document_occurrences, invalidate_concept_occurrences
+from tracecc.db import (
+    EXACT_KEY_SQL,
+    forget_document_occurrences,
+    invalidate_concept_occurrences,
+    update_exact_membership,
+)
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
 DEFAULT_BATCH_ROWS = 50_000
@@ -226,15 +231,18 @@ def _ingest_batch(
             connection.execute(
                 f"""
                 CREATE OR REPLACE TEMP TABLE {STAGING_TABLE} AS
-                SELECT
-                    CAST(document_id AS TEXT) AS document_id,
-                    CAST(title AS TEXT) AS title,
-                    CAST(body AS TEXT) AS body,
-                    CAST(metadata AS JSON) AS metadata,
-                    CAST(source_file AS TEXT) AS source_file,
-                    CAST(input_row AS BIGINT) AS input_row
-                FROM _tracecc_ingest_batch
-                WHERE input_row > ?
+                SELECT *, {EXACT_KEY_SQL} AS exact_key
+                FROM (
+                    SELECT
+                        CAST(document_id AS TEXT) AS document_id,
+                        CAST(title AS TEXT) AS title,
+                        CAST(body AS TEXT) AS body,
+                        CAST(metadata AS JSON) AS metadata,
+                        CAST(source_file AS TEXT) AS source_file,
+                        CAST(input_row AS BIGINT) AS input_row
+                    FROM _tracecc_ingest_batch
+                    WHERE input_row > ?
+                )
                 """,
                 [skip_through],
             )
@@ -243,6 +251,10 @@ def _ingest_batch(
         _validate_staged(connection, import_id)
         forgotten = _apply_changes(connection)
         _upsert_staged(connection, import_id)
+        forgotten += update_exact_membership(
+            connection, "SELECT exact_key FROM _tracecc_affected_keys"
+        )
+        connection.execute("DROP TABLE _tracecc_affected_keys")
         source_rows = connection.execute(
             f"SELECT count(*), max(input_row) FROM {STAGING_TABLE}"
         ).fetchone()
@@ -274,7 +286,7 @@ def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> Non
     connection.execute(
         f"""
         UPDATE documents d
-        SET title = s.title, body = s.body,
+        SET title = s.title, body = s.body, exact_key = s.exact_key,
             metadata = s.metadata, source_file = s.source_file, import_id = ?
         FROM {STAGING_TABLE} s
         WHERE d.document_id = s.document_id
@@ -303,9 +315,11 @@ def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> Non
         connection.execute(
             """
             INSERT INTO documents (
-                document_id, position, title, body, metadata, source_file, import_id
+                document_id, position, title, body, metadata, source_file, import_id,
+                exact_key
             )
-            SELECT n.document_id, p.position, n.title, n.body, n.metadata, n.source_file, ?
+            SELECT n.document_id, p.position, n.title, n.body, n.metadata, n.source_file, ?,
+                   n.exact_key
             FROM _tracecc_new_documents n JOIN _tracecc_new_positions p USING (rank)
             ORDER BY n.input_row
             """,
@@ -320,28 +334,35 @@ def _apply_changes(connection: duckdb.DuckDBPyConnection) -> int:
 
     Forget-and-rescan: a changed body or title (the model input; a missing
     title equals an empty one) forgets the document's spans, context matches,
-    scan state and vectors; the next indexing run scans it as new input.
-    Metadata changes leave
+    scan state and vectors. Exact-duplicate membership is then recomputed for
+    the old and new inputs (``_tracecc_affected_keys``), so the edited document
+    joins a matching group or represents its own and is scanned as new input,
+    and its former copies get a new representative. Metadata changes leave
     derived rows intact. Resolved concepts are always dropped, since metadata
     can change category restrictions. Returns the number of forgotten documents.
     """
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE _tracecc_changed_documents AS
-        SELECT current.document_id
+        SELECT current.document_id, current.exact_key
         FROM documents current
         JOIN {STAGING_TABLE} incoming USING (document_id)
-        WHERE coalesce(current.title, '') IS DISTINCT FROM coalesce(incoming.title, '')
-           OR current.body IS DISTINCT FROM incoming.body
+        WHERE current.exact_key IS DISTINCT FROM incoming.exact_key
         """
     )
-    forgotten = int(
-        connection.execute("SELECT count(*) FROM _tracecc_changed_documents").fetchone()[0]
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _tracecc_affected_keys AS
+        SELECT exact_key FROM _tracecc_changed_documents
+        UNION
+        SELECT incoming.exact_key
+        FROM {STAGING_TABLE} incoming LEFT JOIN documents current USING (document_id)
+        WHERE current.exact_key IS DISTINCT FROM incoming.exact_key
+        """
     )
-    if forgotten:
-        forget_document_occurrences(
-            connection, "SELECT document_id FROM _tracecc_changed_documents"
-        )
+    forgotten = forget_document_occurrences(
+        connection, "SELECT document_id FROM _tracecc_changed_documents"
+    )
     connection.execute("DROP TABLE _tracecc_changed_documents")
     invalidate_concept_occurrences(connection)
     return forgotten
