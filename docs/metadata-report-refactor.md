@@ -28,17 +28,17 @@ optimization is outside this refactor.
 - Preserve corpus-specific metadata names, nesting, values, and JSON types. No
   shared vocabulary of publication, author, or date fields is required.
 - The report ordering (corpus position, a date field, or later a category field)
-  is an optional report setting. Use the stored database default when none is
-  supplied: corpus position unless ingestion stored another default.
+  is an optional report setting, relevant only to reports. Without it, reports
+  use corpus position; nothing is stored per database.
 - Corpus order supports historical interpretation only when the source order is
   chronological. Never turn positions into artificial calendar dates.
 - Existing title/body handling remains model input. A descriptive source title
   can also remain in metadata; it need not become an embedding title prefix.
 - Ordinary metadata changes do not invalidate occurrence spans or stored
   vectors. Corpus edits are otherwise treated as "all bets off": when a
-  representative's model input changes or it stops being eligible, its derived
-  rows are forgotten and the next eligible exact copy, if any, is scanned and
-  embedded as new input. Derived rows are never moved between documents.
+  representative's model input changes, its derived rows are forgotten and the
+  next exact copy, if any, is scanned and embedded as new input. Derived rows
+  are never moved between documents.
 - Never physically delete duplicate documents or their metadata. Record
   duplicate membership and select representatives; non-representatives are
   excluded from embedding and downstream analysis.
@@ -52,10 +52,9 @@ optimization is outside this refactor.
 For a fixed corpus, grouping recipe, and concept rules:
 
 1. The embedding representative is the earliest matching occurrence by numeric
-   ingestion position, then span offsets and occurrence ID, among sources
-   eligible for processing. Resolve it before report axes and report filters.
-   Changing an axis or a report filter never selects a different vector-bearing
-   occurrence.
+   ingestion position, then span offsets and occurrence ID. Resolve it before
+   report axes and report filters. Changing an axis or a report filter never
+   selects a different vector-bearing occurrence.
 2. Report filters determine which concept-resolved source members are eligible.
    A group contributes one observation if it has an eligible member with a
    usable coordinate. Its coordinate is the earliest valid value among those
@@ -89,7 +88,7 @@ they invalidate resolved views, retain compatible vectors, and may require
 embedding newly selected representatives. Ordinary report filters are applied
 after this resolution and have the semantics above.
 
-For exact duplicates, evaluate categories on every processing-eligible member. A
+For exact duplicates, evaluate categories on every member. A
 physical occurrence on the representative qualifies for a concept if its text
 matches the concept rules and at least one member passes that concept's category
 restriction. Keep that physical occurrence as the vector-bearing occurrence,
@@ -117,38 +116,37 @@ Ingestion decisions:
   adapter base class, registry, plugin mechanism, or wire format; design a
   shared adapter interface only once a second streaming adapter exists.
 - Imports are resumable. An import record stores the ordered sources with
-  fingerprints, the loader configuration including eligibility policy and
-  version, a status (`running`, `complete`, `failed`), and a checkpoint of
-  source index and last committed input row. Each batch's validation, upsert,
-  position assignment, and checkpoint commit in one transaction, so a crash
-  loses at most the batch in progress. Rerunning resumes from the checkpoint
-  when source contents (fingerprints, not file paths, so moved files still
-  resume) and configuration match, and refuses when they differ. `--restart`
-  deletes the incomplete import record and starts a new one; documents it
-  already wrote stay, with `import_id` cleared until the new import reaches
-  them. Re-running a complete import with byte-identical sources and the same
-  configuration does nothing; any change in a file, including metadata, is a
-  new import that updates rows in place. Completed import records are kept
-  for this replay check; there is no `abandoned` status. Source IDs must be
-  unique across the whole import, not just within a batch: each document
-  records the import that last wrote it (`documents.import_id`), committed with
-  its batch, and an ID already written by the current import is rejected with
-  an error naming both sources. Later imports may update the ID as usual. With
-  that rule a crashed batch rolls back completely and resuming never replays a
-  committed row, so an older value can never overwrite a newer one within one
-  import.
+  fingerprints, the loader configuration and version, a status (`running`,
+  `complete`, `failed`), and a checkpoint of source index and last committed
+  input row. Each batch's validation, upsert, position assignment, and
+  checkpoint commit in one transaction, so a crash loses at most the batch in
+  progress. Rerunning resumes from the checkpoint when source contents
+  (fingerprints, not file paths, so moved files still resume) and configuration
+  match, and refuses when they differ. `--restart` deletes the incomplete import
+  record and starts a new one; documents it already wrote stay, with `import_id`
+  cleared until the new import reaches them. Re-running a complete import with
+  byte-identical sources and the same configuration does nothing; any change in
+  a file, including metadata, is a new import that updates rows in place.
+  Completed import records are kept for this replay check; there is no
+  `abandoned` status. Source IDs must be unique across the whole import, not
+  just within a batch: each document records the import that last wrote it
+  (`documents.import_id`), committed with its batch, and an ID already written
+  by the current import is rejected with an error naming both sources. Later
+  imports may update the ID as usual. With that rule a crashed batch rolls back
+  completely and resuming never replays a committed row, so an older value can
+  never overwrite a newer one within one import.
 - Indexing, embedding, and reports may run during an incomplete import. They
   warn, and report summaries state that the import is incomplete. For batches
-  that only add new IDs, under unchanged rules and processing policy, nothing
+  that only add new IDs, under unchanged rules, nothing
   computed on the partial import is invalidated: new rows have later
   positions, and scanning, exact-duplicate membership, near-duplicate
   grouping, and representative selection depend only on earlier positions.
   Indexing between batches only scans; grouping runs lazily before
   resolution, and for such appends it takes the fast path that classifies only
   the new spans (section 2). Three things can still change:
-  - A batch that updates an existing ID (changed text, title, or
-    eligibility) follows the forget-and-rescan rule in this section, which
-    can remove a group anchor and requires regrouping.
+  - A batch that updates an existing ID (changed text or title) follows the
+    forget-and-rescan rule in this section, which can remove a group anchor and
+    requires regrouping.
   - A later exact copy's categories can make an earlier occurrence newly
     qualify for a concept, requiring an extra embedding; the missing-vector
     guard covers this.
@@ -186,25 +184,22 @@ Ingestion decisions:
 - Remove timestamp validation and coalescing from the generic ingestion
   contract. Keep intentional corpus quality policies in corpus preparation,
   separate from the report's interpretation of dates.
-- Add internal `documents.processing_eligible` (default true) and an exclusion
-  reason for configured preparation/ingestion policies. Retain ineligible rows
-  and raw metadata, but exclude them from scanning, representative selection,
-  near-duplicate grouping, concept resolution, and embedding. They cannot supply
-  vectors or report coordinates. Record the policy/version in pipeline state and
-  expose rejected records through a provenance/exclusion view.
-- Re-evaluate processing policies on source updates. Forget-and-rescan is the
-  only rule: when a representative's `body` or `title` changes, or it becomes
-  ineligible, delete its spans, context matches, scanned-document state, and
-  their vectors. Recompute exact membership; the earliest remaining eligible
-  copy becomes the representative and is scanned as new input against all
-  indexed patterns, and its selected representatives are embedded. An edited
-  document is scanned as new text unless its new input matches an existing exact
-  group, in which case it simply joins it as a member. Affected spans become
-  ungrouped and are regrouped before downstream use (section 2). Source
-  documents and metadata are always retained. This deliberately accepts re-
-  encoding a few occurrences on these uncommon events instead of moving derived
-  rows between documents.
-- Ordinary metadata edits with unchanged processing eligibility keep scans and
+- There is no processing-eligibility flag. Every ingested document is
+  processed. A dataset that wants documents excluded drops them in its
+  preparation step before ingestion (for example the multilingual cleaner's
+  six-month rule). Keeping rejected records for provenance can be added later
+  if needed.
+- Forget-and-rescan is the only update rule: when a representative's `body` or
+  `title` changes, delete its spans, context matches, scanned-document state,
+  and their vectors. Recompute exact membership; the earliest remaining copy
+  becomes the representative and is scanned as new input against all indexed
+  patterns, and its selected representatives are embedded. An edited document is
+  scanned as new text unless its new input matches an existing exact group, in
+  which case it simply joins it as a member. Affected spans become ungrouped and
+  are regrouped before downstream use (section 2). Source documents and metadata
+  are always retained. This deliberately accepts re- encoding a few occurrences
+  on these uncommon events instead of moving derived rows between documents.
+- Ordinary metadata edits keep scans and
   groups intact, apart from concept-resolution effects, and invalidate resolved
   report views. Reimporting the same IDs updates those records in place.
 
@@ -225,33 +220,28 @@ Work in `occurrences.py`, `dedup.py`, `resolution.py`, and
   metadata. No separate archive of deleted source records is needed.
 - Store exact-duplicate membership in `documents.exact_duplicate_id`, always
   set. The exact key remains `(title, body)`, matching the current model-input
-  grouping. Within an exact group with eligible members, the earliest eligible
-  document by ingestion position is the representative and every member,
-  including the representative itself, stores its document ID. A group whose
-  members are all ineligible is labelled with its earliest member and owns no
-  scan rows. The representative test is
-  `exact_duplicate_id = document_id AND processing_eligible`; scan selection,
-  grouping, resolution, and embedding use it. Only eligible representatives
-  own physical scan rows, so occurrence queries have no dormant-row branch.
+  grouping. Within an exact group, the earliest document by ingestion position
+  is the representative and every member, including the representative itself,
+  stores its document ID. The representative test is `exact_duplicate_id =
+  document_id`; scan selection, grouping, resolution, and embedding use it. Only
+  representatives own physical scan rows, so occurrence queries have no
+  dormant-row branch.
 - The two duplicate levels have parallel names and conventions. Both are
   always-set group labels equal to the first member's ID:
   `documents.exact_duplicate_id` for identical documents and
   `occurrence_spans.near_duplicate_id` (renamed from today's `group_id`) for
   near-duplicate matches of one passage. `near_duplicate_id` is a group label,
   not a pointer to the embedded representative, which is chosen per concept.
-- Keep global scan-pattern coverage over eligible representatives. Scan new
-  eligible inputs against all indexed patterns, and scan already-scanned inputs
-  for newly added patterns before recording completed coverage. Ineligible
-  inputs have no `scanned_documents` entry; re-eligibility therefore follows the
-  normal new-input path without a per-document pattern ledger.
-- Scan an exact-duplicate group's model input once: only eligible
-  representatives own physical `occurrence_spans` and `context_matches` rows,
-  and resolution expands them to the group's retained member documents
-  (identical text gives identical offsets; expanded records are views, not new
-  spans). Members' metadata decides concept eligibility, report filters, and
-  coordinates. Category eligibility is an any-member test per concept, never
-  restricted to the representative's own metadata; keep the qualifying member
-  identities for filtering and dating.
+- Keep global scan-pattern coverage over representatives. Scan new inputs
+  against all indexed patterns, and scan already-scanned inputs for newly added
+  patterns before recording completed coverage.
+- Scan an exact-duplicate group's model input once: only representatives own
+  physical `occurrence_spans` and `context_matches` rows, and resolution expands
+  them to the group's retained member documents (identical text gives identical
+  offsets; expanded records are views, not new spans). Members' metadata decides
+  concept eligibility, report filters, and coordinates. Category eligibility is
+  an any-member test per concept, never restricted to the representative's own
+  metadata; keep the qualifying member identities for filtering and dating.
 - Group the resulting occurrences with the near-duplicate context matcher and
   embed one selected occurrence per concept and duplicate group, exact or near.
   Non-representatives add no observations to clustering, PCA, counts, or change
@@ -260,7 +250,7 @@ Work in `occurrences.py`, `dedup.py`, `resolution.py`, and
   only select eligible members and the coordinate supplier, groups with no
   eligible member are excluded, and the passage is never presented as coming
   from the coordinate's record.
-- Corpus edits and eligibility changes follow the forget-and-rescan rule in
+- Corpus edits follow the forget-and-rescan rule in
   section 1. No occurrence rows, context matches, scan state, or vectors move
   between documents. Exact copies of a forgotten representative get their
   `exact_duplicate_id` labels updated to the new representative, which owns
@@ -305,7 +295,7 @@ Work in `occurrences.py`, `dedup.py`, `resolution.py`, and
     times), since expanding matches to all exact copies multiplies rows.
 - Retain the missing-vector guard for changes to corpus, grouping, or concept
   resolution that require a new model-context representative. Preserve
-  compatible vectors for retained eligible inputs; encode newly required
+  compatible vectors for retained inputs; encode newly required
   selected occurrences.
 - Version the changed grouping order. Regroup stored spans when required without
   retokenizing documents or discarding compatible vectors.
@@ -324,7 +314,7 @@ in the new module.
 Decisions:
 
 - One report setting, `--ordering PATH[:type]`, chooses the report's axis:
-  - No `--ordering`: the database default (below).
+  - No `--ordering`: corpus position.
   - `--ordering '$.published'`: the kind is detected from the values. If most
     non-empty values parse as dates, it is a date ordering (bare years such as
     `2019` are year-precision dates); otherwise it is a category ordering
@@ -339,12 +329,10 @@ Decisions:
   paths. A custom sequence (issue number, curated order) is handled by the
   later maintenance command that reorders positions by a field, after which
   `position` follows it.
-- Without `--ordering`, read the database's stored default from pipeline state:
-  `position` unless `tracecc ingest --default-ordering PATH[:type]` stored a
-  different default.
-  An explicit option overrides the default without changing it. Record the
-  effective ordering and its source (option or database default) in the report
-  summary. Never infer defaults from available metadata keys.
+- Ordering is a report setting only: ingestion stores no default. Callers that
+  want a date ordering (Make, the Slovene demo) pass `--ordering`. Record the
+  effective ordering in the report summary. Never infer an ordering from
+  available metadata keys.
 - When a date needs extra rules (for example multilingual "published, else
   created"), the dataset's preparation step computes one value before ingestion
   and stores it as a column, for example `canonical_date`. Changing those rules
@@ -417,7 +405,7 @@ Work in the `inventory` package and `cli.py`.
   examples; smoothing becomes monthly instead of a 28-day rolling window.
 - Position analysis uses a documented count of equal-width bins. Compute the
   edges once per report, before occurrence sampling, over the positions of all
-  processing-eligible documents that pass the report filters, not over the
+  documents that pass the report filters, not over the
   included concepts' groups, so adding or removing a concept never shifts the
   bins. Use these same edges for every concept's counts, change scores, and
   position-bin plots/PCA paths. Default to 20 bins and expose that count as a
@@ -458,8 +446,8 @@ Work in the `inventory` package and `cli.py`.
 - The cleaner keeps its dataset rules: text normalization and dropping rows
   whose complete published and created dates differ by more than six calendar
   months. In the core change it also writes `canonical_date` (published, else
-  created, as today); Make ingests with
-  `--default-ordering '$.canonical_date:date'`. Different rules mean
+  created, as today); Make passes `--ordering '$.canonical_date:date'` to
+  reports. Different rules mean
   re-running the cleaner and re-importing. The core has no date-quality rule.
 - Update Make targets, the Slovene demo, and documentation to pass report
   settings (ordering, category field, show fields) explicitly.
@@ -493,22 +481,20 @@ Focused tests should cover:
 2. Native/nested metadata round trips without renamed keys.
 3. Metadata-only upserts retain occurrence IDs and vectors. Editing a
    representative's body or title forgets its derived rows; the earliest
-   remaining eligible exact copy becomes representative, is scanned as new
+   remaining exact copy becomes representative, is scanned as new
    input, and its selected occurrences are embedded. An edited document whose
    new input matches an existing exact group joins it without scanning.
    Forgotten or added spans are regrouped before downstream use; a failed
    regroup leaves spans ungrouped and is retried. The append fast path equals
-   a full regroup. Source-policy eligibility changes follow
-   the same rule; ordinary report filters never change processing membership.
+   a full regroup. Ordinary report filters never change processing membership.
 4. Date and position reports, including ties, missing and unparseable dates
    (excluded and listed), a corrected date re-imported under the same ID
    keeping vectors, date-times with fractional seconds and offsets, wall-clock
    timezone handling, year-only exclusions in month/quarter reports, year-month
    values, comparison at the bin with position tie-breaks, monthly smoothing,
    multilingual `canonical_date`, quoted JSON paths, equality filters, shared
-   bins before sampling, and mixed-source order warnings. Verify the stored
-   ordering default (position, or the one set at ingestion), and explicit
-   `--ordering` overrides without mutating it.
+   bins before sampling, and mixed-source order warnings. Without
+   `--ordering`, reports use position.
 5. For unchanged corpus/rules/recipe, the same vectors, embedding
    representatives, and groups survive changes of report axis or report filters.
    Observations are per concept: identical copies with different categories
@@ -523,19 +509,13 @@ Focused tests should cover:
    Category eligibility carried only by an exact-copy member still resolves the
    concept to the representative's physical occurrence and vector; that member
    enters the eligible coordinate pool, while category-ineligible members do
-   not. Representative text edits forget its rows and rescan the next eligible
+   not. Representative text edits forget its rows and rescan the next exact
    copy as new input. Category-rule changes can choose new embedding
    representatives; ordinary report filters cannot. Exact copies under different
    IDs retain separate metadata while contributing one group observation.
-   Include an otherwise matching ineligible record at the earliest position,
-   proving it cannot become a group anchor or supply vectors. Making the last
-   eligible exact copy ineligible deletes its spans, context matches, scan
-   state, and vectors, while retaining every source record. Repeat unchanged
-   indexing afterward and assert zero regroup calls. Add a pattern while the
-   input is ineligible, then re-enable a copy: normal scanning must find every
-   current pattern, including the new one, and selected missing vectors must be
-   encoded. An eligibility change on a representative with an eligible copy
-   remaining forgets its rows and rescans that copy.
+   Editing the last exact copy's text deletes its spans, context matches,
+   scan state, and vectors, while retaining every source record. Repeat
+   unchanged indexing afterward and assert zero regroup calls.
 7. Order-mode plots and manual period selections contain no invented calendar
    dates.
 
@@ -557,7 +537,7 @@ These can be reviewed separately while the current workflow still works:
    report outputs as a golden baseline: the core change alters representatives,
    dating, and binning by design, and clustering/scoring output is fragile to
    snapshot. Assert invariants that hold before and after the change instead:
-   representatives are the earliest eligible member, each group counts once,
+   representatives are the earliest member, each group counts once,
    replaying an import is a no-op, an unchanged index run scans nothing, and a
    metadata-only update deletes no vectors. (A legacy snapshot was built for
    conversion tests; conversion is dropped, so the core change deletes it.)
