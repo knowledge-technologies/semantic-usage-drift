@@ -90,15 +90,6 @@ def ingest(
             "(default: all but the ID, title and text).",
         ),
     ] = None,
-    exclusion_col: Annotated[
-        str | None,
-        typer.Option(
-            "--exclusion-col",
-            help="Column whose non-empty value excludes a document from processing; the "
-            "value is recorded as the reason. Excluded documents are kept with their "
-            "metadata but never indexed, embedded or reported.",
-        ),
-    ] = None,
     default_ordering: Annotated[
         str | None,
         typer.Option(
@@ -135,12 +126,8 @@ def ingest(
             text_col=text_col,
             title_col=title_col,
             metadata_cols=selected_metadata,
-            exclusion_col=exclusion_col,
             default_ordering=default_ordering,
             restart=restart,
-        )
-        excluded = int(
-            connection.execute("SELECT count(*) FROM excluded_documents").fetchone()[0]
         )
     except IngestError as error:
         typer.echo(f"Error: {error}", err=True)
@@ -155,10 +142,8 @@ def ingest(
         if result.forgotten:
             typer.echo(
                 f"Forgot the occurrences of {result.forgotten} updated documents; "
-                "eligible ones are rescanned by the next index run"
+                "the next index run rescans them"
             )
-    if excluded:
-        typer.echo(f"{excluded} documents are excluded from processing (excluded_documents)")
 
 
 @app.command()

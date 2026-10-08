@@ -19,7 +19,7 @@ def forget_document_occurrences(
     """Drop concept-free occurrences, vectors and scan state for some documents.
 
     ``document_ids_query`` is a SELECT returning one ``document_id`` column.
-    Eligible documents are rescanned for every pattern on the next indexing run.
+    Remaining documents are rescanned for every pattern on the next indexing run.
     Other members of the forgotten spans' near-duplicate groups become
     ungrouped, so the next indexing run regroups them.
     """
@@ -95,7 +95,6 @@ def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
                     ORDER BY position
                 ) AS duplicate_rank
             FROM documents
-            WHERE processing_eligible
         )
         WHERE duplicate_rank > 1
             """
@@ -134,7 +133,7 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         ).fetchall()
     }
     if document_columns and (
-        not {"title", "body", "position", "processing_eligible"}.issubset(document_columns)
+        not {"title", "body", "position"}.issubset(document_columns)
         or "timestamp" in document_columns
     ):
         # No schema conversion: older databases are rebuilt from their sources.
@@ -204,20 +203,8 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             metadata JSON,
             source_file TEXT NOT NULL,
             ingested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            import_id BIGINT,
-            -- Ineligible documents keep their text and metadata but are never
-            -- scanned, so they own no spans, groups or vectors.
-            processing_eligible BOOLEAN NOT NULL DEFAULT true,
-            exclusion_reason TEXT
+            import_id BIGINT
         )
-        """
-    )
-    connection.execute(
-        """
-        CREATE VIEW IF NOT EXISTS excluded_documents AS
-        SELECT document_id, position, exclusion_reason, source_file, import_id, metadata
-        FROM documents
-        WHERE NOT processing_eligible
         """
     )
     # One row per import: its ordered sources with fingerprints, loader settings,
