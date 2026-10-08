@@ -14,6 +14,9 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .heroMeta { margin: 6px 0 0; font-size: 13px; }
 .legend { margin: 0 0 28px; padding: 16px 18px; background: var(--panel);
   border: 1px solid var(--line); border-radius: 8px; }
+.reportWarning { margin: 0 0 16px; padding: 14px 18px; background: var(--baseline-soft);
+  border: 2px solid var(--baseline); border-radius: 8px; color: var(--baseline);
+  font-weight: 600; }
 .overview { margin: 0 0 28px; padding: 6px 18px; background: var(--panel);
   border: 1px solid var(--line); border-radius: 8px; }
 .overview table { width: 100%; border-collapse: collapse; font-size: 14px; }

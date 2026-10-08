@@ -19,16 +19,16 @@ ML_REPORT_DIR ?= reports/ml_keyword_senses
 ML_SENSE_REPORT ?= $(ML_REPORT_DIR)/sense_report.html
 ML_SENSE_MAX_SAMPLE ?= 50000
 ML_SENSE_CONTEXT_WORDS ?= 10
-ML_SENSE_RANKING_BIN ?= quarter
+ML_SENSE_BINS ?= 3M
 ML_SENSE_NULL_PERMUTATIONS ?= 100
-ML_SENSE_REPORT_TITLE ?= Whole-Timeline Multilingual Sense Report
+ML_SENSE_REPORT_TITLE ?= Multilingual Sense Report
 ML_SENSE_SHOW_FIELDS ?= $$.media_name $$.language
 ML_SENSE_REPORT_ARGS = \
 	--db $(ML_DB) \
 	--out $(ML_SENSE_REPORT) \
 	--max-sample $(ML_SENSE_MAX_SAMPLE) \
 	--context-words $(ML_SENSE_CONTEXT_WORDS) \
-	--ranking-bin $(ML_SENSE_RANKING_BIN) \
+	--bins $(ML_SENSE_BINS) \
 	--null-permutations $(ML_SENSE_NULL_PERMUTATIONS) \
 	--ordering '$$.canonical_date:date' \
 	$(foreach field,$(ML_SENSE_SHOW_FIELDS),--show-field '$(field)') \
@@ -109,7 +109,7 @@ $(STATE_DIR)/ml-report.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > ML_SENSE_REPORT=$(ML_SENSE_REPORT)
 > ML_SENSE_MAX_SAMPLE=$(ML_SENSE_MAX_SAMPLE)
 > ML_SENSE_CONTEXT_WORDS=$(ML_SENSE_CONTEXT_WORDS)
-> ML_SENSE_RANKING_BIN=$(ML_SENSE_RANKING_BIN)
+> ML_SENSE_BINS=$(ML_SENSE_BINS)
 > ML_SENSE_NULL_PERMUTATIONS=$(ML_SENSE_NULL_PERMUTATIONS)
 > ML_SENSE_SHOW_FIELDS=$(ML_SENSE_SHOW_FIELDS)
 > ML_SENSE_REPORT_TITLE=$(ML_SENSE_REPORT_TITLE))

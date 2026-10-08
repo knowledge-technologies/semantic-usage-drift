@@ -50,7 +50,7 @@ class GeometryEndpointSelection:
     frame_label: str
     color: str
     position: str
-    year: int
+    bin_label: str
     row_index: int
 
 
@@ -59,22 +59,22 @@ class GeometryEndpointExample:
     frame_label: str
     color: str
     position: str
-    year: int
+    bin_label: str
     example: CommunityExample
 
 
 @dataclass(frozen=True)
-class TimelineChangeScore:
+class ChangeScore:
     score: float
-    nmi_time_sense: float
+    nmi_bin_sense: float
     null_mean: float
     null_z: float
-    ranking_bin: str
+    bins: str
     eligible: bool
     ineligibility_reasons: tuple[str, ...]
     reliability: float
     effective_docs: float
-    active_time_bins: int
+    active_bins: int
     sense_entropy: float
     non_dominant_sense_mass: float
     supported_clusters: int
@@ -99,7 +99,7 @@ class TimelineSenseInventory:
     realized_mutual_k: int
     graph_density: float
     resolution: float
-    change_score: TimelineChangeScore
+    change_score: ChangeScore
 
 
 @dataclass(frozen=True)
@@ -113,7 +113,7 @@ class _ClusterResult:
 
 
 @dataclass(frozen=True)
-class _TimelineNullDiagnostics:
+class _NullDiagnostics:
     nmi_mean: float
     nmi_std: float
     jsd_mean: float
@@ -129,9 +129,9 @@ MAX_DISPLAY_SENSES = 10
 VISIBLE_EXAMPLES = 5
 EXAMPLE_POOL = 15
 EXAMPLE_SNIPPET_WIDTH = 200
-GEOMETRY_MIN_YEAR_OCCURRENCES = 300
-GEOMETRY_MIN_FRAME_YEAR_OCCURRENCES = 25
-GEOMETRY_MAX_PCA_PER_YEAR = 300
+GEOMETRY_MIN_BIN_OCCURRENCES = 300
+GEOMETRY_MIN_FRAME_BIN_OCCURRENCES = 25
+GEOMETRY_MAX_PCA_PER_BIN = 300
 TIMELINE_CLUSTER_PALETTE = [
     "#2563eb",
     "#f97316",

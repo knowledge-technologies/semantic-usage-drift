@@ -15,13 +15,17 @@ are built from it in ``tracecc.report_data``.
 Dates are parsed as date-times (with fractional seconds), dates, year-months
 (``1923-05``) and years (``1923``), keeping their precision; unknown parts are
 never filled in. Offsets, including ``Z``, are ignored (wall-clock). Values are
-compared at the report's bin (month, quarter or year); year-only values have no
-month or quarter bin. Position orderings use equal-width bins over the positions
-of the documents that pass the filters.
+compared at the report's bin, set by one bin size (``parse_bins``): a number of
+months or years for dates, counted from a fixed epoch so bins never shift with
+the data (``3M`` are quarters, ``2Y`` are 2018-2019, 2020-2021, ...), and a
+count of equal-width bins over the positions of the documents passing the
+filters for position orderings. A value is usable when its precision fits the
+bin: year-only values only in whole-year bins.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal
@@ -29,13 +33,12 @@ from typing import Literal
 import duckdb
 
 OrderingKind = Literal["position", "date", "category"]
-DateBin = Literal["month", "quarter", "year"]
 POSITION = "position"
 _TYPES: tuple[OrderingKind, ...] = ("date", "category")
-DATE_BINS: tuple[DateBin, ...] = ("month", "quarter", "year")
-DEFAULT_DATE_BIN: DateBin = "month"
-DEFAULT_POSITION_BINS = 20
+DEFAULT_DATE_BINS = "3M"
+DEFAULT_POSITION_BINS = "20"
 DOCUMENT_COORDINATES = "report_document_coordinates"
+REPORT_BINS = "report_bins"
 TIMEZONE_POLICY = "dates are read wall-clock: supplied offsets, including Z, are ignored"
 EXAMPLE_LIMIT = 5
 
@@ -143,6 +146,78 @@ def _first_unquoted(text: str, character: str) -> int | None:
 
 
 @dataclass(frozen=True)
+class Bins:
+    """A report's bin size: ``months`` per date bin, or ``count`` position bins."""
+
+    spec: str
+    months: int | None = None
+    count: int | None = None
+
+    @property
+    def is_date(self) -> bool:
+        return self.months is not None
+
+
+def parse_bins(value: str) -> Bins:
+    """Parse ``N`` (position bins) or ``NM`` / ``NY`` (date bins of N months or years)."""
+    text = value.strip().upper()
+    match = re.fullmatch(r"([1-9][0-9]*)([MY]?)", text)
+    if match is None:
+        raise ValueError(
+            f"Bins {value!r} must be a count such as 20 for position orderings, or a "
+            "size such as 1M, 3M, 6M, 1Y or 2Y for date orderings"
+        )
+    number, unit = int(match.group(1)), match.group(2)
+    if not unit:
+        return Bins(text, count=number)
+    return Bins(text, months=number * (12 if unit == "Y" else 1))
+
+
+def date_bin_label(key: int, months: int) -> str:
+    """A date bin's label; bin ``key`` starts ``key * months`` months after year 0."""
+    first = key * months
+    last = first + months - 1
+    year, month = divmod(first, 12)
+    if months == 1:
+        return f"{year:04d}-{month + 1:02d}"
+    if months == 12:
+        return f"{year:04d}"
+    if months % 12 == 0:
+        return f"{year:04d}-{last // 12:04d}"
+    if months in (3, 6):
+        return f"{year:04d}-{'Q' if months == 3 else 'H'}{month // months + 1}"
+    return f"{year:04d}-{month + 1:02d}..{last // 12:04d}-{last % 12 + 1:02d}"
+
+
+@dataclass(frozen=True)
+class AnalysisAxis:
+    """The bins every analysis of one report shares, in order, with their labels.
+
+    ``title`` names the axis ("Date" or "Corpus order (ingestion position)");
+    ``description`` names the bins ("3M bins", "20 equal-width position bins").
+    """
+
+    kind: OrderingKind
+    keys: tuple[int, ...]
+    labels: tuple[str, ...]
+    description: str
+    title: str
+
+    def label(self, key: int) -> str:
+        return self.labels[self.keys.index(key)]
+
+    @property
+    def is_position(self) -> bool:
+        return self.kind == "position"
+
+    @classmethod
+    def numbered(cls, keys: Sequence[int], *, kind: OrderingKind = "position") -> AnalysisAxis:
+        """An axis over consecutive integer keys labelled by number (for tests and tools)."""
+        span = tuple(range(min(keys), max(keys) + 1)) if len(keys) else ()
+        return cls(kind, span, tuple(str(key) for key in span), f"{len(span)} bins", "Bin")
+
+
+@dataclass(frozen=True)
 class ExcludedValues:
     """Documents left out of a report for one reason, with a few examples.
 
@@ -160,18 +235,20 @@ class DocumentCoordinates:
 
     ``kind`` is the effective ordering kind and ``kind_reason`` says how it was
     chosen. ``documents`` counts documents passing the filters and ``usable``
-    those with a value at the report's bin. ``position_edges`` (position
-    orderings) are the bin edges: bin ``i`` holds positions
+    those with a value at the report's bin. ``axis`` lists the report's bins
+    (for dates, from the first to the last usable bin). ``position_edges``
+    (position orderings) are the bin edges: bin ``i`` holds positions
     ``edges[i] <= p < edges[i + 1]``.
     """
 
     ordering: Ordering
     kind: OrderingKind
     kind_reason: str
-    date_bin: DateBin | None
-    position_edges: tuple[int, ...]
+    bins: Bins
+    axis: AnalysisAxis
     documents: int
     usable: int
+    position_edges: tuple[int, ...] = ()
     filters: tuple[ReportFilter, ...] = ()
     source_files: int = 0
     excluded: tuple[ExcludedValues, ...] = field(default_factory=tuple)
@@ -179,17 +256,14 @@ class DocumentCoordinates:
 
     @property
     def bin_description(self) -> str:
-        if self.kind == "position":
-            return f"{len(self.position_edges) - 1} equal-width position bins"
-        return f"{self.date_bin} bins"
+        return self.axis.description
 
 
 def resolve_document_coordinates(
     connection: duckdb.DuckDBPyConnection,
     ordering: Ordering,
     *,
-    date_bin: DateBin = DEFAULT_DATE_BIN,
-    position_bins: int = DEFAULT_POSITION_BINS,
+    bins: Bins | str | None = None,
     filters: Sequence[ReportFilter] = (),
 ) -> DocumentCoordinates:
     """Create the temporary per-document coordinate table for a report.
@@ -199,14 +273,15 @@ def resolve_document_coordinates(
     (``usable``, ``missing``, ``unparseable`` or ``year only``), bin (a sortable
     integer key), bin_label, and for dates bin_start and bin_end (the bin's
     half-open calendar range). Only documents passing every filter get a row.
+    ``report_bins`` lists every bin of the axis with its label and range.
 
-    Raises ``ReportOrderingError`` for category orderings, which are not
-    supported yet, and when no document has a usable value.
+    ``bins`` defaults to 3M for dates and 20 for positions. Raises
+    ``ReportOrderingError`` for category orderings, which are not supported
+    yet, for bins that do not fit the ordering, and when no document has a
+    usable value.
     """
-    if date_bin not in DATE_BINS:
-        raise ValueError(f"date bin must be one of {', '.join(DATE_BINS)}")
-    if position_bins <= 0:
-        raise ValueError("the number of position bins must be positive")
+    if isinstance(bins, str):
+        bins = parse_bins(bins)
     filters = tuple(filters)
     where, parameters = _filter_sql(filters)
     filtered = f"SELECT document_id, position, source_file, metadata FROM documents d {where}"
@@ -220,11 +295,17 @@ def resolve_document_coordinates(
     if not documents:
         raise ReportOrderingError("No document passes the report filters")
     if ordering.path is None:
+        bins = bins or parse_bins(DEFAULT_POSITION_BINS)
+        if bins.count is None:
+            raise ReportOrderingError(
+                f"Bins {bins.spec!r} are a date size; position orderings take a count "
+                "such as --bins 20"
+            )
         coordinates = _position_coordinates(
-            connection, ordering, filtered, parameters, int(first), int(last), position_bins
+            connection, ordering, filtered, parameters, int(first), int(last), bins
         )
     else:
-        coordinates = _date_coordinates(connection, ordering, filtered, parameters, date_bin)
+        coordinates = _date_coordinates(connection, ordering, filtered, parameters, bins)
     return replace(
         coordinates, filters=filters, documents=int(documents), source_files=int(source_files)
     )
@@ -255,39 +336,71 @@ def _position_coordinates(
     parameters: dict[str, object],
     first: int,
     last: int,
-    bins: int,
+    bins: Bins,
 ) -> DocumentCoordinates:
+    count = int(bins.count or 0)
     span = last - first + 1
-    edges = tuple([first + -(-index * span // bins) for index in range(bins)] + [last + 1])
-    labels = [
+    edges = tuple([first + -(-index * span // count) for index in range(count)] + [last + 1])
+    labels = tuple(
         f"positions {edges[index]:,}-{edges[index + 1] - 1:,}"
         if edges[index + 1] - 1 > edges[index]
         else f"position {edges[index]:,}"
-        for index in range(bins)
-    ]
+        for index in range(count)
+    )
+    _create_bins_table(connection, list(range(count)), list(labels), None)
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
-        SELECT document_id, position, NULL::TEXT AS raw, 'position' AS precision,
-               'usable' AS status, bin, $labels[bin + 1] AS bin_label,
-               NULL::TIMESTAMP AS bin_start, NULL::TIMESTAMP AS bin_end
+        SELECT c.document_id, c.position, NULL::TEXT AS raw, 'position' AS precision,
+               'usable' AS status, c.bin, b.bin_label, b.bin_start, b.bin_end
         FROM (
-            SELECT document_id, position,
-                   (position - $first) * $bins // $span AS bin
+            SELECT document_id, position, (position - $first) * $bins // $span AS bin
             FROM ({filtered})
-        )
+        ) c
+        JOIN {REPORT_BINS} b USING (bin)
         """,
-        {**parameters, "labels": labels, "first": first, "bins": bins, "span": span},
+        {**parameters, "first": first, "bins": count, "span": span},
     )
     usable = int(connection.execute(f"SELECT count(*) FROM {DOCUMENT_COORDINATES}").fetchone()[0])
     return DocumentCoordinates(
         ordering=ordering,
         kind="position",
         kind_reason="position: corpus order (ingestion position)",
-        date_bin=None,
+        bins=bins,
+        axis=AnalysisAxis(
+            "position",
+            tuple(range(count)),
+            labels,
+            f"{count} equal-width position bins",
+            "Corpus order (ingestion position)",
+        ),
         position_edges=edges,
         documents=usable,
         usable=usable,
+    )
+
+
+def _create_bins_table(
+    connection: duckdb.DuckDBPyConnection,
+    keys: list[int],
+    labels: list[str],
+    months: int | None,
+) -> None:
+    """The report's bins: key, label and, for dates, the half-open calendar range."""
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {REPORT_BINS} AS
+        SELECT bin, bin_label,
+               CASE WHEN $months IS NOT NULL THEN
+                   make_timestamp(bin * $months // 12, bin * $months % 12 + 1, 1, 0, 0, 0)
+               END AS bin_start,
+               CASE WHEN $months IS NOT NULL THEN
+                   make_timestamp((bin + 1) * $months // 12, (bin + 1) * $months % 12 + 1,
+                                  1, 0, 0, 0)
+               END AS bin_end
+        FROM (SELECT unnest($keys::BIGINT[]) AS bin, unnest($labels::TEXT[]) AS bin_label)
+        """,
+        {"keys": keys, "labels": labels, "months": months},
     )
 
 
@@ -330,34 +443,15 @@ classified AS (
         CASE
             WHEN raw IS NULL THEN 'missing'
             WHEN precision IS NULL THEN 'unparseable'
-            WHEN precision = 'year' AND $date_bin <> 'year' THEN 'year only'
+            WHEN precision = 'year' AND $months % 12 <> 0 THEN 'year only'
             ELSE 'usable'
-        END AS status,
-        CASE $date_bin
-            WHEN 'year' THEN 1
-            WHEN 'quarter' THEN (month_value - 1) // 3 * 3 + 1
-            ELSE month_value
-        END AS bin_month
+        END AS status
     FROM parts
 )
 SELECT document_id, position, raw, precision, status,
-    CASE WHEN status <> 'usable' THEN NULL
-         WHEN $date_bin = 'year' THEN year_value
-         WHEN $date_bin = 'quarter' THEN year_value * 4 + (bin_month - 1) // 3
-         ELSE year_value * 12 + bin_month - 1
-    END AS bin,
-    CASE WHEN status <> 'usable' THEN NULL
-         WHEN $date_bin = 'year' THEN printf('%04d', year_value)
-         WHEN $date_bin = 'quarter' THEN printf('%04d-Q%d', year_value, (bin_month - 1) // 3 + 1)
-         ELSE printf('%04d-%02d', year_value, bin_month)
-    END AS bin_label,
-    CASE WHEN status = 'usable' THEN make_timestamp(year_value, bin_month, 1, 0, 0, 0) END
-        AS bin_start,
-    CASE WHEN status = 'usable' THEN make_timestamp(year_value, bin_month, 1, 0, 0, 0)
-        + CASE $date_bin WHEN 'year' THEN INTERVAL 1 YEAR
-                         WHEN 'quarter' THEN INTERVAL 3 MONTH
-                         ELSE INTERVAL 1 MONTH END
-    END AS bin_end
+    CASE WHEN status = 'usable'
+         THEN (year_value * 12 + coalesce(month_value, 1) - 1) // $months
+    END AS bin
 FROM classified
 """
 
@@ -367,12 +461,13 @@ def _date_coordinates(
     ordering: Ordering,
     filtered: str,
     parameters: dict[str, object],
-    date_bin: DateBin,
+    bins: Bins | None,
 ) -> DocumentCoordinates:
+    months = bins.months if bins is not None and bins.months is not None else 3
     connection.execute(
         f"CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS "
         + _DATE_SQL.format(filtered=filtered),
-        {**parameters, "path": ordering.path, "date_bin": date_bin},
+        {**parameters, "path": ordering.path, "months": months},
     )
     counts = dict(
         connection.execute(
@@ -399,6 +494,12 @@ def _date_coordinates(
             "category orderings are not supported yet. Force a date ordering with "
             f"'{ordering.path}:date' if the values are dates."
         )
+    if bins is not None and bins.months is None:
+        raise ReportOrderingError(
+            f"Bins {bins.spec!r} are a position count; date orderings take a size such "
+            "as --bins 3M or --bins 1Y"
+        )
+    bins = bins or parse_bins(DEFAULT_DATE_BINS)
     usable = counts.get("usable", 0)
     excluded = tuple(
         ExcludedValues(reason=status, count=counts[status], examples=_examples(connection, status))
@@ -408,14 +509,27 @@ def _date_coordinates(
     if not usable:
         detail = "; ".join(f"{item.count:,} {item.reason}" for item in excluded)
         raise ReportOrderingError(
-            f"No document has a usable {date_bin} value at {ordering.path} ({detail})"
+            f"No document has a value usable in {bins.spec} bins at {ordering.path} ({detail})"
         )
+    first, last = connection.execute(
+        f"SELECT min(bin), max(bin) FROM {DOCUMENT_COORDINATES}"
+    ).fetchone()
+    keys = list(range(int(first), int(last) + 1))
+    labels = [date_bin_label(key, months) for key in keys]
+    _create_bins_table(connection, keys, labels, months)
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
+        SELECT c.*, b.bin_label, b.bin_start, b.bin_end
+        FROM {DOCUMENT_COORDINATES} c LEFT JOIN {REPORT_BINS} b USING (bin)
+        """
+    )
     return DocumentCoordinates(
         ordering=ordering,
         kind=kind,
         kind_reason=reason,
-        date_bin=date_bin,
-        position_edges=(),
+        bins=bins,
+        axis=AnalysisAxis("date", tuple(keys), tuple(labels), f"{bins.spec} bins", "Date"),
         documents=documents,
         usable=usable,
         excluded=excluded,

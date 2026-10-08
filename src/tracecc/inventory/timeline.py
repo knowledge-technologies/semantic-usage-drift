@@ -1,4 +1,9 @@
-"""Whole-timeline sense inventories assembled from the other modules."""
+"""Sense inventories over a report's ordering, assembled from the other modules.
+
+An inventory clusters a concept's sampled observations once and describes how
+the senses spread over the report's bins (``AnalysisAxis``), for date and
+position orderings alike.
+"""
 
 from __future__ import annotations
 
@@ -25,9 +30,9 @@ from tracecc.inventory.model import (
     _ClusterResult,
 )
 from tracecc.inventory.scoring import _timeline_change_score
+from tracecc.ordering import AnalysisAxis
 from tracecc.report_data import (
     ReportInputs,
-    ReportOrderingError,
     observation_count,
     occurrence_context_examples,
     sampled_observations,
@@ -43,14 +48,19 @@ def build_timeline_sense_inventory(
     max_sample: int = 50000,
     mutual_k: int = DEFAULT_MUTUAL_K,
     tiny_fraction: float = 0.02,
-    ranking_bin: str = "quarter",
+    axis: AnalysisAxis | None = None,
     null_permutations: int = 100,
     seed: int = 13,
 ) -> TimelineSenseInventory | None:
+    """Cluster a frame of observations (with ``bin`` and ``vector``) into an inventory.
+
+    ``axis`` defaults to numbered bins spanning the frame's bins.
+    """
     if frame.empty:
         return None
     working = frame.copy()
-    working["timestamp"] = pd.to_datetime(working["timestamp"])
+    if axis is None:
+        axis = AnalysisAxis.numbered(sorted(set(int(key) for key in working["bin"])))
     cluster_result = cluster_occurrences(
         working,
         mutual_k=mutual_k,
@@ -64,7 +74,7 @@ def build_timeline_sense_inventory(
         concept_id=concept_id,
         available_nodes=available_nodes,
         max_sample=max_sample,
-        ranking_bin=ranking_bin,
+        axis=axis,
         null_permutations=null_permutations,
         seed=seed,
         fallback_term=concept_id,
@@ -78,7 +88,7 @@ def _build_clustered_timeline_sense_inventory(
     concept_id: str,
     available_nodes: int,
     max_sample: int,
-    ranking_bin: str,
+    axis: AnalysisAxis,
     null_permutations: int,
     seed: int,
     fallback_term: str = "",
@@ -94,7 +104,7 @@ def _build_clustered_timeline_sense_inventory(
     change_score = _timeline_change_score(
         working,
         cluster_result.labels,
-        ranking_bin=ranking_bin,
+        bins=axis.description,
         null_permutations=null_permutations,
         seed=seed,
     )
@@ -102,23 +112,25 @@ def _build_clustered_timeline_sense_inventory(
         working,
         cluster_result.labels,
         communities,
+        axis,
     )
     geometry_plot_uri, geometry_plot_caption = _geometry_pca_plot_uri(
         working,
         cluster_result.labels,
         communities,
+        axis,
         seed=seed,
     )
     if geometry_selections is None:
         geometry_selections = _geometry_endpoint_selections(
-            working, cluster_result.labels, communities
+            working, cluster_result.labels, communities, axis
         )
     geometry_examples = [
         GeometryEndpointExample(
             frame_label=selection.frame_label,
             color=selection.color,
             position=selection.position,
-            year=selection.year,
+            bin_label=selection.bin_label,
             example=_community_examples(
                 working.iloc[[selection.row_index]],
                 np.asarray(working.iloc[selection.row_index]["vector"], dtype=float),
@@ -134,6 +146,7 @@ def _build_clustered_timeline_sense_inventory(
             plot_uri=_cluster_timeline_plot_uri(
                 working,
                 cluster_result.labels,
+                axis,
                 raw_label=community.raw_label,
                 label=community.label,
                 color=community.color,
@@ -166,19 +179,15 @@ def timeline_sense_inventory_for_concept(
     concept_id: str,
     max_sample: int = 50000,
     context_words: int = 10,
-    ranking_bin: str = "quarter",
     null_permutations: int = 100,
     seed: int = 13,
     show_fields: Sequence[str] = (),
 ) -> TimelineSenseInventory | None:
-    """Load sampled observations for one concept and build its timeline inventory.
+    """Load sampled observations for one concept and build its inventory over the bins.
 
+    The bins are the report's (``inputs.axis``), shared by every concept.
     ``show_fields`` are metadata JSON paths whose values label each example.
     """
-    if inputs.is_position:
-        raise ReportOrderingError(
-            "sense inventories cannot use the 'position' ordering yet; pass a date ordering"
-        )
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
         return None
@@ -193,7 +202,6 @@ def timeline_sense_inventory_for_concept(
     if frame.empty:
         return None
     working = frame.copy()
-    working["timestamp"] = pd.to_datetime(working["timestamp"])
     cluster_result = cluster_occurrences(
         working,
         mutual_k=DEFAULT_MUTUAL_K,
@@ -207,7 +215,7 @@ def timeline_sense_inventory_for_concept(
         fallback_term=concept_id,
     )
     geometry_selections = _geometry_endpoint_selections(
-        working, cluster_result.labels, preliminary_communities
+        working, cluster_result.labels, preliminary_communities, inputs.axis
     )
     representative_occurrence_ids = sorted(
         {
@@ -234,7 +242,7 @@ def timeline_sense_inventory_for_concept(
         concept_id=concept_id,
         available_nodes=available_nodes,
         max_sample=max_sample,
-        ranking_bin=ranking_bin,
+        axis=inputs.axis,
         null_permutations=null_permutations,
         seed=seed,
         fallback_term=concept_id,

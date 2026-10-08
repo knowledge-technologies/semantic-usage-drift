@@ -32,12 +32,11 @@ import pandas as pd
 
 from tracecc.db import warn_if_import_incomplete
 from tracecc.ordering import (
-    DEFAULT_DATE_BIN,
-    DEFAULT_POSITION_BINS,
     DOCUMENT_COORDINATES,
     POSITION_ORDERING,
     TIMEZONE_POLICY,
-    DateBin,
+    AnalysisAxis,
+    Bins,
     DocumentCoordinates,
     Ordering,
     ReportFilter,
@@ -108,6 +107,10 @@ class ReportInputs:
     def is_position(self) -> bool:
         return self.coordinates.kind == "position"
 
+    @property
+    def axis(self) -> AnalysisAxis:
+        return self.coordinates.axis
+
     def summary_lines(self) -> list[str]:
         """The report settings and exclusions, one plain-text statement per line."""
         coordinates = self.coordinates
@@ -126,8 +129,9 @@ class ReportInputs:
                 )
         else:
             lines.append(
-                f"Bins: {coordinates.bin_description}; a group's bin is the earliest bin "
-                "among its members passing the filters, ties broken by position."
+                f"Bins: {coordinates.bin_description}, anchored to the calendar; a group's "
+                "bin is the earliest bin among its members passing the filters, ties "
+                "broken by position."
             )
             lines.append(f"Timezone: {TIMEZONE_POLICY}.")
         if coordinates.filters:
@@ -166,7 +170,7 @@ class ReportInputs:
 _EXCLUSIONS = {
     "missing": "missing value",
     "unparseable": "value not parseable as a date",
-    "year only": "year-only value in a finer-binned report",
+    "year only": "year-only value in bins finer than a year",
 }
 
 
@@ -175,17 +179,17 @@ def prepare_report_inputs(
     *,
     ordering: Ordering | None = None,
     concepts: Collection[str] | None = None,
-    date_bin: DateBin = DEFAULT_DATE_BIN,
-    position_bins: int = DEFAULT_POSITION_BINS,
+    bins: Bins | str | None = None,
     filters: Sequence[ReportFilter] = (),
 ) -> ReportInputs:
     """Resolve document coordinates and per-group observations for a report.
 
-    ``ordering`` defaults to position. ``date_bin`` (month, quarter or year) is
-    the bin dates are compared at; ``position_bins`` the number of equal-width
-    position bins. ``filters`` select eligible members. ``concepts`` limits
-    observations to those concepts. Concepts are resolved with the stored rules
-    unless the caller already resolved them on this connection. Raises
+    ``ordering`` defaults to position. ``bins`` is the bin size (``3M``,
+    ``1Y``, ... for dates, default 3M; a count of equal-width bins for
+    positions, default 20); values are compared at that bin. ``filters``
+    select eligible members. ``concepts`` limits observations to those
+    concepts. Concepts are resolved with the stored rules unless the caller
+    already resolved them on this connection. Raises
     ``ReportOrderingError`` for orderings reports cannot use and
     ``MissingVectorsError`` when an observation's embedding occurrence has no
     vector.
@@ -197,8 +201,7 @@ def prepare_report_inputs(
     coordinates = resolve_document_coordinates(
         connection,
         ordering,
-        date_bin=date_bin,
-        position_bins=position_bins,
+        bins=bins,
         filters=filters,
     )
     wanted = None if concepts is None else sorted(set(concepts))
@@ -319,12 +322,16 @@ def _period_values(inputs: ReportInputs, period: Sequence[object]) -> list[objec
             raise ValueError("position orderings select positions, not dates")
         return [int(cast(int, start)), int(cast(int, end))]
     bounds = [pd.Timestamp(cast(str, start)), pd.Timestamp(cast(str, end))]
-    date_bin = inputs.coordinates.date_bin
-    months = {"month": 1, "quarter": 3, "year": 12}[date_bin or "month"]
+    bins = inputs.coordinates.bins
+    months = bins.months or 1
     for bound in bounds:
-        if bound != bound.normalize() or bound.day != 1 or (bound.month - 1) % months:
+        if (
+            bound != bound.normalize()
+            or bound.day != 1
+            or (bound.year * 12 + bound.month - 1) % months
+        ):
             raise ValueError(
-                f"{bound} is not a {date_bin} boundary; date periods select whole bins"
+                f"{bound} is not a boundary of {bins.spec} bins; date periods select whole bins"
             )
     return list(bounds)
 
@@ -384,11 +391,9 @@ def observation_count(
 
 
 _ORDER = "bin, coordinate_position, embedding_occurrence_id"
-# Coordinate and provenance columns every observation query returns. For date
-# orderings ``timestamp`` is the start of the observation's bin (a bin
-# boundary, never a filled-in date); position orderings have none.
+# Coordinate and provenance columns every observation query returns.
 _COORDINATE_COLUMNS = """
-    {r}bin, {r}bin_label, {r}bin_start AS timestamp,
+    {r}bin, {r}bin_label,
     {r}coordinate_document_id, {r}coordinate_position, {r}coordinate_raw,
     {r}embedding_position, {r}embedding_raw, {r}embedding_passes_filters
 """

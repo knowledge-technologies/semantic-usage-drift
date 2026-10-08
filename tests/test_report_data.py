@@ -78,7 +78,7 @@ TIMESTAMP = parse_ordering("$.timestamp:date")
 def test_date_ordering_dates_each_group_by_its_representative(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
 
-    inputs = prepare_report_inputs(connection, ordering=TIMESTAMP)
+    inputs = prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
 
     assert inputs.ordering.spec == "$.timestamp:date"
     assert [row[:3] for row in _observations(connection)] == [
@@ -103,7 +103,7 @@ def test_metadata_path_dates_groups_by_earliest_member_but_keeps_the_vector(
 ) -> None:
     connection = _reprint_connection(tmp_path)
 
-    inputs = prepare_report_inputs(connection, ordering=PUB_DATE)
+    inputs = prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
 
     # The reprint's earlier date dates the group; the original keeps supplying the vector.
     assert _observations(connection) == [("c", "original", "reprint", "2019-12")]
@@ -136,7 +136,7 @@ def test_reports_refuse_representatives_without_vectors(tmp_path: Path) -> None:
     )
 
     with pytest.raises(MissingVectorsError, match=r"1 representative .* no vector: c \(1\)"):
-        prepare_report_inputs(connection, ordering=TIMESTAMP)
+        prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
     # A group with no usable coordinate needs no vector.
     connection.execute("DELETE FROM occurrence_embeddings")
     connection.execute(
@@ -146,7 +146,7 @@ def test_reports_refuse_representatives_without_vectors(tmp_path: Path) -> None:
         WHERE document_id = 'original'
         """
     )
-    inputs = prepare_report_inputs(connection, ordering=PUB_DATE)
+    inputs = prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
     assert observed_concepts(connection, inputs) == ["c"]
     with pytest.raises(MissingVectorsError):
         prepare_report_inputs(connection, ordering=TIMESTAMP, concepts=["c"])
@@ -159,7 +159,7 @@ def test_fixture_reports_count_each_group_once() -> None:
     connection = duckdb.connect(":memory:")
     build_fixture_database(connection)
 
-    inputs = prepare_report_inputs(connection, ordering=TIMESTAMP)
+    inputs = prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
 
     groups = dict(
         connection.execute(
@@ -226,7 +226,7 @@ def test_dates_are_read_wall_clock_from_metadata_at_report_time(tmp_path: Path) 
 
     # Without an ordering, reports use position.
     assert prepare_report_inputs(connection).kind == "position"
-    inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.published"))
+    inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.published"), bins="1M")
 
     assert [row[2:] for row in _observations(connection)] == [("a", "2020-03"), ("b", "2020-04")]
     assert "Timezone: dates are read wall-clock" in "\n".join(inputs.summary_lines())
@@ -290,26 +290,30 @@ def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path
         ]
     )
     # Within May, a is earlier by position than b although b has the earlier day.
-    month = prepare_report_inputs(connection, ordering=parse_ordering("$.date"))
+    month = prepare_report_inputs(connection, ordering=parse_ordering("$.date"), bins="1M")
     assert _coordinates(connection) == [("a", "a", "2020-05", "2020-05-20", "2020-05-20", True)]
     assert month.groups_without_value == 0
     before = _state(connection)
-    assert "year-only value in a finer-binned report: 1 of 4" in "\n".join(
+    assert "year-only value in bins finer than a year: 1 of 4" in "\n".join(
         month.summary_lines()
     )
     # A year report uses the year-only copy; position still breaks the tie.
-    prepare_report_inputs(connection, ordering=parse_ordering("$.date"), date_bin="year")
+    prepare_report_inputs(connection, ordering=parse_ordering("$.date"), bins="1Y")
     assert _coordinates(connection) == [("a", "a", "2020", "2020-05-20", "2020-05-20", True)]
     # A filter excluding the embedded member keeps its vector; an eligible
     # member supplies the coordinate and the passage keeps its own value.
     filtered = prepare_report_inputs(
-        connection, ordering=parse_ordering("$.date"), filters=[parse_filter("$.source=y")]
+        connection, ordering=parse_ordering("$.date"), filters=[parse_filter("$.source=y")],
+        bins="1M",
     )
     assert _coordinates(connection) == [("a", "b", "2020-05", "2020-05-03", "2020-05-20", False)]
     assert "Filters: $.source=y (3 documents pass)" in "\n".join(filtered.summary_lines())
     # Examples show the passage's own raw value and the coordinate's source.
     sampled = sampled_observations(connection, filtered, concept_id="c", sample_indices=[0])
-    assert _example_label(sampled.iloc[0]) == "2020-05-20 (group dated 2020-05-03 by b)"
+    assert _example_label(sampled.iloc[0]) == (
+        "2020-05-20 (group dated 2020-05-03 by b) · passage's own source is outside the "
+        "report filters"
+    )
     members = connection.execute(
         """
         SELECT document_id, embedded, passes_filters, usable, bin_label
@@ -323,7 +327,7 @@ def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path
         ("d", False, True, False, None),
     ]
     # Position orderings date the group by its earliest eligible member.
-    prepare_report_inputs(connection, filters=[parse_filter("$.source=y")], position_bins=2)
+    prepare_report_inputs(connection, filters=[parse_filter("$.source=y")], bins="2")
     assert connection.execute(
         "SELECT embedding_document_id, coordinate_document_id, coordinate_position, bin_label "
         "FROM report_observations"
@@ -369,13 +373,13 @@ def test_position_bins_do_not_depend_on_the_included_concepts(tmp_path: Path) ->
         + [{"id": "late", "text": "Finally the climate."}]
     )
 
-    everything = prepare_report_inputs(connection, position_bins=3)
-    other = prepare_report_inputs(connection, position_bins=3, concepts=["other"])
+    everything = prepare_report_inputs(connection, bins="3")
+    other = prepare_report_inputs(connection, bins="3", concepts=["other"])
 
     edges = (1, 4, 7, 10)
     assert everything.coordinates.position_edges == other.coordinates.position_edges == edges
     assert connection.execute("SELECT count(*) FROM report_observations").fetchone() == (0,)
-    prepare_report_inputs(connection, position_bins=3)
+    prepare_report_inputs(connection, bins="3")
     assert connection.execute(
         "SELECT coordinate_position, bin, bin_label, bin_start FROM report_observations"
     ).fetchall() == [(9, 2, "positions 7-9", None)]
@@ -390,14 +394,14 @@ def test_position_periods_select_positions_and_date_periods_whole_bins(tmp_path:
     inputs = prepare_report_inputs(connection)
     contexts = sample_occurrence_contexts(connection, inputs, concept_id="c", start=1, end=3)
     assert contexts["document_id"].tolist() == ["original"]
-    assert contexts["timestamp"].isna().all()
+    assert "timestamp" not in contexts.columns
     with pytest.raises(ValueError, match="select positions, not dates"):
         occurrence_vectors(
             connection, inputs, concept_id="c",
             start=pd.Timestamp("2020-01-01"), end=pd.Timestamp("2020-02-01"),
         )
-    dated = prepare_report_inputs(connection, ordering=TIMESTAMP, date_bin="quarter")
-    with pytest.raises(ValueError, match="not a quarter boundary"):
+    dated = prepare_report_inputs(connection, ordering=TIMESTAMP, bins="3M")
+    with pytest.raises(ValueError, match="not a boundary of 3M bins"):
         occurrence_vectors(connection, dated, concept_id="c", start="2020-02-01", end="2020-04-01")
     assert occurrence_vectors(
         connection, dated, concept_id="c", start="2020-01-01", end="2020-04-01"
@@ -406,7 +410,7 @@ def test_position_periods_select_positions_and_date_periods_whole_bins(tmp_path:
 
 def test_a_corrected_date_reimported_under_its_id_keeps_vectors(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
-    prepare_report_inputs(connection, ordering=PUB_DATE)
+    prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
     assert [row[1] for row in _observations(connection)] == ["original"]
     vectors = _state(connection)[1]
 
@@ -421,7 +425,7 @@ def test_a_corrected_date_reimported_under_its_id_keeps_vectors(tmp_path: Path) 
     ).to_csv(corrected, index=False)
     ingest_corpus(connection, corrected, id_col="document_id", text_col="text")
 
-    prepare_report_inputs(connection, ordering=PUB_DATE)
+    prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
     assert [row[1:] for row in _observations(connection)] == [
         ("original", "reprint", "2019-12"),
         ("lone", "lone", "2020-02"),

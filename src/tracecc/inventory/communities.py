@@ -204,11 +204,12 @@ def _optional_int(value: object) -> int | None:
 def _example_label(row: pd.Series) -> str:
     """The passage's own ordering value, and the coordinate source when it differs.
 
-    Rows from the report data layer carry raw values and positions; bare
-    frames with only a timestamp show its date.
+    Rows from the report data layer carry raw values and positions and say
+    whether the passage's own document passes the report filters; bare frames
+    show their bin label.
     """
     if "coordinate_document_id" not in row.index:
-        return cast(pd.Timestamp, pd.Timestamp(cast(Any, row["timestamp"]))).strftime("%Y-%m-%d")
+        return str(row.get("bin_label", row.get("bin", "")))
     dated = "embedding_raw" in row.index and not _missing(row.get("coordinate_raw"))
     if dated:
         own = "no date" if _missing(row["embedding_raw"]) else str(row["embedding_raw"])
@@ -216,10 +217,14 @@ def _example_label(row: pd.Series) -> str:
     else:
         own = f"position {int(row['embedding_position']):,}"
         source = f"position {int(row['coordinate_position']):,}"
-    if str(row["coordinate_document_id"]) == str(row.get("document_id", "")):
-        return own
-    verb = "dated" if dated else "placed"
-    return f"{own} (group {verb} {source} by {row['coordinate_document_id']})"
+    label = own
+    if str(row["coordinate_document_id"]) != str(row.get("document_id", "")):
+        verb = "dated" if dated else "placed"
+        label = f"{own} (group {verb} {source} by {row['coordinate_document_id']})"
+    passes = row.get("embedding_passes_filters")
+    if not _missing(passes) and not bool(passes):
+        label += " · passage's own source is outside the report filters"
+    return label
 
 
 def _missing(value: object) -> bool:

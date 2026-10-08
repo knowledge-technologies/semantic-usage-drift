@@ -14,8 +14,8 @@ def test_sense_report_help_uses_document_embedding_run() -> None:
     result = CliRunner().invoke(app, ["sense-report", "--help"])
 
     assert result.exit_code == 0
-    assert "Render a whole-timeline sense-cluster report" in result.stdout
-    assert "--ranking-bin" in result.stdout
+    assert "Render a sense-cluster report over the report ordering" in result.stdout
+    assert "--bins" in result.stdout and "--ranking-bin" not in result.stdout
 
 
 def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
@@ -162,9 +162,9 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
         "media_name": None,
     }
     connection.close()
-    # Without --ordering a report uses position, which reports do not support yet.
+    # Without --ordering a report uses position; before indexing it stops clearly.
     assert position_report.exit_code == 1
-    assert "'position' ordering" in position_report.output
+    assert "no concept rules are stored" in position_report.output
     connection = duckdb.connect(str(db))
     ensure_concept_occurrences(connection)
     # The stored category field keeps only documents listing the concept.
@@ -227,7 +227,7 @@ def test_sense_report_states_its_ordering_filters_and_exclusions(tmp_path) -> No
         app,
         [
             "sense-report", "--db", str(db), "--out", str(out),
-            "--ordering", '$."publication date"', "--ranking-bin", "quarter",
+            "--ordering", '$."publication date"', "--bins", "3M",
             "--filter", "$.source=Morning Post,Daily Echo,Evening Herald",
             "--null-permutations", "0",
         ],
@@ -235,7 +235,40 @@ def test_sense_report_states_its_ordering_filters_and_exclusions(tmp_path) -> No
 
     assert result.exit_code == 0, result.output
     assert "date (detected): 100% of" in result.output
-    assert "year-only value in a finer-binned report: 1 of" in result.output
+    assert "year-only value in bins finer than a year: 1 of" in result.output
     html = out.read_text(encoding="utf-8")
     assert "Report settings" in html
     assert "Filters: $.source=Morning Post,Daily Echo,Evening Herald" in html
+
+
+def test_position_sense_report_uses_corpus_order_bins_and_warns_about_files(tmp_path) -> None:
+    import re
+
+    import duckdb
+    from refactor_fixture import build_fixture_database
+
+    db = tmp_path / "fixture.duckdb"
+    connection = duckdb.connect(str(db))
+    build_fixture_database(connection)  # The corpus and its update are two source files.
+    connection.close()
+    out = tmp_path / "report.html"
+
+    result = CliRunner().invoke(
+        app,
+        ["sense-report", "--db", str(db), "--out", str(out), "--bins", "4",
+         "--null-permutations", "0"],
+    )
+    bad_bins = CliRunner().invoke(
+        app, ["sense-report", "--db", str(db), "--out", str(out), "--bins", "1Y"]
+    )
+
+    assert result.exit_code == 0, result.output
+    html = out.read_text(encoding="utf-8")
+    assert '<p class="reportWarning">Warning: corpus order mixes 2 source files' in html
+    assert "4 equal-width position bins" in html
+    assert "in corpus order" in html
+    # Examples are placed by position; no corpus date appears anywhere.
+    assert 'class="exampleTimestamp">position ' in html
+    assert "2020-0" not in re.sub(r'src="data:[^"]*"', "", html)
+    assert bad_bins.exit_code == 1
+    assert "position orderings take a count" in bad_bins.output

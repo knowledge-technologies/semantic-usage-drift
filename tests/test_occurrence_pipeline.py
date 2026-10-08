@@ -721,7 +721,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     )
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-02-01",
@@ -1047,7 +1047,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
 
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-02-01",
@@ -1064,7 +1064,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
     assert contexts.iloc[0]["$.language"] == "sl"
     assert "media_name" not in sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-02-01",
@@ -1197,7 +1197,7 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
     (lemma,) = {row[0] for row in _concept_rows(connection)}
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date")),
+        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"), bins="1M"),
         concept_id=lemma,
         start="2020-01-01",
         end="2020-02-01",

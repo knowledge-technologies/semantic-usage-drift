@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated
 
 import typer
 
@@ -353,14 +353,15 @@ def sense_report(
         int,
         typer.Option("--context-words", help="Words of context on each side of the target."),
     ] = 10,
-    ranking_bin: Annotated[
-        str,
+    bins: Annotated[
+        str | None,
         typer.Option(
-            "--ranking-bin",
-            help="Calendar bin dates are compared and ranked at: month, quarter, or year. "
-            "Year-only dates are excluded from month and quarter reports.",
+            "--bins",
+            help="Analysis bins. Dates: a size such as 1M, 3M (default), 6M, 1Y or 2Y, "
+            "counted from a fixed calendar epoch; year-only dates need whole-year bins. "
+            "Position: a count of equal-width bins (default 20).",
         ),
-    ] = "quarter",
+    ] = None,
     null_permutations: Annotated[
         int,
         typer.Option(
@@ -375,7 +376,7 @@ def sense_report(
     title: Annotated[
         str,
         typer.Option("--title", help="Report title."),
-    ] = "Whole-Timeline Sense Report",
+    ] = "Sense Report",
     targets: Annotated[
         Path | None,
         typer.Option(
@@ -397,7 +398,7 @@ def sense_report(
             "--ordering",
             help="Report ordering: 'position' or a metadata JSON path, optionally typed, "
             "such as '$.published:date'. A path's kind is detected from its values. "
-            "Default: position (ingestion order), which sense reports do not support yet.",
+            "Default: position (corpus order).",
         ),
     ] = None,
     filters: Annotated[
@@ -408,12 +409,8 @@ def sense_report(
             "repeated filters AND-ed. A group counts if any qualifying member passes.",
         ),
     ] = None,
-    position_bins: Annotated[
-        int,
-        typer.Option("--position-bins", help="Equal-width bins for position orderings."),
-    ] = 20,
 ) -> None:
-    """Render a whole-timeline sense-cluster report from occurrence embeddings."""
+    """Render a sense-cluster report over the report ordering from occurrence embeddings."""
     from tracecc.inventory.rendering import render_timeline_sense_inventory_html
     from tracecc.inventory.scoring import score_band
     from tracecc.inventory.timeline import timeline_sense_inventory_for_concept
@@ -422,27 +419,16 @@ def sense_report(
         raise typer.BadParameter("--max-sample must be positive")
     if context_words < 0:
         raise typer.BadParameter("--context-words must be non-negative")
-    if ranking_bin not in {"month", "quarter", "year"}:
-        raise typer.BadParameter("--ranking-bin must be one of: month, quarter, year")
     if null_permutations < 0:
         raise typer.BadParameter("--null-permutations must be non-negative")
-    if position_bins <= 0:
-        raise typer.BadParameter("--position-bins must be positive")
-    from tracecc.ordering import POSITION_ORDERING, DateBin, parse_filter, parse_ordering
+    from tracecc.ordering import POSITION_ORDERING, parse_bins, parse_filter, parse_ordering
 
     try:
         report_ordering = POSITION_ORDERING if ordering is None else parse_ordering(ordering)
         report_filters = [parse_filter(value) for value in filters or []]
+        report_bins = None if bins is None else parse_bins(bins)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
-    if report_ordering.is_position:
-        # The HTML analysis still plots calendar bins only.
-        typer.echo(
-            "Error: sense reports cannot use the 'position' ordering yet; pass a date "
-            "ordering such as --ordering '$.published:date'",
-            err=True,
-        )
-        raise typer.Exit(1)
 
     from tracecc.report_data import (
         MissingVectorsError,
@@ -450,7 +436,7 @@ def sense_report(
         observed_concepts,
         prepare_report_inputs,
     )
-    from tracecc.resolution import ensure_concept_occurrences
+    from tracecc.resolution import ResolutionError, ensure_concept_occurrences
 
     connection = connect(db)
     try:
@@ -463,11 +449,10 @@ def sense_report(
                 connection,
                 ordering=report_ordering,
                 concepts=None if concept_id is None else [concept_id],
-                date_bin=cast(DateBin, ranking_bin),
-                position_bins=position_bins,
+                bins=report_bins,
                 filters=report_filters,
             )
-        except ReportOrderingError as error:
+        except (ReportOrderingError, ResolutionError) as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(1) from error
         except MissingVectorsError as error:
@@ -484,14 +469,13 @@ def sense_report(
         concepts = observed_concepts(connection, inputs)
         inventories = []
         for index, concept in enumerate(concepts, start=1):
-            typer.echo(f"Building whole-timeline sense inventory {index} for {concept}...")
+            typer.echo(f"Building sense inventory {index} for {concept}...")
             inventory = timeline_sense_inventory_for_concept(
                 connection,
                 inputs,
                 concept_id=concept,
                 max_sample=max_sample,
                 context_words=context_words,
-                ranking_bin=ranking_bin,
                 null_permutations=null_permutations,
                 seed=seed,
                 show_fields=show_fields or [],
@@ -502,7 +486,7 @@ def sense_report(
         inventories.sort(
             key=lambda inventory: (
                 -inventory.change_score.score,
-                -inventory.change_score.nmi_time_sense,
+                -inventory.change_score.nmi_bin_sense,
                 -inventory.available_nodes,
                 inventory.concept_id,
             )
@@ -579,7 +563,7 @@ def sense_report(
                 hero_meta=_hero_meta(
                     db=db,
                     ordering=inputs.ordering.spec,
-                    ranking_bin=ranking_bin,
+                    bins=inputs.coordinates.bin_description,
                     max_sample=max_sample,
                     null_permutations=null_permutations,
                     seed=seed,
@@ -605,7 +589,7 @@ def _hero_meta(
     *,
     db: Path,
     ordering: str,
-    ranking_bin: str,
+    bins: str,
     max_sample: int,
     null_permutations: int,
     seed: int,
@@ -618,7 +602,7 @@ def _hero_meta(
             f"generated {generated}",
             f"database {db.name}",
             f"ordering {ordering}",
-            f"{ranking_bin} bins",
+            bins,
             f"sample cap {max_sample:,}",
             f"{null_permutations} permutations",
             f"seed {seed}",
@@ -692,8 +676,18 @@ def _sense_report_html(
 def _settings_html(settings: Sequence[str]) -> str:
     if not settings:
         return ""
-    items = "".join(f"<li>{_html_escape(line)}</li>" for line in settings)
-    return f'<section class="legend"><h2>Report settings</h2><ul>{items}</ul></section>'
+    # Warnings (such as corpus order mixing source files) stand above the settings.
+    warnings = "".join(
+        f'<p class="reportWarning">{_html_escape(line)}</p>'
+        for line in settings
+        if line.startswith("Warning:")
+    )
+    items = "".join(
+        f"<li>{_html_escape(line)}</li>" for line in settings if not line.startswith("Warning:")
+    )
+    return (
+        f'{warnings}<section class="legend"><h2>Report settings</h2><ul>{items}</ul></section>'
+    )
 
 
 def _html_escape(value: object) -> str:

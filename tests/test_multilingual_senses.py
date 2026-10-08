@@ -277,7 +277,7 @@ def test_duckdb_cleanup_drops_large_date_gaps_and_empty_bodies(
         ("kept-missing", "2024-05-22 05:17:33.877"),
     ]
     coordinates = resolve_document_coordinates(
-        connection, parse_ordering("$.canonical_date:date")
+        connection, parse_ordering("$.canonical_date:date"), bins="1M"
     )
     assert coordinates.usable == 2
     assert connection.execute(
@@ -511,7 +511,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
         prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
         concept_id="global_warming",
         start=pd.Timestamp("2020-01-01"),
-        end=pd.Timestamp("2020-02-01"),
+        end=pd.Timestamp("2020-04-01"),
         limit=1,
         context_words=4,
     )
@@ -617,16 +617,16 @@ def test_timeline_sense_inventory_uses_occurrence_embeddings() -> None:
 
     assert inventory is not None
     assert inventory.available_nodes == 6
-    assert inventory.change_score.nmi_time_sense >= 0.0
-    assert inventory.change_score.active_time_bins > 0
-    assert inventory.change_score.ranking_bin == "quarter"
+    assert inventory.change_score.nmi_bin_sense >= 0.0
+    assert inventory.change_score.active_bins > 0
+    assert inventory.change_score.bins == "3M bins"
     assert not inventory.change_score.eligible
-    assert "Whole-timeline sense mix" in html
+    assert "Sense mix over the ordering" in html
     assert "Context geometry" in html
     assert "First two PCs explain" in html
-    assert 'alt="PCA of contextual occurrences and yearly frame paths for global_warming"' in html
+    assert 'alt="PCA of contextual occurrences and per-bin frame paths for global_warming"' in html
     assert 'class="chipGrid"' in html
-    assert "quarter bins" in html
+    assert "3M bins" in html
     assert "Ineligible for ranking gates" in html
     assert "globalno segrevanje" in html
 
@@ -700,6 +700,7 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
     from tracecc.inventory.geometry import _geometry_endpoint_selections
     from tracecc.inventory.model import GeometryEndpointExample, TimelineCommunitySummary
     from tracecc.inventory.rendering import _render_geometry_endpoint_examples
+    from tracecc.ordering import AnalysisAxis, date_bin_label
 
     rows = []
     for year, vector in [(2007, [1.0, 0.0, 0.0]), (2024, [0.0, 1.0, 0.0])]:
@@ -707,7 +708,8 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
             rows.append({
                 "occurrence_id": str(len(rows) + 1),
                 "document_id": f"{year}-{index}",
-                "timestamp": pd.Timestamp(f"{year}-06-01"),
+                "bin": year,
+                "bin_label": str(year),
                 "vector": vector,
                 "term": "target",
                 "context_text": f"{year} discusses target in context",
@@ -720,13 +722,17 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
         color="#2563eb", plot_uri="", examples=[],
     )
 
-    selections = _geometry_endpoint_selections(frame, labels, [community])
+    keys = tuple(range(2007, 2025))
+    axis = AnalysisAxis(
+        "date", keys, tuple(date_bin_label(key, 12) for key in keys), "1Y bins", "Date"
+    )
+    selections = _geometry_endpoint_selections(frame, labels, [community], axis)
     endpoint_examples = [
         GeometryEndpointExample(
             frame_label=selection.frame_label,
             color=selection.color,
             position=selection.position,
-            year=selection.year,
+            bin_label=selection.bin_label,
             example=_community_examples(
                 frame.iloc[[selection.row_index]],
                 np.asarray(frame.iloc[selection.row_index]["vector"]),
@@ -736,22 +742,12 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
     ]
     html = _render_geometry_endpoint_examples(endpoint_examples)
 
-    assert [(item.position, item.year) for item in selections] == [
-        ("First", 2007), ("Last", 2024)
+    assert [(item.position, item.bin_label) for item in selections] == [
+        ("First", "2007"), ("Last", "2024")
     ]
-    assert "First · 2007" in html and "2007-06-01 · sl" in html
-    assert "Last · 2024" in html and "2024-06-01 · sr" in html
+    assert "First · 2007" in html and "2007 · sl" in html
+    assert "Last · 2024" in html and "2024 · sr" in html
     assert "2007 discusses" in html and "2024 discusses" in html
-
-
-def test_timeline_score_bins_use_fixed_calendar_resolution() -> None:
-    from tracecc.inventory.scoring import _timeline_score_bins
-
-    timestamps = pd.Series(pd.date_range("2020-01-01", periods=6, freq="D"))
-
-    assert set(_timeline_score_bins(timestamps, ranking_bin="quarter")) == {"2020Q1"}
-    assert set(_timeline_score_bins(timestamps, ranking_bin="month")) == {"2020-01"}
-    assert set(_timeline_score_bins(timestamps, ranking_bin="year")) == {"2020"}
 
 
 def test_unweighted_mutual_graph_keeps_only_reciprocal_neighbors() -> None:
@@ -933,14 +929,13 @@ def test_partition_nmi_ignores_label_names_and_detects_disagreement() -> None:
     assert _normalized_mutual_information(partition, crossed) == pytest.approx(0.0)
 
 
-def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
+def test_change_score_ranks_dependence_of_senses_on_bins() -> None:
     from tracecc.inventory.timeline import build_timeline_sense_inventory
 
-    dates = pd.date_range("2020-01-01", periods=8, freq="QS")
     changed_rows = []
     stable_rows = []
-    for quarter_index, day in enumerate(dates):
-        early = quarter_index < len(dates) // 2
+    for quarter_index in range(8):
+        early = quarter_index < 4
         for within_quarter in range(75):
             row_index = (quarter_index * 75) + within_quarter
             changed_vector = [1.0, 0.0] if early else [0.0, 1.0]
@@ -948,7 +943,7 @@ def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
             changed_rows.append(
                 {
                     "document_id": f"changed-{row_index}",
-                    "timestamp": day + pd.Timedelta(days=within_quarter),
+                    "bin": quarter_index,
                     "occurrence_count": 1,
                     "vector": changed_vector,
                     "term": "target",
@@ -958,7 +953,7 @@ def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
             stable_rows.append(
                 {
                     "document_id": f"stable-{row_index}",
-                    "timestamp": day + pd.Timedelta(days=within_quarter),
+                    "bin": quarter_index,
                     "occurrence_count": 1,
                     "vector": stable_vector,
                     "term": "target",
@@ -985,7 +980,7 @@ def test_timeline_change_score_ranks_temporal_sense_dependence() -> None:
     assert stable is not None
     assert changed.change_score.eligible
     assert stable.change_score.eligible
-    assert changed.change_score.nmi_time_sense > stable.change_score.nmi_time_sense
+    assert changed.change_score.nmi_bin_sense > stable.change_score.nmi_bin_sense
     assert changed.change_score.score > stable.change_score.score
 
 
@@ -1034,10 +1029,10 @@ def test_max_cluster_concentration_ignores_unsupported_clusters() -> None:
 
 
 def test_dominant_change_type_requires_null_significance() -> None:
-    from tracecc.inventory.model import _TimelineNullDiagnostics
+    from tracecc.inventory.model import _NullDiagnostics
     from tracecc.inventory.scoring import _dominant_change_type
 
-    weak_null = _TimelineNullDiagnostics(
+    weak_null = _NullDiagnostics(
         nmi_mean=0.0,
         nmi_std=0.0,
         jsd_mean=0.30,
@@ -1054,10 +1049,10 @@ def test_dominant_change_type_requires_null_significance() -> None:
             max_cluster_concentration=0.11,
             null=weak_null,
         )
-        == "weak temporal dependence"
+        == "weak dependence on the ordering"
     )
 
-    strong_null = _TimelineNullDiagnostics(
+    strong_null = _NullDiagnostics(
         nmi_mean=0.0,
         nmi_std=0.0,
         jsd_mean=0.01,
@@ -1083,7 +1078,7 @@ def test_disabled_null_permutations_require_minimum_change_effect(effect: float)
     from tracecc.inventory.scoring import _dominant_change_type, _timeline_null_stats
 
     null = _timeline_null_stats(
-        time_bins=np.array([0, 0, 1, 1]),
+        bin_keys=np.array([0, 0, 1, 1]),
         cluster_labels=np.array([0, 1, 0, 1]),
         weights=np.ones(4),
         null_permutations=0,
@@ -1096,17 +1091,17 @@ def test_disabled_null_permutations_require_minimum_change_effect(effect: float)
             max_cluster_concentration=effect,
             null=null,
         )
-        == "weak temporal dependence"
+        == "weak dependence on the ordering"
     )
 
 
 def test_zero_variance_null_selects_largest_excess_above_effect_floor() -> None:
     from dataclasses import replace
 
-    from tracecc.inventory.model import _TimelineNullDiagnostics
+    from tracecc.inventory.model import _NullDiagnostics
     from tracecc.inventory.scoring import _dominant_change_type
 
-    null = _TimelineNullDiagnostics(
+    null = _NullDiagnostics(
         nmi_mean=0.0,
         nmi_std=0.0,
         jsd_mean=0.0,
@@ -1134,7 +1129,7 @@ def test_zero_variance_null_selects_largest_excess_above_effect_floor() -> None:
             max_cluster_concentration=0.0,
             null=null,
         )
-        == "weak temporal dependence"
+        == "weak dependence on the ordering"
     )
 
 

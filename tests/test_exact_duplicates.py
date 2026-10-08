@@ -95,7 +95,7 @@ def test_exact_copies_are_kept_and_scanned_once(tmp_path: Path) -> None:
     ).fetchone() == (0,)
     # Each member keeps its own metadata and dates the group: the earliest
     # copy supplies the coordinate, the representative the vector.
-    prepare_report_inputs(connection, ordering=DATE)
+    prepare_report_inputs(connection, ordering=DATE, bins="1M")
     assert _observations(connection) == [
         ("climate", "a", "c", "2020-01-01"),
         ("climate", "d", "d", "2020-02-01"),
@@ -110,7 +110,7 @@ def test_categories_use_any_member_and_date_each_concept_separately(tmp_path: Pa
     # The representative a lists only energy; its copy b qualifies it for climate.
     assert _index_and_embed(connection, category_field="$.categories") == 3
 
-    prepare_report_inputs(connection, ordering=DATE)
+    prepare_report_inputs(connection, ordering=DATE, bins="1M")
     # One physical occurrence per concept, dated by the members that qualify
     # for that concept only; c qualifies for neither.
     assert _observations(connection) == [
