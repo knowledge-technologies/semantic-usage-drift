@@ -101,11 +101,14 @@ The core package lives under `src/tracecc`:
   mean. If null variance is zero (including `--null-permutations 0`), they instead
   require an excess greater than 0.01 and describe effect size rather than
   statistical significance.
+- `ordering.py` interprets corpus metadata for a report: it parses the ordering
+  and filters and gives every document passing the filters its value and bin
+  (dates at month, quarter or year precision, or equal-width position bins).
 - `report_data.py` holds every query reports read occurrences through. It
-  prepares document coordinates and one observation per concept and
-  near-duplicate group (the vector-bearing representative plus the document that
-  dates the group), from the report's date ordering (a JSON metadata path), and stops
-  when a representative has no vector instead of silently leaving it out.
+  prepares one observation per concept and near-duplicate group (the
+  vector-bearing representative plus the member that supplies the group's bin),
+  exposes all members in `report_group_members`, and stops when a
+  representative has no vector instead of silently leaving it out.
 - `inventory/manual.py` implements balanced baseline/current period comparisons,
   used by the Slovene demo.
 - `pipeline_state.py` records stable hashes of input and model configuration so a
@@ -355,9 +358,16 @@ tracecc sense-report --db trace.duckdb --out reports/sense_report.html \
 Every other column is kept as metadata under its original name; dates are not
 parsed at ingestion. Each new document ID gets the next ingestion position, kept
 when the ID is updated. Ordering is a report setting: `sense-report --ordering`
-takes `position` (the default) or a metadata JSON path such as
-`'$.published:date'`, whose values are read wall-clock, ignoring offsets.
-Reports support date orderings only for now, so pass one.
+takes `position` (the default) or a metadata JSON path such as `'$.published'`.
+A path is a date ordering when most of its non-empty values parse as dates
+(date-times, dates, `1923-05` or `1923`); `:date` forces it, and category
+orderings are not supported yet. Dates are read wall-clock, ignoring offsets,
+and compared at the `--ranking-bin` (month, quarter or year); a group falls in
+the earliest bin among its members, ties broken by position. Missing or
+unparseable dates, and year-only dates in finer bins, are left out and listed in
+the report settings. `--filter 'PATH=V1,V2'` (repeatable, equality only) keeps
+groups with a member passing every filter; the embedded passage never changes.
+Sense reports support date orderings only for now, so pass one.
 Every ingested document is processed; drop unwanted rows when preparing the
 corpus. A document whose text or title changes loses its spans, scan state and
 vectors and is rescanned as new input.
