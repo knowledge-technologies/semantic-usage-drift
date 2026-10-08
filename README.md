@@ -109,12 +109,14 @@ The core package lives under `src/tracecc`:
   used by the Slovene demo.
 - `pipeline_state.py` records stable hashes of input and model configuration so a
   run can report whether an indexing or embedding stage is current.
-- `cli.py` provides the installed `tracecc` commands. Full multilingual indexing
-  and embedding orchestration lives in `scripts/run_multilingual_senses.py`, not
-  in a single general CLI command.
+- `cli.py` provides the installed `tracecc` commands, the only pipeline entry
+  points: `ingest`, `index`, `embed` and `sense-report`. The core assumes only a
+  document ID and text, plus an optional title; every other field (dates,
+  categories, displayed metadata) is named by the caller. The multilingual Make
+  workflow is an ordinary user of these commands.
 
-Supporting Python programs under `scripts/` provide high-throughput DuckDB and
-Polars cleaners, cleaning audits, and output comparisons. The
+Supporting Python programs under `scripts/` provide the high-throughput DuckDB
+cleaner, cleaning audits, and output comparisons. The
 `slovene-demo/trace_word_usage_report.py` program fuzzy-matches inflected forms in
 the 1997/2018 Slovene word-usage dataset, runs the same occurrence pipeline, and
 writes an HTML comparison report.
@@ -165,9 +167,10 @@ every document body to a process pool. If indexing is still a bottleneck, compar
 two to four workers on your corpus before increasing `ML_INDEX_WORKERS` further.
 
 Category filtering is disabled by default, so concept IDs need not match dataset
-labels. Enable it with `ML_RESTRICT_TO_CATEGORIES=1` or the runner's
-`--restrict-to-categories` option. Categories must be a list of strings (native, JSON,
-or a Python list literal such as `['zda']`); labels match concept IDs exactly.
+labels. Enable it with `ML_RESTRICT_TO_CATEGORIES=1`, which passes
+`--category-field '$.categories'` (`ML_CATEGORY_FIELD`) to `tracecc index`. The
+field must hold a list of strings (native, JSON, or a Python list literal such as
+`['zda']`); labels match concept IDs exactly.
 Missing, empty, or unmatched lists select no concepts. Malformed values raise an
 error. Changing this option triggers occurrence re-indexing.
 
@@ -177,17 +180,23 @@ Generated state defaults to:
 - database: `data/ml_keyword_senses.duckdb`
 - report: `reports/ml_keyword_senses/sense_report.html`
 
-The Python runner exposes the indexing and embedding stages directly:
+The Make targets run the generic commands; the stages can also be run directly:
 
 ```bash
-python scripts/run_multilingual_senses.py --no-embedding
-python scripts/run_multilingual_senses.py --embedding-only --embedding-devices 0,1
+tracecc ingest data/ml-kw-match.duckdb-fast.cleaned.parquet --db data/ml_keyword_senses.duckdb \
+  --id-col uuid --title-col title --text-col body \
+  --timestamp-col published --timestamp-col created
+tracecc index --db data/ml_keyword_senses.duckdb --targets data/ml_kw_targets.txt
+tracecc embed --db data/ml_keyword_senses.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
+  --embedding-devices 0,1
+tracecc sense-report --db data/ml_keyword_senses.duckdb --out report.html \
+  --show-field '$.media_name' --show-field '$.language'
 ```
 
-Ordinary runs preserve the database and reconcile changes. The shards form one
-resumable import; after an interruption, rerun with the same inputs to continue,
-or pass `--restart-import` to discard it and import other inputs. Use `--rebuild-db`
-only when you explicitly want to delete and reconstruct the complete database.
+Ordinary runs preserve the database and reconcile changes. An import is
+resumable; after an interruption, rerun with the same inputs to continue, or pass
+`--restart` to discard it and import other inputs. Delete the database file only
+when you explicitly want to reconstruct it completely.
 Embedding runs reuse existing vectors when the model and context-window settings
 are unchanged, and encode only missing or incompatible canonical occurrences.
 Changing the GPU list or switching between one and multiple GPUs preserves cached
@@ -300,7 +309,7 @@ print(result.removed_documents, result.indexed_occurrences)
 ```
 
 It deletes exact duplicate documents, keeping the earliest article, indexes the
-remaining corpus and stores the rules and category setting. Reports and embedding
+remaining corpus and stores the rules and category field. Reports and embedding
 resolve concepts with the stored rules unless given others. The steps commit
 independently. `tracecc.occurrences.index_occurrences` indexes without deleting
 documents. The convenience helpers `index_word_occurrences` and
@@ -313,7 +322,7 @@ To resolve concepts yourself:
 ```python
 from tracecc.resolution import resolve_concepts
 
-resolve_concepts(connection, rule_set, restrict_to_categories=True)
+resolve_concepts(connection, rule_set, category_field="$.categories")
 connection.execute("SELECT * FROM concept_occurrences WHERE representative")
 ```
 
@@ -331,8 +340,14 @@ tracecc clean-corpus raw.parquet cleaned.parquet --text-col body
 tracecc ingest corpus.parquet --db trace.duckdb \
   --id-col document_id --text-col text --timestamp-col timestamp
 tracecc ingest part-1.csv part-2.csv --db trace.duckdb --restart
+tracecc index --db trace.duckdb --targets targets.txt
+tracecc embed --db trace.duckdb --model /path/to/model
 tracecc sense-report --db trace.duckdb --out reports/sense_report.html
 ```
+
+`--title-col` names an optional title column, which is model input like the text.
+`--timestamp-col` can be repeated: the first parseable value wins. Report
+examples show only metadata named with `--show-field` JSON paths.
 
 `sense-report` resolves concepts with the rules stored at indexing time; pass
 `--targets other_rules.txt` to try different rules without re-indexing, as long as

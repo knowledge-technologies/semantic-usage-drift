@@ -14,6 +14,7 @@ from tracecc.report_data import (
     MissingVectorsError,
     concepts_observed_in_periods,
     observed_concepts,
+    occurrence_context_examples,
     occurrence_vectors,
     prepare_report_inputs,
     sample_occurrence_contexts,
@@ -169,3 +170,25 @@ def test_fixture_reports_count_each_group_once() -> None:
         groups, key=lambda concept: (-groups[concept], concept)
     )
     connection.close()
+
+
+def test_examples_show_only_requested_metadata_fields(tmp_path: Path) -> None:
+    connection = _reprint_connection(tmp_path)
+    occurrence = str(
+        connection.execute(
+            "SELECT occurrence_id FROM occurrence_spans WHERE document_id = 'original'"
+        ).fetchone()[0]
+    )
+
+    def fields(show_fields: list[str]) -> list[str]:
+        examples = occurrence_context_examples(
+            connection,
+            concept_id="c",
+            occurrence_ids=[occurrence],
+            context_words=3,
+            show_fields=show_fields,
+        )
+        return examples[occurrence]["fields"]
+
+    assert fields([]) == []
+    assert fields(['$."pub.date"', "$.missing"]) == ["2020-01-10"]

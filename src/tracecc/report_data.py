@@ -293,8 +293,13 @@ def occurrence_context_examples(
     concept_id: str,
     occurrence_ids: list[str],
     context_words: int,
+    show_fields: Sequence[str] = (),
 ) -> dict[str, dict[str, object]]:
-    """Context windows around the given occurrences, keyed by occurrence ID."""
+    """Context windows around the given occurrences, keyed by occurrence ID.
+
+    ``fields`` holds the values at the ``show_fields`` metadata paths, skipping
+    missing ones.
+    """
     if not occurrence_ids:
         return {}
     occurrences = pd.DataFrame({"occurrence_id": sorted(set(occurrence_ids))})
@@ -307,7 +312,7 @@ def occurrence_context_examples(
                 o.occurrence_id,
                 o.document_id,
                 o.matched_text,
-                json_extract_string(d.metadata, '$.language') AS language,
+                [json_extract_string(d.metadata, path) FOR path IN ?::TEXT[]] AS fields,
                 d.body,
                 o.char_start,
                 o.char_end
@@ -315,7 +320,8 @@ def occurrence_context_examples(
             JOIN documents d USING (document_id)
             JOIN _tracecc_context_occurrences w USING (occurrence_id)
             ORDER BY o.occurrence_id
-            """
+            """,
+            [list(show_fields)],
         ).fetchall()
     finally:
         connection.unregister("_tracecc_context_occurrences")
@@ -323,7 +329,7 @@ def occurrence_context_examples(
     examples: dict[str, dict[str, object]] = {}
     for (
         occurrence_id, document_id, matched_text,
-        language, text, char_start, char_end,
+        fields, text, char_start, char_end,
     ) in rows:
         sliced = context_slice(
             str(text),
@@ -334,7 +340,7 @@ def occurrence_context_examples(
         examples[str(occurrence_id)] = {
             "document_id": str(document_id),
             "term": term,
-            "language": str(language) if language is not None else "",
+            "fields": [str(value) for value in fields if value not in (None, "")],
             "context_text": sliced.text,
             "highlight_start": sliced.target_span.start,
             "highlight_end": sliced.target_span.end,
@@ -351,8 +357,12 @@ def sample_occurrence_contexts(
     end: pd.Timestamp | str,
     limit: int = 20,
     context_words: int = 8,
+    show_fields: Sequence[str] = (),
 ) -> pd.DataFrame:
-    """Sample a concept's observations dated in ``[start, end)`` with their contexts."""
+    """Sample a concept's observations dated in ``[start, end)`` with their contexts.
+
+    Each ``show_fields`` metadata path adds a column named after the path.
+    """
     if limit <= 0:
         raise ValueError("limit must be positive")
     rows = connection.execute(
@@ -366,9 +376,8 @@ def sample_occurrence_contexts(
             r.coordinate_document_id,
             o.char_start,
             o.char_end,
-            coalesce(d.title, d.metadata->>'title') AS title,
-            d.metadata->>'media_name' AS media_name,
-            d.metadata->>'language' AS language,
+            d.title,
+            [json_extract_string(d.metadata, path) FOR path IN ?::TEXT[]] AS fields,
             d.body AS text
         FROM {inputs.observations} r
         JOIN occurrence_spans o ON o.occurrence_id = r.embedding_occurrence_id
@@ -377,7 +386,7 @@ def sample_occurrence_contexts(
         ORDER BY r.coordinate, o.occurrence_id
         LIMIT ?
         """,
-        [concept_id, pd.Timestamp(start), pd.Timestamp(end), limit],
+        [list(show_fields), concept_id, pd.Timestamp(start), pd.Timestamp(end), limit],
     ).fetchdf()
     if rows.empty:
         return pd.DataFrame(
@@ -391,8 +400,7 @@ def sample_occurrence_contexts(
                 "char_start",
                 "char_end",
                 "title",
-                "media_name",
-                "language",
+                *show_fields,
                 "snippet",
                 "display_snippet",
             ]
@@ -401,7 +409,9 @@ def sample_occurrence_contexts(
         (str(row["text"]), TextSpan(int(row["char_start"]), int(row["char_end"])))
         for _index, row in rows.iterrows()
     ]
-    result = rows.drop(columns=["text"]).copy()
+    result = rows.drop(columns=["text", "fields"]).copy()
+    for index, path in enumerate(show_fields):
+        result[path] = [values[index] for values in rows["fields"]]
     result["snippet"] = [
         context_window(text, span, token_radius=_debug_context_words(context_words))
         for text, span in spans

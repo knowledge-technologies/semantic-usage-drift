@@ -11,6 +11,8 @@ from tracecc.ingest import IngestError, ingest_corpus
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_MAX_LENGTH = 128
+INDEX_STATE_STEP = "word-index"
+EMBEDDING_STATE_STEP = "occurrence-embedding"
 
 app = typer.Typer(help="Multilingual contextual-sense analysis pipeline.")
 
@@ -76,22 +78,30 @@ def ingest(
     db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
     id_col: Annotated[str, typer.Option("--id-col", help="Document id column.")] = "document_id",
     text_col: Annotated[str, typer.Option("--text-col", help="Document text column.")] = "text",
-    timestamp_col: Annotated[
-        str,
-        typer.Option("--timestamp-col", help="Timestamp column."),
-    ] = "timestamp",
+    title_col: Annotated[
+        str | None,
+        typer.Option("--title-col", help="Optional document title column (model input)."),
+    ] = None,
+    timestamp_cols: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--timestamp-col",
+            help="Timestamp column; repeat to fall back to later columns in order.",
+        ),
+    ] = None,
     metadata_cols: Annotated[
         str | None,
         typer.Option(
             "--metadata-cols",
-            help="Comma-separated metadata columns to keep (default: all but the text).",
+            help="Comma-separated metadata columns to keep "
+            "(default: all but the ID, title and text).",
         ),
     ] = None,
     restart: Annotated[
         bool,
         typer.Option(
             "--restart",
-            help="Abandon an unfinished import of other inputs and start a new one.",
+            help="Discard an unfinished import of other inputs and start a new one.",
         ),
     ] = False,
 ) -> None:
@@ -108,7 +118,8 @@ def ingest(
             corpus,
             id_col=id_col,
             text_col=text_col,
-            timestamp_col=timestamp_col,
+            title_col=title_col,
+            timestamp_col=timestamp_cols or ["timestamp"],
             metadata_cols=selected_metadata,
             restart=restart,
         )
@@ -122,6 +133,207 @@ def ingest(
     else:
         resumed = " (resumed)" if result.resumed else ""
         typer.echo(f"Ingested {result.documents} documents in import {result.import_id}{resumed}")
+
+
+@app.command()
+def index(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    targets: Annotated[Path, typer.Option("--targets", help="Target rule file.")],
+    index_workers: Annotated[
+        int,
+        typer.Option(
+            "--index-workers",
+            help="Indexing workers; 1 runs in the main process and avoids copying bodies.",
+        ),
+    ] = 1,
+    category_field: Annotated[
+        str | None,
+        typer.Option(
+            "--category-field",
+            help="Metadata JSON path of a category list, for example '$.categories'. "
+            "Concepts then keep only documents listing their exact ID.",
+        ),
+    ] = None,
+    check_config: Annotated[
+        bool,
+        typer.Option("--check-config", help="Only report whether the stored index is current."),
+    ] = False,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show progress bars."),
+    ] = True,
+) -> None:
+    """Delete exact duplicate documents, index target occurrences and store the rules."""
+    from tracecc.indexing import run_occurrence_indexing_pipeline
+    from tracecc.pipeline_state import record_step_state, step_state_status
+    from tracecc.rules import load_target_rules, target_rules_config
+
+    if index_workers <= 0:
+        raise typer.BadParameter("--index-workers must be positive")
+    rule_set = load_target_rules(targets)
+    config = {
+        "target_rules": target_rules_config(rule_set),
+        "language": None,
+        "category_field": category_field,
+    }
+    connection = connect(db)
+    try:
+        if check_config:
+            status = step_state_status(connection, step_name=INDEX_STATE_STEP, config=config)
+            typer.echo(f"index config: {status}")
+            return
+        result = run_occurrence_indexing_pipeline(
+            connection,
+            rule_set,
+            index_workers=index_workers,
+            category_field=category_field,
+            show_progress=progress,
+        )
+        record_step_state(connection, step_name=INDEX_STATE_STEP, config=config)
+    finally:
+        connection.close()
+    typer.echo(f"Removed {result.removed_documents} exact duplicate documents")
+    typer.echo(f"Indexed {result.indexed_occurrences} new occurrences")
+
+
+@app.command()
+def embed(
+    db: Annotated[Path, typer.Option("--db", help="DuckDB database path.")],
+    model: Annotated[
+        str, typer.Option("--model", help="Local model path or name.")
+    ] = DEFAULT_MODEL,
+    embedding_dim: Annotated[
+        int, typer.Option("--embedding-dim", help="Stored vector dimension.")
+    ] = 32,
+    context_radius: Annotated[
+        int,
+        typer.Option("--context-radius", help="Window stride in model tokens."),
+    ] = 64,
+    batch_size: Annotated[int, typer.Option("--batch-size", help="Encoding batch size.")] = 16,
+    embedding_devices: Annotated[
+        str,
+        typer.Option(
+            "--embedding-devices",
+            help="Comma-separated CUDA device ordinals; several run multi-GPU embedding. "
+            "Use visible ordinals after CUDA_VISIBLE_DEVICES remapping, e.g. 0,1,2.",
+        ),
+    ] = "",
+    embedding_dtype: Annotated[
+        str,
+        typer.Option("--embedding-dtype", help="float32, float16 or bfloat16."),
+    ] = "float32",
+    rebuild_embeddings: Annotated[
+        bool,
+        typer.Option(
+            "--rebuild-embeddings",
+            help="Re-encode all representatives even when the settings are unchanged.",
+        ),
+    ] = False,
+    check_config: Annotated[
+        bool,
+        typer.Option("--check-config", help="Only report whether stored vectors are current."),
+    ] = False,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show progress bars."),
+    ] = True,
+) -> None:
+    """Embed concept representatives that do not have a vector yet."""
+    from tracecc.pipeline_state import record_step_state, step_state_status
+
+    if embedding_dtype not in {"float32", "float16", "bfloat16"}:
+        raise typer.BadParameter("--embedding-dtype must be float32, float16 or bfloat16")
+    config = embedding_config(
+        model=model,
+        embedding_dim=embedding_dim,
+        context_radius=context_radius,
+        embedding_dtype=embedding_dtype,
+    )
+    devices = embedding_device_names(embedding_devices)
+    connection = connect(db)
+    try:
+        if check_config:
+            status = step_state_status(
+                connection,
+                step_name=EMBEDDING_STATE_STEP,
+                config=config,
+                ignored_keys=("embedding_devices",),
+            )
+            typer.echo(f"embedding config: {status}")
+            return
+        occurrences = connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0]
+        if not occurrences:
+            typer.echo("Error: no occurrences are indexed; run tracecc index first", err=True)
+            raise typer.Exit(1)
+        if len(devices) > 1:
+            from tracecc.occurrence_pipeline import embed_word_occurrences_multi_gpu
+
+            connection.close()
+            embedded = embed_word_occurrences_multi_gpu(
+                str(db),
+                model_name=model,
+                devices=devices,
+                dtype=embedding_dtype,
+                dimension=embedding_dim,
+                context_tokens=context_radius,
+                batch_size=batch_size,
+                show_progress=progress,
+                embedding_config=config,
+                force=rebuild_embeddings,
+            )
+            connection = connect(db)
+        else:
+            from tracecc.embeddings import TransformerSpanEmbedder
+            from tracecc.occurrence_pipeline import embed_word_occurrences
+
+            embedder = TransformerSpanEmbedder(
+                model,
+                device=devices[0] if devices else None,
+                local_files_only=True,
+                dtype=embedding_dtype,
+            )
+            embedded = embed_word_occurrences(
+                connection,
+                embedder,
+                model_name=model,
+                dimension=embedding_dim,
+                context_tokens=context_radius,
+                batch_size=batch_size,
+                show_progress=progress,
+                embedding_config=config,
+                force=rebuild_embeddings,
+            )
+        record_step_state(connection, step_name=EMBEDDING_STATE_STEP, config=config)
+    finally:
+        connection.close()
+    typer.echo(f"Embedded {embedded} occurrences")
+
+
+def embedding_config(
+    *, model: str, embedding_dim: int, context_radius: int, embedding_dtype: str
+) -> dict[str, object]:
+    """Settings that decide whether stored vectors can be reused."""
+    from tracecc.occurrence_pipeline import TITLE_PREFIX_MAX_TOKENS
+
+    return {
+        "model": model,
+        "embedding_dim": embedding_dim,
+        "window_max_tokens": DEFAULT_MAX_LENGTH,
+        "window_stride_tokens": context_radius,
+        "boundary_title_tokens": TITLE_PREFIX_MAX_TOKENS,
+        "window_boundaries": "single-regex-whitespace-aligned",
+        "window_assignment": "nearest_target_center",
+        "embedding_dtype": embedding_dtype,
+    }
+
+
+def embedding_device_names(value: str) -> list[str]:
+    """Parse a comma-separated device list; bare ordinals become CUDA devices."""
+    devices = [device.strip() for device in value.split(",") if device.strip()]
+    return [
+        device if device.startswith("cuda") or device == "cpu" else f"cuda:{device}"
+        for device in devices
+    ]
 
 
 @app.command()
@@ -167,6 +379,14 @@ def sense_report(
         typer.Option(
             "--targets",
             help="Resolve concepts with these rules instead of the ones stored at indexing.",
+        ),
+    ] = None,
+    show_fields: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--show-field",
+            help="Metadata JSON path whose value labels each example, for example "
+            "'$.media_name'; repeatable. Nothing is shown by default.",
         ),
     ] = None,
 ) -> None:
@@ -218,6 +438,7 @@ def sense_report(
                 ranking_bin=ranking_bin,
                 null_permutations=null_permutations,
                 seed=seed,
+                show_fields=show_fields or [],
             )
             if inventory is None:
                 continue

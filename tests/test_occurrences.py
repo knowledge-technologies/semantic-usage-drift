@@ -154,7 +154,7 @@ def test_category_restriction_matches_the_document_matcher() -> None:
     connection = _connection(documents)
     index_occurrences(connection, rules)
 
-    assert _resolved(connection, rules, restrict_to_categories=True) == _matcher(
+    assert _resolved(connection, rules, category_field="$.categories") == _matcher(
         documents, rules, restrict_to_categories=True
     ) == {("tesla", "a", 0, 5), ("ikea", "b", 9, 13)}
 

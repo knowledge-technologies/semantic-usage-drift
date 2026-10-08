@@ -16,7 +16,8 @@ class CommunityExample:
     term: str = ""
     document_id: str = ""
     occurrence_id: str = ""
-    language: str = ""
+    # Values of the metadata fields a report was asked to show.
+    fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

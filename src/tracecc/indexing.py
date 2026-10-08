@@ -25,12 +25,12 @@ def run_occurrence_indexing_pipeline(
     language: str | None = None,
     chunk_size: int = 2000,
     index_workers: int = 1,
-    restrict_to_categories: bool = False,
+    category_field: str | None = None,
     show_progress: bool = False,
 ) -> OccurrenceIndexingResult:
     """Delete exact duplicate documents, index occurrences and store the rules.
 
-    Each step commits independently. The stored rules and category setting are
+    Each step commits independently. The stored rules and category field are
     what reports and embedding resolve concepts with unless told otherwise.
     """
     if chunk_size <= 0 or index_workers <= 0:
@@ -48,6 +48,6 @@ def run_occurrence_indexing_pipeline(
         connection,
         rule_set,
         language=language,
-        restrict_to_categories=restrict_to_categories,
+        category_field=category_field,
     )
     return OccurrenceIndexingResult(removed, result.new_occurrences)

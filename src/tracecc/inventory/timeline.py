@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import replace
 
 import duckdb
@@ -167,8 +168,12 @@ def timeline_sense_inventory_for_concept(
     ranking_bin: str = "quarter",
     null_permutations: int = 100,
     seed: int = 13,
+    show_fields: Sequence[str] = (),
 ) -> TimelineSenseInventory | None:
-    """Load sampled observations for one concept and build its timeline inventory."""
+    """Load sampled observations for one concept and build its timeline inventory.
+
+    ``show_fields`` are metadata JSON paths whose values label each example.
+    """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
         return None
@@ -216,6 +221,7 @@ def timeline_sense_inventory_for_concept(
         concept_id=concept_id,
         occurrence_ids=representative_occurrence_ids,
         context_words=context_words,
+        show_fields=show_fields,
     )
     return _build_clustered_timeline_sense_inventory(
         working,

@@ -23,16 +23,12 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from tracecc.db import forget_document_occurrences, invalidate_concept_occurrences
 
 SUPPORTED_SUFFIXES = {".csv", ".parquet", ".json", ".jsonl", ".ndjson"}
 DEFAULT_BATCH_ROWS = 50_000
-TABULAR_LOADER_VERSION = 3
-# Adapters may mark rows they read but do not import, so input rows stay
-# source row numbers.
-KEEP_COLUMN = "_tracecc_keep"
+TABULAR_LOADER_VERSION = 4
 STAGING_TABLE = "_tracecc_ingest_staging"
 
 Batch = tuple[int, int, Any]
@@ -279,7 +275,8 @@ def _ingest_batch(
 def _apply_changes(connection: duckdb.DuckDBPyConnection) -> None:
     """Invalidate what staged updates of existing documents make stale.
 
-    Only a changed body or title (the model input) forgets a document's spans,
+    Only a changed body or title (the model input; a missing title equals an
+    empty one) forgets a document's spans,
     scan state and vectors. A changed timestamp updates the spans' copy and
     marks them ungrouped, so the next indexing run regroups without rescanning.
     Metadata changes leave derived rows intact. Resolved concepts are always
@@ -289,12 +286,12 @@ def _apply_changes(connection: duckdb.DuckDBPyConnection) -> None:
         f"""
         CREATE OR REPLACE TEMP TABLE _tracecc_changed_documents AS
         SELECT current.document_id,
-               current.title IS DISTINCT FROM incoming.title
+               coalesce(current.title, '') IS DISTINCT FROM coalesce(incoming.title, '')
                OR current.body IS DISTINCT FROM incoming.body AS text_changed,
                incoming.timestamp
         FROM documents current
         JOIN {STAGING_TABLE} incoming USING (document_id)
-        WHERE current.title IS DISTINCT FROM incoming.title
+        WHERE coalesce(current.title, '') IS DISTINCT FROM coalesce(incoming.title, '')
            OR current.body IS DISTINCT FROM incoming.body
            OR current.timestamp IS DISTINCT FROM incoming.timestamp
         """
@@ -386,8 +383,7 @@ def query_batches(
 
     ``reader`` must be a cursor of its own, since writes happen on the main
     connection while the result streams. Rows before ``first_row`` are read and
-    dropped. A ``_tracecc_keep`` column, if present, drops rows that are read
-    but not imported without renumbering the others.
+    dropped.
     """
     stream = reader.execute(query).to_arrow_reader(rows_per_batch)
     row = 1
@@ -403,8 +399,6 @@ def query_batches(
         table = table.append_column(
             "input_row", pa.array(range(start, start + table.num_rows), type=pa.int64())
         )
-        if KEEP_COLUMN in table.column_names:
-            table = table.filter(pc.field(KEEP_COLUMN)).drop_columns([KEEP_COLUMN])
         yield source_index, start, table
 
 
@@ -474,45 +468,57 @@ def ingest_corpus(
     *,
     id_col: str,
     text_col: str,
-    timestamp_col: str,
+    timestamp_col: str | Sequence[str],
+    title_col: str | None = None,
     metadata_cols: list[str] | None = None,
     restart: bool = False,
     rows_per_batch: int = DEFAULT_BATCH_ROWS,
 ) -> ImportResult:
     """Import documents from CSV, Parquet or JSON files as one resumable import.
 
-    Without ``metadata_cols`` every column except the ID and text is kept as metadata
-    under its original name. CSV values are kept as written, as text; Parquet
-    and JSON values keep their native types.
+    Without ``metadata_cols`` every column except the ID, title and text is kept
+    as metadata under its original name. CSV values are kept as written, as
+    text; Parquet and JSON values keep their native types. Several timestamp
+    columns are tried in order, the first parseable value winning. A missing
+    text is stored as empty and a missing or empty title as none.
     """
     paths = [paths] if isinstance(paths, Path) else list(paths)
+    timestamp_cols = [timestamp_col] if isinstance(timestamp_col, str) else list(timestamp_col)
+    if not timestamp_cols:
+        raise IngestError("at least one timestamp column is required")
+    model_cols = {id_col, text_col, *([title_col] if title_col else [])}
     metadata_by_path: dict[Path, list[str]] = {}
     for path in paths:
         columns = source_columns(connection, source_reader_sql(path))
         missing = [
             column
-            for column in [id_col, text_col, timestamp_col, *(metadata_cols or [])]
+            for column in [*model_cols, *timestamp_cols, *(metadata_cols or [])]
             if column not in columns
         ]
         if missing:
             raise IngestError(f"{path}: missing required corpus columns: {', '.join(missing)}")
-        # Raw source fields, including the date column, stay in metadata; the
-        # ID is already the document ID.
+        # Raw source fields, including the date columns, stay in metadata; the
+        # ID, title and text are already document columns.
         metadata_by_path[path] = (
-            [column for column in columns if column not in {id_col, text_col}]
+            [column for column in columns if column not in model_cols]
             if metadata_cols is None
             else metadata_cols
         )
+
+    title = f"NULLIF(CAST({quote(title_col)} AS TEXT), '')" if title_col else "NULL::TEXT"
+    timestamp = "COALESCE(" + ", ".join(
+        f"TRY_CAST({quote(column)} AS TIMESTAMP)" for column in timestamp_cols
+    ) + ")"
 
     def staging_sql(path: Path) -> str:
         return f"""
             SELECT
                 CAST({quote(id_col)} AS TEXT) AS document_id,
-                NULL::TEXT AS title,
-                CAST({quote(text_col)} AS TEXT) AS body,
+                {title} AS title,
+                COALESCE(CAST({quote(text_col)} AS TEXT), '') AS body,
                 {json_object_sql(metadata_by_path[path])} AS metadata,
                 {sql_literal(str(path))} AS source_file,
-                TRY_CAST({quote(timestamp_col)} AS TIMESTAMP) AS timestamp
+                {timestamp} AS timestamp
             FROM {source_reader_sql(path)}
         """
 
@@ -523,7 +529,8 @@ def ingest_corpus(
             "version": TABULAR_LOADER_VERSION,
             "id_col": id_col,
             "text_col": text_col,
-            "timestamp_col": timestamp_col,
+            "title_col": title_col,
+            "timestamp_cols": timestamp_cols,
             "metadata_cols": metadata_cols,
         },
     )

@@ -172,7 +172,9 @@ def _community_examples(
         highlight_start = _optional_int(loaded.get("highlight_start", row.get("highlight_start")))
         highlight_end = _optional_int(loaded.get("highlight_end", row.get("highlight_end")))
         loaded_document_id = str(loaded.get("document_id", document_id))
-        language = str(loaded.get("language", row.get("language", "")))
+        fields = tuple(
+            str(value) for value in cast(Any, loaded.get("fields", row.get("fields", ())))
+        )
         examples.append(
             CommunityExample(
                 timestamp=timestamp,
@@ -182,7 +184,7 @@ def _community_examples(
                 term=term,
                 document_id=loaded_document_id,
                 occurrence_id=occurrence_id,
-                language=language,
+                fields=fields,
             )
         )
     return examples

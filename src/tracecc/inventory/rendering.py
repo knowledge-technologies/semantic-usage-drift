@@ -138,11 +138,10 @@ def _render_geometry_endpoint_examples(examples: list[GeometryEndpointExample]) 
     for frame_label, endpoints in by_frame.items():
         endpoint_rows = []
         for item in endpoints:
-            language = f" · {html_escape(item.example.language)}" if item.example.language else ""
             endpoint_rows.append(
                 '<div class="geometryEndpoint">'
                 f'<span class="geometryEndpointTitle">{html_escape(item.position)} '
-                f'· {item.year}{language}</span>'
+                f'· {item.year}</span>'
                 f'<p>{_render_example(item.example)}</p>'
                 '</div>'
             )
@@ -282,7 +281,8 @@ def _render_example(example: CommunityExample) -> str:
         )
     else:
         snippet = _centered_snippet(example.context_text, example.term)
-    timestamp = f'<span class="exampleTimestamp">{html_escape(example.timestamp)}</span>'
+    label = " · ".join([example.timestamp, *example.fields])
+    timestamp = f'<span class="exampleTimestamp">{html_escape(label)}</span>'
     return f"{timestamp}{snippet}"
 
 

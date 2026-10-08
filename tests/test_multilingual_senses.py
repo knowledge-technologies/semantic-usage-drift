@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 import json
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +12,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import tracecc.multilingual_corpus as ml_core
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
-from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM
-from tracecc.pipeline_state import load_step_state, stable_config_hash
+from tracecc.ingest import ImportResult, ingest_corpus
+from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, embed_word_occurrences
 from tracecc.report_data import (
     occurrence_context_examples,
     prepare_report_inputs,
@@ -29,13 +27,6 @@ from tracecc.target_rules import (
     resolve_text_occurrences,
     rules_from_lines,
 )
-
-SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts/run_multilingual_senses.py"
-SPEC = importlib.util.spec_from_file_location("run_multilingual_senses", SCRIPT_PATH)
-assert SPEC is not None
-ml_script = importlib.util.module_from_spec(SPEC)
-assert SPEC.loader is not None
-SPEC.loader.exec_module(ml_script)
 
 CLEAN_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts/clean_ml_duckdb_fast.py"
 CLEAN_SPEC = importlib.util.spec_from_file_location("clean_ml_duckdb_fast", CLEAN_SCRIPT_PATH)
@@ -81,6 +72,21 @@ def _index_documents(
             """,
             [len(vector), vector, document_id],
         )
+
+
+def _ingest_keyword(
+    connection: duckdb.DuckDBPyConnection, paths: Path | list[Path], **kwargs: Any
+) -> ImportResult:
+    """Ingest cleaned keyword shards as the Make workflow does."""
+    return ingest_corpus(
+        connection,
+        paths,
+        id_col="uuid",
+        title_col="title",
+        text_col="body",
+        timestamp_col=["published", "created"],
+        **kwargs,
+    )
 
 
 def _keyword_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
@@ -162,19 +168,6 @@ def test_default_target_file_skips_short_vw_acronym() -> None:
     occurrences = resolve_text_occurrences("VW in VW-a ostaneta, vw in vw-a ne.", rule_set)
 
     assert [(item.concept_id, item.matched_term) for item in occurrences] == []
-
-
-def test_default_multilingual_input_is_combined_cleaned_parquet() -> None:
-    assert ml_script.default_input_paths() == [Path("data/ml-kw-match.duckdb-fast.cleaned.parquet")]
-
-
-def test_embedding_devices_normalizes_cuda_ordinals() -> None:
-    assert ml_script.embedding_devices("0,1,cuda:2,cpu") == [
-        "cuda:0",
-        "cuda:1",
-        "cuda:2",
-        "cpu",
-    ]
 
 
 def test_default_target_file_excludes_tesla_document_blacklist_variants() -> None:
@@ -274,7 +267,7 @@ def test_duckdb_native_ingestion_preserves_text_timestamp_and_metadata(tmp_path:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
 
-    assert ml_core.ingest_multilingual_files(connection, [shard]).documents == 1
+    assert _ingest_keyword(connection, shard).documents == 1
     row = connection.execute(
         """
         SELECT document_id, timestamp, title, body,
@@ -330,7 +323,7 @@ def test_duckdb_native_reingestion_invalidates_only_changed_model_input(
     _keyword_frame([source_row]).to_csv(shard, index=False)
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    ml_core.ingest_multilingual_files(connection, [shard])
+    _ingest_keyword(connection, shard)
     run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+body:concept=c"]))
     connection.execute(
         """
@@ -340,7 +333,7 @@ def test_duckdb_native_reingestion_invalidates_only_changed_model_input(
     )
 
     _keyword_frame([{**source_row, **change}]).to_csv(shard, index=False)
-    ml_core.ingest_multilingual_files(connection, [shard])
+    _ingest_keyword(connection, shard)
 
     assert connection.execute("SELECT title, body FROM documents").fetchone() == (
         change.get("title", "Climate"),
@@ -353,49 +346,10 @@ def test_duckdb_native_reingestion_invalidates_only_changed_model_input(
     ).fetchone()[0] == remaining
 
 
-def test_duckdb_native_ingestion_filters_large_published_created_gap(tmp_path: Path) -> None:
-    shard = tmp_path / "ml-kw-match.cleaned.csv"
-    _keyword_frame(
-        [
-            {
-                "uuid": "kept",
-                "published": "2020-01-01T00:00:00.000Z",
-                "created": "2020-07-01T00:00:00.000Z",
-                "categories": "['zda']",
-                "title": "ZDA",
-                "body": "Body",
-            },
-            {
-                "uuid": "dropped",
-                "published": "2020-01-01T00:00:00.000Z",
-                "created": "2020-07-02T00:00:00.000Z",
-                "categories": "['nato']",
-                "title": "NATO",
-                "body": "Body",
-            },
-        ]
-    ).to_csv(shard, index=False)
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-
-    assert ml_core.ingest_multilingual_files(connection, [shard]).documents == 1
-
-    assert connection.execute("SELECT document_id FROM documents").fetchall() == [("kept",)]
-
-
-def test_multilingual_import_numbers_source_rows_and_rejects_repeated_ids(
-    tmp_path: Path,
-) -> None:
+def test_keyword_import_rejects_ids_repeated_across_shards(tmp_path: Path) -> None:
     rows = [
-        {"uuid": "kept-1", "published": "2020-01-01T00:00:00.000Z", "title": "A", "body": "A"},
-        {
-            "uuid": "skipped",
-            "published": "2020-01-01T00:00:00.000Z",
-            "created": "2020-07-02T00:00:00.000Z",
-            "title": "B",
-            "body": "B",
-        },
-        {"uuid": "kept-3", "published": "2020-01-03T00:00:00.000Z", "title": "C", "body": "C"},
+        {"uuid": f"d{index}", "published": "2020-01-01T00:00:00.000Z", "title": "T", "body": "B"}
+        for index in range(3)
     ]
     first = tmp_path / "ml-kw-match-00.cleaned.csv"
     second = tmp_path / "ml-kw-match-01.cleaned.csv"
@@ -404,14 +358,12 @@ def test_multilingual_import_numbers_source_rows_and_rejects_repeated_ids(
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
 
-    assert ml_core.ingest_multilingual_files(connection, [first], rows_per_batch=1).documents == 2
-    # The skipped row keeps its place, so the checkpoint is the source's last row.
+    assert _ingest_keyword(connection, first, rows_per_batch=1).documents == 3
     assert connection.execute(
         "SELECT status, checkpoint_source, checkpoint_row FROM imports"
     ).fetchall() == [("complete", 0, 3)]
-
-    with pytest.raises(ValueError, match=r"'kept-3' .* was already imported from"):
-        ml_core.ingest_multilingual_files(connection, [first, second], restart=True)
+    with pytest.raises(ValueError, match=r"'d2' .* was already imported from"):
+        _ingest_keyword(connection, [first, second])
 
 
 def test_duckdb_native_ingestion_accepts_parquet(tmp_path: Path) -> None:
@@ -430,7 +382,7 @@ def test_duckdb_native_ingestion_accepts_parquet(tmp_path: Path) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
 
-    assert ml_core.ingest_multilingual_files(connection, [shard]).documents == 1
+    assert _ingest_keyword(connection, shard).documents == 1
     assert connection.execute("SELECT title, body FROM documents").fetchone() == (
         "Prihaja Carlos Ghosn",
         "Renault-Nissan v ZDA.",
@@ -459,11 +411,11 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
     ).to_csv(shard, index=False)
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
-    ml_core.ingest_multilingual_files(connection, [shard])
+    _ingest_keyword(connection, shard)
 
-    count = ml_core.run_multilingual_occurrence_pipeline(
+    result = run_occurrence_indexing_pipeline(
         connection,
-        rule_set=rules_from_lines(
+        rules_from_lines(
             [
                 "-*",
                 "+zda:concept=zda",
@@ -475,12 +427,9 @@ def test_category_indexing_uses_target_rule_concepts_and_deduplicates(tmp_path: 
                 "+globalno segrevanje:concept=global_warming",
             ]
         ),
-        index_config={"target_rules": "test"},
-        embedding_config={"model": "fake"},
-        model_name="fake",
-        embedder=FakeOccurrenceEmbedder(),
     )
-    indexed = count[0]
+    embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake")
+    indexed = result.indexed_occurrences
 
     rows = connection.execute(
         """
@@ -680,8 +629,9 @@ def test_timeline_sense_inventory_fetches_only_representative_contexts(
         concept_id: str,
         occurrence_ids: list[str],
         context_words: int,
+        show_fields: list[str],
     ) -> dict[str, dict[str, object]]:
-        del connection, concept_id, context_words
+        del connection, concept_id, context_words, show_fields
         requested_occurrence_ids.extend(occurrence_ids)
         return {
             occurrence_id: {
@@ -727,7 +677,7 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
                 "vector": vector,
                 "term": "target",
                 "context_text": f"{year} discusses target in context",
-                "language": "sl" if year == 2007 else "sr",
+                "fields": ("sl",) if year == 2007 else ("sr",),
             })
     frame = pd.DataFrame(rows)
     labels = np.zeros(len(frame), dtype=int)
@@ -755,8 +705,8 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
     assert [(item.position, item.year) for item in selections] == [
         ("First", 2007), ("Last", 2024)
     ]
-    assert "First · 2007 · sl" in html
-    assert "Last · 2024 · sr" in html
+    assert "First · 2007" in html and "2007-06-01 · sl" in html
+    assert "Last · 2024" in html and "2024-06-01 · sr" in html
     assert "2007 discusses" in html and "2024 discusses" in html
 
 
@@ -1167,154 +1117,3 @@ def test_score_band_labels() -> None:
     assert score_band(0.299) == "high"
     assert score_band(0.30) == "very high"
     assert score_band(0.50) == "very high"
-
-
-def test_word_index_config_changes_when_target_rules_or_inputs_change(tmp_path: Path) -> None:
-    raw = tmp_path / "ml-kw-match-00.csv"
-    raw.write_text("a\n1\n", encoding="utf-8")
-    targets = tmp_path / "targets.txt"
-    targets.write_text("+zda:concept=zda\n", encoding="utf-8")
-
-    config_v1 = ml_core.word_index_config(
-        inputs=[raw],
-        cleaned_outputs=[tmp_path / "cleaned.csv"],
-        keep_cleaned=False,
-        rule_set=load_target_rules(targets),
-    )
-    targets.write_text(
-        "+zda:concept=zda\n+NATO:concept=nato,case=sensitive\n",
-        encoding="utf-8",
-    )
-    config_v2 = ml_core.word_index_config(
-        inputs=[raw],
-        cleaned_outputs=[tmp_path / "cleaned.csv"],
-        keep_cleaned=False,
-        rule_set=load_target_rules(targets),
-    )
-    raw.write_text("a\n2\n", encoding="utf-8")
-    config_v3 = ml_core.word_index_config(
-        inputs=[raw],
-        cleaned_outputs=[tmp_path / "cleaned.csv"],
-        keep_cleaned=False,
-        rule_set=load_target_rules(targets),
-    )
-
-    assert stable_config_hash(config_v1) != stable_config_hash(config_v2)
-    assert stable_config_hash(config_v2) != stable_config_hash(config_v3)
-    assert "target_rules" in config_v1
-    config_filtered = ml_core.word_index_config(
-        inputs=[raw],
-        cleaned_outputs=[tmp_path / "cleaned.csv"],
-        keep_cleaned=False,
-        rule_set=load_target_rules(targets),
-        restrict_to_categories=True,
-    )
-    assert config_v3["restrict_to_categories"] is False
-    assert stable_config_hash(config_v3) != stable_config_hash(config_filtered)
-
-
-def test_tiny_fixture_runs_ingest_index_and_fake_embeddings(tmp_path: Path) -> None:
-    shards = []
-    for index, category, body in [
-        (0, "zda", "ZDA old"),
-        (1, "nato", "NATO new"),
-    ]:
-        shard = tmp_path / f"ml-kw-match-0{index}.cleaned.csv"
-        _keyword_frame(
-            [
-                {
-                    "uuid": f"d{index}",
-                    "published": f"2020-01-0{index + 1}T00:00:00.000Z",
-                    "categories": f"['{category}']",
-                    "title": category,
-                    "body": body,
-                }
-            ]
-        ).to_csv(shard, index=False)
-        shards.append(shard)
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-
-    assert ml_script.ingest_multilingual_keyword_shards(connection, shards) == 2
-    rule_set = rules_from_lines(["-*", "+zda:concept=zda", "+NATO:concept=nato,case=sensitive"])
-    index_config = ml_core.word_index_config(
-        inputs=shards,
-        cleaned_outputs=shards,
-        keep_cleaned=True,
-        rule_set=rule_set,
-    )
-    embedding_config = {
-        "model": "fake",
-        "embedding_dim": DEFAULT_EMBEDDING_DIM,
-        "context_radius": 64,
-    }
-    indexed, embedded = ml_core.run_multilingual_occurrence_pipeline(
-        connection,
-        rule_set=rule_set,
-        index_config=index_config,
-        embedding_config=embedding_config,
-        model_name="fake",
-        embedder=FakeOccurrenceEmbedder(),
-        batch_size=1,
-    )
-
-    assert indexed == 2
-    assert embedded == 2
-    embedded_count = connection.execute(
-        "SELECT count(*) FROM occurrence_embeddings"
-    ).fetchone()[0]
-
-    assert embedded_count == 2
-
-
-def test_script_no_embedding_indexes_without_embedding_rows(
-    tmp_path: Path,
-    monkeypatch,
-) -> None:
-    raw = tmp_path / "ml-kw-match-00.csv"
-    cleaned = tmp_path / "ml-kw-match-00.cleaned.csv"
-    db_path = tmp_path / "ml.duckdb"
-    targets = tmp_path / "targets.txt"
-    _keyword_frame(
-        [
-            {
-                "uuid": "d1",
-                "published": "2020-01-01T00:00:00.000Z",
-                "categories": "['zda']",
-                "title": "ZDA",
-                "body": "SAD and U.S.A.",
-            }
-        ]
-    ).to_csv(raw, index=False)
-    raw.replace(cleaned)
-    raw.write_text("placeholder\n", encoding="utf-8")
-    targets.write_text("-*\n+zda:concept=zda\n+sad:concept=zda\n+u.s.a.:concept=zda\n")
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "run_multilingual_senses.py",
-            "--input",
-            str(cleaned),
-            "--targets",
-            str(targets),
-            "--db",
-            str(db_path),
-            "--no-embedding",
-        ],
-    )
-
-    ml_script.main()
-
-    connection = duckdb.connect(str(db_path))
-    try:
-        occurrence_count = connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0]
-        occurrence_embedding_count = connection.execute(
-            "SELECT count(*) FROM occurrence_embeddings"
-        ).fetchone()[0]
-        assert occurrence_count == 2
-        assert occurrence_embedding_count == 0
-        assert load_step_state(connection, step_name="word-index") is not None
-        assert load_step_state(connection, step_name="occurrence-embedding") is None
-    finally:
-        connection.close()

@@ -124,11 +124,15 @@ def resolve_concepts(
     rule_set: TargetRuleSet,
     *,
     language: str | None = None,
-    restrict_to_categories: bool = False,
+    category_field: str | None = None,
     concepts: Collection[str] | None = None,
     table: str = CONCEPT_OCCURRENCES,
 ) -> int:
     """Create a temporary table of (concept, occurrence) rows for the rules.
+
+    With ``category_field``, a JSON path into document metadata such as
+    ``$.categories``, a concept only keeps occurrences in documents whose list
+    at that path contains the concept ID exactly.
 
     Columns: concept_id, occurrence_id, document_id, timestamp, char_start,
     char_end, group_id and representative, which is true for the earliest
@@ -217,15 +221,16 @@ def resolve_concepts(
         """
     )
 
-    if restrict_to_categories:
+    if category_field is not None:
         labels = [
             {"document_id": str(document_id), "concept_id": label}
             for document_id, categories in connection.execute(
                 """
-                SELECT d.document_id, d.metadata->>'categories'
+                SELECT d.document_id, json_extract_string(d.metadata, ?)
                 FROM documents d
                 WHERE d.document_id IN (SELECT DISTINCT document_id FROM _tracecc_candidates)
-                """
+                """,
+                [category_field],
             ).fetchall()
             for label in _parse_categories(categories)
         ]
@@ -264,9 +269,9 @@ def store_concept_rules(
     rule_set: TargetRuleSet,
     *,
     language: str | None = None,
-    restrict_to_categories: bool = False,
+    category_field: str | None = None,
 ) -> None:
-    """Remember the rules reports and embedding use when none are given."""
+    """Remember the rules and category field reports and embedding use by default."""
     invalidate_concept_occurrences(connection)
     record_step_state(
         connection,
@@ -274,22 +279,29 @@ def store_concept_rules(
         config={
             "rules": rule_set.as_config(),
             "language": language,
-            "restrict_to_categories": restrict_to_categories,
+            "category_field": category_field,
         },
     )
 
 
 def load_concept_rules(
     connection: duckdb.DuckDBPyConnection,
-) -> tuple[TargetRuleSet, str | None, bool]:
+) -> tuple[TargetRuleSet, str | None, str | None]:
+    """The stored rules, language and category field (None when unrestricted)."""
     stored = load_step_state(connection, step_name=CONCEPT_RULES_STEP)
     if stored is None:
         raise ResolutionError("no concept rules are stored; run occurrence indexing first")
     config = stored.config
+    if config.get("restrict_to_categories") and "category_field" not in config:
+        # Older states stored only a flag; the field must now be named explicitly.
+        raise ResolutionError(
+            "the stored rules restrict concepts to categories without naming the field; "
+            "rerun occurrence indexing with a category field"
+        )
     return (
         TargetRuleSet.from_config(config["rules"]),
         config.get("language"),
-        bool(config.get("restrict_to_categories", False)),
+        config.get("category_field"),
     )
 
 
@@ -297,26 +309,23 @@ def ensure_concept_occurrences(
     connection: duckdb.DuckDBPyConnection,
     *,
     rule_set: TargetRuleSet | None = None,
-    restrict_to_categories: bool | None = None,
 ) -> int:
     """Resolve concepts once per connection, by default with the stored rules.
 
-    Passing ``rule_set`` or ``restrict_to_categories`` always re-resolves.
+    Passing ``rule_set`` always re-resolves, with the stored category field.
     """
     exists = connection.execute(
         "SELECT count(*) FROM duckdb_tables() WHERE table_name = ? AND temporary",
         [CONCEPT_OCCURRENCES],
     ).fetchone()[0]
-    if exists and rule_set is None and restrict_to_categories is None:
+    if exists and rule_set is None:
         return int(
             connection.execute(f"SELECT count(*) FROM {CONCEPT_OCCURRENCES}").fetchone()[0]
         )
-    stored_rules, language, stored_restrict = load_concept_rules(connection)
+    stored_rules, language, category_field = load_concept_rules(connection)
     return resolve_concepts(
         connection,
         rule_set if rule_set is not None else stored_rules,
         language=language,
-        restrict_to_categories=(
-            stored_restrict if restrict_to_categories is None else restrict_to_categories
-        ),
+        category_field=category_field,
     )

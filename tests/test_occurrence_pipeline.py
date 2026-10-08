@@ -1041,7 +1041,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
         id_col="document_id",
         text_col="text",
         timestamp_col="timestamp",
-        metadata_cols=["title", "media_name", "language"],
+        title_col="title",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
     embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake")
@@ -1054,14 +1054,22 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
         end="2020-01-02",
         limit=1,
         context_words=2,
+        show_fields=["$.media_name", "$.language"],
     )
 
     assert occurrence_count == 1
     assert contexts.iloc[0]["display_snippet"] == "two three alpha four five"
     assert contexts.iloc[0]["snippet"] == "zero one two three alpha four five six seven eight"
     assert contexts.iloc[0]["title"] == "Debug title"
-    assert contexts.iloc[0]["media_name"] == "Debug outlet"
-    assert contexts.iloc[0]["language"] == "sl"
+    assert contexts.iloc[0]["$.media_name"] == "Debug outlet"
+    assert contexts.iloc[0]["$.language"] == "sl"
+    assert "media_name" not in sample_occurrence_contexts(
+        connection,
+        prepare_report_inputs(connection),
+        concept_id="alpha",
+        start="2020-01-01",
+        end="2020-01-02",
+    ).columns.str.cat()
 
 
 def test_occurrence_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: Path) -> None:

@@ -267,7 +267,10 @@ def test_category_filter_is_opt_in_and_needs_no_reindexing(
 
     def resolved(restrict: bool) -> list[tuple[str, str]]:
         resolve_concepts(
-            connection, rules, language=language, restrict_to_categories=restrict
+            connection,
+            rules,
+            language=language,
+            category_field="$.categories" if restrict else None,
         )
         return connection.execute(
             "SELECT document_id, concept_id FROM concept_occurrences "
@@ -295,7 +298,7 @@ def test_disabled_category_filter_ignores_malformed_metadata(tmp_path: Path) -> 
     run_occurrence_indexing_pipeline(connection, rules)
     assert resolve_concepts(connection, rules) == 1
     with pytest.raises(TargetRuleError, match="categories must be a list of strings"):
-        resolve_concepts(connection, rules, restrict_to_categories=True)
+        resolve_concepts(connection, rules, category_field="$.categories")
 
 
 def test_rule_changes_keep_existing_vectors(tmp_path: Path) -> None:

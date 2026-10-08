@@ -71,3 +71,122 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
     assert result.exit_code == 1
     assert "1 representative occurrence(s) have no vector: tesla (1)" in result.output
     assert not (tmp_path / "r.html").exists()
+
+
+def _keyword_corpus(tmp_path):
+    import pandas as pd
+
+    corpus = tmp_path / "keywords.parquet"
+    pd.DataFrame(
+        {
+            "uuid": ["a", "b", "c"],
+            "published": ["2020-01-01T10:00:00.000Z", "", "not a date"],
+            "created": ["2019-01-01", "2020-02-02T00:00:00Z", "2020-03-03"],
+            "categories": ["['tesla']", "['other']", "[]"],
+            "media_name": ["Delo", "Večer", None],
+            "title": ["Tesla", "", None],
+            "body": ["Tesla in Europe.", "Tesla again.", None],
+        }
+    ).to_parquet(corpus)
+    return corpus
+
+
+def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
+    import json
+
+    import duckdb
+
+    from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
+
+    db = tmp_path / "trace.duckdb"
+    corpus = _keyword_corpus(tmp_path)
+    targets = tmp_path / "targets.txt"
+    targets.write_text("-*\n+tesla:concept=tesla\n", encoding="utf-8")
+    runner = CliRunner()
+
+    ingested = runner.invoke(
+        app,
+        [
+            "ingest", str(corpus), "--db", str(db), "--id-col", "uuid", "--title-col", "title",
+            "--text-col", "body", "--timestamp-col", "published", "--timestamp-col", "created",
+        ],
+    )
+    unchecked = runner.invoke(app, ["index", "--db", str(db), "--targets", str(targets),
+                                    "--check-config"])
+    indexed = runner.invoke(
+        app,
+        ["index", "--db", str(db), "--targets", str(targets), "--no-progress",
+         "--category-field", "$.categories"],
+    )
+    current = runner.invoke(
+        app,
+        ["index", "--db", str(db), "--targets", str(targets), "--check-config",
+         "--category-field", "$.categories"],
+    )
+    changed = runner.invoke(app, ["index", "--db", str(db), "--targets", str(targets),
+                                  "--check-config"])
+    embed_check = runner.invoke(app, ["embed", "--db", str(db), "--check-config"])
+
+    assert ingested.exit_code == 0, ingested.output
+    assert "Ingested 3 documents" in ingested.output
+    assert unchecked.output.strip() == "index config: missing"
+    assert indexed.exit_code == 0, indexed.output
+    assert current.output.strip() == "index config: current"
+    assert changed.output.strip() == "index config: changed"
+    assert embed_check.output.strip() == "embedding config: missing"
+    connection = duckdb.connect(str(db))
+    rows = connection.execute(
+        "SELECT document_id, title, body, timestamp, metadata FROM documents ORDER BY 1"
+    ).fetchall()
+    # Published wins, created is the fallback; ID, title and text stay out of metadata.
+    assert [(row[0], row[1], row[2], str(row[3])) for row in rows] == [
+        ("a", "Tesla", "Tesla in Europe.", "2020-01-01 10:00:00"),
+        ("b", None, "Tesla again.", "2020-02-02 00:00:00"),
+        ("c", None, "", "2020-03-03 00:00:00"),
+    ]
+    assert set(json.loads(rows[0][4])) == {"published", "created", "categories", "media_name"}
+    ensure_concept_occurrences(connection)
+    # The stored category field keeps only documents listing the concept.
+    assert connection.execute(
+        f"SELECT document_id FROM {CONCEPT_OCCURRENCES}"
+    ).fetchall() == [("a",)]
+    connection.close()
+
+
+def test_embed_refuses_an_unindexed_database(tmp_path) -> None:
+    result = CliRunner().invoke(app, ["embed", "--db", str(tmp_path / "empty.duckdb")])
+
+    assert result.exit_code == 1
+    assert "no occurrences are indexed" in result.output
+
+
+def test_embedding_device_names_normalize_cuda_ordinals() -> None:
+    from tracecc.cli import embedding_device_names
+
+    assert embedding_device_names("0,1,cuda:2,cpu") == ["cuda:0", "cuda:1", "cuda:2", "cpu"]
+    assert embedding_device_names("") == []
+
+
+def test_legacy_category_flag_must_name_a_field(tmp_path) -> None:
+    import duckdb
+    import pytest
+
+    from tracecc.db import ensure_schema
+    from tracecc.pipeline_state import record_step_state
+    from tracecc.resolution import CONCEPT_RULES_STEP, ResolutionError, load_concept_rules
+    from tracecc.rules import rules_from_lines
+
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    record_step_state(
+        connection,
+        step_name=CONCEPT_RULES_STEP,
+        config={
+            "rules": rules_from_lines(["+a:concept=a"]).as_config(),
+            "language": None,
+            "restrict_to_categories": True,
+        },
+    )
+
+    with pytest.raises(ResolutionError, match="without naming the field"):
+        load_concept_rules(connection)
