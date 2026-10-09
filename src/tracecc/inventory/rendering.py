@@ -32,7 +32,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
         _metric_chip(
             "NMI(B;S)",
             f"{change_score.nmi_bin_sense:.4f}",
-            "Normalized mutual information between ordering bins and senses: how much "
+            "Normalized mutual information between axis bins and senses: how much "
             "knowing the bin of an occurrence tells you about its sense. Minor senses "
             "beyond the top 10 are aggregated into an 'other' bucket.",
         ),
@@ -62,7 +62,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
         _metric_chip(
             "change type",
             change_score.dominant_change_type,
-            "Ordering diagnostic with the largest advantage over its bin-shuffle null "
+            "Axis diagnostic with the largest advantage over its bin-shuffle null "
             "(z >= 2), among supported senses (>= 5% of occurrences): early-late "
             "redistribution, sense emergence, or concentration in few bins. When null "
             "variance is zero (including disabled permutations), the excess must exceed "
@@ -94,7 +94,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
     return "\n".join(
         [
             '<section class="senseInventory binnedSenseInventory">',
-            "<h4>Sense mix over the ordering</h4>",
+            "<h4>Sense mix over the axis</h4>",
             '<div class="senseInventoryIntro">',
             f'<p class="inventorySampling">{html_escape(sampling_note)}</p>',
             '<div class="chipGrid">',
@@ -105,7 +105,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             '<div class="binnedSensePlot">',
             (
                 f'<img src="{inventory.plot_uri}" '
-                f'alt="Sense mix over the ordering for {html_escape(inventory.concept_id)}">'
+                f'alt="Sense mix over the axis for {html_escape(inventory.concept_id)}">'
             ),
             f'<p class="plotCaption">Plotted: {html_escape(inventory.bucket_label)}.</p>',
             "</div>",
@@ -218,7 +218,7 @@ def _render_binned_community_row(community: BinnedCommunitySummary) -> str:
             '<div class="binnedSensePlot">',
             (
                 f'<img src="{community.plot_uri}" '
-                f'alt="{html_escape(community.label)} over the ordering">'
+                f'alt="{html_escape(community.label)} over the axis">'
                 if community.plot_uri
                 else ""
             ),

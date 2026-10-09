@@ -19,6 +19,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from tracecc.axis import parse_axis  # noqa: E402
 from tracecc.db import connect  # noqa: E402
 from tracecc.embeddings import TransformerSpanEmbedder  # noqa: E402
 from tracecc.indexing import run_occurrence_indexing_pipeline  # noqa: E402
@@ -28,7 +29,6 @@ from tracecc.occurrence_pipeline import (  # noqa: E402
     DEFAULT_EMBEDDING_DIM,
     embed_word_occurrences,
 )
-from tracecc.ordering import parse_ordering  # noqa: E402
 from tracecc.progress import progress_iter  # noqa: E402
 from tracecc.report_data import concepts_observed_in_periods, prepare_report_inputs  # noqa: E402
 from tracecc.rules import rules_from_lines  # noqa: E402
@@ -326,7 +326,7 @@ def build_comparisons(
     try:
         # Each sentence is dated only by its year; year bins compare whole years.
         inputs = prepare_report_inputs(
-            connection, ordering=parse_ordering("$.source_year:date"), bins="1Y"
+            connection, axis=parse_axis("$.source_year:date"), bins="1Y"
         )
         lemmas = concepts_observed_in_periods(
             connection,

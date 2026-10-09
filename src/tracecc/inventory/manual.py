@@ -1,8 +1,8 @@
 """Manual comparison of a concept's senses between baseline and current periods.
 
-Periods are on the report ordering: inclusive date ranges (``start_date``,
-``end_date``) for date orderings, which select whole bins, or inclusive position
-ranges (``start_position``, ``end_position``) for position orderings, which
+Periods are on the report axis: inclusive date ranges (``start_date``,
+``end_date``) for date axes, which select whole bins, or inclusive position
+ranges (``start_position``, ``end_position``) for position axes, which
 never pass through dates.
 """
 
@@ -23,7 +23,7 @@ from tracecc.report_data import ReportInputs, occurrence_vectors
 
 @dataclass(frozen=True)
 class SelectedInterval:
-    """A half-open period: dates, or positions for position orderings."""
+    """A half-open period: dates, or positions for position axes."""
 
     start: pd.Timestamp | int
     end: pd.Timestamp | int
@@ -116,7 +116,7 @@ def analyze_manual_selection(
     snippet_context_words: int = 12,
     seed: int = 13,
 ) -> ManualSenseAnalysis:
-    """Analyze manually selected baseline/current periods on the report ordering."""
+    """Analyze manually selected baseline/current periods on the report axis."""
     baseline = merge_intervals(baseline_periods, positions=inputs.is_position)
     current = merge_intervals(current_periods, positions=inputs.is_position)
     if not baseline:

@@ -1,4 +1,4 @@
-"""Change scores between ordering bins and senses, with permutation diagnostics.
+"""Change scores between axis bins and senses, with permutation diagnostics.
 
 Every occurrence carries the report bin it falls in (``bin``, a sortable key);
 scores compare those bins, whether they are calendar or corpus-order bins.
@@ -411,7 +411,7 @@ def _dominant_change_type(
         for label, value, mean, std in diagnostics
     ]
     best_z, _, best_label = max(scored, key=lambda item: (item[0], item[1]))
-    return best_label if best_z >= MIN_DIAGNOSTIC_Z else "weak dependence on the ordering"
+    return best_label if best_z >= MIN_DIAGNOSTIC_Z else "weak dependence on the axis"
 
 
 def score_band(score: float) -> str:

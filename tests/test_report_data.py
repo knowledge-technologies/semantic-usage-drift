@@ -8,11 +8,11 @@ import pandas as pd
 import pytest
 from refactor_fixture import build_fixture_database
 
+from tracecc.axis import ReportAxisError, parse_axis, parse_filter
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
 from tracecc.inventory.communities import _example_label
-from tracecc.ordering import ReportOrderingError, parse_filter, parse_ordering
 from tracecc.report_data import (
     MissingVectorsError,
     concepts_observed_in_periods,
@@ -71,16 +71,16 @@ def _reprint_connection(tmp_path: Path, *, embed: bool = True) -> duckdb.DuckDBP
     return connection
 
 
-PUB_DATE = parse_ordering('$."pub.date"')
-TIMESTAMP = parse_ordering("$.timestamp:date")
+PUB_DATE = parse_axis('$."pub.date"')
+TIMESTAMP = parse_axis("$.timestamp:date")
 
 
-def test_date_ordering_dates_each_group_by_its_representative(tmp_path: Path) -> None:
+def test_date_axis_dates_each_group_by_its_representative(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
 
-    inputs = prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
+    inputs = prepare_report_inputs(connection, axis=TIMESTAMP, bins="1M")
 
-    assert inputs.ordering.spec == "$.timestamp:date"
+    assert inputs.axis.spec == "$.timestamp:date"
     assert [row[:3] for row in _observations(connection)] == [
         ("c", "original", "original"),
         ("c", "lone", "lone"),
@@ -103,7 +103,7 @@ def test_metadata_path_dates_groups_by_earliest_member_but_keeps_the_vector(
 ) -> None:
     connection = _reprint_connection(tmp_path)
 
-    inputs = prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
+    inputs = prepare_report_inputs(connection, axis=PUB_DATE, bins="1M")
 
     # The reprint's earlier date dates the group; the original keeps supplying the vector.
     assert _observations(connection) == [("c", "original", "reprint", "2019-12")]
@@ -136,7 +136,7 @@ def test_reports_refuse_representatives_without_vectors(tmp_path: Path) -> None:
     )
 
     with pytest.raises(MissingVectorsError, match=r"1 representative .* no vector: c \(1\)"):
-        prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
+        prepare_report_inputs(connection, axis=TIMESTAMP, bins="1M")
     # A group with no usable coordinate needs no vector.
     connection.execute("DELETE FROM occurrence_embeddings")
     connection.execute(
@@ -146,12 +146,12 @@ def test_reports_refuse_representatives_without_vectors(tmp_path: Path) -> None:
         WHERE document_id = 'original'
         """
     )
-    inputs = prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
+    inputs = prepare_report_inputs(connection, axis=PUB_DATE, bins="1M")
     assert observed_concepts(connection, inputs) == ["c"]
     with pytest.raises(MissingVectorsError):
-        prepare_report_inputs(connection, ordering=TIMESTAMP, concepts=["c"])
+        prepare_report_inputs(connection, axis=TIMESTAMP, concepts=["c"])
     assert prepare_report_inputs(
-        connection, ordering=TIMESTAMP, concepts=["other"]
+        connection, axis=TIMESTAMP, concepts=["other"]
     ).groups_without_value == 0
 
 
@@ -159,7 +159,7 @@ def test_fixture_reports_count_each_group_once() -> None:
     connection = duckdb.connect(":memory:")
     build_fixture_database(connection)
 
-    inputs = prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
+    inputs = prepare_report_inputs(connection, axis=TIMESTAMP, bins="1M")
 
     groups = dict(
         connection.execute(
@@ -224,9 +224,9 @@ def test_dates_are_read_wall_clock_from_metadata_at_report_time(tmp_path: Path) 
         """
     )
 
-    # Without an ordering, reports use position.
+    # Without an axis, reports use position.
     assert prepare_report_inputs(connection).kind == "position"
-    inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.published"), bins="1M")
+    inputs = prepare_report_inputs(connection, axis=parse_axis("$.published"), bins="1M")
 
     assert [row[2:] for row in _observations(connection)] == [("a", "2020-03"), ("b", "2020-04")]
     assert "Timezone: dates are read wall-clock" in "\n".join(inputs.summary_lines())
@@ -298,7 +298,7 @@ def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path
         ]
     )
     # Within May, a is earlier by position than b although b has the earlier day.
-    month = prepare_report_inputs(connection, ordering=parse_ordering("$.date"), bins="1M")
+    month = prepare_report_inputs(connection, axis=parse_axis("$.date"), bins="1M")
     assert _coordinates(connection) == [("a", "a", "2020-05", "2020-05-20", "2020-05-20", True)]
     assert month.groups_without_value == 0
     before = _state(connection)
@@ -306,12 +306,12 @@ def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path
         month.summary_lines()
     )
     # A year report uses the year-only copy; position still breaks the tie.
-    prepare_report_inputs(connection, ordering=parse_ordering("$.date"), bins="1Y")
+    prepare_report_inputs(connection, axis=parse_axis("$.date"), bins="1Y")
     assert _coordinates(connection) == [("a", "a", "2020", "2020-05-20", "2020-05-20", True)]
     # A filter excluding the embedded member keeps its vector; an eligible
     # member supplies the coordinate and the passage keeps its own value.
     filtered = prepare_report_inputs(
-        connection, ordering=parse_ordering("$.date"), filters=[parse_filter("$.source=y")],
+        connection, axis=parse_axis("$.date"), filters=[parse_filter("$.source=y")],
         bins="1M",
     )
     assert _coordinates(connection) == [("a", "b", "2020-05", "2020-05-03", "2020-05-20", False)]
@@ -334,7 +334,7 @@ def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path
         ("c", False, True, True, "2020-06"),
         ("d", False, True, False, None),
     ]
-    # Position orderings date the group by its earliest eligible member.
+    # Position axes date the group by its earliest eligible member.
     prepare_report_inputs(connection, filters=[parse_filter("$.source=y")], bins="2")
     assert connection.execute(
         "SELECT embedding_document_id, coordinate_document_id, coordinate_position, bin_label "
@@ -356,7 +356,7 @@ def test_filters_drop_groups_without_an_eligible_member(tmp_path: Path) -> None:
     )
 
     inputs = prepare_report_inputs(
-        connection, ordering=parse_ordering("$.date:date"), filters=[parse_filter("$.source=y")]
+        connection, axis=parse_axis("$.date:date"), filters=[parse_filter("$.source=y")]
     )
 
     assert [row[:2] for row in _coordinates(connection)] == [("b", "b")]
@@ -368,9 +368,9 @@ def test_filters_drop_groups_without_an_eligible_member(tmp_path: Path) -> None:
     )
     assert "Excluded concept groups without a usable value: 1 of 3." in summary
     assert "Concept groups with no member passing the filters: 1 of 3." in summary
-    with pytest.raises(ReportOrderingError, match="of 3 groups, 3 have no member passing"):
+    with pytest.raises(ReportAxisError, match="of 3 groups, 3 have no member passing"):
         prepare_report_inputs(
-            connection, ordering=parse_ordering("$.date:date"),
+            connection, axis=parse_axis("$.date:date"),
             filters=[parse_filter("$.source=z")],
         )
 
@@ -408,7 +408,7 @@ def test_position_periods_select_positions_and_date_periods_whole_bins(tmp_path:
             connection, inputs, concept_id="c",
             start=pd.Timestamp("2020-01-01"), end=pd.Timestamp("2020-02-01"),
         )
-    dated = prepare_report_inputs(connection, ordering=TIMESTAMP, bins="3M")
+    dated = prepare_report_inputs(connection, axis=TIMESTAMP, bins="3M")
     with pytest.raises(ValueError, match="not a boundary of 3M bins"):
         occurrence_vectors(connection, dated, concept_id="c", start="2020-02-01", end="2020-04-01")
     assert occurrence_vectors(
@@ -418,7 +418,7 @@ def test_position_periods_select_positions_and_date_periods_whole_bins(tmp_path:
 
 def test_a_corrected_date_reimported_under_its_id_keeps_vectors(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
-    prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
+    prepare_report_inputs(connection, axis=PUB_DATE, bins="1M")
     assert [row[1] for row in _observations(connection)] == ["original"]
     vectors = _state(connection)[-1]
 
@@ -433,7 +433,7 @@ def test_a_corrected_date_reimported_under_its_id_keeps_vectors(tmp_path: Path) 
     ).to_csv(corrected, index=False)
     ingest_corpus(connection, corrected, id_col="document_id", text_col="text")
 
-    prepare_report_inputs(connection, ordering=PUB_DATE, bins="1M")
+    prepare_report_inputs(connection, axis=PUB_DATE, bins="1M")
     assert [row[1:] for row in _observations(connection)] == [
         ("original", "reprint", "2019-12"),
         ("lone", "lone", "2020-02"),
@@ -451,17 +451,17 @@ def test_date_axis_shows_only_the_bins_included_concepts_reach(tmp_path: Path) -
         ]
     )
 
-    inputs = prepare_report_inputs(connection, ordering=parse_ordering("$.date"), bins="3M")
+    inputs = prepare_report_inputs(connection, axis=parse_axis("$.date"), bins="3M")
 
-    assert inputs.axis.labels == ("2020-Q1", "2020-Q2", "2020-Q3")
-    assert inputs.axis.keys == (2020 * 4, 2020 * 4 + 1, 2020 * 4 + 2)
+    assert inputs.analysis_axis.labels == ("2020-Q1", "2020-Q2", "2020-Q3")
+    assert inputs.analysis_axis.keys == (2020 * 4, 2020 * 4 + 1, 2020 * 4 + 2)
     # Position axes keep every bin over the documents passing the filters.
-    assert len(prepare_report_inputs(connection, bins="4").axis.keys) == 4
+    assert len(prepare_report_inputs(connection, bins="4").analysis_axis.keys) == 4
 
 
 def test_a_later_import_with_an_earlier_date_moves_the_group(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
-    prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
+    prepare_report_inputs(connection, axis=TIMESTAMP, bins="1M")
     assert _observations(connection)[0][1:] == ("original", "original", "2020-01")
     vectors = _state(connection)[-1]
 
@@ -472,7 +472,7 @@ def test_a_later_import_with_an_earlier_date_moves_the_group(tmp_path: Path) -> 
     ingest_corpus(connection, later, id_col="document_id", text_col="text")
     run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+climate:concept=c"]))
 
-    prepare_report_inputs(connection, ordering=TIMESTAMP, bins="1M")
+    prepare_report_inputs(connection, axis=TIMESTAMP, bins="1M")
     # The group keeps its vector-bearing original and is now dated by the new copy.
     assert _observations(connection)[0][1:] == ("original", "late-reprint", "2019-11")
     assert _state(connection)[-1] == vectors

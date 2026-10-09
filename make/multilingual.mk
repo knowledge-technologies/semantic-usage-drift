@@ -28,7 +28,7 @@ ML_SENSE_REPORT_ARGS = \
 	--context-words $(ML_SENSE_CONTEXT_WORDS) \
 	--bins $(ML_SENSE_BINS) \
 	--null-permutations $(ML_SENSE_NULL_PERMUTATIONS) \
-	--ordering '$$.canonical_date:date' \
+	--axis '$$.canonical_date:date' \
 	$(foreach field,$(ML_SENSE_SHOW_FIELDS),--show-field '$(field)') \
 	--title "$(ML_SENSE_REPORT_TITLE)"
 ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
@@ -59,7 +59,7 @@ ML_EMBED_SOURCES := \
 ML_REPORT_SOURCES := \
 	src/tracecc/cli.py \
 	$(wildcard src/tracecc/inventory/*.py) \
-	src/tracecc/ordering.py \
+	src/tracecc/axis.py \
 	src/tracecc/report_data.py \
 	src/tracecc/resolution.py
 

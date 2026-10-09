@@ -15,7 +15,8 @@ def test_sense_report_help_uses_document_embedding_run() -> None:
     result = CliRunner().invoke(app, ["sense-report", "--help"])
 
     assert result.exit_code == 0
-    assert "Render a sense-cluster report over the report ordering" in result.stdout
+    assert "Render a sense-cluster report over the report axis" in result.stdout
+    assert "--axis" in result.stdout and "--ordering" not in result.stdout
     assert "--bins" in result.stdout and "--ranking-bin" not in result.stdout
 
 
@@ -67,7 +68,7 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
     result = CliRunner().invoke(
         app,
         ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html"),
-         "--targets", str(targets), "--ordering", "$.date:date"],
+         "--targets", str(targets), "--axis", "$.date:date"],
     )
 
     assert result.exit_code == 1
@@ -113,10 +114,10 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
             "--text-col", "body",
         ],
     )
-    bad_ordering = runner.invoke(
+    bad_axis = runner.invoke(
         app,
         ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html"),
-         "--ordering", "$.x:weekday"],
+         "--axis", "$.x:weekday"],
     )
     position_report = runner.invoke(
         app, ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html")]
@@ -138,8 +139,8 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
 
     assert ingested.exit_code == 0, ingested.output
     assert "Ingested 3 documents" in ingested.output
-    assert bad_ordering.exit_code == 2
-    assert "Unknown ordering type" in bad_ordering.output
+    assert bad_axis.exit_code == 2
+    assert "Unknown axis type" in bad_axis.output
     assert unchecked.output.strip() == "index config: missing"
     assert indexed.exit_code == 0, indexed.output
     assert current.output.strip() == "index config: current"
@@ -162,7 +163,7 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
         "media_name": None,
     }
     connection.close()
-    # Without --ordering a report uses position; before indexing it stops clearly.
+    # Without --axis a report uses position; before indexing it stops clearly.
     assert position_report.exit_code == 1
     assert "no concept rules are stored" in position_report.output
     connection = duckdb.connect(str(db))
@@ -218,7 +219,7 @@ def test_legacy_category_restriction_requires_reindexing(tmp_path, legacy) -> No
         load_concept_rules(connection)
 
 
-def test_sense_report_states_its_ordering_filters_and_exclusions(tmp_path) -> None:
+def test_sense_report_states_its_axis_filters_and_exclusions(tmp_path) -> None:
     import duckdb
     from refactor_fixture import build_fixture_database
 
@@ -232,7 +233,7 @@ def test_sense_report_states_its_ordering_filters_and_exclusions(tmp_path) -> No
         app,
         [
             "sense-report", "--db", str(db), "--out", str(out),
-            "--ordering", '$."publication date"', "--bins", "3M",
+            "--axis", '$."publication date"', "--bins", "3M",
             "--filter", "$.source=Morning Post,Daily Echo,Evening Herald",
             "--null-permutations", "0",
         ],
@@ -276,7 +277,7 @@ def test_position_sense_report_uses_corpus_order_bins_and_warns_about_files(tmp_
     assert 'class="exampleTimestamp">position ' in html
     assert "2020-0" not in re.sub(r'src="data:[^"]*"', "", html)
     assert bad_bins.exit_code == 1
-    assert "position orderings take a count" in bad_bins.output
+    assert "position axes take a count" in bad_bins.output
 
 
 @pytest.mark.parametrize("command", ["embed", "sense-report"])

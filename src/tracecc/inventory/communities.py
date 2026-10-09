@@ -202,7 +202,7 @@ def _optional_int(value: object) -> int | None:
 
 
 def _example_label(row: pd.Series) -> str:
-    """The passage's own ordering value, and the coordinate source when it differs.
+    """The passage's own axis value, and the coordinate source when it differs.
 
     Rows from the report data layer carry raw values and positions and say
     whether the passage's own document passes the report filters; bare frames

@@ -101,7 +101,7 @@ The core package lives under `src/tracecc`:
   mean. If null variance is zero (including `--null-permutations 0`), they instead
   require an excess greater than 0.01 and describe effect size rather than
   statistical significance.
-- `ordering.py` interprets corpus metadata for a report: it parses the ordering
+- `axis.py` interprets corpus metadata for a report: it parses the axis
   and filters and gives every document passing the filters its value and bin
   (calendar bins of whole months or years, or equal-width position bins).
 - `report_data.py` holds every query reports read occurrences through. It
@@ -156,7 +156,7 @@ make ml-run      # run all of the above
 
 The cleaner drops rows whose published and created dates are more than six
 months apart and adds `canonical_date` (published, else created). The report
-target passes `--ordering '$.canonical_date:date'`.
+target passes `--axis '$.canonical_date:date'`.
 
 Important defaults can be overridden on the command line or in `.config.mk`:
 
@@ -195,7 +195,7 @@ tracecc index --db data/ml_keyword_senses.duckdb --targets data/ml_kw_targets.tx
 tracecc embed --db data/ml_keyword_senses.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
   --embedding-devices 0,1
 tracecc sense-report --db data/ml_keyword_senses.duckdb --out report.html \
-  --ordering '$.canonical_date:date' \
+  --axis '$.canonical_date:date' \
   --show-field '$.media_name' --show-field '$.language'
 ```
 
@@ -354,17 +354,18 @@ tracecc ingest part-1.csv part-2.csv --db trace.duckdb --restart
 tracecc index --db trace.duckdb --targets targets.txt
 tracecc embed --db trace.duckdb --model /path/to/model
 tracecc sense-report --db trace.duckdb --out reports/sense_report.html \
-  --ordering '$.published:date'
+  --axis '$.published:date'
 ```
 
 `--title-col` names an optional title column, which is model input like the text.
 Every other column is kept as metadata under its original name; dates are not
 parsed at ingestion. Each new document ID gets the next ingestion position, kept
-when the ID is updated. Ordering is a report setting: `sense-report --ordering`
+when the ID is updated. The axis is a report setting: `sense-report --axis`
 takes `position` (the default) or a metadata JSON path such as `'$.published'`.
-A path is a date ordering when most of its non-empty values parse as dates
+A path is a date axis when most of its non-empty values parse as dates
 (date-times, dates, `1923-05` or `1923`); `:date` forces it, and category
-orderings are not supported yet. Dates are read wall-clock, ignoring offsets.
+axes are not supported yet. Dates are read wall-clock, ignoring offsets.
+`--axis` replaces the former `--ordering` option; update existing commands.
 `--bins` sets the analysis bins: for dates a size such as `1M`, `3M` (the
 default), `6M`, `1Y` or `2Y`, counted from a fixed calendar epoch so bins never
 shift with the data (`3M` are quarters, `2Y` are 2018-2019, 2020-2021, ...);

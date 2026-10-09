@@ -2,8 +2,8 @@
 
 Report coordinates come from two prepared layers; documents store no date:
 
-- document coordinates (``tracecc.ordering``): every document passing the
-  report filters with its raw value, precision and bin on the report ordering;
+- document coordinates (``tracecc.axis``): every document passing the
+  report filters with its raw value, precision and bin on the report axis;
 - observations keyed by ``(concept_id, near_duplicate_id)``: one per concept and
   near-duplicate group, carrying the embedding occurrence (the group's concept
   representative, whose vector the group contributes, fixed before any report
@@ -30,19 +30,19 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from tracecc.db import warn_if_import_incomplete
-from tracecc.ordering import (
+from tracecc.axis import (
     DOCUMENT_COORDINATES,
-    POSITION_ORDERING,
+    POSITION_AXIS,
     TIMEZONE_POLICY,
     AnalysisAxis,
+    Axis,
     Bins,
     DocumentCoordinates,
-    Ordering,
+    ReportAxisError,
     ReportFilter,
-    ReportOrderingError,
     resolve_document_coordinates,
 )
+from tracecc.db import warn_if_import_incomplete
 from tracecc.resolution import (
     CONCEPT_MEMBERS,
     CONCEPT_OCCURRENCES,
@@ -96,8 +96,8 @@ class ReportInputs:
     members: str = REPORT_GROUP_MEMBERS
 
     @property
-    def ordering(self) -> Ordering:
-        return self.coordinates.ordering
+    def axis(self) -> Axis:
+        return self.coordinates.axis
 
     @property
     def kind(self) -> str:
@@ -108,13 +108,13 @@ class ReportInputs:
         return self.coordinates.kind == "position"
 
     @property
-    def axis(self) -> AnalysisAxis:
-        return self.coordinates.axis
+    def analysis_axis(self) -> AnalysisAxis:
+        return self.coordinates.analysis_axis
 
     def summary_lines(self) -> list[str]:
         """The report settings and exclusions, one plain-text statement per line."""
         coordinates = self.coordinates
-        lines = [f"Ordering {coordinates.ordering.spec}: {coordinates.kind_reason}."]
+        lines = [f"Axis: {coordinates.axis.spec}: {coordinates.kind_reason}."]
         if coordinates.kind == "position":
             edges = ", ".join(f"{edge:,}" for edge in coordinates.position_edges)
             lines.append(
@@ -125,7 +125,7 @@ class ReportInputs:
                 lines.append(
                     f"Warning: corpus order mixes {coordinates.source_files} source files; "
                     "file order can be arbitrary and is not evidence of chronology. "
-                    "Prefer a date ordering or reorder positions by a field."
+                    "Prefer a date axis or reorder positions by a field."
                 )
         else:
             lines.append(
@@ -177,30 +177,30 @@ _EXCLUSIONS = {
 def prepare_report_inputs(
     connection: duckdb.DuckDBPyConnection,
     *,
-    ordering: Ordering | None = None,
+    axis: Axis | None = None,
     concepts: Collection[str] | None = None,
     bins: Bins | str | None = None,
     filters: Sequence[ReportFilter] = (),
 ) -> ReportInputs:
     """Resolve document coordinates and per-group observations for a report.
 
-    ``ordering`` defaults to position. ``bins`` is the bin size (``3M``,
+    ``axis`` defaults to position. ``bins`` is the bin size (``3M``,
     ``1Y``, ... for dates, default 3M; a count of equal-width bins for
     positions, default 20); values are compared at that bin. ``filters``
     select eligible members. ``concepts`` limits observations to those
     concepts. Concepts are resolved with the stored rules unless the caller
     already resolved them on this connection. Raises
-    ``ReportOrderingError`` for orderings reports cannot use and
+    ``ReportAxisError`` for axes reports cannot use and
     ``MissingVectorsError`` when an observation's embedding occurrence has no
     vector.
     """
-    if ordering is None:
-        ordering = POSITION_ORDERING
+    if axis is None:
+        axis = POSITION_AXIS
     incomplete = warn_if_import_incomplete(connection)
     ensure_concept_occurrences(connection)
     coordinates = resolve_document_coordinates(
         connection,
-        ordering,
+        axis,
         bins=bins,
         filters=filters,
     )
@@ -239,7 +239,7 @@ def prepare_report_inputs(
             FROM {REPORT_GROUP_MEMBERS}
             GROUP BY ALL
         )
-        SELECT r.concept_id, r.near_duplicate_id, $kind AS ordering_kind,
+        SELECT r.concept_id, r.near_duplicate_id, $kind AS axis_kind,
                k.bin, k.bin_label, k.bin_start, k.bin_end,
                r.occurrence_id AS embedding_occurrence_id,
                r.document_id AS embedding_document_id,
@@ -260,7 +260,7 @@ def prepare_report_inputs(
         WHERE r.representative
           AND ($concepts::TEXT[] IS NULL OR list_contains($concepts::TEXT[], r.concept_id))
         """,
-        {"concepts": wanted, "kind": coordinates.kind, "path": ordering.path},
+        {"concepts": wanted, "kind": coordinates.kind, "path": axis.path},
     )
     groups, filtered, without_value = connection.execute(
         f"""
@@ -272,15 +272,15 @@ def prepare_report_inputs(
     connection.execute(f"DELETE FROM {REPORT_OBSERVATIONS} WHERE bin IS NULL")
     connection.execute(f"ALTER TABLE {REPORT_OBSERVATIONS} DROP COLUMN passes_filters")
     if groups and filtered + without_value == groups:
-        raise ReportOrderingError(
+        raise ReportAxisError(
             f"No concept group has a member passing the filters with a usable value on "
-            f"the ordering {ordering.spec!r}: of {groups:,} groups, {filtered:,} have no "
+            f"the axis {axis.spec!r}: of {groups:,} groups, {filtered:,} have no "
             f"member passing the filters and {without_value:,} no usable value"
         )
     missing = missing_observation_vectors(connection)
     if missing:
         raise MissingVectorsError(missing)
-    if not coordinates.axis.is_position:
+    if not coordinates.analysis_axis.is_position:
         # Show only the calendar bins the included concepts reach; the bins
         # themselves stay fixed, and every concept shares the clipped axis.
         first, last = connection.execute(
@@ -288,7 +288,7 @@ def prepare_report_inputs(
         ).fetchone()
         if first is not None:
             coordinates = replace(
-                coordinates, axis=coordinates.axis.clipped(int(first), int(last))
+                coordinates, analysis_axis=coordinates.analysis_axis.clipped(int(first), int(last))
             )
     return ReportInputs(
         coordinates,
@@ -327,7 +327,7 @@ def _period_values(inputs: ReportInputs, period: Sequence[object]) -> list[objec
     start, end = period
     if inputs.is_position:
         if isinstance(start, pd.Timestamp) or isinstance(end, pd.Timestamp):
-            raise ValueError("position orderings select positions, not dates")
+            raise ValueError("position axes select positions, not dates")
         return [int(cast(int, start)), int(cast(int, end))]
     bounds = [pd.Timestamp(cast(str, start)), pd.Timestamp(cast(str, end))]
     bins = inputs.coordinates.bins
@@ -414,7 +414,7 @@ def sampled_observations(
     concept_id: str,
     sample_indices: Sequence[int],
 ) -> pd.DataFrame:
-    """Observations at the given indices in ordering order, with vectors.
+    """Observations at the given indices in axis order, with vectors.
 
     ``document_id`` is the embedding occurrence's document; the coordinate
     columns describe the group's coordinate and its source.

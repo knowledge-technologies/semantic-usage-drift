@@ -3,41 +3,41 @@ import json
 import duckdb
 import pytest
 
-from tracecc.db import ensure_schema
-from tracecc.ordering import (
+from tracecc.axis import (
     DOCUMENT_COORDINATES,
-    POSITION_ORDERING,
-    Ordering,
+    POSITION_AXIS,
+    Axis,
+    ReportAxisError,
     ReportFilter,
-    ReportOrderingError,
+    parse_axis,
     parse_bins,
     parse_filter,
-    parse_ordering,
     resolve_document_coordinates,
 )
+from tracecc.db import ensure_schema
 
 
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ("position", POSITION_ORDERING),
-        ("$.published", Ordering("$.published", None)),
-        ("$.published:date", Ordering("$.published", "date")),
-        ("$.issue:category", Ordering("$.issue", "category")),
-        ('$."a:b"', Ordering('$."a:b"', None)),
-        ('$."a:b":date', Ordering('$."a:b"', "date")),
-        ('$."pub.date"', Ordering('$."pub.date"', None)),
+        ("position", POSITION_AXIS),
+        ("$.published", Axis("$.published", None)),
+        ("$.published:date", Axis("$.published", "date")),
+        ("$.issue:category", Axis("$.issue", "category")),
+        ('$."a:b"', Axis('$."a:b"', None)),
+        ('$."a:b":date', Axis('$."a:b"', "date")),
+        ('$."pub.date"', Axis('$."pub.date"', None)),
     ],
 )
-def test_orderings_split_their_type_at_the_last_unquoted_colon(value, expected) -> None:
-    assert parse_ordering(value) == expected
-    assert parse_ordering(expected.spec) == expected
+def test_axes_split_their_type_at_the_last_unquoted_colon(value, expected) -> None:
+    assert parse_axis(value) == expected
+    assert parse_axis(expected.spec) == expected
 
 
 @pytest.mark.parametrize("value", ["$.a:b", "published", "$.a:Date", ""])
-def test_invalid_orderings_are_rejected(value: str) -> None:
+def test_invalid_axes_are_rejected(value: str) -> None:
     with pytest.raises(ValueError):
-        parse_ordering(value)
+        parse_axis(value)
 
 
 @pytest.mark.parametrize(
@@ -100,7 +100,7 @@ def test_dates_keep_their_precision_and_are_compared_at_the_bin() -> None:
         ]
     )
 
-    month = resolve_document_coordinates(connection, parse_ordering("$.v"), bins="1M")
+    month = resolve_document_coordinates(connection, parse_axis("$.v"), bins="1M")
 
     assert _rows(connection) == [
         ("d0", "datetime", "usable", "2020-05", "2020-05-01"),
@@ -123,29 +123,29 @@ def test_dates_keep_their_precision_and_are_compared_at_the_bin() -> None:
         ("year only", 2, ("d3", "1923")),
     ]
 
-    resolve_document_coordinates(connection, parse_ordering("$.v"), bins="3M")
+    resolve_document_coordinates(connection, parse_axis("$.v"), bins="3M")
     assert [row[3] for row in _rows(connection)[:5]] == [
         "2020-Q2", "2020-Q2", "2020-Q2", None, None
     ]
-    year = resolve_document_coordinates(connection, parse_ordering("$.v"), bins="1Y")
+    year = resolve_document_coordinates(connection, parse_axis("$.v"), bins="1Y")
     assert [row[3] for row in _rows(connection)[:5]] == ["2020", "2020", "2020", "1923", "1924"]
     assert year.usable == 5
     assert [item.reason for item in year.excluded] == ["missing", "unparseable"]
 
 
-def test_mostly_unparseable_paths_are_category_orderings() -> None:
+def test_mostly_unparseable_paths_are_category_axes() -> None:
     connection = _documents(["2020-01-01", "Delo", "Večer"], **{"a:b": ["1923", "1924", "x"]})
 
-    with pytest.raises(ReportOrderingError, match=r"category ordering \(detected: 33% of 3"):
-        resolve_document_coordinates(connection, parse_ordering("$.v"))
-    with pytest.raises(ReportOrderingError, match=r"forced by :category"):
-        resolve_document_coordinates(connection, parse_ordering("$.v:category"))
-    forced = resolve_document_coordinates(connection, parse_ordering("$.v:date"))
+    with pytest.raises(ReportAxisError, match=r"category axis \(detected: 33% of 3"):
+        resolve_document_coordinates(connection, parse_axis("$.v"))
+    with pytest.raises(ReportAxisError, match=r"forced by :category"):
+        resolve_document_coordinates(connection, parse_axis("$.v:category"))
+    forced = resolve_document_coordinates(connection, parse_axis("$.v:date"))
     assert forced.kind_reason == "date (forced by :date): 33% of 3 non-empty values parsed as dates"
     assert forced.usable == 1
     # Year-only values detect as dates; a quoted key may contain ':'.
     quoted = resolve_document_coordinates(
-        connection, parse_ordering('$."a:b"'), bins="1Y"
+        connection, parse_axis('$."a:b"'), bins="1Y"
     )
     assert (quoted.kind, quoted.usable) == ("date", 2)
 
@@ -153,13 +153,13 @@ def test_mostly_unparseable_paths_are_category_orderings() -> None:
 def test_reports_without_usable_values_stop_clearly() -> None:
     connection = _documents(["1923", "1924"])
 
-    with pytest.raises(ReportOrderingError, match="No document has a value usable in 3M bins"):
-        resolve_document_coordinates(connection, parse_ordering("$.v:date"))
-    with pytest.raises(ReportOrderingError, match=r"has a value at \$.missing"):
-        resolve_document_coordinates(connection, parse_ordering("$.missing"))
-    with pytest.raises(ReportOrderingError, match="No document passes the report filters"):
+    with pytest.raises(ReportAxisError, match="No document has a value usable in 3M bins"):
+        resolve_document_coordinates(connection, parse_axis("$.v:date"))
+    with pytest.raises(ReportAxisError, match=r"has a value at \$.missing"):
+        resolve_document_coordinates(connection, parse_axis("$.missing"))
+    with pytest.raises(ReportAxisError, match="No document passes the report filters"):
         resolve_document_coordinates(
-            connection, parse_ordering("$.v"), filters=[parse_filter("$.v=1999")]
+            connection, parse_axis("$.v"), filters=[parse_filter("$.v=1999")]
         )
 
 
@@ -173,7 +173,7 @@ def test_filters_are_equalities_ored_within_and_anded_across() -> None:
 
     def passing(*filters: str) -> list[str]:
         resolve_document_coordinates(
-            connection, parse_ordering("$.v"), filters=[parse_filter(item) for item in filters]
+            connection, parse_axis("$.v"), filters=[parse_filter(item) for item in filters]
         )
         return [row[0] for row in _rows(connection)]
 
@@ -188,23 +188,23 @@ def test_filters_are_equalities_ored_within_and_anded_across() -> None:
 def test_position_bin_count_is_capped_to_the_integer_span(documents, requested) -> None:
     connection = _documents([None] * documents)
 
-    coordinates = resolve_document_coordinates(connection, POSITION_ORDERING, bins=requested)
+    coordinates = resolve_document_coordinates(connection, POSITION_AXIS, bins=requested)
 
     assert coordinates.bins.count == documents
     assert coordinates.bins.spec == str(documents)
     assert coordinates.position_edges == tuple(range(1, documents + 2))
-    assert coordinates.axis.keys == tuple(range(documents))
-    assert coordinates.axis.labels == tuple(
+    assert coordinates.analysis_axis.keys == tuple(range(documents))
+    assert coordinates.analysis_axis.labels == tuple(
         f"position {position}" for position in range(1, documents + 1)
     )
-    assert coordinates.axis.description == f"{documents} equal-width position bins"
-    assert [row[3] for row in _rows(connection)] == list(coordinates.axis.labels)
+    assert coordinates.analysis_axis.description == f"{documents} equal-width position bins"
+    assert [row[3] for row in _rows(connection)] == list(coordinates.analysis_axis.labels)
 
 
 def test_position_bins_span_the_documents_passing_the_filters() -> None:
     connection = _documents([None] * 10, source=["x", "y"] * 5)
 
-    everything = resolve_document_coordinates(connection, POSITION_ORDERING, bins="4")
+    everything = resolve_document_coordinates(connection, POSITION_AXIS, bins="4")
     assert everything.kind == "position"
     assert everything.position_edges == (1, 4, 6, 9, 11)
     assert [row[3] for row in _rows(connection)[:4]] == [
@@ -213,7 +213,7 @@ def test_position_bins_span_the_documents_passing_the_filters() -> None:
     assert everything.source_files == 1
 
     filtered = resolve_document_coordinates(
-        connection, POSITION_ORDERING, bins="2", filters=[parse_filter("$.source=y")]
+        connection, POSITION_AXIS, bins="2", filters=[parse_filter("$.source=y")]
     )
     assert filtered.position_edges == (2, 7, 11)
     assert [row[0] for row in _rows(connection)] == ["d1", "d3", "d5", "d7", "d9"]
@@ -232,18 +232,18 @@ def test_position_bins_span_the_documents_passing_the_filters() -> None:
 def test_date_bins_are_anchored_to_the_calendar(spec, keys_labels) -> None:
     connection = _documents([value for value, _label in keys_labels])
 
-    coordinates = resolve_document_coordinates(connection, parse_ordering("$.v"), bins=spec)
+    coordinates = resolve_document_coordinates(connection, parse_axis("$.v"), bins=spec)
 
     assert [row[3] for row in _rows(connection)] == [label for _value, label in keys_labels]
-    assert coordinates.axis.description == f"{spec} bins"
-    assert coordinates.axis.labels[0] == keys_labels[0][1]
+    assert coordinates.analysis_axis.description == f"{spec} bins"
+    assert coordinates.analysis_axis.labels[0] == keys_labels[0][1]
 
 
 def test_year_only_values_need_whole_year_bins() -> None:
     connection = _documents(["1923", "1924-05"])
 
-    two_years = resolve_document_coordinates(connection, parse_ordering("$.v"), bins="2Y")
-    half_years = resolve_document_coordinates(connection, parse_ordering("$.v"), bins="6M")
+    two_years = resolve_document_coordinates(connection, parse_axis("$.v"), bins="2Y")
+    half_years = resolve_document_coordinates(connection, parse_axis("$.v"), bins="6M")
 
     assert (two_years.usable, half_years.usable) == (2, 1)
     assert [item.reason for item in half_years.excluded] == ["year only"]
@@ -258,12 +258,12 @@ def test_bin_sizes_parse(value: str) -> None:
         assert parse_bins(value).months in (3, 24)
 
 
-def test_bins_that_do_not_fit_the_ordering_are_errors() -> None:
+def test_bins_that_do_not_fit_the_axis_are_errors() -> None:
     connection = _documents(["2020-01-01"])
 
-    with pytest.raises(ReportOrderingError, match="date orderings take a size"):
-        resolve_document_coordinates(connection, parse_ordering("$.v"), bins="20")
-    with pytest.raises(ReportOrderingError, match="position orderings take a count"):
-        resolve_document_coordinates(connection, POSITION_ORDERING, bins="3M")
+    with pytest.raises(ReportAxisError, match="date axes take a size"):
+        resolve_document_coordinates(connection, parse_axis("$.v"), bins="20")
+    with pytest.raises(ReportAxisError, match="position axes take a count"):
+        resolve_document_coordinates(connection, POSITION_AXIS, bins="3M")
     with pytest.raises(ValueError, match="must be a count"):
         parse_bins("weekly")

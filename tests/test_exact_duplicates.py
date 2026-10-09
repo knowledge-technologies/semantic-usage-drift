@@ -10,18 +10,18 @@ import pytest
 from refactor_fixture import HashEmbedder
 
 import tracecc.dedup as dedup_module
+from tracecc.axis import parse_axis
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
 from tracecc.occurrence_pipeline import embed_word_occurrences
-from tracecc.ordering import parse_ordering
 from tracecc.report_data import prepare_report_inputs
 from tracecc.rules import rules_from_lines
 
 TEXT = "The parliament adopted a new climate law after a long debate on energy."
 OTHER = "Farmers expect a dry summer and worry about the climate of the valley."
 RULES = ["-*", "+climate:concept=climate", "+energy:concept=energy"]
-DATE = parse_ordering("$.date:date")
+DATE = parse_axis("$.date:date")
 
 
 def _connection() -> duckdb.DuckDBPyConnection:
@@ -95,7 +95,7 @@ def test_exact_copies_are_kept_and_scanned_once(tmp_path: Path) -> None:
     ).fetchone() == (0,)
     # Each member keeps its own metadata and dates the group: the earliest
     # copy supplies the coordinate, the representative the vector.
-    prepare_report_inputs(connection, ordering=DATE, bins="1M")
+    prepare_report_inputs(connection, axis=DATE, bins="1M")
     assert _observations(connection) == [
         ("climate", "a", "c", "2020-01-01"),
         ("climate", "d", "d", "2020-02-01"),
@@ -243,7 +243,7 @@ def test_metadata_never_qualifies_a_concept(tmp_path: Path) -> None:
     connection = _connection()
     _copies(tmp_path, connection)
     assert _index_and_embed(connection) == 3
-    prepare_report_inputs(connection, ordering=DATE, bins="1M")
+    prepare_report_inputs(connection, axis=DATE, bins="1M")
     assert _observations(connection) == [
         ("climate", "a", "c", "2020-01-01"),
         ("climate", "d", "d", "2020-02-01"),
@@ -255,8 +255,8 @@ def test_metadata_never_qualifies_a_concept(tmp_path: Path) -> None:
 
 
 def test_copy_filters_use_metadata_and_keep_the_embedded_passage(tmp_path: Path) -> None:
+    from tracecc.axis import parse_filter
     from tracecc.inventory.communities import _example_label
-    from tracecc.ordering import parse_filter
     from tracecc.report_data import sampled_observations
 
     connection = _connection()
@@ -280,7 +280,7 @@ def test_copy_filters_use_metadata_and_keep_the_embedded_passage(tmp_path: Path)
     ]
     for filters, source, passes in cases:
         inputs = prepare_report_inputs(
-            connection, ordering=DATE, bins="1M",
+            connection, axis=DATE, bins="1M",
             filters=[parse_filter(value) for value in filters],
         )
         assert connection.execute(
@@ -295,7 +295,7 @@ def test_copy_filters_use_metadata_and_keep_the_embedded_passage(tmp_path: Path)
         if source != "a":
             assert "by b" in label
     inputs = prepare_report_inputs(
-        connection, ordering=DATE, bins="1M", filters=[parse_filter("$.newspaper=Sports")]
+        connection, axis=DATE, bins="1M", filters=[parse_filter("$.newspaper=Sports")]
     )
     assert inputs.filtered_groups == 2
     assert connection.execute(

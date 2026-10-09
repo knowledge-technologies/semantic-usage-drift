@@ -1,8 +1,8 @@
-"""Sense inventories over a report's ordering, assembled from the other modules.
+"""Sense inventories over a report's axis, assembled from the other modules.
 
 An inventory clusters a concept's sampled observations once and describes how
 the senses spread over the report's bins (``AnalysisAxis``), for date and
-position orderings alike.
+position axes alike.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
+from tracecc.axis import AnalysisAxis
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _community_examples, _summarize_binned_communities
 from tracecc.inventory.geometry import (
@@ -30,7 +31,6 @@ from tracecc.inventory.model import (
     _ClusterResult,
 )
 from tracecc.inventory.scoring import _bin_change_score
-from tracecc.ordering import AnalysisAxis
 from tracecc.report_data import (
     ReportInputs,
     observation_count,
@@ -185,7 +185,7 @@ def binned_sense_inventory_for_concept(
 ) -> BinnedSenseInventory | None:
     """Load sampled observations for one concept and build its inventory over the bins.
 
-    The bins are the report's (``inputs.axis``), shared by every concept.
+    The bins are the report's (``inputs.analysis_axis``), shared by every concept.
     ``show_fields`` are metadata JSON paths whose values label each example.
     """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
@@ -215,7 +215,7 @@ def binned_sense_inventory_for_concept(
         fallback_term=concept_id,
     )
     geometry_selections = _geometry_endpoint_selections(
-        working, cluster_result.labels, preliminary_communities, inputs.axis
+        working, cluster_result.labels, preliminary_communities, inputs.analysis_axis
     )
     representative_occurrence_ids = sorted(
         {
@@ -242,7 +242,7 @@ def binned_sense_inventory_for_concept(
         concept_id=concept_id,
         available_nodes=available_nodes,
         max_sample=max_sample,
-        axis=inputs.axis,
+        axis=inputs.analysis_axis,
         null_permutations=null_permutations,
         seed=seed,
         fallback_term=concept_id,

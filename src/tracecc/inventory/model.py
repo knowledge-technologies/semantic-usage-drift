@@ -9,7 +9,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class CommunityExample:
-    # Where the passage sits on the report ordering: its own raw value, and the
+    # Where the passage sits on the report axis: its own raw value, and the
     # group's coordinate source when another member supplies it.
     label: str
     context_text: str

@@ -4,7 +4,7 @@
 
 Store corpus attributes under their original names in JSON. Require text and
 a source document ID, but allow ingestion without a date. Interpret dates,
-ordering values, and descriptive metadata when preparing a report. Report
+axis values, and descriptive metadata when preparing a report. Report
 optimization is outside this refactor.
 
 ## Agreed behavior
@@ -27,7 +27,7 @@ optimization is outside this refactor.
 - Keep a separate numeric ingestion position. Never infer input order from IDs.
 - Preserve corpus-specific metadata names, nesting, values, and JSON types. No
   shared vocabulary of publication, author, or date fields is required.
-- The report ordering (corpus position, a date field, or later a category field)
+- The report axis (corpus position, a date field, or later a category field)
   is an optional report setting. Use the stored database default when none is
   supplied: corpus position unless ingestion stored another default.
 - Corpus order supports historical interpretation only when the source order is
@@ -60,7 +60,7 @@ For a fixed corpus, grouping recipe, and concept rules:
    A group contributes one observation if it has an eligible member with a
    usable coordinate. Its coordinate is the earliest valid value among those
    members on the chosen axis; break ties by ingestion position, then span
-   offsets and occurrence ID. Category orderings are the exception: a group
+   offsets and occurrence ID. Category axes are the exception: a group
    counts once in each category with an eligible member (section 3).
 3. Retain the vector-bearing source and coordinate-bearing source separately.
    When they differ, show both. Never present the embedded passage as if it came
@@ -323,27 +323,27 @@ in the new module.
 
 Decisions:
 
-- One report setting, `--ordering PATH[:type]`, chooses the report's axis:
-  - No `--ordering`: the database default (below).
-  - `--ordering '$.published'`: the kind is detected from the values. If most
-    non-empty values parse as dates, it is a date ordering (bare years such as
-    `2019` are year-precision dates); otherwise it is a category ordering
+- One report setting, `--axis PATH[:type]`, chooses the report's axis:
+  - No `--axis`: the database default (below).
+  - `--axis '$.published'`: the kind is detected from the values. If most
+    non-empty values parse as dates, it is a date axis (bare years such as
+    `2019` are year-precision dates); otherwise it is a category axis
     (numeric categories sort as numbers). The summary states the detected kind
     and why, for example "date: 97% of values parsed".
   - `:date` or `:category` forces the kind, for example
-    `--ordering '$.issue:category'`. Split at the last `:` outside quotes, so
+    `--axis '$.issue:category'`. Split at the last `:` outside quotes, so
     `$."a:b"` still works.
   - `position` names corpus order (ingestion position) explicitly.
-  Category orderings are designed now and implemented as a later step (see
+  Category axes are designed now and implemented as a later step (see
   below). There is no separate order-field option and no fallback lists of
   paths. A custom sequence (issue number, curated order) is handled by the
   later maintenance command that reorders positions by a field, after which
   `position` follows it.
-- Without `--ordering`, read the database's stored default from pipeline state:
-  `position` unless `tracecc ingest --default-ordering PATH[:type]` stored a
+- Without `--axis`, read the database's stored default from pipeline state:
+  `position` unless `tracecc ingest --default-axis PATH[:type]` stored a
   different default.
   An explicit option overrides the default without changing it. Record the
-  effective ordering and its source (option or database default) in the report
+  effective axis and its source (option or database default) in the report
   summary. Never infer defaults from available metadata keys.
 - When a date needs extra rules (for example multilingual "published, else
   created"), the dataset's preparation step computes one value before ingestion
@@ -351,7 +351,7 @@ Decisions:
   means re-importing with corrected metadata; there are no report-time presets.
 - Use DuckDB JSONPath quoting for literal field names: `$."pub.date"` for a key
   containing a dot and `$."publication date"` for one containing spaces. Quote
-  the whole argument in shell commands, for example `--ordering
+  the whole argument in shell commands, for example `--axis
   '$."pub.date"'`. Pass paths as query parameters, not interpolated SQL.
 - Report filters stay minimal: repeatable `--filter 'PATH=V1,V2'`, equality
   only, several values within one filter are OR-ed, different filters are
@@ -360,14 +360,14 @@ Decisions:
 - Do parsing in bulk, in DuckDB SQL or Polars once metadata is pulled; never per
   row in Python.
 
-Resolve the ordering in two layers. Values are parsed per source document
+Resolve the axis in two layers. Values are parsed per source document
 (`document_id -> value, precision, raw value`), because that is where metadata
 lives. Observations are then resolved per `(concept_id, near_duplicate_id)`:
 category eligibility differs by concept, so the same physical occurrence can
 represent two concepts with different coordinates (identical copies dated 1900
 with category A and 1910 with category B give A 1900 and B 1910). The temporary
 report table is keyed by `(concept_id, near_duplicate_id)` and records the
-ordering kind, bin, display label, `embedding_occurrence_id`,
+axis kind, bin, display label, `embedding_occurrence_id`,
 `coordinate_document_id`, and provenance for both sources. Also expose retained
 members through a group-members view. This is ordinary preparation, with no new
 caching or performance machinery.
@@ -406,7 +406,7 @@ Categories (later step):
   order of first appearance by position.
 - Change scores compare bins and work unchanged. Rolling plots become
   per-category bars, and per-year geometry becomes per-bin geometry.
-- The rest of this refactor names things "ordering" and "bins" rather than
+- The rest of this refactor names things "axis" and "bins" rather than
   "time" and "timeline", so adding categories needs no renaming later.
 
 ## 4. Analysis and presentation
@@ -427,13 +427,13 @@ Work in the `inventory` package and `cli.py`.
 - If fallback ingestion order mixes multiple `source_file` values, display a
   prominent warning in the report: file order can be arbitrary and is
   not evidence of chronology. Show the source-file count and recommend a date
-  ordering or reordering positions by a field.
+  axis or reaxis positions by a field.
 - Refactor annual PCA/endpoint helpers to use analysis periods, so they can
   operate on calendar years or order bins without synthetic timestamps.
 - Keep occurrence sampling, framing vectors, Leiden clustering, and change
   diagnostics unchanged apart from their resolved coordinate inputs.
 - Manual period comparison (`analyze_manual_selection`, used by the Slovene
-  demo) uses the same ordering resolver. Position selections must not pass
+  demo) uses the same axis resolver. Position selections must not pass
   through datetime conversion.
 - Distinguish a group's assigned analysis coordinate from the actual provenance
   of displayed passages when they differ. Show both sources, the representative
@@ -443,7 +443,7 @@ Work in the `inventory` package and `cli.py`.
 - Fields shown with examples (outlet, URL, and so on) are explicit and
   repeatable, for example `--show-field '$.media_name'`; nothing is shown by
   default. No core query names a dataset field.
-- The report's settings summary states the ordering and how its kind was
+- The report's settings summary states the axis and how its kind was
   detected, the bins, the filters, the excluded values (unparseable or missing
   dates with examples, year-only values in month or quarter reports, groups
   left without a usable value) with their counting units, and the timezone
@@ -459,10 +459,10 @@ Work in the `inventory` package and `cli.py`.
   whose complete published and created dates differ by more than six calendar
   months. In the core change it also writes `canonical_date` (published, else
   created, as today); Make ingests with
-  `--default-ordering '$.canonical_date:date'`. Different rules mean
+  `--default-axis '$.canonical_date:date'`. Different rules mean
   re-running the cleaner and re-importing. The core has no date-quality rule.
 - Update Make targets, the Slovene demo, and documentation to pass report
-  settings (ordering, category field, show fields) explicitly.
+  settings (axis, category field, show fields) explicitly.
 - No schema conversion. Existing databases are rebuilt from source with the new
   code, which re-embeds them. Porting a specific database, for example the
   global-warming one, is a one-off script for that database, outside the
@@ -507,8 +507,8 @@ Focused tests should cover:
    values, comparison at the bin with position tie-breaks, monthly smoothing,
    multilingual `canonical_date`, quoted JSON paths, equality filters, shared
    bins before sampling, and mixed-source order warnings. Verify the stored
-   ordering default (position, or the one set at ingestion), and explicit
-   `--ordering` overrides without mutating it.
+   axis default (position, or the one set at ingestion), and explicit
+   `--axis` overrides without mutating it.
 5. For unchanged corpus/rules/recipe, the same vectors, embedding
    representatives, and groups survive changes of report axis or report filters.
    Observations are per concept: identical copies with different categories
@@ -630,9 +630,9 @@ Each preparatory change must leave the maintained pipeline working.
    deduplication: indexing stops deleting exact duplicates and records
    `exact_duplicate_id` membership instead. Until then, the preparatory phase
    keeps today's deletion so the current pipeline works.
-3. Shared report ordering resolution (position and dates).
-4. HTML analysis support for both orderings.
-5. Later: category orderings (section 3).
+3. Shared report axis resolution (position and dates).
+4. HTML analysis support for both axes.
+5. Later: category axes (section 3).
 6. Existing workflow updates, documentation, and integration verification.
 
 Land these as one working integration or keep intermediate commits on a branch:

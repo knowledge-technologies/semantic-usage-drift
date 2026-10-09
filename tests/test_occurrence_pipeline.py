@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tracecc.axis import parse_axis
 from tracecc.db import ensure_schema
 from tracecc.dedup import ensure_grouped
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, OccurrenceContext
@@ -22,7 +23,6 @@ from tracecc.occurrence_pipeline import (
     slovene_lemma,
 )
 from tracecc.occurrences import index_occurrences
-from tracecc.ordering import parse_ordering
 from tracecc.pipeline_state import (
     load_step_state,
     record_step_state,
@@ -721,7 +721,7 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     )
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"), bins="1M"),
+        prepare_report_inputs(connection, axis=parse_axis("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-02-01",
@@ -1047,7 +1047,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
 
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"), bins="1M"),
+        prepare_report_inputs(connection, axis=parse_axis("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-02-01",
@@ -1064,7 +1064,7 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
     assert contexts.iloc[0]["$.language"] == "sl"
     assert "media_name" not in sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"), bins="1M"),
+        prepare_report_inputs(connection, axis=parse_axis("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
         start="2020-01-01",
         end="2020-02-01",
@@ -1197,7 +1197,7 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
     (lemma,) = {row[0] for row in _concept_rows(connection)}
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.timestamp:date"), bins="1M"),
+        prepare_report_inputs(connection, axis=parse_axis("$.timestamp:date"), bins="1M"),
         concept_id=lemma,
         start="2020-01-01",
         end="2020-02-01",

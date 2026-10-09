@@ -389,11 +389,11 @@ def sense_report(
             "'$.media_name'; repeatable. Nothing is shown by default.",
         ),
     ] = None,
-    ordering: Annotated[
+    axis: Annotated[
         str | None,
         typer.Option(
-            "--ordering",
-            help="Report ordering: 'position' or a metadata JSON path, optionally typed, "
+            "--axis",
+            help="Report axis: 'position' or a metadata JSON path, optionally typed, "
             "such as '$.published:date'. A path's kind is detected from its values. "
             "Default: position (corpus order).",
         ),
@@ -407,7 +407,7 @@ def sense_report(
         ),
     ] = None,
 ) -> None:
-    """Render a sense-cluster report over the report ordering from occurrence embeddings."""
+    """Render a sense-cluster report over the report axis from occurrence embeddings."""
     from tracecc.inventory.binned import binned_sense_inventory_for_concept
     from tracecc.inventory.rendering import render_binned_sense_inventory_html
     from tracecc.inventory.scoring import score_band
@@ -418,10 +418,10 @@ def sense_report(
         raise typer.BadParameter("--context-words must be non-negative")
     if null_permutations < 0:
         raise typer.BadParameter("--null-permutations must be non-negative")
-    from tracecc.ordering import POSITION_ORDERING, parse_bins, parse_filter, parse_ordering
+    from tracecc.axis import POSITION_AXIS, parse_axis, parse_bins, parse_filter
 
     try:
-        report_ordering = POSITION_ORDERING if ordering is None else parse_ordering(ordering)
+        report_axis = POSITION_AXIS if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
         report_bins = None if bins is None else parse_bins(bins)
     except ValueError as error:
@@ -429,7 +429,7 @@ def sense_report(
 
     from tracecc.report_data import (
         MissingVectorsError,
-        ReportOrderingError,
+        ReportAxisError,
         observed_concepts,
         prepare_report_inputs,
     )
@@ -444,12 +444,12 @@ def sense_report(
                 ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
             inputs = prepare_report_inputs(
                 connection,
-                ordering=report_ordering,
+                axis=report_axis,
                 concepts=None if concept_id is None else [concept_id],
                 bins=report_bins,
                 filters=report_filters,
             )
-        except (ReportOrderingError, ResolutionError) as error:
+        except (ReportAxisError, ResolutionError) as error:
             typer.echo(f"Error: {error}", err=True)
             raise typer.Exit(1) from error
         except MissingVectorsError as error:
@@ -559,7 +559,7 @@ def sense_report(
                 concept_count=len(sections),
                 hero_meta=_hero_meta(
                     db=db,
-                    ordering=inputs.ordering.spec,
+                    axis=inputs.axis.spec,
                     bins=inputs.coordinates.bin_description,
                     max_sample=max_sample,
                     null_permutations=null_permutations,
@@ -585,7 +585,7 @@ def _score_bar_percent(score: float, top_score: float) -> float:
 def _hero_meta(
     *,
     db: Path,
-    ordering: str,
+    axis: str,
     bins: str,
     max_sample: int,
     null_permutations: int,
@@ -598,7 +598,7 @@ def _hero_meta(
         [
             f"generated {generated}",
             f"database {db.name}",
-            f"ordering {ordering}",
+            f"axis {axis}",
             bins,
             f"sample cap {max_sample:,}",
             f"{null_permutations} permutations",

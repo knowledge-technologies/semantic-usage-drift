@@ -1,8 +1,8 @@
 """Geometry endpoints, sense-mix plots and PCA paths over the report's bins.
 
 Every function works on ``frame["bin"]``, the report bin of each occurrence,
-and the report's ``AnalysisAxis``: calendar bins for date orderings, equal-width
-corpus-order bins for position orderings. Nothing here reads dates.
+and the report's ``AnalysisAxis``: calendar bins for date axes, equal-width
+corpus-order bins for position axes. Nothing here reads dates.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from tracecc.axis import AnalysisAxis
 from tracecc.inventory.model import (
     GEOMETRY_MAX_PCA_PER_BIN,
     GEOMETRY_MIN_BIN_OCCURRENCES,
@@ -22,7 +23,6 @@ from tracecc.inventory.model import (
     BinnedCommunitySummary,
     GeometryEndpointSelection,
 )
-from tracecc.ordering import AnalysisAxis
 
 
 def _eligible_bins(bins: np.ndarray) -> list[int]:

@@ -12,12 +12,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tracecc.axis import parse_axis, resolve_document_coordinates
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ImportResult, ingest_corpus
 from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, embed_word_occurrences
-from tracecc.ordering import parse_ordering, resolve_document_coordinates
 from tracecc.report_data import (
     occurrence_context_examples,
     prepare_report_inputs,
@@ -277,7 +277,7 @@ def test_duckdb_cleanup_drops_large_date_gaps_and_empty_bodies(
         ("kept-missing", "2024-05-22 05:17:33.877"),
     ]
     coordinates = resolve_document_coordinates(
-        connection, parse_ordering("$.canonical_date:date"), bins="1M"
+        connection, parse_axis("$.canonical_date:date"), bins="1M"
     )
     assert coordinates.usable == 2
     assert connection.execute(
@@ -508,7 +508,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
     )
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
+        prepare_report_inputs(connection, axis=parse_axis("$.date:date")),
         concept_id="global_warming",
         start=pd.Timestamp("2020-01-01"),
         end=pd.Timestamp("2020-04-01"),
@@ -607,7 +607,7 @@ def test_binned_sense_inventory_uses_occurrence_embeddings() -> None:
 
     inventory = binned_sense_inventory_for_concept(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
+        prepare_report_inputs(connection, axis=parse_axis("$.date:date")),
         concept_id="global_warming",
         context_words=4,
         max_sample=10,
@@ -621,7 +621,7 @@ def test_binned_sense_inventory_uses_occurrence_embeddings() -> None:
     assert inventory.change_score.active_bins > 0
     assert inventory.change_score.bins == "3M bins"
     assert not inventory.change_score.eligible
-    assert "Sense mix over the ordering" in html
+    assert "Sense mix over the axis" in html
     assert "Context geometry" in html
     assert "First two PCs explain" in html
     assert 'alt="PCA of contextual occurrences and per-bin frame paths for global_warming"' in html
@@ -682,7 +682,7 @@ def test_binned_sense_inventory_fetches_only_representative_contexts(
 
     result = binned_sense_inventory_for_concept(
         connection,
-        prepare_report_inputs(connection, ordering=parse_ordering("$.date:date")),
+        prepare_report_inputs(connection, axis=parse_axis("$.date:date")),
         concept_id="target",
         max_sample=40,
         seed=13,
@@ -696,11 +696,11 @@ def test_binned_sense_inventory_fetches_only_representative_contexts(
 
 
 def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None:
+    from tracecc.axis import AnalysisAxis, date_bin_label
     from tracecc.inventory.communities import _community_examples
     from tracecc.inventory.geometry import _geometry_endpoint_selections
     from tracecc.inventory.model import BinnedCommunitySummary, GeometryEndpointExample
     from tracecc.inventory.rendering import _render_geometry_endpoint_examples
-    from tracecc.ordering import AnalysisAxis, date_bin_label
 
     rows = []
     for year, vector in [(2007, [1.0, 0.0, 0.0]), (2024, [0.0, 1.0, 0.0])]:
@@ -1049,7 +1049,7 @@ def test_dominant_change_type_requires_null_significance() -> None:
             max_cluster_concentration=0.11,
             null=weak_null,
         )
-        == "weak dependence on the ordering"
+        == "weak dependence on the axis"
     )
 
     strong_null = _NullDiagnostics(
@@ -1091,7 +1091,7 @@ def test_disabled_null_permutations_require_minimum_change_effect(effect: float)
             max_cluster_concentration=effect,
             null=null,
         )
-        == "weak dependence on the ordering"
+        == "weak dependence on the axis"
     )
 
 
@@ -1129,7 +1129,7 @@ def test_zero_variance_null_selects_largest_excess_above_effect_floor() -> None:
             max_cluster_concentration=0.0,
             null=null,
         )
-        == "weak dependence on the ordering"
+        == "weak dependence on the axis"
     )
 
 
