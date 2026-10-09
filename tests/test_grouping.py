@@ -244,6 +244,28 @@ def test_a_failed_grouping_leaves_spans_ungrouped_and_is_retried(
     ).fetchone() == (0,)
 
 
+@pytest.mark.parametrize("commit", [True, False])
+def test_grouping_in_a_caller_owned_transaction(tmp_path: Path, commit: bool) -> None:
+    connection = _connection()
+    _ingest_and_index(connection, CORPUS)
+    connection.execute("CREATE TABLE caller_writes (value INTEGER)")
+    connection.execute("BEGIN TRANSACTION")
+    connection.execute("INSERT INTO caller_writes VALUES (1)")
+
+    result = ensure_grouped(connection, caller_owns_transaction=True)
+
+    assert result is not None
+    assert connection.execute(
+        "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
+    ).fetchone() == (0,)
+    assert connection.execute("SELECT * FROM caller_writes").fetchall() == [(1,)]
+    connection.execute("COMMIT" if commit else "ROLLBACK")
+    assert connection.execute("SELECT * FROM caller_writes").fetchall() == (
+        [(1,)] if commit else []
+    )
+    assert (ensure_grouped(connection) is None) == commit
+
+
 def test_read_only_connections_refuse_stale_groups(tmp_path: Path) -> None:
     database = tmp_path / "trace.duckdb"
     connection = duckdb.connect(str(database))

@@ -97,7 +97,15 @@ def merge_intervals(
 
 
 def _key(bound: pd.Timestamp | int) -> int:
-    return bound if isinstance(bound, int) else int(bound.value)
+    """Compare positions or wall-clock timestamps at microsecond precision.
+
+    Python integers keep historical dates outside the nanosecond timestamp
+    range usable. Supplied timezone offsets are ignored, as on the date axis.
+    """
+    if isinstance(bound, int):
+        return bound
+    seconds = ((bound.toordinal() * 24 + bound.hour) * 60 + bound.minute) * 60 + bound.second
+    return seconds * 1_000_000 + bound.microsecond
 
 
 def analyze_manual_selection(

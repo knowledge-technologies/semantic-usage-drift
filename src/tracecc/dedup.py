@@ -264,13 +264,19 @@ VERIFY_CHUNK = 200_000
 
 
 def ensure_grouped(
-    connection: duckdb.DuckDBPyConnection, *, warn_above: int = LARGE_GROUP_WARNING
+    connection: duckdb.DuckDBPyConnection,
+    *,
+    warn_above: int = LARGE_GROUP_WARNING,
+    caller_owns_transaction: bool = False,
 ) -> GroupingResult | None:
     """Group ungrouped spans before they are used; regroup all after a recipe change.
 
     Spans without a ``near_duplicate_id`` are the signal that grouping is needed.
-    Grouping runs in its own transaction (or the caller's), so a failure leaves
-    the spans ungrouped and the next run retries. A read-only connection that
+    Grouping starts and manages its own transaction by default. Callers already
+    inside a transaction must pass ``caller_owns_transaction=True`` and are
+    responsible for committing or rolling back, including on failure. A failure
+    in a grouping-owned transaction leaves spans ungrouped for the next retry.
+    A read-only connection that
     would need to group raises ``GroupingRequiredError`` instead of using stale
     groups. Groups larger than ``warn_above`` spans are reported with a
     warning. Returns None when nothing needed grouping.
@@ -296,7 +302,9 @@ def ensure_grouped(
             f"Near-duplicate groups are out of date ({reason}); run tracecc index or "
             "tracecc embed on a writable database first"
         )
-    owns_transaction = _begin(connection)
+    owns_transaction = not caller_owns_transaction
+    if owns_transaction:
+        connection.execute("BEGIN TRANSACTION")
     try:
         if recipe_changed:
             connection.execute("UPDATE occurrence_spans SET near_duplicate_id = NULL")
@@ -336,15 +344,6 @@ def _writable(connection: duckdb.DuckDBPyConnection) -> bool:
         "SELECT readonly FROM duckdb_databases() WHERE database_name = current_database()"
     ).fetchone()
     return row is None or not bool(row[0])
-
-
-def _begin(connection: duckdb.DuckDBPyConnection) -> bool:
-    """Start a transaction unless the caller already holds one."""
-    try:
-        connection.execute("BEGIN TRANSACTION")
-    except duckdb.TransactionException:
-        return False
-    return True
 
 
 def group_occurrences(connection: duckdb.DuckDBPyConnection) -> GroupingResult:
