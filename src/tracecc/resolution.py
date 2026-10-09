@@ -18,7 +18,7 @@ import pandas as pd
 
 from tracecc.db import invalidate_concept_occurrences
 from tracecc.dedup import ensure_grouped
-from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _parse_categories, _surface_target_regex
+from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _surface_target_regex
 from tracecc.occurrences import (
     INDEX_STEP,
     INDEX_VERSION,
@@ -126,7 +126,6 @@ def resolve_concepts(
     rule_set: TargetRuleSet,
     *,
     language: str | None = None,
-    category_field: str | None = None,
     concepts: Collection[str] | None = None,
     table: str = CONCEPT_OCCURRENCES,
 ) -> int:
@@ -134,14 +133,9 @@ def resolve_concepts(
 
     Occurrences are the physical spans of exact-duplicate representatives. A
     second table, ``concept_members`` (``{table}_members`` for other tables), expands
-    each (concept, occurrence) to the retained member documents of its exact
-    group that qualify: columns concept_id, occurrence_id, document_id and
+    each (concept, occurrence) to every retained document of its exact group,
+    regardless of metadata: columns concept_id, occurrence_id, document_id and
     position. These rows are views of the physical span, not new spans.
-
-    With ``category_field``, a JSON path into document metadata such as
-    ``$.categories``, a member qualifies for a concept only if its list at that
-    path contains the concept ID exactly, and an occurrence is kept for a
-    concept when any member qualifies, whatever the representative's own list.
 
     Columns: concept_id, occurrence_id, document_id, position,
     char_start, char_end, near_duplicate_id and representative, which is true for the
@@ -243,41 +237,6 @@ def resolve_concepts(
         JOIN documents d ON d.exact_duplicate_id = c.document_id
         """
     )
-    if category_field is not None:
-        labels = [
-            {"document_id": str(document_id), "concept_id": label}
-            for document_id, categories in connection.execute(
-                f"""
-                SELECT d.document_id, json_extract_string(d.metadata, ?)
-                FROM documents d
-                WHERE d.document_id IN (SELECT DISTINCT document_id FROM {members})
-                """,
-                [category_field],
-            ).fetchall()
-            for label in _parse_categories(categories)
-        ]
-        allowed = pd.DataFrame.from_records(labels, columns=["document_id", "concept_id"])
-        allowed = allowed.astype(object)
-        connection.register("_tracecc_category_labels", allowed)
-        try:
-            connection.execute(
-                f"""
-                CREATE OR REPLACE TEMP TABLE {members} AS
-                SELECT m.* FROM {members} m
-                SEMI JOIN _tracecc_category_labels l
-                  ON l.document_id = m.document_id AND l.concept_id = m.concept_id
-                """
-            )
-        finally:
-            connection.unregister("_tracecc_category_labels")
-        connection.execute(
-            f"""
-            CREATE OR REPLACE TEMP TABLE _tracecc_candidates AS
-            SELECT c.* FROM _tracecc_candidates c
-            SEMI JOIN {members} m USING (concept_id, occurrence_id)
-            """
-        )
-
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE {table} AS
@@ -298,9 +257,8 @@ def store_concept_rules(
     rule_set: TargetRuleSet,
     *,
     language: str | None = None,
-    category_field: str | None = None,
 ) -> None:
-    """Remember the rules and category field reports and embedding use by default."""
+    """Remember the text rules reports and embedding use by default."""
     invalidate_concept_occurrences(connection)
     record_step_state(
         connection,
@@ -308,29 +266,26 @@ def store_concept_rules(
         config={
             "rules": rule_set.as_config(),
             "language": language,
-            "category_field": category_field,
         },
     )
 
 
 def load_concept_rules(
     connection: duckdb.DuckDBPyConnection,
-) -> tuple[TargetRuleSet, str | None, str | None]:
-    """The stored rules, language and category field (None when unrestricted)."""
+) -> tuple[TargetRuleSet, str | None]:
+    """The stored text rules and language."""
     stored = load_step_state(connection, step_name=CONCEPT_RULES_STEP)
     if stored is None:
         raise ResolutionError("no concept rules are stored; run occurrence indexing first")
     config = stored.config
-    if config.get("restrict_to_categories") and "category_field" not in config:
-        # Older states stored only a flag; the field must now be named explicitly.
+    if config.get("category_field") is not None or config.get("restrict_to_categories"):
         raise ResolutionError(
-            "the stored rules restrict concepts to categories without naming the field; "
-            "rerun occurrence indexing with a category field"
+            "stored rules restrict concepts by metadata, which is no longer supported; "
+            "rerun tracecc index"
         )
     return (
         TargetRuleSet.from_config(config["rules"]),
         config.get("language"),
-        config.get("category_field"),
     )
 
 
@@ -341,7 +296,7 @@ def ensure_concept_occurrences(
 ) -> int:
     """Resolve concepts once per connection, by default with the stored rules.
 
-    Passing ``rule_set`` always re-resolves, with the stored category field.
+    Passing ``rule_set`` always re-resolves, with the stored language.
     """
     exists = connection.execute(
         "SELECT count(*) FROM duckdb_tables() WHERE table_name = ? AND temporary",
@@ -351,10 +306,9 @@ def ensure_concept_occurrences(
         return int(
             connection.execute(f"SELECT count(*) FROM {CONCEPT_OCCURRENCES}").fetchone()[0]
         )
-    stored_rules, language, category_field = load_concept_rules(connection)
+    stored_rules, language = load_concept_rules(connection)
     return resolve_concepts(
         connection,
         rule_set if rule_set is not None else stored_rules,
         language=language,
-        category_field=category_field,
     )

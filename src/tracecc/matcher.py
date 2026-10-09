@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -14,7 +12,6 @@ from tracecc.lexical import slovene_lemma
 from tracecc.rules import (
     MatchMode,
     TargetRule,
-    TargetRuleError,
     TargetRuleSet,
     target_words,
     unescape_target,
@@ -246,34 +243,6 @@ def _value_regex(pattern: str) -> re.Pattern[str]:
     return re.compile(_glob_regex(tokens, any_char=".", only_any=".*"), re.DOTALL)
 
 
-def _concepts_for_categories(
-    categories: object,
-    *,
-    concepts: Iterable[str],
-) -> list[str]:
-    selected = _parse_categories(categories)
-    return [concept for concept in concepts if concept in selected]
-
-
-def _parse_categories(categories: object) -> set[str]:
-    """Read native, JSON, or Python-literal lists of exact category labels."""
-    if categories is None:
-        return set()
-    if isinstance(categories, str):
-        if not categories.strip():
-            return set()
-        try:
-            categories = json.loads(categories)
-        except json.JSONDecodeError:
-            try:
-                categories = ast.literal_eval(categories)
-            except (ValueError, SyntaxError) as exc:
-                raise TargetRuleError("categories must be a list of strings") from exc
-    if not isinstance(categories, list) or any(not isinstance(item, str) for item in categories):
-        raise TargetRuleError("categories must be a list of strings")
-    return set(categories)
-
-
 def _iter_phrase_spans(
     text: str,
     target: str,
@@ -332,14 +301,9 @@ class CompiledMatcher:
         self,
         text: str,
         *,
-        categories: object = None,
-        restrict_to_categories: bool = False,
         concepts: set[str] | None = None,
     ) -> list[ResolvedOccurrence]:
         selected = concepts
-        if restrict_to_categories:
-            labels = _parse_categories(categories)
-            selected = labels if selected is None else selected & labels
         if selected == set():
             return []
         decisions: dict[tuple[str, int, int], ResolvedOccurrence] = {}
@@ -514,12 +478,6 @@ def resolve_text_occurrences(
     rule_set: TargetRuleSet,
     *,
     language: str | None = None,
-    categories: object = None,
-    restrict_to_categories: bool = False,
 ) -> list[ResolvedOccurrence]:
     """Resolve a single document using the same matcher as corpus indexing."""
-    return compile_matcher(rule_set, language=language).resolve(
-        text,
-        categories=categories,
-        restrict_to_categories=restrict_to_categories,
-    )
+    return compile_matcher(rule_set, language=language).resolve(text)

@@ -148,14 +148,6 @@ def index(
             help="Indexing workers; 1 runs in the main process and avoids copying bodies.",
         ),
     ] = 1,
-    category_field: Annotated[
-        str | None,
-        typer.Option(
-            "--category-field",
-            help="Metadata JSON path of a category list, for example '$.categories'. "
-            "Concepts then keep only documents listing their exact ID.",
-        ),
-    ] = None,
     check_config: Annotated[
         bool,
         typer.Option("--check-config", help="Only report whether the stored index is current."),
@@ -176,7 +168,6 @@ def index(
     config = {
         "target_rules": target_rules_config(rule_set),
         "language": None,
-        "category_field": category_field,
     }
     connection = connect(db)
     try:
@@ -188,7 +179,6 @@ def index(
             connection,
             rule_set,
             index_workers=index_workers,
-            category_field=category_field,
             show_progress=progress,
         )
         record_step_state(connection, step_name=INDEX_STATE_STEP, config=config)
@@ -266,6 +256,13 @@ def embed(
         if not occurrences:
             typer.echo("Error: no occurrences are indexed; run tracecc index first", err=True)
             raise typer.Exit(1)
+        from tracecc.resolution import ResolutionError, load_concept_rules
+
+        try:
+            load_concept_rules(connection)
+        except ResolutionError as error:
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(1) from error
         if len(devices) > 1:
             from tracecc.occurrence_pipeline import embed_word_occurrences_multi_gpu
 
@@ -440,11 +437,11 @@ def sense_report(
 
     connection = connect(db)
     try:
-        if targets is not None:
-            from tracecc.rules import load_target_rules
-
-            ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
         try:
+            if targets is not None:
+                from tracecc.rules import load_target_rules
+
+                ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
             inputs = prepare_report_inputs(
                 connection,
                 ordering=report_ordering,

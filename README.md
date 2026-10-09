@@ -163,7 +163,6 @@ Important defaults can be overridden on the command line or in `.config.mk`:
 ```make
 ML_MODEL = /path/to/local/model
 ML_INDEX_WORKERS = 1
-ML_RESTRICT_TO_CATEGORIES = 0
 ML_EMBEDDING_DEVICES = 0,1
 ML_BATCH_SIZE = 512
 ML_SENSE_MAX_SAMPLE = 50000
@@ -174,13 +173,12 @@ Indexing defaults to one worker and runs in the main process. This avoids sendin
 every document body to a process pool. If indexing is still a bottleneck, compare
 two to four workers on your corpus before increasing `ML_INDEX_WORKERS` further.
 
-Category filtering is disabled by default, so concept IDs need not match dataset
-labels. Enable it with `ML_RESTRICT_TO_CATEGORIES=1`, which passes
-`--category-field '$.categories'` (`ML_CATEGORY_FIELD`) to `tracecc index`. The
-field must hold a list of strings (native, JSON, or a Python list literal such as
-`['zda']`); labels match concept IDs exactly.
-Missing, empty, or unmatched lists select no concepts. Malformed values raise an
-error. Changing this option triggers occurrence re-indexing.
+Concepts are detected from text rules only. Metadata such as newspaper,
+publisher, or language can be selected at report time with `--filter`, for
+example `--filter '$.media_name=Daily News,Weekly Review'`. Several values within
+one filter are OR-ed; separate filters are AND-ed. A native JSON array matches
+when one element equals a requested value. Changing report filters never changes
+the embedded representative or its vector.
 
 Generated state defaults to:
 
@@ -297,7 +295,7 @@ What a change costs:
 
 | Change | Rescanning | Embedding |
 |---|---|---|
-| Rename, merge or re-layer concepts, edit denies, change category restriction | none | new representatives only, usually none |
+| Rename, merge or re-layer concepts, edit denies | none | new representatives only, usually none |
 | Add a target or context pattern | that pattern only | new representatives only |
 | New or changed documents | those documents | their representatives |
 | Edit comments or reorder unrelated lines | none | none |
@@ -316,10 +314,15 @@ result = run_occurrence_indexing_pipeline(connection, rule_set)
 print(result.indexed_occurrences)
 ```
 
-It indexes the exact-duplicate representatives and stores the rules and
-category field. Reports and embedding
-resolve concepts with the stored rules unless given others. The steps commit
-independently. `tracecc.occurrences.index_occurrences` indexes without storing
+It indexes the exact-duplicate representatives and stores the text rules.
+Reports and embedding resolve concepts from text only, with the stored rules
+unless given others. Metadata never qualifies a passage for a concept; use
+report filters such as `--filter '$.newspaper=Daily News,Weekly Review'` to
+select sources. Values within a filter are OR-ed; separate filters are AND-ed.
+Old stored rules with a category restriction are rejected: rerun `tracecc index`
+with the same targets, then `tracecc embed` to fill newly required vectors while
+reusing compatible existing ones. The steps commit independently.
+`tracecc.occurrences.index_occurrences` indexes without storing
 the rules. The convenience helpers `index_word_occurrences` and
 `index_mwe_occurrences`, and the Slovene demo, use the shared workflow. Importing
 `tracecc.indexing` does not load the embedding models or their Torch/Transformers
@@ -330,7 +333,7 @@ To resolve concepts yourself:
 ```python
 from tracecc.resolution import resolve_concepts
 
-resolve_concepts(connection, rule_set, category_field="$.categories")
+resolve_concepts(connection, rule_set)
 connection.execute("SELECT * FROM concept_occurrences WHERE representative")
 ```
 

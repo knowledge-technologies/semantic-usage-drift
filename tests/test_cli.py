@@ -1,3 +1,4 @@
+import pytest
 from typer.testing import CliRunner
 
 from tracecc.cli import app
@@ -124,14 +125,13 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
                                     "--check-config"])
     indexed = runner.invoke(
         app,
-        ["index", "--db", str(db), "--targets", str(targets), "--no-progress",
-         "--category-field", "$.categories"],
+        ["index", "--db", str(db), "--targets", str(targets), "--no-progress"],
     )
     current = runner.invoke(
         app,
-        ["index", "--db", str(db), "--targets", str(targets), "--check-config",
-         "--category-field", "$.categories"],
+        ["index", "--db", str(db), "--targets", str(targets), "--check-config"],
     )
+    targets.write_text(targets.read_text() + "\n+NATO:concept=nato\n")
     changed = runner.invoke(app, ["index", "--db", str(db), "--targets", str(targets),
                                   "--check-config"])
     embed_check = runner.invoke(app, ["embed", "--db", str(db), "--check-config"])
@@ -167,10 +167,10 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
     assert "no concept rules are stored" in position_report.output
     connection = duckdb.connect(str(db))
     ensure_concept_occurrences(connection)
-    # The stored category field keeps only documents listing the concept.
+    # Text rules qualify both documents, regardless of their metadata labels.
     assert connection.execute(
-        f"SELECT document_id FROM {CONCEPT_OCCURRENCES}"
-    ).fetchall() == [("a",)]
+        f"SELECT document_id FROM {CONCEPT_OCCURRENCES} ORDER BY document_id"
+    ).fetchall() == [("a",), ("b",)]
     connection.close()
 
 
@@ -188,7 +188,12 @@ def test_embedding_device_names_normalize_cuda_ordinals() -> None:
     assert embedding_device_names("") == []
 
 
-def test_legacy_category_flag_must_name_a_field(tmp_path) -> None:
+@pytest.mark.parametrize("legacy", [
+    {"category_field": "$.categories"},
+    {"restrict_to_categories": True},
+    {"restrict_to_categories": True, "category_field": None},
+])
+def test_legacy_category_restriction_requires_reindexing(tmp_path, legacy) -> None:
     import duckdb
     import pytest
 
@@ -205,11 +210,11 @@ def test_legacy_category_flag_must_name_a_field(tmp_path) -> None:
         config={
             "rules": rules_from_lines(["+a:concept=a"]).as_config(),
             "language": None,
-            "restrict_to_categories": True,
+            **legacy,
         },
     )
 
-    with pytest.raises(ResolutionError, match="without naming the field"):
+    with pytest.raises(ResolutionError, match="rerun tracecc index"):
         load_concept_rules(connection)
 
 
@@ -272,3 +277,44 @@ def test_position_sense_report_uses_corpus_order_bins_and_warns_about_files(tmp_
     assert "2020-0" not in re.sub(r'src="data:[^"]*"', "", html)
     assert bad_bins.exit_code == 1
     assert "position orderings take a count" in bad_bins.output
+
+
+@pytest.mark.parametrize("command", ["embed", "sense-report"])
+def test_cli_rejects_stored_metadata_restrictions_before_loading_a_model(
+    tmp_path, monkeypatch, command
+) -> None:
+    import duckdb
+
+    import tracecc.embeddings as embeddings
+    from tracecc.db import ensure_schema
+    from tracecc.indexing import run_occurrence_indexing_pipeline
+    from tracecc.pipeline_state import load_step_state, record_step_state
+    from tracecc.resolution import CONCEPT_RULES_STEP
+    from tracecc.rules import rules_from_lines
+
+    db = tmp_path / "restricted.duckdb"
+    connection = duckdb.connect(str(db))
+    ensure_schema(connection)
+    connection.execute(
+        "INSERT INTO documents(document_id, body, source_file) VALUES ('a', 'climate', 'test')"
+    )
+    run_occurrence_indexing_pipeline(
+        connection, rules_from_lines(["-*", "+climate:concept=climate"])
+    )
+    stored = load_step_state(connection, step_name=CONCEPT_RULES_STEP)
+    record_step_state(connection, step_name=CONCEPT_RULES_STEP, config={
+        **stored.config, "category_field": "$.categories",
+    })
+    connection.close()
+
+    def unexpected_model(*args, **kwargs):
+        pytest.fail("a legacy metadata restriction must be rejected before model loading")
+
+    monkeypatch.setattr(embeddings, "TransformerSpanEmbedder", unexpected_model)
+    args = [command, "--db", str(db)]
+    if command == "sense-report":
+        args += ["--out", str(tmp_path / "report.html")]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert "stored rules restrict concepts by metadata" in result.output
+    assert "rerun tracecc index" in result.output

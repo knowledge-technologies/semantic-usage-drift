@@ -10,7 +10,6 @@ from tracecc.db import ensure_schema
 from tracecc.ingest import ingest_corpus
 from tracecc.matcher import (
     SurfaceAllow,
-    _concepts_for_categories,
     _iter_phrase_spans,
     _surface_target_regex,
     compile_matcher,
@@ -124,7 +123,7 @@ def test_fast_surface_unselected_insensitive_concept_does_not_normalize(monkeypa
         pytest.fail("selected case-sensitive rules must not normalize the document")
 
     monkeypatch.setattr(target_rules, "normalize_for_match_with_offsets", unexpected_normalization)
-    records = index.resolve("Tesla warming", categories="['tesla']", restrict_to_categories=True)
+    records = index.resolve("Tesla warming", concepts={"tesla"})
     assert [(item.concept_id, item.span.start, item.span.end) for item in records] == [
         ("tesla", 0, 5),
     ]
@@ -213,76 +212,7 @@ def test_nested_concept_variants_count_once(
     assert sum(row[0] == "other" for row in rows) == 2
 
 
-@pytest.mark.parametrize("categories,expected", [
-    (["zda", "nato"], ["zda", "nato"]),
-    ("['zda']", ["zda"]),
-    ('["zda", "nato", "zda"]', ["zda", "nato"]),
-    ("['zda_extra']", []),
-    ("['ZDA']", []),
-    ("['unknown']", []),
-    ("[]", []),
-    ("", []),
-    (None, []),
-])
-def test_category_selection_requires_exact_list_membership(categories, expected) -> None:
-    assert _concepts_for_categories(categories, concepts=["z", "zda", "nato"]) == expected
-
-
-@pytest.mark.parametrize("categories", [
-    "zda", '"zda"', "['zda'", '{"zda": true}', "[1]", ["zda", 1], "('zda',)",
-])
-def test_category_selection_rejects_malformed_lists(categories) -> None:
-    with pytest.raises(TargetRuleError, match="categories must be a list of strings"):
-        _concepts_for_categories(categories, concepts=["zda"])
-
-
-@pytest.mark.parametrize("language,index_workers", [(None, 1), (None, 2), ("sl", 1)])
-def test_category_filter_is_opt_in_and_needs_no_reindexing(
-    tmp_path: Path, language: str | None, index_workers: int
-) -> None:
-    corpus = tmp_path / "corpus.csv"
-    pd.DataFrame({
-        "document_id": ["exact", "substring", "multiple", "empty", "missing"],
-        "text": [f"Document {index} Tesla NATO world" for index in range(5)],
-        "timestamp": ["2020-01-01"] * 5,
-        "categories": ["['zda']", "['zda_extra']", '["nato", "zda"]', "[]", None],
-    }).to_csv(corpus, index=False)
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text",
-        metadata_cols=["categories"],
-    )
-    # Native JSON arrays and serialized list literals follow the same policy.
-    connection.execute("""
-        UPDATE documents SET metadata = '{"categories":["nato","zda"]}'::JSON
-        WHERE document_id = 'multiple'
-    """)
-    rules = rules_from_lines([
-        "+Tesla:concept=zda", "+NATO:concept=nato,case=sensitive", "+world:concept=z",
-    ])
-    run_occurrence_indexing_pipeline(
-        connection, rules, language=language, index_workers=index_workers
-    )
-
-    def resolved(restrict: bool) -> list[tuple[str, str]]:
-        resolve_concepts(
-            connection,
-            rules,
-            language=language,
-            category_field="$.categories" if restrict else None,
-        )
-        return connection.execute(
-            "SELECT document_id, concept_id FROM concept_occurrences "
-            "ORDER BY document_id, concept_id"
-        ).fetchall()
-
-    assert len(resolved(False)) == 15
-    assert resolved(True) == [("exact", "zda"), ("multiple", "nato"), ("multiple", "zda")]
-    assert len(resolved(False)) == 15
-
-
-def test_disabled_category_filter_ignores_malformed_metadata(tmp_path: Path) -> None:
+def test_concept_resolution_ignores_malformed_metadata(tmp_path: Path) -> None:
     corpus = tmp_path / "corpus.csv"
     pd.DataFrame({
         "document_id": ["d1"], "text": ["Tesla"], "timestamp": ["2020-01-01"],
@@ -297,8 +227,6 @@ def test_disabled_category_filter_ignores_malformed_metadata(tmp_path: Path) -> 
     rules = rules_from_lines(["+Tesla:concept=zda"])
     run_occurrence_indexing_pipeline(connection, rules)
     assert resolve_concepts(connection, rules) == 1
-    with pytest.raises(TargetRuleError, match="categories must be a list of strings"):
-        resolve_concepts(connection, rules, category_field="$.categories")
 
 
 def test_rule_changes_keep_existing_vectors(tmp_path: Path) -> None:
@@ -859,8 +787,7 @@ def test_ordered_surface_results_do_not_depend_on_token_rules_or_language(langua
         (item.concept_id, item.matched_term)
         for item in matcher.resolve(
             text,
-            categories="['tesla']",
-            restrict_to_categories=True,
+            concepts={"tesla"},
         )
     ] == [("tesla", "Tesla Motors")]
 

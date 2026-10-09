@@ -246,7 +246,7 @@ def prepare_report_inputs(
                d.position AS embedding_position,
                CASE WHEN $path IS NOT NULL
                     THEN json_extract_string(d.metadata, $path) END AS embedding_raw,
-               coalesce(e.passes_filters, false) AS embedding_passes_filters,
+               e.document_id IS NOT NULL AS embedding_passes_filters,
                k.document_id AS coordinate_document_id,
                k.position AS coordinate_position,
                k.raw AS coordinate_raw,
@@ -256,9 +256,7 @@ def prepare_report_inputs(
         JOIN documents d ON d.document_id = r.document_id
         JOIN reach USING (concept_id, near_duplicate_id)
         LEFT JOIN coordinate k USING (concept_id, near_duplicate_id)
-        LEFT JOIN {REPORT_GROUP_MEMBERS} e
-          ON e.concept_id = r.concept_id AND e.occurrence_id = r.occurrence_id
-         AND e.document_id = r.document_id
+        LEFT JOIN {DOCUMENT_COORDINATES} e ON e.document_id = r.document_id
         WHERE r.representative
           AND ($concepts::TEXT[] IS NULL OR list_contains($concepts::TEXT[], r.concept_id))
         """,

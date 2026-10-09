@@ -183,6 +183,24 @@ def test_filters_are_equalities_ored_within_and_anded_across() -> None:
     assert passing("$.tags=a") == ["d0", "d4"]
 
 
+@pytest.mark.parametrize("documents", [1, 3])
+@pytest.mark.parametrize("requested", [None, "20"])
+def test_position_bin_count_is_capped_to_the_integer_span(documents, requested) -> None:
+    connection = _documents([None] * documents)
+
+    coordinates = resolve_document_coordinates(connection, POSITION_ORDERING, bins=requested)
+
+    assert coordinates.bins.count == documents
+    assert coordinates.bins.spec == str(documents)
+    assert coordinates.position_edges == tuple(range(1, documents + 2))
+    assert coordinates.axis.keys == tuple(range(documents))
+    assert coordinates.axis.labels == tuple(
+        f"position {position}" for position in range(1, documents + 1)
+    )
+    assert coordinates.axis.description == f"{documents} equal-width position bins"
+    assert [row[3] for row in _rows(connection)] == list(coordinates.axis.labels)
+
+
 def test_position_bins_span_the_documents_passing_the_filters() -> None:
     connection = _documents([None] * 10, source=["x", "y"] * 5)
 

@@ -23,12 +23,11 @@ def run_occurrence_indexing_pipeline(
     language: str | None = None,
     chunk_size: int = 2000,
     index_workers: int = 1,
-    category_field: str | None = None,
     show_progress: bool = False,
 ) -> OccurrenceIndexingResult:
     """Index occurrences of exact-duplicate representatives and store the rules.
 
-    Each step commits independently. The stored rules and category field are
+    Each step commits independently. The stored text rules are
     what reports and embedding resolve concepts with unless told otherwise.
     """
     if chunk_size <= 0 or index_workers <= 0:
@@ -45,6 +44,5 @@ def run_occurrence_indexing_pipeline(
         connection,
         rule_set,
         language=language,
-        category_field=category_field,
     )
     return OccurrenceIndexingResult(result.new_occurrences)

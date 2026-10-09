@@ -11,8 +11,6 @@ ML_CONTEXT_RADIUS ?= 64
 ML_CLEAN_THREADS ?= 32
 ML_EMBED_THREADS ?= $(ML_CLEAN_THREADS)
 ML_INDEX_WORKERS ?= 1
-ML_RESTRICT_TO_CATEGORIES ?= 0
-ML_CATEGORY_FIELD ?= $$.categories
 ML_EMBEDDING_DTYPE ?= bfloat16
 ML_EMBEDDING_DEVICES ?= 0
 ML_REPORT_DIR ?= reports/ml_keyword_senses
@@ -61,6 +59,7 @@ ML_EMBED_SOURCES := \
 ML_REPORT_SOURCES := \
 	src/tracecc/cli.py \
 	$(wildcard src/tracecc/inventory/*.py) \
+	src/tracecc/ordering.py \
 	src/tracecc/report_data.py \
 	src/tracecc/resolution.py
 
@@ -91,9 +90,7 @@ $(STATE_DIR)/ml-index.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > $(call write_param_file,ML_CLEANED=$(ML_CLEANED)
 > ML_DB=$(ML_DB)
 > ML_TARGETS=$(ML_TARGETS)
-> ML_INDEX_WORKERS=$(ML_INDEX_WORKERS)
-> ML_RESTRICT_TO_CATEGORIES=$(ML_RESTRICT_TO_CATEGORIES)
-> ML_CATEGORY_FIELD=$(ML_CATEGORY_FIELD))
+> ML_INDEX_WORKERS=$(ML_INDEX_WORKERS))
 
 $(STATE_DIR)/ml-embed.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > $(call write_param_file,ML_DB=$(ML_DB)
@@ -159,8 +156,7 @@ $(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML
 > python -m tracecc.cli index \
 >   --db $(ML_DB) \
 >   --targets $(ML_TARGETS) \
->   --index-workers $(ML_INDEX_WORKERS) \
->   $(if $(filter 1,$(ML_RESTRICT_TO_CATEGORIES)),--category-field '$(ML_CATEGORY_FIELD)',)
+>   --index-workers $(ML_INDEX_WORKERS)
 > touch $@
 
 ml-index: $(ML_INDEX_STAMP)

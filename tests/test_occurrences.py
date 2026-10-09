@@ -61,7 +61,7 @@ def _matcher(documents, rules, **kwargs) -> set[tuple[str, str, int, int]]:
     return {
         (item.concept_id, doc, item.span.start, item.span.end)
         for doc, _, body, cats in documents
-        for item in matcher.resolve(body, categories=str(cats) if cats else None, **kwargs)
+        for item in matcher.resolve(body, **kwargs)
     }
 
 
@@ -149,25 +149,6 @@ def test_document_lemma_deny_excludes_by_lemma() -> None:
     index_occurrences(connection, rules, language="sl")
 
     assert {doc for _, doc, _, _ in _resolved(connection, rules, language="sl")} == {"s4"}
-
-
-def test_category_restriction_matches_the_document_matcher() -> None:
-    documents = [
-        ("a", "2020-01-01", "Tesla in IKEA.", ["tesla"]),
-        ("b", "2020-01-02", "Tesla in IKEA.", ["ikea"]),
-        ("c", "2020-01-03", "Tesla in IKEA.", []),
-    ]
-    rules = rules_from_lines(["-*", "+tesla:concept=tesla", "+ikea:concept=ikea"])
-    connection = _connection(documents)
-    index_occurrences(connection, rules)
-
-    assert _resolved(connection, rules, category_field="$.categories") == _matcher(
-        documents, rules, restrict_to_categories=True
-    ) == {("tesla", "a", 0, 5), ("ikea", "b", 9, 13)}
-    # Exact copies are scanned once: b's category selects the physical span on a.
-    assert connection.execute(
-        "SELECT concept_id, document_id, representative FROM concept_occurrences ORDER BY 1"
-    ).fetchall() == [("ikea", "a", True), ("tesla", "a", True)]
 
 
 def test_context_denies_always_win_regardless_of_position() -> None:

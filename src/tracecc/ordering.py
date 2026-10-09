@@ -347,8 +347,11 @@ def _position_coordinates(
     last: int,
     bins: Bins,
 ) -> DocumentCoordinates:
-    count = int(bins.count or 0)
     span = last - first + 1
+    count = min(int(bins.count or 0), span)
+    # Integer positions cannot fill more than one nonempty interval per value.
+    # Keep the returned settings and labels consistent with the effective cap.
+    bins = replace(bins, spec=str(count), count=count)
     edges = tuple([first + -(-index * span // count) for index in range(count)] + [last + 1])
     labels = tuple(
         f"positions {edges[index]:,}-{edges[index + 1] - 1:,}"

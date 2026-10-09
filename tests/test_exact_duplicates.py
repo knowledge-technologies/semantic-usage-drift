@@ -35,9 +35,9 @@ def _ingest(connection, path: Path, rows: list[dict[str, str]]):
     return ingest_corpus(connection, path, id_col="document_id", text_col="text")
 
 
-def _index_and_embed(connection, *, category_field: str | None = None) -> int:
+def _index_and_embed(connection) -> int:
     run_occurrence_indexing_pipeline(
-        connection, rules_from_lines(RULES), category_field=category_field
+        connection, rules_from_lines(RULES)
     )
     return embed_word_occurrences(connection, HashEmbedder(), model_name="fake", dimension=8)
 
@@ -100,23 +100,6 @@ def test_exact_copies_are_kept_and_scanned_once(tmp_path: Path) -> None:
         ("climate", "a", "c", "2020-01-01"),
         ("climate", "d", "d", "2020-02-01"),
         ("energy", "a", "c", "2020-01-01"),
-    ]
-
-
-def test_categories_use_any_member_and_date_each_concept_separately(tmp_path: Path) -> None:
-    connection = _connection()
-    _copies(tmp_path, connection)
-
-    # The representative a lists only energy; its copy b qualifies it for climate.
-    assert _index_and_embed(connection, category_field="$.categories") == 3
-
-    prepare_report_inputs(connection, ordering=DATE, bins="1M")
-    # One physical occurrence per concept, dated by the members that qualify
-    # for that concept only; c qualifies for neither.
-    assert _observations(connection) == [
-        ("climate", "d", "d", "2020-02-01"),
-        ("climate", "a", "b", "2020-03-01"),
-        ("energy", "a", "a", "2020-05-01"),
     ]
 
 
@@ -226,39 +209,6 @@ NEAR = (
 NEAR_REPRINT = NEAR.replace("stations showing", "stations, showing")
 
 
-def test_a_category_rule_change_selects_and_embeds_a_new_representative(
-    tmp_path: Path,
-) -> None:
-    connection = _connection()
-    _ingest(
-        connection,
-        tmp_path / "corpus.csv",
-        [
-            {"document_id": "x", "text": NEAR, "date": "2020-01-01", "categories": "['energy']"},
-            {"document_id": "y", "text": NEAR_REPRINT, "date": "2020-02-01",
-             "categories": "['climate']"},
-        ],
-    )
-    assert _index_and_embed(connection) == 1
-    vectors = connection.execute(
-        "SELECT occurrence_id, created_at FROM occurrence_embeddings"
-    ).fetchall()
-
-    # Restricting concepts to categories makes y's occurrence the climate representative.
-    assert _index_and_embed(connection, category_field="$.categories") == 1
-    embedded = connection.execute(
-        """
-        SELECT o.document_id FROM occurrence_embeddings e JOIN occurrence_spans o
-        USING (occurrence_id) ORDER BY 1
-        """
-    ).fetchall()
-    assert embedded == [("x",), ("y",)]
-    # The earlier vector is kept, not recomputed.
-    assert set(vectors) <= set(
-        connection.execute("SELECT occurrence_id, created_at FROM occurrence_embeddings").fetchall()
-    )
-
-
 def test_a_title_edit_on_the_representative_promotes_the_next_copy(tmp_path: Path) -> None:
     connection = _connection()
     rows = [
@@ -287,3 +237,109 @@ def test_a_title_edit_on_the_representative_promotes_the_next_copy(tmp_path: Pat
         ("a", "climate", True), ("a", "energy", True), ("b", "climate", False),
         ("b", "energy", False),
     ]
+
+
+def test_metadata_never_qualifies_a_concept(tmp_path: Path) -> None:
+    connection = _connection()
+    _copies(tmp_path, connection)
+    assert _index_and_embed(connection) == 3
+    prepare_report_inputs(connection, ordering=DATE, bins="1M")
+    assert _observations(connection) == [
+        ("climate", "a", "c", "2020-01-01"),
+        ("climate", "d", "d", "2020-02-01"),
+        ("energy", "a", "c", "2020-01-01"),
+    ]
+    assert connection.execute(
+        "SELECT bool_and(embedding_passes_filters) FROM report_observations"
+    ).fetchone() == (True,)
+
+
+def test_copy_filters_use_metadata_and_keep_the_embedded_passage(tmp_path: Path) -> None:
+    from tracecc.inventory.communities import _example_label
+    from tracecc.ordering import parse_filter
+    from tracecc.report_data import sampled_observations
+
+    connection = _connection()
+    _ingest(connection, tmp_path / "corpus.csv", [
+        {"document_id": "a", "text": TEXT, "date": "2020-05-01",
+         "newspaper": "Daily News", "publisher": "P1", "categories": "['energy']"},
+        {"document_id": "b", "text": TEXT, "date": "2020-03-01",
+         "newspaper": "Weekly Review", "publisher": "P2", "categories": "[]"},
+        {"document_id": "c", "text": OTHER, "date": "2020-02-01",
+         "newspaper": "Sports", "publisher": "P2", "categories": "not a list"},
+    ])
+    assert _index_and_embed(connection) == 3
+    vectors = connection.execute(
+        "SELECT occurrence_id, vector, created_at FROM occurrence_embeddings ORDER BY 1"
+    ).fetchall()
+    cases = [
+        ([], "b", True),
+        (["$.newspaper=Daily News"], "a", True),
+        (["$.newspaper=Weekly Review"], "b", False),
+        (["$.newspaper=Daily News,Weekly Review", "$.publisher=P2"], "b", False),
+    ]
+    for filters, source, passes in cases:
+        inputs = prepare_report_inputs(
+            connection, ordering=DATE, bins="1M",
+            filters=[parse_filter(value) for value in filters],
+        )
+        assert connection.execute(
+            "SELECT embedding_document_id, coordinate_document_id, embedding_passes_filters "
+            "FROM report_observations WHERE concept_id = 'energy'"
+        ).fetchone() == ("a", source, passes)
+        label = _example_label(
+            sampled_observations(connection, inputs, concept_id="energy", sample_indices=[0])
+            .iloc[0]
+        )
+        assert ("outside the report filters" in label) == (not passes)
+        if source != "a":
+            assert "by b" in label
+    inputs = prepare_report_inputs(
+        connection, ordering=DATE, bins="1M", filters=[parse_filter("$.newspaper=Sports")]
+    )
+    assert inputs.filtered_groups == 2
+    assert connection.execute(
+        "SELECT embedding_document_id FROM report_observations"
+    ).fetchall() == [("c",)]
+    assert connection.execute(
+        "SELECT occurrence_id, vector, created_at FROM occurrence_embeddings ORDER BY 1"
+    ).fetchall() == vectors
+    assert _index_and_embed(connection) == 0
+
+
+def test_removing_stored_category_restriction_reuses_vectors(tmp_path: Path) -> None:
+    from tracecc.pipeline_state import load_step_state, record_step_state
+    from tracecc.resolution import CONCEPT_RULES_STEP, ResolutionError, load_concept_rules
+
+    connection = _connection()
+    _ingest(connection, tmp_path / "corpus.csv", [
+        {"document_id": "a", "text": TEXT, "categories": "['energy']"},
+    ])
+    assert _index_and_embed(connection) == 2
+    # Emulate a legacy database that embedded energy but excluded climate by metadata.
+    connection.execute(
+        "DELETE FROM occurrence_embeddings WHERE occurrence_id IN "
+        "(SELECT occurrence_id FROM occurrence_spans WHERE matched_text = 'climate')"
+    )
+    retained = connection.execute(
+        "SELECT occurrence_id, vector, created_at FROM occurrence_embeddings"
+    ).fetchall()
+    stored = load_step_state(connection, step_name=CONCEPT_RULES_STEP)
+    assert stored is not None
+    record_step_state(connection, step_name=CONCEPT_RULES_STEP, config={
+        **stored.config, "category_field": "$.categories",
+    })
+    with pytest.raises(ResolutionError, match="rerun tracecc index"):
+        load_concept_rules(connection)
+    assert run_occurrence_indexing_pipeline(
+        connection, rules_from_lines(RULES)
+    ).indexed_occurrences == 0
+    assert embed_word_occurrences(
+        connection, HashEmbedder(), model_name="fake", dimension=8
+    ) == 1
+    assert retained[0] in connection.execute(
+        "SELECT occurrence_id, vector, created_at FROM occurrence_embeddings"
+    ).fetchall()
+    assert "category_field" not in load_step_state(
+        connection, step_name=CONCEPT_RULES_STEP
+    ).config
