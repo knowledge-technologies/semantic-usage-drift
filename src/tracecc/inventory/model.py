@@ -100,6 +100,7 @@ class BinnedSenseInventory:
     graph_density: float
     resolution: float
     change_score: ChangeScore
+    axis_kind: str = "position"
 
 
 @dataclass(frozen=True)

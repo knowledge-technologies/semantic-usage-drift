@@ -6,11 +6,12 @@ scores compare those bins, whether they are calendar or corpus-order bins.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 
 from tracecc.inventory.model import (
-    MAX_DISPLAY_SENSES,
     MIN_DIAGNOSTIC_EFFECT,
     MIN_DIAGNOSTIC_Z,
     MIN_RANKING_ACTIVE_BINS,
@@ -26,6 +27,7 @@ from tracecc.inventory.model import (
     ChangeScore,
     _NullDiagnostics,
 )
+from tracecc.inventory.selection import displayed_frame_labels
 
 
 def _bin_change_score(
@@ -35,6 +37,8 @@ def _bin_change_score(
     bins: str,
     null_permutations: int,
     seed: int,
+    categorical: bool = False,
+    display_labels: Sequence[int] | None = None,
 ) -> ChangeScore:
     """Score how much an occurrence's bin (``frame["bin"]``) tells about its sense.
 
@@ -63,15 +67,21 @@ def _bin_change_score(
 
     weights = _occurrence_sense_weights(frame)
     binned = frame["bin"].to_numpy()
-    score_labels = _score_cluster_labels(labels)
+    unique = ~frame["occurrence_id"].duplicated().to_numpy() if categorical else np.ones(
+        len(frame), dtype=bool
+    )
+    if display_labels is None:
+        display_labels = displayed_frame_labels(labels[unique])
+    kept_labels = set(display_labels)
+    score_labels = np.asarray([label if label in kept_labels else -1 for label in labels])
     counts = _weighted_bin_cluster_counts(
         bin_keys=binned,
         cluster_labels=score_labels,
         weights=weights,
     )
     nmi = _normalized_bin_sense_mi(counts)
-    early_late_jsd = _early_late_jsd(counts)
-    max_emergence = _max_emergence(counts)
+    early_late_jsd = 0.0 if categorical else _early_late_jsd(counts)
+    max_emergence = 0.0 if categorical else _max_emergence(counts)
     max_concentration = _max_cluster_concentration(counts)
     null = _bin_null_stats(
         bin_keys=binned,
@@ -79,14 +89,15 @@ def _bin_change_score(
         weights=weights,
         null_permutations=null_permutations,
         seed=seed,
+        group_ids=frame["occurrence_id"].to_numpy() if categorical else None,
     )
     null_mean = null.nmi_mean
     null_z = (nmi - null_mean) / null.nmi_std if null.nmi_std > 0.0 else 0.0
     active_bins = int((counts.sum(axis=1) > 0).sum())
-    effective_docs = _effective_sample_size(weights)
+    effective_docs = _effective_sample_size(weights[unique])
     sense_entropy, non_dominant_mass, supported_clusters = _cluster_support_metrics(
-        cluster_labels=score_labels,
-        weights=weights,
+        cluster_labels=score_labels[unique],
+        weights=weights[unique],
     )
     ineligibility_reasons = _ranking_ineligibility_reasons(
         effective_docs=effective_docs,
@@ -94,6 +105,7 @@ def _bin_change_score(
         sense_entropy=sense_entropy,
         non_dominant_mass=non_dominant_mass,
         supported_clusters=supported_clusters,
+        min_active_bins=2 if categorical else MIN_RANKING_ACTIVE_BINS,
     )
     eligible = not ineligibility_reasons
     reliability = _ranking_reliability(
@@ -101,6 +113,7 @@ def _bin_change_score(
         active_bins=active_bins,
         sense_entropy=sense_entropy,
         non_dominant_mass=non_dominant_mass,
+        bin_coverage_target=2 if categorical else 8,
     )
     adjusted = max(0.0, nmi - null_mean)
     return ChangeScore(
@@ -120,7 +133,11 @@ def _bin_change_score(
         early_late_jsd=float(early_late_jsd),
         max_emergence=float(max_emergence),
         max_cluster_concentration=float(max_concentration),
-        dominant_change_type=_dominant_change_type(
+        dominant_change_type=(
+            "category association"
+            if _diagnostic_z(nmi, null_mean, null.nmi_std) >= MIN_DIAGNOSTIC_Z
+            else "weak dependence on the axis"
+        ) if categorical else _dominant_change_type(
             early_late_jsd=early_late_jsd,
             max_emergence=max_emergence,
             max_cluster_concentration=max_concentration,
@@ -136,11 +153,7 @@ def _occurrence_sense_weights(frame: pd.DataFrame) -> np.ndarray:
 def _score_cluster_labels(labels: np.ndarray) -> np.ndarray:
     if len(labels) == 0:
         return labels
-    ordered = sorted(
-        np.unique(labels),
-        key=lambda value: (-int((labels == value).sum()), int(value)),
-    )
-    keep = {int(label) for label in ordered[:MAX_DISPLAY_SENSES]}
+    keep = set(displayed_frame_labels(labels))
     return np.asarray([int(label) if int(label) in keep else -1 for label in labels], dtype=int)
 
 
@@ -192,6 +205,7 @@ def _bin_null_stats(
     weights: np.ndarray,
     null_permutations: int,
     seed: int,
+    group_ids: np.ndarray | None = None,
 ) -> _NullDiagnostics:
     if null_permutations <= 0 or len(cluster_labels) <= 1:
         return _NullDiagnostics(
@@ -209,9 +223,15 @@ def _bin_null_stats(
     jsd_scores = np.empty(null_permutations, dtype=float)
     emergence_scores = np.empty(null_permutations, dtype=float)
     concentration_scores = np.empty(null_permutations, dtype=float)
+    if group_ids is not None:
+        _, first, inverse = np.unique(group_ids, return_index=True, return_inverse=True)
+        group_labels = cluster_labels[first]
     for index in range(null_permutations):
         shuffled = np.asarray(cluster_labels).copy()
-        rng.shuffle(shuffled)
+        if group_ids is None:
+            rng.shuffle(shuffled)
+        else:
+            shuffled = rng.permutation(group_labels)[inverse]
         null_counts = _weighted_bin_cluster_counts(
             bin_keys=bin_keys,
             cluster_labels=shuffled,
@@ -276,12 +296,13 @@ def _ranking_ineligibility_reasons(
     sense_entropy: float,
     non_dominant_mass: float,
     supported_clusters: int,
+    min_active_bins: int = MIN_RANKING_ACTIVE_BINS,
 ) -> tuple[str, ...]:
     reasons: list[str] = []
     if effective_docs < MIN_RANKING_EFFECTIVE_DOCS:
         reasons.append(f"effective sample size < {MIN_RANKING_EFFECTIVE_DOCS:.0f}")
-    if active_bins < MIN_RANKING_ACTIVE_BINS:
-        reasons.append(f"active bins < {MIN_RANKING_ACTIVE_BINS}")
+    if active_bins < min_active_bins:
+        reasons.append(f"active bins < {min_active_bins}")
     if sense_entropy < MIN_RANKING_SENSE_ENTROPY:
         reasons.append(f"sense entropy < {MIN_RANKING_SENSE_ENTROPY:.2f}")
     if non_dominant_mass < MIN_RANKING_NON_DOMINANT_MASS:
@@ -300,10 +321,11 @@ def _ranking_reliability(
     active_bins: int,
     sense_entropy: float,
     non_dominant_mass: float,
+    bin_coverage_target: int = 8,
 ) -> float:
     return float(
         min(1.0, effective_docs / 1000.0)
-        * min(1.0, active_bins / 8.0)
+        * min(1.0, active_bins / bin_coverage_target)
         * min(1.0, sense_entropy / 0.70)
         * min(1.0, non_dominant_mass / 0.25)
     )

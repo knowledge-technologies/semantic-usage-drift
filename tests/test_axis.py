@@ -136,10 +136,12 @@ def test_dates_keep_their_precision_and_are_compared_at_the_bin() -> None:
 def test_mostly_unparseable_paths_are_category_axes() -> None:
     connection = _documents(["2020-01-01", "Delo", "Večer"], **{"a:b": ["1923", "1924", "x"]})
 
-    with pytest.raises(ReportAxisError, match=r"category axis \(detected: 33% of 3"):
-        resolve_document_coordinates(connection, parse_axis("$.v"))
-    with pytest.raises(ReportAxisError, match=r"forced by :category"):
-        resolve_document_coordinates(connection, parse_axis("$.v:category"))
+    detected = resolve_document_coordinates(connection, parse_axis("$.v"))
+    assert detected.kind_reason == "category (detected): 33% of 3 non-empty values parsed as dates"
+    assert detected.analysis_axis.labels == ("2020-01-01", "Delo", "Večer")
+    assert resolve_document_coordinates(
+        connection, parse_axis("$.v:category")
+    ).kind_reason.startswith("category (forced by :category)")
     forced = resolve_document_coordinates(connection, parse_axis("$.v:date"))
     assert forced.kind_reason == "date (forced by :date): 33% of 3 non-empty values parsed as dates"
     assert forced.usable == 1
@@ -267,3 +269,36 @@ def test_bins_that_do_not_fit_the_axis_are_errors() -> None:
         resolve_document_coordinates(connection, POSITION_AXIS, bins="3M")
     with pytest.raises(ValueError, match="must be a count"):
         parse_bins("weekly")
+
+
+def test_category_arrays_are_distinct_memberships_and_share_display_order() -> None:
+    connection = _documents([["B", "A", "B", None, ""], "A", 7, None, [], {"x": 1}])
+    axis = parse_axis("$.v:category")
+    coordinates = resolve_document_coordinates(connection, axis)
+    assert coordinates.analysis_axis.labels == ("B", "A", "7")
+    assert coordinates.usable == 3
+    assert [(item.reason, item.count) for item in coordinates.excluded] == [
+        ("invalid category", 1), ("missing", 2)
+    ]
+    assert connection.execute(
+        "SELECT document_id, bin_label FROM report_document_coordinates "
+        "WHERE status = 'usable' ORDER BY position, bin"
+    ).fetchall() == [("d0", "B"), ("d0", "A"), ("d1", "A"), ("d2", "7")]
+    ordered = resolve_document_coordinates(connection, axis, categories=["7", "A", "B"])
+    assert ordered.analysis_axis.labels == ("7", "A", "B")
+    for categories in (["B", "A"], ["B", "A", "7", "X"], ["B", "B", "7"]):
+        with pytest.raises(ReportAxisError, match="every category"):
+            resolve_document_coordinates(connection, axis, categories=categories)
+    with pytest.raises(ReportAxisError, match="omit --bins"):
+        resolve_document_coordinates(connection, axis, bins="20")
+    with pytest.raises(ReportAxisError, match="requires a category axis"):
+        resolve_document_coordinates(connection, POSITION_AXIS, categories=["A"])
+
+
+def test_category_values_are_literal_strings_and_empty_axes_stop() -> None:
+    connection = _documents(["['zda']", "zda", True, "  "])
+    coordinates = resolve_document_coordinates(connection, parse_axis("$.v:category"))
+    assert coordinates.analysis_axis.labels == ("['zda']", "zda", "true")
+    assert coordinates.usable == 3
+    with pytest.raises(ReportAxisError, match="usable category"):
+        resolve_document_coordinates(_documents([[], {"a": 1}]), parse_axis("$.v:category"))

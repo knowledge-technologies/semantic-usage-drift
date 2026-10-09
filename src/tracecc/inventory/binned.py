@@ -61,8 +61,8 @@ def build_binned_sense_inventory(
     working = frame.copy()
     if axis is None:
         axis = AnalysisAxis.numbered(sorted(set(int(key) for key in working["bin"])))
-    cluster_result = cluster_occurrences(
-        working,
+    cluster_result = _cluster_report_observations(
+        working, axis,
         mutual_k=mutual_k,
         tiny_fraction=tiny_fraction,
         seed=seed,
@@ -94,12 +94,15 @@ def _build_clustered_binned_sense_inventory(
     fallback_term: str = "",
     context_examples: dict[str, dict[str, object]] | None = None,
     geometry_selections: list[GeometryEndpointSelection] | None = None,
+    display_labels: Sequence[int] | None = None,
 ) -> BinnedSenseInventory:
     communities = _summarize_binned_communities(
         working,
         cluster_result.labels,
         context_examples=context_examples,
         fallback_term=fallback_term,
+        categorical=axis.is_category,
+        display_labels=display_labels,
     )
     change_score = _bin_change_score(
         working,
@@ -107,6 +110,8 @@ def _build_clustered_binned_sense_inventory(
         bins=axis.description,
         null_permutations=null_permutations,
         seed=seed,
+        categorical=axis.is_category,
+        display_labels=[community.raw_label for community in communities],
     )
     plot_uri, smoothing_label = _bin_sense_plot_uri(
         working,
@@ -156,7 +161,7 @@ def _build_clustered_binned_sense_inventory(
     ]
     return BinnedSenseInventory(
         concept_id=concept_id,
-        sampled_nodes=len(working),
+        sampled_nodes=working["occurrence_id"].nunique() if axis.is_category else len(working),
         available_nodes=available_nodes,
         max_sample=max_sample,
         bucket_label=smoothing_label,
@@ -169,6 +174,7 @@ def _build_clustered_binned_sense_inventory(
         graph_density=cluster_result.graph_density,
         resolution=cluster_result.resolution,
         change_score=change_score,
+        axis_kind=axis.kind,
     )
 
 
@@ -202,8 +208,8 @@ def binned_sense_inventory_for_concept(
     if frame.empty:
         return None
     working = frame.copy()
-    cluster_result = cluster_occurrences(
-        working,
+    cluster_result = _cluster_report_observations(
+        working, inputs.analysis_axis,
         mutual_k=DEFAULT_MUTUAL_K,
         tiny_fraction=0.02,
         seed=seed,
@@ -213,6 +219,7 @@ def binned_sense_inventory_for_concept(
         working,
         cluster_result.labels,
         fallback_term=concept_id,
+        categorical=inputs.analysis_axis.is_category,
     )
     geometry_selections = _geometry_endpoint_selections(
         working, cluster_result.labels, preliminary_communities, inputs.analysis_axis
@@ -248,4 +255,25 @@ def binned_sense_inventory_for_concept(
         fallback_term=concept_id,
         context_examples=examples,
         geometry_selections=geometry_selections,
+        display_labels=[community.raw_label for community in preliminary_communities],
     )
+
+
+def _cluster_report_observations(
+    frame: pd.DataFrame, axis: AnalysisAxis, *, mutual_k: int, tiny_fraction: float, seed: int,
+) -> _ClusterResult:
+    """Cluster each fixed vector once, then expand its label across categories."""
+    if not axis.is_category:
+        return cluster_occurrences(
+            frame, mutual_k=mutual_k, tiny_fraction=tiny_fraction, seed=seed
+        )
+    if "occurrence_id" not in frame:
+        raise ValueError("Category observations require occurrence_id for fixed-vector reuse")
+    unique = frame.drop_duplicates("occurrence_id").sort_values("occurrence_id")
+    result = cluster_occurrences(
+        unique, mutual_k=mutual_k, tiny_fraction=tiny_fraction, seed=seed
+    )
+    lookup = {value: index for index, value in enumerate(unique["occurrence_id"])}
+    indices = np.asarray([lookup[value] for value in frame["occurrence_id"]])
+    return replace(result, labels=result.labels[indices], raw_labels=result.raw_labels[indices],
+                   vectors=result.vectors[indices])

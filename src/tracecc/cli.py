@@ -340,7 +340,7 @@ def sense_report(
     out: Annotated[Path, typer.Option("--out", help="Output HTML path.")],
     concept_id: Annotated[
         str | None,
-        typer.Option("--concept-id", help="Only render one target concept."),
+        typer.Option("--concept", "--concept-id", help="Only render one target concept."),
     ] = None,
     max_sample: Annotated[
         int,
@@ -356,14 +356,14 @@ def sense_report(
             "--bins",
             help="Analysis bins. Dates: a size such as 1M, 3M (default), 6M, 1Y or 2Y, "
             "counted from a fixed calendar epoch; year-only dates need whole-year bins. "
-            "Position: a count of equal-width bins (default 20).",
+            "Position: a count of equal-width bins (default 20). Categories: omit --bins.",
         ),
     ] = None,
     null_permutations: Annotated[
         int,
         typer.Option(
             "--null-permutations",
-            help="Permutation count for bias-correcting the time/sense ranking score.",
+            help="Permutation count for bias-correcting the axis/sense ranking score.",
         ),
     ] = 100,
     seed: Annotated[
@@ -397,6 +397,11 @@ def sense_report(
             "such as '$.published:date'. A path's kind is detected from its values. "
             "Default: position (corpus order).",
         ),
+    ] = None,
+    categories: Annotated[
+        str | None,
+        typer.Option("--categories", help="Category display order, comma-separated; "
+                     "list every value passing the filters exactly once. Category axes only."),
     ] = None,
     filters: Annotated[
         list[str] | None,
@@ -448,6 +453,7 @@ def sense_report(
                 concepts=None if concept_id is None else [concept_id],
                 bins=report_bins,
                 filters=report_filters,
+                categories=[] if categories is None else [v.strip() for v in categories.split(",")],
             )
         except (ReportAxisError, ResolutionError) as error:
             typer.echo(f"Error: {error}", err=True)
@@ -511,7 +517,9 @@ def sense_report(
                             f"score {inventory.change_score.score:.4f} · {band}</span>"
                             f'<span class="pill {pill_class}">{pill_text}</span>'
                             f'<span class="targetOccurrences">'
-                            f"{inventory.available_nodes:,} occurrences</span>"
+                            f"{inventory.available_nodes:,} "
+                            f"{'groups' if inventory.axis_kind == 'category' else 'occurrences'}"
+                            "</span>"
                             "</span>"
                             "</summary>"
                         ),
@@ -568,6 +576,7 @@ def sense_report(
                 overview_rows=overview_rows,
                 sections=sections,
                 settings=summary,
+                categorical=inputs.kind == "category",
             ),
             encoding="utf-8",
         )
@@ -615,6 +624,7 @@ def _sense_report_html(
     overview_rows: list[str],
     sections: list[str],
     settings: Sequence[str] = (),
+    categorical: bool = False,
 ) -> str:
     from tracecc.report_styles import REPORT_CSS
 
@@ -631,8 +641,10 @@ def _sense_report_html(
                 '<section class="overview">',
                 "<table>",
                 "<thead>",
-                "<tr><th>#</th><th>Concept</th><th>Change score</th>"
-                "<th>Occurrences</th><th>Ranking</th></tr>",
+                "<tr><th>#</th><th>Concept</th>"
+                f"<th>{'Association score' if categorical else 'Change score'}</th>"
+                f"<th>{'Groups' if categorical else 'Occurrences'}</th>"
+                "<th>Ranking</th></tr>",
                 "</thead>",
                 "<tbody>",
                 *overview_rows,

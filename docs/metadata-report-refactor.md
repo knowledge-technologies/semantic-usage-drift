@@ -27,9 +27,8 @@ optimization is outside this refactor.
 - Keep a separate numeric ingestion position. Never infer input order from IDs.
 - Preserve corpus-specific metadata names, nesting, values, and JSON types. No
   shared vocabulary of publication, author, or date fields is required.
-- The report axis (corpus position, a date field, or later a category field)
-  is an optional report setting. Use the stored database default when none is
-  supplied: corpus position unless ingestion stored another default.
+- The report axis (corpus position, a date field, or a category field)
+  is an optional report setting. Without `--axis`, use corpus position.
 - Corpus order supports historical interpretation only when the source order is
   chronological. Never turn positions into artificial calendar dates.
 - Existing title/body handling remains model input. A descriptive source title
@@ -78,25 +77,11 @@ For a fixed corpus, grouping recipe, and concept rules:
    selected representatives when needed. The missing-vector guard covers these
    cases, not ordinary report-axis or report-filter changes.
 
-The current category restriction stays a concept-resolution rule, not an
-ordinary report filter. Its configuration remains stored with the concept rules
-and available to embedding. Restricting by category requires an explicit
-category JSON path (for example `--category-field '$.categories'`); there is no
-default key.
-Keep exact membership and the current list validation. Changes to categories or
-this configuration can change concept membership and embedding representatives;
-they invalidate resolved views, retain compatible vectors, and may require
-embedding newly selected representatives. Ordinary report filters are applied
-after this resolution and have the semantics above.
+Concepts are computed from text rules only. Metadata never restricts concept
+membership or embedding representatives. Metadata filters are report settings;
+each member must pass every filter itself. Fields named `categories` have no
+special meaning in the core.
 
-For exact duplicates, evaluate categories on every processing-eligible member. A
-physical occurrence on the representative qualifies for a concept if its text
-matches the concept rules and at least one member passes that concept's category
-restriction. Keep that physical occurrence as the vector-bearing occurrence,
-even if the representative document's own categories do not qualify. Only
-members that pass the category rule enter that concept's eligible source pool
-for later report filters and coordinate selection. Several qualifying copies
-still give one group observation.
 
 ## 1. Storage and ingestion
 
@@ -324,27 +309,23 @@ in the new module.
 Decisions:
 
 - One report setting, `--axis PATH[:type]`, chooses the report's axis:
-  - No `--axis`: the database default (below).
+  - No `--axis`: corpus position.
   - `--axis '$.published'`: the kind is detected from the values. If most
     non-empty values parse as dates, it is a date axis (bare years such as
     `2019` are year-precision dates); otherwise it is a category axis
-    (numeric categories sort as numbers). The summary states the detected kind
+    (scalar values are compared as text). The summary states the detected kind
     and why, for example "date: 97% of values parsed".
   - `:date` or `:category` forces the kind, for example
     `--axis '$.issue:category'`. Split at the last `:` outside quotes, so
     `$."a:b"` still works.
   - `position` names corpus order (ingestion position) explicitly.
-  Category axes are designed now and implemented as a later step (see
-  below). There is no separate order-field option and no fallback lists of
+  Category axes are supported. There is no separate order-field option and no
+  fallback lists of
   paths. A custom sequence (issue number, curated order) is handled by the
   later maintenance command that reorders positions by a field, after which
   `position` follows it.
-- Without `--axis`, read the database's stored default from pipeline state:
-  `position` unless `tracecc ingest --default-axis PATH[:type]` stored a
-  different default.
-  An explicit option overrides the default without changing it. Record the
-  effective axis and its source (option or database default) in the report
-  summary. Never infer defaults from available metadata keys.
+- Without `--axis`, use corpus position. Record the effective axis in the
+  report summary; never infer defaults from available metadata keys.
 - When a date needs extra rules (for example multilingual "published, else
   created"), the dataset's preparation step computes one value before ingestion
   and stores it as a column, for example `canonical_date`. Changing those rules
@@ -363,14 +344,12 @@ Decisions:
 Resolve the axis in two layers. Values are parsed per source document
 (`document_id -> value, precision, raw value`), because that is where metadata
 lives. Observations are then resolved per `(concept_id, near_duplicate_id)`:
-category eligibility differs by concept, so the same physical occurrence can
-represent two concepts with different coordinates (identical copies dated 1900
-with category A and 1910 with category B give A 1900 and B 1910). The temporary
-report table is keyed by `(concept_id, near_duplicate_id)` and records the
-axis kind, bin, display label, `embedding_occurrence_id`,
+concepts come from text, while metadata filters choose eligible members.
+The temporary report table is keyed by `(concept_id, near_duplicate_id)` for
+date/position axes, and `(concept_id, near_duplicate_id, bin)` for category axes.
+It records the axis kind, bin, display label, `embedding_occurrence_id`,
 `coordinate_document_id`, and provenance for both sources. Also expose retained
-members through a group-members view. This is ordinary preparation, with no new
-caching or performance machinery.
+members through a group-members view.
 
 Dates:
 
@@ -397,17 +376,47 @@ Position:
 
 - Positions are always present and unique. Bin them as described in section 4.
 
-Categories (later step):
+Categories (core step 5, implemented):
 
-- A group counts once in each category where it has an eligible member, the
-  same any-member rule as filters; within a category it counts once. A
-  reprint in two outlets is in both; neither is "first".
-- Category order is an explicit `--categories A,B,C` list or, by default, the
-  order of first appearance by position.
-- Change scores compare bins and work unchanged. Rolling plots become
-  per-category bars, and per-year geometry becomes per-bin geometry.
-- The rest of this refactor names things "axis" and "bins" rather than
-  "time" and "timeline", so adding categories needs no renaming later.
+- Resolve scalar metadata as text and JSON arrays as distinct nonempty scalar
+  memberships. Do not interpret list-looking strings. Missing values and values
+  without usable scalar categories are excluded and counted.
+- A concept/group counts once in each category represented by members passing
+  all filters. Both exact and near copies use this rule and the same fixed
+  embedded occurrence. Repeated copies in one category still count once.
+- Order categories by first appearance by position, then array order within a
+  document. `--categories A,B,C` sets the complete display order: list every
+  category passing the filters exactly once. `--filter` selects members;
+  ordering does not filter. Omit `--bins` for categories.
+- Sample unique groups and include all their category memberships. Cluster each
+  fixed vector once and reuse its label/vector in every membership. The sample
+  cap and effective sample size count unique groups.
+- Select the displayed top 10 frames once by unique-group support, with numeric
+  labels breaking ties. Reuse that selection for scores, plots, and cards;
+  undisplayed frames form the score's other bucket. Frame-card sizes, shares,
+  centroids, and general examples use unique groups too. Category bars and
+  per-category centroid examples still use one membership per group/category.
+- NMI compares the category/sense table. Permute labels between whole groups,
+  preserving category overlaps. Category diagnostics describe association;
+  early/late and emergence diagnostics do not apply to unordered categories.
+  Ranking requires two populated categories; category coverage reliability
+  saturates at two. Other reliability gates remain unchanged.
+- Use per-category bars, unconnected labeled PCA centroids, and representative
+  passages for every supported category centroid. Show the assigned category
+  and its source independently of the embedded passage's own metadata.
+- Manual period comparisons remain limited to date and position axes.
+
+Remaining-step implementation sequence (completed):
+
+1. Extend axis resolution and CLI category ordering, with array memberships.
+2. Resolve per-category observations, provenance, and group exclusions.
+3. Adapt sampling, clustering, null tests, plots, and examples.
+4. Verify duplicate counts, AND filters, vector reuse, category order, category
+   HTML output, and existing date/position reports.
+5. Fix shared frame selection and unique examples. Regression: ten frames with
+   20 unique groups each outrank a frame with two groups spread over 30
+   categories; scores and plots retain the same frames. Also verify that
+   general examples do not repeat passages and bars keep category memberships.
 
 ## 4. Analysis and presentation
 
@@ -458,11 +467,11 @@ Work in the `inventory` package and `cli.py`.
 - The cleaner keeps its dataset rules: text normalization and dropping rows
   whose complete published and created dates differ by more than six calendar
   months. In the core change it also writes `canonical_date` (published, else
-  created, as today); Make ingests with
-  `--default-axis '$.canonical_date:date'`. Different rules mean
+  created, as today); Make reports with `--axis '$.canonical_date:date'`.
+  Different rules mean
   re-running the cleaner and re-importing. The core has no date-quality rule.
 - Update Make targets, the Slovene demo, and documentation to pass report
-  settings (axis, category field, show fields) explicitly.
+  settings (axis, filters, show fields) explicitly.
 - No schema conversion. Existing databases are rebuilt from source with the new
   code, which re-embeds them. Porting a specific database, for example the
   global-warming one, is a one-off script for that database, outside the
@@ -506,13 +515,12 @@ Focused tests should cover:
    timezone handling, year-only exclusions in month/quarter reports, year-month
    values, comparison at the bin with position tie-breaks, monthly smoothing,
    multilingual `canonical_date`, quoted JSON paths, equality filters, shared
-   bins before sampling, and mixed-source order warnings. Verify the stored
-   axis default (position, or the one set at ingestion), and explicit
-   `--axis` overrides without mutating it.
+   bins before sampling, and mixed-source order warnings. Verify the default
+   position axis and explicit `--axis` options without mutating stored data.
 5. For unchanged corpus/rules/recipe, the same vectors, embedding
    representatives, and groups survive changes of report axis or report filters.
-   Observations are per concept: identical copies with different categories
-   and dates give each concept its own coordinate from the same occurrence.
+   Observations are per concept/group, expanded once per category for category
+   axes. Metadata differences never decide which text matches a concept.
    A filter excluding the embedded member still uses that vector and selects its
    coordinate from eligible members; near-duplicate approximation and both
    sources are shown.
@@ -520,22 +528,12 @@ Focused tests should cover:
    exact and near-duplicate groups embed only one selected occurrence per
    concept, and only representatives contribute to downstream analysis. Exact
    aliases expand for source eligibility without creating physical spans.
-   Category eligibility carried only by an exact-copy member still resolves the
-   concept to the representative's physical occurrence and vector; that member
-   enters the eligible coordinate pool, while category-ineligible members do
-   not. Representative text edits forget its rows and rescan the next eligible
-   copy as new input. Category-rule changes can choose new embedding
-   representatives; ordinary report filters cannot. Exact copies under different
-   IDs retain separate metadata while contributing one group observation.
-   Include an otherwise matching ineligible record at the earliest position,
-   proving it cannot become a group anchor or supply vectors. Making the last
-   eligible exact copy ineligible deletes its spans, context matches, scan
-   state, and vectors, while retaining every source record. Repeat unchanged
-   indexing afterward and assert zero regroup calls. Add a pattern while the
-   input is ineligible, then re-enable a copy: normal scanning must find every
-   current pattern, including the new one, and selected missing vectors must be
-   encoded. An eligibility change on a representative with an eligible copy
-   remaining forgets its rows and rescans that copy.
+   Exact copies with different metadata still share a fixed vector. Category
+   reports count the group once per represented category and retain provenance
+   from its earliest passing member in that category. Repeated values in arrays
+   and repeated copies within a category do not add observations. Report axes,
+   filters, and category ordering never alter spans, groups, or vectors.
+
 7. Order-mode plots and manual period selections contain no invented calendar
    dates.
 
@@ -611,14 +609,13 @@ These can be reviewed separately while the current workflow still works:
 7. Make the generic commands the only pipeline entry points. Add
    `--title-col` to `tracecc ingest`, and add `tracecc index` and
    `tracecc embed` commands carrying over the multilingual runner's options
-   (index workers, category restriction, embedding devices and dtype,
+   (index workers, embedding devices and dtype,
    rebuild-embeddings, check-config). Make's multilingual targets call
    `tracecc ingest`, `index`, `embed`, and `sense-report` on the cleaned
    Parquet. Delete `src/tracecc/multilingual_corpus.py`,
    `scripts/run_multilingual_senses.py`, and the unused
    `scripts/clean_ml_polars_fast.py`. Replace the hard-coded `categories`
-   key and `media_name` display field with explicit options
-   (`--category-field`, `--show-field`).
+   key and `media_name` display field with report filters and `--show-field`.
  Batch ingestion, raw metadata preservation, the inventory split, the report
 data layer, and generic entry points are the first useful preparation steps.
 Each preparatory change must leave the maintained pipeline working.
@@ -632,7 +629,7 @@ Each preparatory change must leave the maintained pipeline working.
    keeps today's deletion so the current pipeline works.
 3. Shared report axis resolution (position and dates).
 4. HTML analysis support for both axes.
-5. Later: category axes (section 3).
+5. Category axes (section 3), implemented with per-category deduplication.
 6. Existing workflow updates, documentation, and integration verification.
 
 Land these as one working integration or keep intermediate commits on a branch:

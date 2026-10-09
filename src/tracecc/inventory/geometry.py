@@ -65,8 +65,10 @@ def _geometry_endpoint_selections(
         ]
         if not supported_bins:
             continue
-        endpoint_bins = [("First", supported_bins[0])]
-        if len(supported_bins) > 1:
+        endpoint_bins = [("Category", key) for key in supported_bins] if axis.is_category else [
+            ("First", supported_bins[0])
+        ]
+        if not axis.is_category and len(supported_bins) > 1:
             endpoint_bins.append(("Last", supported_bins[-1]))
         for position, key in endpoint_bins:
             indices = np.flatnonzero((bins == key) & (labels == community.raw_label))
@@ -189,17 +191,28 @@ def _geometry_pca_plot_uri(
                 s=5, alpha=0.28, color=community.color, label=community.label,
             )
         path = []
+        path_keys = []
         for key in eligible_bins:
             indices = np.flatnonzero((bins == key) & (labels == community.raw_label))
             if len(indices) < GEOMETRY_MIN_FRAME_BIN_OCCURRENCES:
                 continue
             point = np.average(coordinates[indices, :2], axis=0, weights=weights[indices])
             path.append(point)
+            path_keys.append(key)
         if path:
             points = np.stack(path)
-            _draw_centroid_path(
-                axes[1], points, color=community.color, label=community.label
-            )
+            if axis.is_category:
+                axes[1].scatter(points[:, 0], points[:, 1], color=community.color,
+                                s=31, edgecolors="black", linewidths=0.7,
+                                label=community.label)
+                for key, point in zip(path_keys, points, strict=True):
+                    axes[1].annotate(axis.label(key), point, fontsize=8,
+                                     color=community.color, xytext=(4, 4),
+                                     textcoords="offset points")
+            else:
+                _draw_centroid_path(
+                    axes[1], points, color=community.color, label=community.label
+                )
     order = _order_words(axis)
     axes[0].set_title("Bin-balanced occurrence sample" if eligible_bins else "Occurrence sample")
     axes[1].set_title(f"Per-bin frame centroids; {order['light']}")
@@ -209,6 +222,8 @@ def _geometry_pca_plot_uri(
         plot.grid(alpha=0.15)
     if communities:
         axes[0].legend(ncol=2, fontsize=8, markerscale=3)
+    if axis.is_category and axes[1].collections:
+        axes[1].legend(fontsize=8)
     fig.savefig(buffer := BytesIO(), format="png", dpi=140)
     plt.close(fig)
     caption = (
@@ -219,10 +234,20 @@ def _geometry_pca_plot_uri(
         "total weight one per bin to the centroids. This 2D view leaves out variation "
         "in other dimensions."
     )
+    if axis.is_category:
+        caption = (
+            f"First two PCs explain {explained:.1%} of variation in the PCA fit sample "
+            f"({sample_note}). Left: occurrences colored by frame. Right: frame centroids "
+            "labeled by category; categories have no temporal order and points are not joined. "
+            "Each document contributes total weight one per category. This 2D view leaves "
+            "out variation in other dimensions."
+        )
     return f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode('ascii')}", caption
 
 
 def _order_words(axis: AnalysisAxis) -> dict[str, str]:
+    if axis.is_category:
+        return {"sequence": "categories", "light": "labeled by category"}
     if axis.is_position:
         return {"sequence": "corpus order", "light": "corpus order, earlier light"}
     return {"sequence": "chronological order", "light": "earlier light, later dark"}
@@ -239,7 +264,7 @@ def _bin_counts(frame: pd.DataFrame, columns: pd.Series, axis: AnalysisAxis) -> 
 
 def _draw_bin_axis(axis_plot: Any, axis: AnalysisAxis) -> None:
     """Label the x axis with bin labels, thinned to about a dozen ticks."""
-    step = max(1, len(axis.keys) // 12)
+    step = 1 if axis.is_category else max(1, len(axis.keys) // 12)
     ticks = list(range(0, len(axis.keys), step))
     axis_plot.set_xticks(ticks)
     axis_plot.set_xticklabels(
@@ -260,15 +285,7 @@ def _bin_sense_plot_uri(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    ordered_labels = sorted(
-        np.unique(labels),
-        key=lambda value: (-int((labels == value).sum()), int(value)),
-    )
-    label_map = {
-        int(raw_label): communities[index].label
-        for index, raw_label in enumerate(ordered_labels)
-        if index < len(communities)
-    }
+    label_map = {community.raw_label: community.label for community in communities}
     senses = pd.Series([label_map.get(int(label), str(label)) for label in labels])
     display_labels = [community.label for community in communities[:MAX_DISPLAY_SENSES]]
     counts = (
@@ -284,7 +301,12 @@ def _bin_sense_plot_uri(
     else:
         color_by_label = {community.label: community.color for community in communities}
         positions = np.arange(len(counts.index))
-        for label in counts.columns:
+        for index, label in enumerate(counts.columns):
+            if axis.is_category:
+                width = 0.8 / len(counts.columns)
+                plot.bar(positions - 0.4 + width * (index + 0.5), counts[label],
+                         width=width, label=label, color=color_by_label.get(str(label)))
+                continue
             plot.plot(
                 positions,
                 counts[label].to_numpy(dtype=float),
@@ -328,14 +350,17 @@ def _cluster_bin_plot_uri(
         counts = _bin_counts(frame, pd.Series(labels == raw_label), axis)
         selected = counts[True] if True in counts.columns else pd.Series(0, index=counts.index)
         positions = np.arange(len(selected))
-        plot.plot(
-            positions,
-            selected.to_numpy(dtype=float),
-            linewidth=1.5,
-            marker="o" if len(positions) <= 40 else None,
-            markersize=3,
-            color=color,
-        )
+        if axis.is_category:
+            plot.bar(positions, selected.to_numpy(dtype=float), color=color)
+        else:
+            plot.plot(
+                positions,
+                selected.to_numpy(dtype=float),
+                linewidth=1.5,
+                marker="o" if len(positions) <= 40 else None,
+                markersize=3,
+                color=color,
+            )
         _draw_bin_axis(plot, axis)
     plot.set_ylabel("Samples")
     plot.set_title(f"{label} in {_order_words(axis)['sequence']}")

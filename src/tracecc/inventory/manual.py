@@ -117,6 +117,8 @@ def analyze_manual_selection(
     seed: int = 13,
 ) -> ManualSenseAnalysis:
     """Analyze manually selected baseline/current periods on the report axis."""
+    if inputs.kind == "category":
+        raise ValueError("Manual period comparison requires a date or position axis")
     baseline = merge_intervals(baseline_periods, positions=inputs.is_position)
     current = merge_intervals(current_periods, positions=inputs.is_position)
     if not baseline:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, cast
 
 import numpy as np
@@ -17,6 +18,7 @@ from tracecc.inventory.model import (
     CommunityExample,
     CommunitySummary,
 )
+from tracecc.inventory.selection import displayed_frame_labels
 
 
 def summarize_joint_communities(
@@ -111,18 +113,21 @@ def _summarize_binned_communities(
     *,
     context_examples: dict[str, dict[str, object]] | None = None,
     fallback_term: str = "",
+    categorical: bool = False,
+    display_labels: Sequence[int] | None = None,
 ) -> list[BinnedCommunitySummary]:
     if frame.empty:
         return []
+    if categorical:
+        unique = ~frame["occurrence_id"].duplicated().to_numpy()
+        frame = frame.iloc[np.flatnonzero(unique)]
+        labels = labels[unique]
+    if display_labels is None:
+        display_labels = displayed_frame_labels(labels)
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
     total = len(frame)
     summaries: list[BinnedCommunitySummary] = []
-    for index, label in enumerate(
-        sorted(np.unique(labels), key=lambda value: (-int((labels == value).sum()), int(value))),
-        start=1,
-    ):
-        if index > MAX_DISPLAY_SENSES:
-            break
+    for index, label in enumerate(display_labels, start=1):
         member_mask = labels == label
         members = cast(pd.DataFrame, frame[member_mask]).reset_index(drop=True)
         centroid = _community_centroid(vectors[member_mask])
@@ -210,6 +215,16 @@ def _example_label(row: pd.Series) -> str:
     """
     if "coordinate_document_id" not in row.index:
         return str(row.get("bin_label", row.get("bin", "")))
+    if row.get("axis_kind") == "category":
+        own = "no category" if _missing(row.get("embedding_raw")) else str(row["embedding_raw"])
+        label = f"{own} · group category {row['bin_label']}"
+        if str(row["coordinate_document_id"]) != str(row.get("document_id", "")):
+            label += f" by {row['coordinate_document_id']}"
+        if not _missing(row.get("embedding_passes_filters")) and not bool(
+            row["embedding_passes_filters"]
+        ):
+            label += " · passage's own source is outside the report filters"
+        return label
     dated = "embedding_raw" in row.index and not _missing(row.get("coordinate_raw"))
     if dated:
         own = "no date" if _missing(row["embedding_raw"]) else str(row["embedding_raw"])

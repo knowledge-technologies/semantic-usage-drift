@@ -364,8 +364,38 @@ when the ID is updated. The axis is a report setting: `sense-report --axis`
 takes `position` (the default) or a metadata JSON path such as `'$.published'`.
 A path is a date axis when most of its non-empty values parse as dates
 (date-times, dates, `1923-05` or `1923`); `:date` forces it, and category
-axes are not supported yet. Dates are read wall-clock, ignoring offsets.
+axes compare metadata values such as outlets or publishers. Dates are read
+wall-clock, ignoring offsets.
 `--axis` replaces the former `--ordering` option; update existing commands.
+
+For a category axis, omit `--bins`: each distinct value is a bin. Scalar values
+are compared as text; JSON arrays contribute each distinct nonempty scalar
+value. Strings such as `"['zda']"` stay literal strings; prepare real JSON arrays
+if you want list membership. Missing values and values with no usable scalar
+category are excluded and counted. Categories follow first appearance by
+position (and array order within a document). `--categories 'A,B,C'` sets the
+complete display order and must list every category passing the filters exactly
+once. Use `--filter` to restrict membership.
+
+```bash
+tracecc sense-report --db trace.duckdb --out reports/by_outlet.html \
+  --concept poverty --axis '$.newspaper:category' \
+  --filter '$.language=sl' --show-field '$.newspaper'
+```
+
+Each concept/duplicate group contributes once per category represented by its
+members passing all filters. Its vector is reused across categories. Sampling
+and clustering use unique groups; category totals count memberships and can
+exceed the number of groups. The displayed top 10 frames are chosen by unique
+groups and shared by scores, plots, and cards. Frame-card sizes, shares, and
+general examples also use unique groups; reprinting does not increase frame
+support. Category plots use bars and labeled PCA centroids without temporal
+paths. The association score uses NMI with permutations of
+labels between whole groups, preserving overlap between categories; reliability
+counts unique groups. Ranking requires at least two populated categories;
+other reliability gates still apply. Manual period comparisons require a date
+or position axis.
+
 `--bins` sets the analysis bins: for dates a size such as `1M`, `3M` (the
 default), `6M`, `1Y` or `2Y`, counted from a fixed calendar epoch so bins never
 shift with the data (`3M` are quarters, `2Y` are 2018-2019, 2020-2021, ...);

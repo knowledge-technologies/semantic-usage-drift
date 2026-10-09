@@ -210,6 +210,10 @@ class AnalysisAxis:
     def is_position(self) -> bool:
         return self.kind == "position"
 
+    @property
+    def is_category(self) -> bool:
+        return self.kind == "category"
+
     def clipped(self, first: int, last: int) -> AnalysisAxis:
         """The same bins, displayed only from key ``first`` to ``last``."""
         kept = [index for index, key in enumerate(self.keys) if first <= key <= last]
@@ -240,11 +244,11 @@ class ExcludedValues:
 
 @dataclass(frozen=True)
 class DocumentCoordinates:
-    """The resolved first layer: one row per document passing the filters.
+    """The first layer: documents passing filters, expanded per category for category axes.
 
     ``kind`` is the effective axis kind and ``kind_reason`` says how it was
     chosen. ``documents`` counts documents passing the filters and ``usable``
-    those with a value at the report's bin. ``axis`` lists the report's bins
+    those with a value at the report's bin. ``analysis_axis`` lists the report's bins
     (for dates, from the first to the last usable bin). ``position_edges``
     (position axes) are the bin edges: bin ``i`` holds positions
     ``edges[i] <= p < edges[i + 1]``.
@@ -274,6 +278,7 @@ def resolve_document_coordinates(
     *,
     bins: Bins | str | None = None,
     filters: Sequence[ReportFilter] = (),
+    categories: Sequence[str] = (),
 ) -> DocumentCoordinates:
     """Create the temporary per-document coordinate table for a report.
 
@@ -284,10 +289,11 @@ def resolve_document_coordinates(
     half-open calendar range). Only documents passing every filter get a row.
     ``report_bins`` lists every bin of the axis with its label and range.
 
-    ``bins`` defaults to 3M for dates and 20 for positions. Raises
-    ``ReportAxisError`` for category axes, which are not supported
-    yet, for bins that do not fit the axis, and when no document has a
-    usable value.
+    ``bins`` defaults to 3M for dates and 20 for positions.
+    Category axes expand arrays into distinct memberships and use one bin per
+    value; ``bins`` must be omitted. ``categories`` sets their complete display
+    order; otherwise first appearance by position determines the order.
+    Raises ``ReportAxisError`` for incompatible settings or no usable values.
     """
     if isinstance(bins, str):
         bins = parse_bins(bins)
@@ -314,7 +320,9 @@ def resolve_document_coordinates(
             connection, axis, filtered, parameters, int(first), int(last), bins
         )
     else:
-        coordinates = _date_coordinates(connection, axis, filtered, parameters, bins)
+        coordinates = _date_coordinates(connection, axis, filtered, parameters, bins, categories)
+    if categories and coordinates.kind != "category":
+        raise ReportAxisError("--categories requires a category axis")
     return replace(
         coordinates, filters=filters, documents=int(documents), source_files=int(source_files)
     )
@@ -474,6 +482,7 @@ def _date_coordinates(
     filtered: str,
     parameters: dict[str, object],
     bins: Bins | None,
+    categories: Sequence[str] = (),
 ) -> DocumentCoordinates:
     months = bins.months if bins is not None and bins.months is not None else 3
     connection.execute(
@@ -501,10 +510,9 @@ def _date_coordinates(
         kind, reason = "date", f"date (detected): {share}"
     else:
         how = "forced by :category" if axis.kind == "category" else "detected"
-        raise ReportAxisError(
-            f"The axis {axis.spec!r} is a category axis ({how}: {share}); "
-            "category axes are not supported yet. Force a date axis with "
-            f"'{axis.path}:date' if the values are dates."
+        return _category_coordinates(
+            connection, axis, filtered, parameters, bins, categories,
+            f"category ({how}): {share}",
         )
     if bins is not None and bins.months is None:
         raise ReportAxisError(
@@ -559,3 +567,83 @@ def _examples(
         [status],
     ).fetchall()
     return tuple((str(document_id), raw) for document_id, raw in rows)
+
+
+def _category_coordinates(
+    connection: duckdb.DuckDBPyConnection,
+    axis: Axis,
+    filtered: str,
+    parameters: dict[str, object],
+    bins: Bins | None,
+    categories: Sequence[str],
+    reason: str,
+) -> DocumentCoordinates:
+    """Expand scalar/array metadata into distinct document/category memberships."""
+    if bins is not None:
+        raise ReportAxisError("Category axes use one bin per value; omit --bins")
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
+        WITH source AS (
+            SELECT document_id, position, json_extract(metadata, $path) AS value
+            FROM ({filtered})
+        ), expanded AS (
+            SELECT s.document_id, s.position, u.ordinality,
+                   CASE WHEN json_type(u.value) IN
+                        ('VARCHAR', 'BIGINT', 'UBIGINT', 'DOUBLE', 'BOOLEAN')
+                        THEN nullif(trim(json_extract_string(u.value, '$')), '') END AS raw
+            FROM source s, unnest(CASE WHEN json_type(s.value) = 'ARRAY'
+                THEN json_extract(s.value, '$[*]') ELSE [s.value] END)
+                WITH ORDINALITY u(value, ordinality)
+        ), valid AS (
+            SELECT document_id, position, raw, min(ordinality) AS ordinal
+            FROM expanded WHERE raw IS NOT NULL GROUP BY ALL
+        )
+        SELECT s.document_id, s.position, v.raw, 'category' AS precision,
+               CASE WHEN v.raw IS NOT NULL THEN 'usable'
+                    WHEN s.value IS NULL OR json_type(s.value) = 'NULL'
+                         OR s.value::TEXT IN ('[]', '""') THEN 'missing'
+                    ELSE 'invalid category' END AS status,
+               v.ordinal
+        FROM source s LEFT JOIN valid v USING (document_id, position)
+        """,
+        {**parameters, "path": axis.path},
+    )
+    labels = [str(row[0]) for row in connection.execute(
+        f"""
+        SELECT raw FROM {DOCUMENT_COORDINATES} WHERE status = 'usable'
+        GROUP BY raw ORDER BY min(position), arg_min(ordinal, position), raw
+        """
+    ).fetchall()]
+    if not labels:
+        raise ReportAxisError(f"No document has a usable category at {axis.path}")
+    if categories:
+        if len(set(categories)) != len(categories) or set(categories) != set(labels):
+            raise ReportAxisError(
+                "--categories must list every category passing the filters exactly once; "
+                f"available: {', '.join(labels)}"
+            )
+        labels = list(categories)
+    keys = list(range(len(labels)))
+    _create_bins_table(connection, keys, labels, None)
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
+        SELECT c.* EXCLUDE (ordinal), b.bin, b.bin_label, b.bin_start, b.bin_end
+        FROM {DOCUMENT_COORDINATES} c LEFT JOIN {REPORT_BINS} b ON b.bin_label = c.raw
+        """
+    )
+    usable = connection.execute(
+        f"SELECT count(DISTINCT document_id) FROM {DOCUMENT_COORDINATES} WHERE status = 'usable'"
+    ).fetchone()[0]
+    excluded = tuple(ExcludedValues(status, int(count), _examples(connection, status))
+        for status, count in connection.execute(
+            f"SELECT status, count(*) FROM {DOCUMENT_COORDINATES} "
+            "WHERE status <> 'usable' GROUP BY status ORDER BY status"
+        ).fetchall())
+    return DocumentCoordinates(
+        axis=axis, kind="category", kind_reason=reason, bins=Bins("categories"),
+        analysis_axis=AnalysisAxis("category", tuple(keys), tuple(labels),
+                                   f"{len(labels)} categories", "Category"),
+        documents=0, usable=int(usable), excluded=excluded,
+    )

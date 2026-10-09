@@ -8,14 +8,15 @@ Report coordinates come from two prepared layers; documents store no date:
   near-duplicate group, carrying the embedding occurrence (the group's concept
   representative, whose vector the group contributes, fixed before any report
   setting applies) and the document that supplies the group's coordinate, with
-  provenance for both. ``report_group_members`` exposes every retained member.
+  provenance for both. Category axes add ``bin`` to that key, observing each
+  group once per category. ``report_group_members`` exposes retained members.
 
 A group is observed when one of its qualifying members passes the filters and
 has a usable value. Its bin is the earliest bin among those members, ties
 broken by ingestion position, then span offsets and occurrence ID; that member
-is the coordinate document. Category eligibility is decided by concept
-resolution, so one physical occurrence can carry different coordinates for
-different concepts. Representatives without a vector stop preparation, so no
+is the coordinate document. For categories, choose that member separately
+within each category. Concept membership comes from text rules only.
+Representatives without a vector stop preparation, so no
 report silently drops them.
 """
 
@@ -40,6 +41,7 @@ from tracecc.axis import (
     DocumentCoordinates,
     ReportAxisError,
     ReportFilter,
+    _filter_sql,
     resolve_document_coordinates,
 )
 from tracecc.db import warn_if_import_incomplete
@@ -127,6 +129,13 @@ class ReportInputs:
                     "file order can be arbitrary and is not evidence of chronology. "
                     "Prefer a date axis or reorder positions by a field."
                 )
+        elif coordinates.kind == "category":
+            lines.append(
+                f"Bins: {coordinates.bin_description}; each group counts once in each "
+                "category represented by members passing the filters. Category order: "
+                + ", ".join(coordinates.analysis_axis.labels) + "."
+            )
+            lines.append("Categories can overlap; totals across categories count memberships.")
         else:
             lines.append(
                 f"Bins: {coordinates.bin_description}, anchored to the calendar; a group's "
@@ -171,6 +180,7 @@ _EXCLUSIONS = {
     "missing": "missing value",
     "unparseable": "value not parseable as a date",
     "year only": "year-only value in bins finer than a year",
+    "invalid category": "value with no nonempty scalar category",
 }
 
 
@@ -181,6 +191,7 @@ def prepare_report_inputs(
     concepts: Collection[str] | None = None,
     bins: Bins | str | None = None,
     filters: Sequence[ReportFilter] = (),
+    categories: Sequence[str] = (),
 ) -> ReportInputs:
     """Resolve document coordinates and per-group observations for a report.
 
@@ -203,6 +214,7 @@ def prepare_report_inputs(
         axis,
         bins=bins,
         filters=filters,
+        categories=categories,
     )
     wanted = None if concepts is None else sorted(set(concepts))
     connection.execute(
@@ -221,6 +233,8 @@ def prepare_report_inputs(
         """,
         {"concepts": wanted},
     )
+    category_partition = ", bin" if coordinates.kind == "category" else ""
+    filter_where, filter_parameters = _filter_sql(coordinates.filters)
     # The representative row (the embedded occurrence) exists for every group;
     # the earliest usable member at the report's bin supplies the coordinate.
     connection.execute(
@@ -230,7 +244,7 @@ def prepare_report_inputs(
             SELECT * FROM {REPORT_GROUP_MEMBERS}
             WHERE usable
             QUALIFY row_number() OVER (
-                PARTITION BY concept_id, near_duplicate_id
+                PARTITION BY concept_id, near_duplicate_id{category_partition}
                 ORDER BY bin, position, char_start, char_end, occurrence_id
             ) = 1
         ),
@@ -256,17 +270,23 @@ def prepare_report_inputs(
         JOIN documents d ON d.document_id = r.document_id
         JOIN reach USING (concept_id, near_duplicate_id)
         LEFT JOIN coordinate k USING (concept_id, near_duplicate_id)
-        LEFT JOIN {DOCUMENT_COORDINATES} e ON e.document_id = r.document_id
+        LEFT JOIN (
+            SELECT document_id FROM documents d {filter_where}
+        ) e ON e.document_id = r.document_id
         WHERE r.representative
           AND ($concepts::TEXT[] IS NULL OR list_contains($concepts::TEXT[], r.concept_id))
         """,
-        {"concepts": wanted, "kind": coordinates.kind, "path": axis.path},
+        {"concepts": wanted, "kind": coordinates.kind, "path": axis.path, **filter_parameters},
     )
     groups, filtered, without_value = connection.execute(
         f"""
         SELECT count(*), count(*) FILTER (WHERE NOT passes_filters),
-               count(*) FILTER (WHERE passes_filters AND bin IS NULL)
-        FROM {REPORT_OBSERVATIONS}
+               count(*) FILTER (WHERE passes_filters AND NOT usable)
+        FROM (
+            SELECT concept_id, near_duplicate_id, bool_or(passes_filters) AS passes_filters,
+                   bool_or(bin IS NOT NULL) AS usable
+            FROM {REPORT_OBSERVATIONS} GROUP BY ALL
+        )
         """
     ).fetchone()
     connection.execute(f"DELETE FROM {REPORT_OBSERVATIONS} WHERE bin IS NULL")
@@ -280,7 +300,7 @@ def prepare_report_inputs(
     missing = missing_observation_vectors(connection)
     if missing:
         raise MissingVectorsError(missing)
-    if not coordinates.analysis_axis.is_position:
+    if coordinates.kind == "date":
         # Show only the calendar bins the included concepts reach; the bins
         # themselves stay fixed, and every concept shares the clipped axis.
         first, last = connection.execute(
@@ -306,7 +326,7 @@ def missing_observation_vectors(connection: duckdb.DuckDBPyConnection) -> dict[s
     """
     rows = connection.execute(
         f"""
-        SELECT o.concept_id, count(*)
+        SELECT o.concept_id, count(DISTINCT o.embedding_occurrence_id)
         FROM {REPORT_OBSERVATIONS} o
         ANTI JOIN occurrence_embeddings e ON e.occurrence_id = o.embedding_occurrence_id
         GROUP BY o.concept_id
@@ -324,6 +344,8 @@ def _period_clause(inputs: ReportInputs, alias: str = "") -> str:
 
 
 def _period_values(inputs: ReportInputs, period: Sequence[object]) -> list[object]:
+    if inputs.kind == "category":
+        raise ValueError("Category axes do not support period selections")
     start, end = period
     if inputs.is_position:
         if isinstance(start, pd.Timestamp) or isinstance(end, pd.Timestamp):
@@ -390,9 +412,11 @@ def concepts_observed_in_periods(
 def observation_count(
     connection: duckdb.DuckDBPyConnection, inputs: ReportInputs, *, concept_id: str
 ) -> int:
+    count = "count(DISTINCT embedding_occurrence_id)" if inputs.kind == "category" else "count(*)"
     return int(
         connection.execute(
-            f"SELECT count(*) FROM {inputs.observations} WHERE concept_id = ?",
+            f"SELECT {count} "
+            f"FROM {inputs.observations} WHERE concept_id = ?",
             [concept_id],
         ).fetchone()[0]
     )
@@ -401,7 +425,7 @@ def observation_count(
 _ORDER = "bin, coordinate_position, embedding_occurrence_id"
 # Coordinate and provenance columns every observation query returns.
 _COORDINATE_COLUMNS = """
-    {r}bin, {r}bin_label,
+    {r}axis_kind, {r}bin, {r}bin_label,
     {r}coordinate_document_id, {r}coordinate_position, {r}coordinate_raw,
     {r}embedding_position, {r}embedding_raw, {r}embedding_passes_filters
 """
@@ -414,7 +438,11 @@ def sampled_observations(
     concept_id: str,
     sample_indices: Sequence[int],
 ) -> pd.DataFrame:
-    """Observations at the given indices in axis order, with vectors.
+    """Sample observations with vectors, returning category memberships together.
+
+    For categories, indices select unique representatives in occurrence-ID order;
+    every category membership of the selected group is returned. Date/position
+    indices select observations in axis order.
 
     ``document_id`` is the embedding occurrence's document; the coordinate
     columns describe the group's coordinate and its source.
@@ -422,14 +450,29 @@ def sampled_observations(
     connection.register(
         "_tracecc_sample_indices", pd.DataFrame({"idx": list(sample_indices)})
     )
+    if inputs.kind == "category":
+        ordered_sql = f"""
+            SELECT row_number() OVER (ORDER BY embedding_occurrence_id) - 1 AS idx,
+                   concept_id, embedding_occurrence_id
+            FROM {inputs.observations} WHERE concept_id = ?
+            GROUP BY concept_id, embedding_occurrence_id
+        """
+        selection = f"""
+            SELECT o.*, g.idx FROM ({ordered_sql}) g
+            JOIN _tracecc_sample_indices s USING (idx)
+            JOIN {inputs.observations} o USING (concept_id, embedding_occurrence_id)
+        """
+    else:
+        selection = f"""
+            SELECT * FROM (
+                SELECT row_number() OVER (ORDER BY {_ORDER}) - 1 AS idx, *
+                FROM {inputs.observations} WHERE concept_id = ?
+            ) JOIN _tracecc_sample_indices s USING (idx)
+        """
     try:
         frame = connection.execute(
             f"""
-            WITH ordered AS (
-                SELECT row_number() OVER (ORDER BY {_ORDER}) - 1 AS idx, *
-                FROM {inputs.observations}
-                WHERE concept_id = ?
-            )
+            WITH ordered AS ({selection})
             SELECT
                 ordered.embedding_occurrence_id AS occurrence_id,
                 ordered.embedding_document_id AS document_id,
@@ -437,10 +480,9 @@ def sampled_observations(
                 e.vector,
                 o.matched_text AS term
             FROM ordered
-            JOIN _tracecc_sample_indices s USING (idx)
             JOIN occurrence_embeddings e ON e.occurrence_id = ordered.embedding_occurrence_id
             JOIN occurrence_spans o ON o.occurrence_id = ordered.embedding_occurrence_id
-            ORDER BY ordered.idx
+            ORDER BY ordered.bin, ordered.idx
             """,
             [concept_id],
         ).fetchdf()
