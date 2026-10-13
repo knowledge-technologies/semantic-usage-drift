@@ -1,8 +1,8 @@
 """Command line interface for tracecc."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 
@@ -10,12 +10,31 @@ from tracecc.clean import clean_corpus_file
 from tracecc.db import connect
 from tracecc.ingest import IngestError, ingest_corpus
 
+if TYPE_CHECKING:
+    from tracecc.axis import Axis, Bins, ReportFilter
+    from tracecc.rules import TargetRuleSet
+
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_MAX_LENGTH = 128
 INDEX_STATE_STEP = "word-index"
 EMBEDDING_STATE_STEP = "occurrence-embedding"
 
+EMBEDDING_DTYPES = ("float32", "float16", "bfloat16")
+
 app = typer.Typer(help="Multilingual contextual-sense analysis pipeline.")
+
+
+class StepError(Exception):
+    """A pipeline step failed; the message is shown to the user."""
+
+
+def _run_step(step: Callable[..., object], *args: object, **kwargs: object) -> object:
+    """Run a step function, turning a StepError into a clean exit with status 1."""
+    try:
+        return step(*args, **kwargs)
+    except StepError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(1) from error
 
 
 @app.callback()
@@ -109,20 +128,42 @@ def ingest(
         if metadata_cols
         else None
     )
+    _run_step(
+        ingest_files,
+        corpus,
+        db,
+        id_col=id_col,
+        text_col=text_col,
+        title_col=title_col,
+        metadata_cols=selected_metadata,
+        restart=restart,
+    )
+
+
+def ingest_files(
+    corpus: Sequence[Path],
+    db: Path,
+    *,
+    id_col: str = "document_id",
+    text_col: str = "text",
+    title_col: str | None = None,
+    metadata_cols: list[str] | None = None,
+    restart: bool = False,
+) -> None:
+    """Ingest corpus files as one import; a no-op when the same inputs are complete."""
     connection = connect(db)
     try:
         result = ingest_corpus(
             connection,
-            corpus,
+            list(corpus),
             id_col=id_col,
             text_col=text_col,
             title_col=title_col,
-            metadata_cols=selected_metadata,
+            metadata_cols=metadata_cols,
             restart=restart,
         )
     except IngestError as error:
-        typer.echo(f"Error: {error}", err=True)
-        raise typer.Exit(1) from error
+        raise StepError(str(error)) from error
     finally:
         connection.close()
     if result.already_complete:
@@ -158,33 +199,54 @@ def index(
     ] = True,
 ) -> None:
     """Index target occurrences of exact-duplicate representatives and store the rules."""
-    from tracecc.indexing import run_occurrence_indexing_pipeline
-    from tracecc.pipeline_state import record_step_state, step_state_status
-    from tracecc.rules import load_target_rules, target_rules_config
-
     if index_workers <= 0:
         raise typer.BadParameter("--index-workers must be positive")
+    if check_config:
+        from tracecc.pipeline_state import step_state_status
+        from tracecc.rules import load_target_rules
+
+        connection = connect(db)
+        try:
+            status = step_state_status(
+                connection,
+                step_name=INDEX_STATE_STEP,
+                config=_index_config(load_target_rules(targets)),
+            )
+        finally:
+            connection.close()
+        typer.echo(f"index config: {status}")
+        return
+    index_database(db, targets, index_workers=index_workers, show_progress=progress)
+
+
+def _index_config(rule_set: "TargetRuleSet") -> dict[str, object]:
+    from tracecc.rules import target_rules_config
+
+    return {"target_rules": target_rules_config(rule_set), "language": None}
+
+
+def index_database(
+    db: Path, targets: Path, *, index_workers: int = 1, show_progress: bool = True
+) -> int:
+    """Index new target occurrences with a rule file and store the rules."""
+    from tracecc.indexing import run_occurrence_indexing_pipeline
+    from tracecc.pipeline_state import record_step_state
+    from tracecc.rules import load_target_rules
+
     rule_set = load_target_rules(targets)
-    config = {
-        "target_rules": target_rules_config(rule_set),
-        "language": None,
-    }
     connection = connect(db)
     try:
-        if check_config:
-            status = step_state_status(connection, step_name=INDEX_STATE_STEP, config=config)
-            typer.echo(f"index config: {status}")
-            return
         result = run_occurrence_indexing_pipeline(
             connection,
             rule_set,
             index_workers=index_workers,
-            show_progress=progress,
+            show_progress=show_progress,
         )
-        record_step_state(connection, step_name=INDEX_STATE_STEP, config=config)
+        record_step_state(connection, step_name=INDEX_STATE_STEP, config=_index_config(rule_set))
     finally:
         connection.close()
     typer.echo(f"Indexed {result.indexed_occurrences} new occurrences")
+    return result.indexed_occurrences
 
 
 @app.command()
@@ -230,10 +292,59 @@ def embed(
     ] = True,
 ) -> None:
     """Embed concept representatives that do not have a vector yet."""
-    from tracecc.pipeline_state import record_step_state, step_state_status
-
-    if embedding_dtype not in {"float32", "float16", "bfloat16"}:
+    if embedding_dtype not in EMBEDDING_DTYPES:
         raise typer.BadParameter("--embedding-dtype must be float32, float16 or bfloat16")
+    if check_config:
+        from tracecc.pipeline_state import step_state_status
+
+        config = embedding_config(
+            model=model,
+            embedding_dim=embedding_dim,
+            context_radius=context_radius,
+            embedding_dtype=embedding_dtype,
+        )
+        connection = connect(db)
+        try:
+            status = step_state_status(
+                connection,
+                step_name=EMBEDDING_STATE_STEP,
+                config=config,
+                ignored_keys=("embedding_devices",),
+            )
+        finally:
+            connection.close()
+        typer.echo(f"embedding config: {status}")
+        return
+    _run_step(
+        embed_database,
+        db,
+        model=model,
+        embedding_dim=embedding_dim,
+        context_radius=context_radius,
+        embedding_dtype=embedding_dtype,
+        batch_size=batch_size,
+        embedding_devices=embedding_devices,
+        rebuild_embeddings=rebuild_embeddings,
+        show_progress=progress,
+    )
+
+
+def embed_database(
+    db: Path,
+    *,
+    model: str = DEFAULT_MODEL,
+    embedding_dim: int = 32,
+    context_radius: int = 64,
+    embedding_dtype: str = "float32",
+    batch_size: int = 16,
+    embedding_devices: str = "",
+    rebuild_embeddings: bool = False,
+    show_progress: bool = True,
+) -> int:
+    """Embed concept representatives that do not have a vector yet."""
+    from tracecc.pipeline_state import record_step_state
+    from tracecc.resolution import ResolutionError, load_concept_rules
+
     config = embedding_config(
         model=model,
         embedding_dim=embedding_dim,
@@ -243,26 +354,13 @@ def embed(
     devices = embedding_device_names(embedding_devices)
     connection = connect(db)
     try:
-        if check_config:
-            status = step_state_status(
-                connection,
-                step_name=EMBEDDING_STATE_STEP,
-                config=config,
-                ignored_keys=("embedding_devices",),
-            )
-            typer.echo(f"embedding config: {status}")
-            return
         occurrences = connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0]
         if not occurrences:
-            typer.echo("Error: no occurrences are indexed; run tracecc index first", err=True)
-            raise typer.Exit(1)
-        from tracecc.resolution import ResolutionError, load_concept_rules
-
+            raise StepError("no occurrences are indexed; run tracecc index first")
         try:
             load_concept_rules(connection)
         except ResolutionError as error:
-            typer.echo(f"Error: {error}", err=True)
-            raise typer.Exit(1) from error
+            raise StepError(str(error)) from error
         if len(devices) > 1:
             from tracecc.occurrence_pipeline import embed_word_occurrences_multi_gpu
 
@@ -275,7 +373,7 @@ def embed(
                 dimension=embedding_dim,
                 context_tokens=context_radius,
                 batch_size=batch_size,
-                show_progress=progress,
+                show_progress=show_progress,
                 embedding_config=config,
                 force=rebuild_embeddings,
             )
@@ -297,7 +395,7 @@ def embed(
                 dimension=embedding_dim,
                 context_tokens=context_radius,
                 batch_size=batch_size,
-                show_progress=progress,
+                show_progress=show_progress,
                 embedding_config=config,
                 force=rebuild_embeddings,
             )
@@ -305,6 +403,7 @@ def embed(
     finally:
         connection.close()
     typer.echo(f"Embedded {embedded} occurrences")
+    return embedded
 
 
 def embedding_config(
@@ -414,25 +513,69 @@ def sense_report(
     ] = None,
 ) -> None:
     """Render a sense-cluster report over the report axis from occurrence embeddings."""
-    from tracecc.inventory.binned import binned_sense_inventory_for_concept
-    from tracecc.inventory.rendering import render_binned_sense_inventory_html
-    from tracecc.inventory.scoring import score_band
-
-    if max_sample <= 0:
-        raise typer.BadParameter("--max-sample must be positive")
-    if context_words < 0:
-        raise typer.BadParameter("--context-words must be non-negative")
-    if null_permutations < 0:
-        raise typer.BadParameter("--null-permutations must be non-negative")
     from tracecc.axis import parse_axis, parse_bins, parse_filter
 
     try:
+        check_report_options(
+            max_sample=max_sample,
+            context_words=context_words,
+            null_permutations=null_permutations,
+        )
         report_axis = None if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
         report_bins = None if bins is None else parse_bins(bins)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
+    _run_step(
+        write_sense_report,
+        db,
+        out,
+        axis=report_axis,
+        bins=report_bins,
+        filters=report_filters,
+        categories=[] if categories is None else [v.strip() for v in categories.split(",")],
+        concept=concept_id,
+        max_sample=max_sample,
+        context_words=context_words,
+        null_permutations=null_permutations,
+        seed=seed,
+        title=title,
+        targets=targets,
+        show_fields=show_fields or [],
+    )
 
+
+def check_report_options(*, max_sample: int, context_words: int, null_permutations: int) -> None:
+    """Raise ValueError for report settings out of range."""
+    if max_sample <= 0:
+        raise ValueError("--max-sample must be positive")
+    if context_words < 0:
+        raise ValueError("--context-words must be non-negative")
+    if null_permutations < 0:
+        raise ValueError("--null-permutations must be non-negative")
+
+
+def write_sense_report(
+    db: Path,
+    out: Path,
+    *,
+    axis: "Axis | None" = None,
+    bins: "Bins | None" = None,
+    filters: "Sequence[ReportFilter]" = (),
+    categories: Sequence[str] = (),
+    concept: str | None = None,
+    max_sample: int = 50000,
+    context_words: int = 10,
+    null_permutations: int = 100,
+    seed: int = 13,
+    title: str = "Sense Report",
+    targets: Path | None = None,
+    show_fields: Sequence[str] = (),
+) -> None:
+    """Render the sense-cluster report; ``targets`` resolves concepts with those rules."""
+    from tracecc.inventory.binned import binned_sense_inventory_for_concept
+    from tracecc.inventory.rendering import render_binned_sense_inventory_html
+    from tracecc.inventory.scoring import score_band
     from tracecc.report_data import (
         MissingVectorsError,
         ReportAxisError,
@@ -450,23 +593,20 @@ def sense_report(
                 ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
             inputs = prepare_report_inputs(
                 connection,
-                axis=report_axis,
-                concepts=None if concept_id is None else [concept_id],
-                bins=report_bins,
-                filters=report_filters,
-                categories=[] if categories is None else [v.strip() for v in categories.split(",")],
+                axis=axis,
+                concepts=None if concept is None else [concept],
+                bins=bins,
+                filters=filters,
+                categories=categories,
             )
         except (ReportAxisError, ResolutionError) as error:
-            typer.echo(f"Error: {error}", err=True)
-            raise typer.Exit(1) from error
+            raise StepError(str(error)) from error
         except MissingVectorsError as error:
-            typer.echo(
+            raise StepError(
                 f"{error}. Index and embed occurrences with "
                 + ("these --targets" if targets is not None else "the stored rules")
-                + " before rendering the report.",
-                err=True,
-            )
-            raise typer.Exit(1) from error
+                + " before rendering the report."
+            ) from error
         summary = inputs.summary_lines()
         for line in summary:
             typer.echo(line)
@@ -482,7 +622,7 @@ def sense_report(
                 context_words=context_words,
                 null_permutations=null_permutations,
                 seed=seed,
-                show_fields=show_fields or [],
+                show_fields=list(show_fields),
             )
             if inventory is None:
                 continue
