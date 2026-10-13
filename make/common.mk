@@ -1,13 +1,12 @@
-PYTHON ?= python
-TRACECC ?= PYTHONPATH=src $(PYTHON) -m tracecc.cli
 APPTAINER ?= apptainer
 TMUX ?= tmux
 RSYNC ?= rsync -4
 SSH ?= ssh -4
 RSYNC_REMOTE_FLAGS ?= -avzP --update
 
-TRACECC_SOURCES := $(wildcard src/tracecc/*.py)
-PREPROCESS_SOURCES := $(TRACECC_SOURCES) $(wildcard scripts/*.py)
+# Every step is idempotent and fast when nothing changed, so any code change
+# simply re-runs them all.
+TRACECC_SOURCES := $(wildcard src/tracecc/*.py src/tracecc/*/*.py)
 
 CONTAINER_DEF ?= container.def
 CONTAINER_SIF ?= out/trace.sif
@@ -19,8 +18,6 @@ DIR := $(notdir $(CURDIR))
 REMOTE_HOST ?= gpu-server.invalid
 REMOTE_DIR ?= $(DIR)
 REMOTE_CUDA_VISIBLE_DEVICES ?= 0
-
-comma := ,
 
 # Sync code and target rules, never corpora, databases, models or local state.
 RSYNC_EXCLUDES := \
@@ -54,11 +51,7 @@ RSYNC_EXCLUDES := \
 	--exclude=data/** \
 	--exclude=slovene-demo/
 
-prepare-remote-dir:
-> $(SSH) $(REMOTE_HOST) "mkdir -p $(REMOTE_DIR)"
-.PHONY: prepare-remote-dir
-
-sync-remote: prepare-remote-dir
+sync-remote:
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(RSYNC_EXCLUDES) ./ $(REMOTE_HOST):$(REMOTE_DIR)/
 > # Mirror the package exactly so modules deleted locally do not linger remotely.
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) --delete --exclude=__pycache__/ src/ $(REMOTE_HOST):$(REMOTE_DIR)/src/

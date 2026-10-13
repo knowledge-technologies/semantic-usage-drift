@@ -31,7 +31,6 @@ help:
 >   '  make ml-embed       embed existing indexed DuckDB occurrences' \
 >   '  make ml-report      generate a sense report from deduplicated embeddings' \
 >   '  make ml-run         clean, ingest, deduplicate, embed, and report' \
->   '  make ml-report-only regenerate sense report from existing DuckDB' \
 >   '' \
 >   'Common parameters:' \
 >   '  ML_SENSE_BINS=3M ML_SENSE_MAX_SAMPLE=50000' \

@@ -35,33 +35,6 @@ ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
 ML_EMBED_STAMP := $(STATE_DIR)/ml-embed.stamp
 ML_REPORT_STAMP := $(STATE_DIR)/ml-report.stamp
 
-ML_INDEX_SOURCES := \
-	src/tracecc/cli.py \
-	src/tracecc/dedup.py \
-	src/tracecc/db.py \
-	src/tracecc/pipeline_state.py \
-	src/tracecc/rules.py \
-	src/tracecc/matcher.py \
-	src/tracecc/indexing.py \
-	src/tracecc/ingest.py \
-	src/tracecc/lexical.py \
-	src/tracecc/occurrences.py \
-	src/tracecc/resolution.py \
-	src/tracecc/text.py
-ML_EMBED_SOURCES := \
-	src/tracecc/cli.py \
-	src/tracecc/embeddings.py \
-	src/tracecc/occurrence_pipeline.py \
-	src/tracecc/pipeline_state.py \
-	src/tracecc/resolution.py \
-	src/tracecc/text.py
-ML_REPORT_SOURCES := \
-	src/tracecc/cli.py \
-	$(wildcard src/tracecc/inventory/*.py) \
-	src/tracecc/axis.py \
-	src/tracecc/report_data.py \
-	src/tracecc/resolution.py
-
 $(STATE_DIR)/ml-index.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > $(call write_param_file,ML_CLEANED=$(ML_CLEANED)
 > ML_DB=$(ML_DB)
@@ -88,7 +61,7 @@ $(STATE_DIR)/ml-report.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > ML_SENSE_REPORT_TITLE=$(ML_SENSE_REPORT_TITLE))
 
 remote-ml-run: $(CONTAINER_SIF)
-> mkdir -p out reports
+> mkdir -p out
 > test -e data/ml-kw-match-00.csv || { echo "Missing remote data/ml-kw-match-00.csv"; exit 1; }
 > test -e data/ml-kw-match-75.csv || { echo "Missing remote data/ml-kw-match-75.csv"; exit 1; }
 > test -d $(ML_MODEL) || { echo "Missing remote $(ML_MODEL)"; exit 1; }
@@ -114,7 +87,7 @@ $(ML_CLEANED): $(ML_INPUTS) scripts/clean_ml_duckdb_fast.py | data
 ml-cleaned: $(ML_CLEANED)
 .PHONY: ml-cleaned
 
-$(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML_INDEX_SOURCES) | $(STATE_DIR)
+$(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(TRACECC_SOURCES) | $(STATE_DIR)
 > mkdir -p $(dir $(ML_DB))
 > python -m tracecc.cli ingest $(ML_CLEANED) \
 >   --db $(ML_DB) \
@@ -130,7 +103,7 @@ $(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML
 ml-index: $(ML_INDEX_STAMP)
 .PHONY: ml-index
 
-$(ML_EMBED_STAMP): $(ML_INDEX_STAMP) $(ML_DB) $(ML_EMBED_SOURCES) $(STATE_DIR)/ml-embed.params | $(STATE_DIR)
+$(ML_EMBED_STAMP): $(ML_INDEX_STAMP) $(TRACECC_SOURCES) $(STATE_DIR)/ml-embed.params | $(STATE_DIR)
 > TRACECC_DUCKDB_THREADS=$(ML_EMBED_THREADS) \
 > python -m tracecc.cli embed \
 >   --db $(ML_DB) \
@@ -144,16 +117,12 @@ $(ML_EMBED_STAMP): $(ML_INDEX_STAMP) $(ML_DB) $(ML_EMBED_SOURCES) $(STATE_DIR)/m
 ml-embed: $(ML_EMBED_STAMP)
 .PHONY: ml-embed
 
-$(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(ML_DB) $(STATE_DIR)/ml-report.params $(ML_REPORT_SOURCES) | $(STATE_DIR)
+$(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(STATE_DIR)/ml-report.params $(TRACECC_SOURCES) | $(STATE_DIR)
 > python -m tracecc.cli sense-report $(ML_SENSE_REPORT_ARGS)
 > touch $@
 
 ml-report: $(ML_REPORT_STAMP)
 .PHONY: ml-report
-
-ml-report-only:
-> python -m tracecc.cli sense-report $(ML_SENSE_REPORT_ARGS)
-.PHONY: ml-report-only
 
 ml-run: ml-report
 .PHONY: ml-run
