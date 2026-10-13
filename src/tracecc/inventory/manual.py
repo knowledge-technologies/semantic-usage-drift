@@ -1,4 +1,10 @@
-"""Manual comparison of a concept's senses between baseline and current periods."""
+"""Manual comparison of a concept's senses between baseline and current periods.
+
+Periods are on the report axis: inclusive date ranges (``start_date``,
+``end_date``) for date axes, which select whole bins, or inclusive position
+ranges (``start_position``, ``end_position``) in corpus order (no axis),
+which never pass through dates.
+"""
 
 from __future__ import annotations
 
@@ -17,15 +23,21 @@ from tracecc.report_data import ReportInputs, occurrence_vectors
 
 @dataclass(frozen=True)
 class SelectedInterval:
-    start: pd.Timestamp
-    end: pd.Timestamp
+    """A half-open period: dates, or positions in corpus order."""
+
+    start: pd.Timestamp | int
+    end: pd.Timestamp | int
 
     @property
     def display_start(self) -> str:
+        if isinstance(self.start, int):
+            return f"{self.start:,}"
         return self.start.strftime("%Y-%m-%d")
 
     @property
     def display_end(self) -> str:
+        if isinstance(self.end, int):
+            return f"{self.end - 1:,}"
         return (self.end - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
 
 
@@ -47,39 +59,53 @@ class ManualSenseAnalysis:
     snippets: pd.DataFrame
 
 
-def merge_intervals(raw_intervals: list[dict[str, object]] | None) -> list[SelectedInterval]:
-    """Normalize inclusive date rows into merged half-open intervals."""
+def merge_intervals(
+    raw_intervals: list[dict[str, object]] | None, *, positions: bool = False
+) -> list[SelectedInterval]:
+    """Normalize inclusive date (or position) rows into merged half-open intervals."""
     normalized: list[SelectedInterval] = []
+    keys = ("start_position", "end_position") if positions else ("start_date", "end_date")
     for row in raw_intervals or []:
-        start_text = str(row.get("start_date", "")).strip()
-        end_text = str(row.get("end_date", "")).strip()
+        start_text = str(row.get(keys[0], "")).strip()
+        end_text = str(row.get(keys[1], "")).strip()
         if not start_text or not end_text:
             continue
-        start = cast(pd.Timestamp, pd.Timestamp(start_text)).normalize()
-        inclusive_end = cast(pd.Timestamp, pd.Timestamp(end_text)).normalize()
-        if inclusive_end < start:
-            raise ValueError("end_date must be on or after start_date")
-        normalized.append(
-            SelectedInterval(
-                start=start,
-                end=inclusive_end + pd.Timedelta(days=1),
-            )
-        )
+        if positions:
+            start: pd.Timestamp | int = int(start_text)
+            end: pd.Timestamp | int = int(end_text) + 1
+        else:
+            start = cast(pd.Timestamp, pd.Timestamp(start_text)).normalize()
+            end = cast(pd.Timestamp, pd.Timestamp(end_text)).normalize() + pd.Timedelta(days=1)
+        if _key(end) <= _key(start):
+            raise ValueError(f"{keys[1]} must be on or after {keys[0]}")
+        normalized.append(SelectedInterval(start=start, end=end))
     if not normalized:
         return []
 
-    ordered = sorted(normalized, key=lambda interval: (interval.start, interval.end))
+    ordered = sorted(normalized, key=lambda interval: (_key(interval.start), _key(interval.end)))
     merged = [ordered[0]]
     for interval in ordered[1:]:
         current = merged[-1]
-        if interval.start <= current.end:
+        if _key(interval.start) <= _key(current.end):
             merged[-1] = SelectedInterval(
                 start=current.start,
-                end=max(current.end, interval.end),
+                end=max(current.end, interval.end, key=_key),
             )
             continue
         merged.append(interval)
     return merged
+
+
+def _key(bound: pd.Timestamp | int) -> int:
+    """Compare positions or wall-clock timestamps at microsecond precision.
+
+    Python integers keep historical dates outside the nanosecond timestamp
+    range usable. Supplied timezone offsets are ignored, as on the date axis.
+    """
+    if isinstance(bound, int):
+        return bound
+    seconds = ((bound.toordinal() * 24 + bound.hour) * 60 + bound.minute) * 60 + bound.second
+    return seconds * 1_000_000 + bound.microsecond
 
 
 def analyze_manual_selection(
@@ -98,9 +124,12 @@ def analyze_manual_selection(
     snippet_context_words: int = 12,
     seed: int = 13,
 ) -> ManualSenseAnalysis:
-    """Analyze manually selected baseline/current interval sets."""
-    baseline = merge_intervals(baseline_periods)
-    current = merge_intervals(current_periods)
+    """Analyze manually selected baseline/current periods on the report axis."""
+    if inputs.metadata_dtype == "category":
+        raise ValueError("Manual period comparison requires a date axis or corpus order")
+    corpus_order = inputs.metadata_dtype is None
+    baseline = merge_intervals(baseline_periods, positions=corpus_order)
+    current = merge_intervals(current_periods, positions=corpus_order)
     if not baseline:
         raise ValueError("baseline selection is empty")
     if not current:
@@ -202,7 +231,7 @@ def _validate_no_cross_overlap(
 ) -> None:
     for left in baseline:
         for right in current:
-            if max(left.start, right.start) < min(left.end, right.end):
+            if max(_key(left.start), _key(right.start)) < min(_key(left.end), _key(right.end)):
                 raise ValueError("baseline and current selections must not overlap")
 
 
@@ -258,11 +287,17 @@ def _manual_snippets(
         ranked = np.argsort(-(1.0 - (normalized @ reference)))[:top]
         for rank, index in enumerate(ranked, start=1):
             row = rows.iloc[int(index)]
+            position = inputs.metadata_dtype is None
             records.append(
                 {
                     "side": side,
                     "rank": rank,
-                    "timestamp": row["timestamp"],
+                    "bin_label": row["bin_label"],
+                    # The passage's own value and the group's axis value; they
+                    # differ when another member is the group's axis source.
+                    "passage_value": row["embedding_position" if position else "embedding_raw"],
+                    "axis_value": row["axis_position" if position else "axis_raw"],
+                    "axis_document_id": row["axis_document_id"],
                     "term": row["term"],
                     "snippet": _centered_words(
                         str(row["context_text"]),
@@ -302,10 +337,7 @@ def _concat_unique_occurrences(frames: list[pd.DataFrame]) -> pd.DataFrame:
     if not present:
         return pd.DataFrame()
     combined = pd.concat(present, ignore_index=True)
-    if "timestamp" in combined.columns:
-        combined["timestamp"] = pd.to_datetime(combined["timestamp"])
-    if "occurrence_id" in combined.columns:
-        combined = combined.drop_duplicates(subset=["occurrence_id"]).sort_values(
-            ["timestamp", "occurrence_id"]
-        )
+    combined = combined.drop_duplicates(subset=["occurrence_id"]).sort_values(
+        ["bin", "axis_position", "occurrence_id"]
+    )
     return combined.reset_index(drop=True)

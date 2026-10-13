@@ -20,11 +20,9 @@ from refactor_fixture import (
     index_and_embed,
     ingest_fixture,
     input_order,
-    load_legacy_snapshot,
     vector_rows,
 )
 
-from tracecc.db import deduplicate_documents, ensure_schema
 from tracecc.occurrences import index_occurrences
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.rules import load_target_rules
@@ -67,7 +65,7 @@ def test_representatives_are_the_earliest_member(fixture_db) -> None:
     members: dict[tuple[str, int], list[tuple]] = {}
     for concept, group, occurrence, document, start, end, representative in fixture_db.execute(
         f"""
-        SELECT concept_id, group_id, occurrence_id, document_id, char_start, char_end,
+        SELECT concept_id, near_duplicate_id, occurrence_id, document_id, char_start, char_end,
                representative
         FROM {CONCEPT_OCCURRENCES}
         """
@@ -92,7 +90,7 @@ def test_each_group_counts_once_and_has_one_vector(fixture_db) -> None:
 
     rows = fixture_db.execute(
         f"""
-        SELECT c.concept_id, c.group_id,
+        SELECT c.concept_id, c.near_duplicate_id,
                count(*) FILTER (WHERE c.representative) AS representatives,
                count(e.occurrence_id) FILTER (WHERE c.representative) AS vectors
         FROM {CONCEPT_OCCURRENCES} c
@@ -134,76 +132,43 @@ def test_metadata_only_update_deletes_no_vectors(fixture_db, tmp_path: Path) -> 
     after = _state(fixture_db)
     assert after["vectors"] == before["vectors"]
     assert after["spans"] == before["spans"]
-    # Re-imported exact copies are deleted again until duplicates are kept.
-    deduplicate_documents(fixture_db)
     assert index_occurrences(fixture_db, load_target_rules(TARGETS)).scanned_documents == 0
 
 
 def test_update_file_forgets_only_edited_text(fixture_db) -> None:
     def spans_by_document() -> dict[str, list[tuple]]:
         rows: dict[str, list[tuple]] = {}
-        for document, occurrence, timestamp, has_vector in fixture_db.execute(
+        for document, occurrence, has_vector in fixture_db.execute(
             """
-            SELECT o.document_id, o.occurrence_id, o.timestamp, e.occurrence_id IS NOT NULL
+            SELECT o.document_id, o.occurrence_id, e.occurrence_id IS NOT NULL
             FROM occurrence_spans o LEFT JOIN occurrence_embeddings e USING (occurrence_id)
             ORDER BY o.occurrence_id
             """
         ).fetchall():
-            rows.setdefault(document, []).append((occurrence, str(timestamp), has_vector))
+            rows.setdefault(document, []).append((occurrence, has_vector))
         return rows
 
     before = spans_by_document()
+    positions = dict(fixture_db.execute("SELECT document_id, position FROM documents").fetchall())
 
     ingest_fixture(fixture_db, UPDATE)
 
     after = spans_by_document()
-    # d05 changed metadata and d16 its date: same spans and vectors, new date copy.
-    assert after["d05"] == before["d05"]
-    assert after["d16"] == [
-        (occurrence, "2020-03-18 00:00:00", vector) for occurrence, _ts, vector in before["d16"]
-    ]
-    # d14's text changed, so its spans and vectors are gone until it is rescanned.
+    # d05 changed metadata and d16 its date: both are metadata edits, keeping
+    # spans and vectors. d14's text changed, so its spans and vectors are gone
+    # until it is rescanned.
     assert "d14" not in after
-    assert {document: rows for document, rows in after.items() if document != "d16"} == {
-        document: rows for document, rows in before.items() if document not in {"d14", "d16"}
+    assert after == {
+        document: rows for document, rows in before.items() if document != "d14"
     }
-    deduplicate_documents(fixture_db)
+    assert fixture_db.execute(
+        "SELECT metadata->>'timestamp' FROM documents WHERE document_id = 'd16'"
+    ).fetchone() == ("2020-03-18",)
+    # Updated IDs keep their positions; the new d31 comes after every other.
+    updated = dict(fixture_db.execute("SELECT document_id, position FROM documents").fetchall())
+    assert {document: updated[document] for document in positions if document in updated} == {
+        document: position for document, position in positions.items() if document in updated
+    }
+    assert updated["d31"] > max(positions.values())
     result = index_occurrences(fixture_db, load_target_rules(TARGETS))
     assert result.scanned_documents == 2  # d14 and the new d31
-
-
-def test_legacy_snapshot_loads_with_timestamps_vectors_and_step_state() -> None:
-    connection = duckdb.connect(":memory:")
-    load_legacy_snapshot(connection)
-    ensure_schema(connection)
-
-    documents = {row[0] for row in connection.execute("SELECT document_id FROM documents")
-                 .fetchall()}
-    # Exact duplicates were deleted by the legacy indexing workflow.
-    assert {"d01", "d05", "d10", "d23", "d31"} <= documents
-    assert not {"d02", "d06", "d11", "d12", "d24"} & documents
-    assert connection.execute(
-        "SELECT count(*) FROM documents WHERE timestamp IS NULL"
-    ).fetchone() == (0,)
-    steps = {row[0] for row in connection.execute(
-        "SELECT step_name FROM pipeline_step_state"
-    ).fetchall()}
-    assert {
-        "occurrence-patterns",
-        "occurrence-groups",
-        "concept-rules",
-        "occurrence-embedding-cache",
-    } <= steps
-    vectors = vector_rows(connection)
-    assert vectors
-    # Opening the snapshot adds import tracking; legacy documents have no import.
-    assert connection.execute(
-        "SELECT count(*), count(import_id) FROM documents"
-    ).fetchone() == (len(documents), 0)
-    assert connection.execute("SELECT count(*) FROM imports").fetchone() == (0,)
-
-    result = index_occurrences(connection, load_target_rules(TARGETS))
-    assert (result.scanned_documents, result.new_occurrences) == (0, 0)
-    assert index_and_embed(connection) == 0
-    assert vector_rows(connection) == vectors
-    connection.close()

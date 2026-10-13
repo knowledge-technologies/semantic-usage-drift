@@ -9,8 +9,8 @@ import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner
 
+import tracecc.dedup as dedup_module
 import tracecc.ingest as ingest_module
-import tracecc.occurrences as occurrences_module
 from tracecc.cli import app
 from tracecc.db import ensure_schema
 from tracecc.ingest import (
@@ -43,7 +43,6 @@ def _ingest(connection, path, **kwargs):
         path,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
         **kwargs,
     )
 
@@ -87,7 +86,6 @@ def _staged(source: str, first_row: int, ids: list[str]) -> pa.Table:
             "metadata": ["{}"] * len(ids),
             "source_file": [source] * len(ids),
             "input_row": list(range(first_row, first_row + len(ids))),
-            "timestamp": ["2020-01-01"] * len(ids),
         }
     )
 
@@ -115,17 +113,21 @@ def test_ingest_corpus_preserves_selected_metadata(tmp_path: Path) -> None:
     ]
 
 
-def test_ingest_corpus_rejects_bad_timestamp(tmp_path: Path) -> None:
+def test_ingestion_keeps_dates_as_written_without_parsing(tmp_path: Path) -> None:
     corpus = _write(
         tmp_path / "corpus.csv",
         {"document_id": ["a", "b"], "text": ["A", "B"], "timestamp": ["2020-01-01", "nope"]},
     )
     connection = _connection()
 
-    with pytest.raises(IngestError, match=r"timestamps .* \(input rows 2\)"):
-        _ingest(connection, corpus)
+    _ingest(connection, corpus)
 
-    assert _documents(connection) == []
+    assert connection.execute(
+        "SELECT document_id, metadata->>'timestamp' FROM documents ORDER BY position"
+    ).fetchall() == [("a", "2020-01-01"), ("b", "nope")]
+    assert "timestamp" not in {
+        row[0] for row in connection.execute("DESCRIBE documents").fetchall()
+    }
 
 
 def test_ingest_corpus_upserts_documents(tmp_path: Path) -> None:
@@ -198,7 +200,7 @@ def test_ingest_batches_accepts_arrow_polars_and_relations() -> None:
     relation = connection.sql(
         """
         SELECT 'r' AS document_id, NULL AS title, 'body of r' AS body, '{}' AS metadata,
-               'c' AS source_file, 1 AS input_row, '2020-01-01' AS timestamp
+               'c' AS source_file, 1 AS input_row
         """
     )
 
@@ -266,6 +268,57 @@ def test_a_later_import_may_update_an_id(tmp_path: Path) -> None:
     assert connection.execute("SELECT import_id FROM documents").fetchone() == (
         result.import_id,
     )
+
+
+def _positions(connection) -> list[tuple[str, int]]:
+    return connection.execute(
+        "SELECT document_id, position FROM documents ORDER BY position"
+    ).fetchall()
+
+
+def test_positions_follow_input_order_across_batches_files_and_reopening(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "positions.duckdb"
+    connection = duckdb.connect(str(database))
+    ensure_schema(connection)
+
+    def batches(start_source: int, start_row: int):
+        # IDs sort against input order, so positions cannot come from them.
+        yield 0, 1, _staged("a", 1, ["z", "m"])
+        yield 0, 3, pl.from_arrow(_staged("a", 3, ["a"]))
+        yield 1, 1, _staged("b", 1, ["k", "b"])
+
+    ingest_batches(connection, _spec("a", "b"), batches)
+    connection.close()
+    connection = duckdb.connect(str(database))
+    ensure_schema(connection)
+
+    def later(start_source: int, start_row: int):
+        yield 0, 1, _staged("c", 1, ["b", "y"])
+
+    ingest_batches(connection, _spec("c"), later)
+
+    assert _positions(connection) == [("z", 1), ("m", 2), ("a", 3), ("k", 4), ("b", 5), ("y", 6)]
+    assert connection.execute(
+        "SELECT body, source_file FROM documents WHERE document_id = 'b'"
+    ).fetchone() == ("body of b", "c")
+    connection.close()
+
+
+def test_positions_do_not_depend_on_staged_row_order() -> None:
+    connection = _connection()
+    staged = _staged("a", 1, [f"id{index:03d}" for index in range(200)])
+    shuffled = staged.take(pa.array(list(range(199, -1, -1))))
+
+    def batches(start_source: int, start_row: int):
+        yield 0, 1, shuffled
+
+    ingest_batches(connection, _spec("a"), batches)
+
+    assert [document for document, _position in _positions(connection)] == [
+        f"id{index:03d}" for index in range(200)
+    ]
 
 
 class _CrashingConnection:
@@ -414,6 +467,9 @@ def test_cli_ingest_restart_and_errors(tmp_path: Path) -> None:
     runner = CliRunner()
 
     failed = runner.invoke(app, ["ingest", str(bad), "--db", str(db)])
+    # The batch with a null ID is rejected before any document is written.
+    with duckdb.connect(str(db)) as check:
+        assert check.execute("SELECT count(*) FROM documents").fetchone() == (0,)
     refused = runner.invoke(app, ["ingest", str(good), "--db", str(db)])
     restarted = runner.invoke(app, ["ingest", str(good), "--db", str(db), "--restart"])
     replayed = runner.invoke(app, ["ingest", str(good), "--db", str(db)])
@@ -532,8 +588,7 @@ def _indexed_with_vectors(tmp_path: Path) -> duckdb.DuckDBPyConnection:
 def _spans(connection) -> list[tuple]:
     return connection.execute(
         """
-        SELECT o.occurrence_id, o.document_id, o.timestamp, o.group_id,
-               e.occurrence_id IS NOT NULL
+        SELECT o.occurrence_id, o.document_id, o.near_duplicate_id, e.occurrence_id IS NOT NULL
         FROM occurrence_spans o LEFT JOIN occurrence_embeddings e USING (occurrence_id)
         ORDER BY o.occurrence_id
         """
@@ -562,33 +617,29 @@ def test_metadata_only_update_keeps_spans_and_vectors(tmp_path: Path) -> None:
     assert (result.scanned_documents, result.new_occurrences) == (0, 0)
 
 
-def test_timestamp_update_keeps_vectors_and_marks_grouping_dirty(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_date_update_is_an_ordinary_metadata_edit(tmp_path: Path, monkeypatch) -> None:
     connection = _indexed_with_vectors(tmp_path)
     before = _spans(connection)
+    positions = _positions(connection)
 
     _update(connection, tmp_path, "b", "more climate", "2019-12-31", source="book")
 
-    after = _spans(connection)
-    assert [row[0] for row in after] == [row[0] for row in before]
-    assert all(row[4] for row in after)
-    moved = next(row for row in after if row[1] == "b")
-    assert (str(moved[2]), moved[3]) == ("2019-12-31 00:00:00", None)
+    # Spans, groups, vectors and positions stay; only the raw date changes.
+    assert _spans(connection) == before
+    assert _positions(connection) == positions
+    assert connection.execute(
+        "SELECT metadata->>'timestamp' FROM documents WHERE document_id = 'b'"
+    ).fetchone() == ("2019-12-31",)
     calls: list[int] = []
-    real_group = occurrences_module.group_occurrences
+    real_group = dedup_module.group_occurrences
 
     def counting_group(*args, **kwargs):
         calls.append(1)
         return real_group(*args, **kwargs)
 
-    monkeypatch.setattr(occurrences_module, "group_occurrences", counting_group)
+    monkeypatch.setattr(dedup_module, "group_occurrences", counting_group)
     assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 0
-    assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 0
-    assert calls == [1]
-    assert connection.execute(
-        "SELECT count(*) FROM occurrence_spans WHERE group_id IS NULL"
-    ).fetchone() == (0,)
+    assert calls == []
 
 
 def test_body_update_forgets_only_that_document(tmp_path: Path) -> None:
@@ -599,3 +650,79 @@ def test_body_update_forgets_only_that_document(tmp_path: Path) -> None:
 
     assert _spans(connection) == [row for row in before if row[1] == "a"]
     assert index_occurrences(connection, CLIMATE_RULES).scanned_documents == 1
+
+
+def test_databases_without_positions_must_be_rebuilt() -> None:
+    connection = duckdb.connect(":memory:")
+    connection.execute(
+        "CREATE TABLE documents (document_id TEXT PRIMARY KEY, title TEXT, body TEXT)"
+    )
+
+    with pytest.raises(RuntimeError, match="rebuild the database"):
+        ensure_schema(connection)
+
+
+def test_resume_refuses_a_source_edited_in_place_after_a_crash(tmp_path: Path) -> None:
+    corpus = _corpus(tmp_path, count=5)
+    connection = _connection()
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _ingest(_CrashingConnection(connection, crash_at=2), corpus, rows_per_batch=2)
+
+    # Same path, different content: the fingerprint no longer matches.
+    _write(
+        corpus,
+        {
+            "document_id": [f"corpus.csv-{index}" for index in range(5)],
+            "text": [f"edited {index}" for index in range(5)],
+            "timestamp": ["2020-01-01"] * 5,
+        },
+    )
+
+    with pytest.raises(IngestError, match="is failed"):
+        _ingest(connection, corpus, rows_per_batch=2)
+    assert len(_documents(connection)) == 2
+
+
+def test_indexing_between_batches_of_an_unfinished_import_keeps_earlier_groups(
+    tmp_path: Path,
+) -> None:
+    from tracecc.indexing import run_occurrence_indexing_pipeline
+    from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
+
+    original = (
+        "Scientists presented new climate measurements from the polar stations showing "
+        "faster warming than the models had predicted for the decade."
+    )
+    reprint = original.replace("stations showing", "stations, showing")
+    corpus = _write(
+        tmp_path / "corpus.csv",
+        {
+            "document_id": ["a", "b", "c", "d"],
+            "text": [original, "The climate of the valley is mild.", reprint, "No keyword."],
+        },
+    )
+    connection = _connection()
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        _ingest(_CrashingConnection(connection, crash_at=2), corpus, rows_per_batch=2)
+    with pytest.warns(UserWarning, match="results cover only the documents committed"):
+        run_occurrence_indexing_pipeline(connection, CLIMATE_RULES)
+
+    def groups() -> list[tuple]:
+        connection.execute(f"DROP TABLE IF EXISTS {CONCEPT_OCCURRENCES}")
+        ensure_concept_occurrences(connection)
+        return connection.execute(
+            f"""
+            SELECT document_id, near_duplicate_id, representative FROM {CONCEPT_OCCURRENCES}
+            ORDER BY document_id
+            """
+        ).fetchall()
+
+    before = groups()
+    _ingest(connection, corpus, rows_per_batch=2)  # Resumes and finishes the import.
+    run_occurrence_indexing_pipeline(connection, CLIMATE_RULES)
+    after = groups()
+
+    assert [row[0] for row in before] == ["a", "b"]
+    assert after[:2] == before
+    # The later reprint joins the earlier group without becoming its representative.
+    assert after[2] == ("c", before[0][1], False)

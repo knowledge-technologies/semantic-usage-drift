@@ -1,5 +1,6 @@
 """Command line interface for tracecc."""
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
@@ -82,13 +83,6 @@ def ingest(
         str | None,
         typer.Option("--title-col", help="Optional document title column (model input)."),
     ] = None,
-    timestamp_cols: Annotated[
-        list[str] | None,
-        typer.Option(
-            "--timestamp-col",
-            help="Timestamp column; repeat to fall back to later columns in order.",
-        ),
-    ] = None,
     metadata_cols: Annotated[
         str | None,
         typer.Option(
@@ -105,7 +99,11 @@ def ingest(
         ),
     ] = False,
 ) -> None:
-    """Ingest corpus files into DuckDB as one resumable import."""
+    """Ingest corpus files into DuckDB as one resumable import.
+
+    Every column but the ID, title and text is kept as metadata under its
+    original name; dates are interpreted only when a report is prepared.
+    """
     selected_metadata = (
         [column.strip() for column in metadata_cols.split(",") if column.strip()]
         if metadata_cols
@@ -119,7 +117,6 @@ def ingest(
             id_col=id_col,
             text_col=text_col,
             title_col=title_col,
-            timestamp_col=timestamp_cols or ["timestamp"],
             metadata_cols=selected_metadata,
             restart=restart,
         )
@@ -133,6 +130,11 @@ def ingest(
     else:
         resumed = " (resumed)" if result.resumed else ""
         typer.echo(f"Ingested {result.documents} documents in import {result.import_id}{resumed}")
+        if result.forgotten:
+            typer.echo(
+                f"Forgot the occurrences of {result.forgotten} updated documents; "
+                "the next index run rescans them"
+            )
 
 
 @app.command()
@@ -146,14 +148,6 @@ def index(
             help="Indexing workers; 1 runs in the main process and avoids copying bodies.",
         ),
     ] = 1,
-    category_field: Annotated[
-        str | None,
-        typer.Option(
-            "--category-field",
-            help="Metadata JSON path of a category list, for example '$.categories'. "
-            "Concepts then keep only documents listing their exact ID.",
-        ),
-    ] = None,
     check_config: Annotated[
         bool,
         typer.Option("--check-config", help="Only report whether the stored index is current."),
@@ -163,7 +157,7 @@ def index(
         typer.Option("--progress/--no-progress", help="Show progress bars."),
     ] = True,
 ) -> None:
-    """Delete exact duplicate documents, index target occurrences and store the rules."""
+    """Index target occurrences of exact-duplicate representatives and store the rules."""
     from tracecc.indexing import run_occurrence_indexing_pipeline
     from tracecc.pipeline_state import record_step_state, step_state_status
     from tracecc.rules import load_target_rules, target_rules_config
@@ -174,7 +168,6 @@ def index(
     config = {
         "target_rules": target_rules_config(rule_set),
         "language": None,
-        "category_field": category_field,
     }
     connection = connect(db)
     try:
@@ -186,13 +179,11 @@ def index(
             connection,
             rule_set,
             index_workers=index_workers,
-            category_field=category_field,
             show_progress=progress,
         )
         record_step_state(connection, step_name=INDEX_STATE_STEP, config=config)
     finally:
         connection.close()
-    typer.echo(f"Removed {result.removed_documents} exact duplicate documents")
     typer.echo(f"Indexed {result.indexed_occurrences} new occurrences")
 
 
@@ -265,6 +256,13 @@ def embed(
         if not occurrences:
             typer.echo("Error: no occurrences are indexed; run tracecc index first", err=True)
             raise typer.Exit(1)
+        from tracecc.resolution import ResolutionError, load_concept_rules
+
+        try:
+            load_concept_rules(connection)
+        except ResolutionError as error:
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(1) from error
         if len(devices) > 1:
             from tracecc.occurrence_pipeline import embed_word_occurrences_multi_gpu
 
@@ -342,7 +340,7 @@ def sense_report(
     out: Annotated[Path, typer.Option("--out", help="Output HTML path.")],
     concept_id: Annotated[
         str | None,
-        typer.Option("--concept-id", help="Only render one target concept."),
+        typer.Option("--concept", "--concept-id", help="Only render one target concept."),
     ] = None,
     max_sample: Annotated[
         int,
@@ -352,28 +350,31 @@ def sense_report(
         int,
         typer.Option("--context-words", help="Words of context on each side of the target."),
     ] = 10,
-    ranking_bin: Annotated[
-        str,
+    bins: Annotated[
+        str | None,
         typer.Option(
-            "--ranking-bin",
-            help="Shared calendar bin resolution for ranking: month, quarter, or year.",
+            "--bins",
+            help="Analysis bins. Dates: a size such as 1M, 3M (default), 6M, 1Y or 2Y, "
+            "counted from a fixed calendar epoch; year-only dates need whole-year bins. "
+            "Corpus order (no --axis): a count of equal-width bins (default 20). "
+            "Categories: omit --bins.",
         ),
-    ] = "quarter",
+    ] = None,
     null_permutations: Annotated[
         int,
         typer.Option(
             "--null-permutations",
-            help="Permutation count for bias-correcting the time/sense ranking score.",
+            help="Permutation count for bias-correcting the axis/sense ranking score.",
         ),
     ] = 100,
     seed: Annotated[
         int,
-        typer.Option("--seed", help="Random seed for timeline sampling."),
+        typer.Option("--seed", help="Random seed for observation sampling."),
     ] = 13,
     title: Annotated[
         str,
         typer.Option("--title", help="Report title."),
-    ] = "Whole-Timeline Sense Report",
+    ] = "Sense Report",
     targets: Annotated[
         Path | None,
         typer.Option(
@@ -389,34 +390,75 @@ def sense_report(
             "'$.media_name'; repeatable. Nothing is shown by default.",
         ),
     ] = None,
+    axis: Annotated[
+        str | None,
+        typer.Option(
+            "--axis",
+            help="Report axis PATH[:dtype]: a metadata JSON path such as '$.published', "
+            "with dtype date or category detected from its values or forced with "
+            "':date' or ':category'. Default: no axis, corpus order (ingestion position).",
+        ),
+    ] = None,
+    categories: Annotated[
+        str | None,
+        typer.Option("--categories", help="Category display order, comma-separated; "
+                     "list every value passing the filters exactly once. Category axes only."),
+    ] = None,
+    filters: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--filter",
+            help="Equality filter 'PATH=V1,V2' on document metadata; values are OR-ed, "
+            "repeated filters AND-ed. A group counts if any qualifying member passes.",
+        ),
+    ] = None,
 ) -> None:
-    """Render a whole-timeline sense-cluster report from occurrence embeddings."""
-    from tracecc.inventory.rendering import render_timeline_sense_inventory_html
+    """Render a sense-cluster report over the report axis from occurrence embeddings."""
+    from tracecc.inventory.binned import binned_sense_inventory_for_concept
+    from tracecc.inventory.rendering import render_binned_sense_inventory_html
     from tracecc.inventory.scoring import score_band
-    from tracecc.inventory.timeline import timeline_sense_inventory_for_concept
 
     if max_sample <= 0:
         raise typer.BadParameter("--max-sample must be positive")
     if context_words < 0:
         raise typer.BadParameter("--context-words must be non-negative")
-    if ranking_bin not in {"month", "quarter", "year"}:
-        raise typer.BadParameter("--ranking-bin must be one of: month, quarter, year")
     if null_permutations < 0:
         raise typer.BadParameter("--null-permutations must be non-negative")
+    from tracecc.axis import parse_axis, parse_bins, parse_filter
 
-    from tracecc.report_data import MissingVectorsError, observed_concepts, prepare_report_inputs
-    from tracecc.resolution import ensure_concept_occurrences
+    try:
+        report_axis = None if axis is None else parse_axis(axis)
+        report_filters = [parse_filter(value) for value in filters or []]
+        report_bins = None if bins is None else parse_bins(bins)
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+
+    from tracecc.report_data import (
+        MissingVectorsError,
+        ReportAxisError,
+        observed_concepts,
+        prepare_report_inputs,
+    )
+    from tracecc.resolution import ResolutionError, ensure_concept_occurrences
 
     connection = connect(db)
     try:
-        if targets is not None:
-            from tracecc.rules import load_target_rules
-
-            ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
         try:
+            if targets is not None:
+                from tracecc.rules import load_target_rules
+
+                ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
             inputs = prepare_report_inputs(
-                connection, concepts=None if concept_id is None else [concept_id]
+                connection,
+                axis=report_axis,
+                concepts=None if concept_id is None else [concept_id],
+                bins=report_bins,
+                filters=report_filters,
+                categories=[] if categories is None else [v.strip() for v in categories.split(",")],
             )
+        except (ReportAxisError, ResolutionError) as error:
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(1) from error
         except MissingVectorsError as error:
             typer.echo(
                 f"{error}. Index and embed occurrences with "
@@ -425,17 +467,19 @@ def sense_report(
                 err=True,
             )
             raise typer.Exit(1) from error
+        summary = inputs.summary_lines()
+        for line in summary:
+            typer.echo(line)
         concepts = observed_concepts(connection, inputs)
         inventories = []
         for index, concept in enumerate(concepts, start=1):
-            typer.echo(f"Building whole-timeline sense inventory {index} for {concept}...")
-            inventory = timeline_sense_inventory_for_concept(
+            typer.echo(f"Building sense inventory {index} for {concept}...")
+            inventory = binned_sense_inventory_for_concept(
                 connection,
                 inputs,
                 concept_id=concept,
                 max_sample=max_sample,
                 context_words=context_words,
-                ranking_bin=ranking_bin,
                 null_permutations=null_permutations,
                 seed=seed,
                 show_fields=show_fields or [],
@@ -446,7 +490,7 @@ def sense_report(
         inventories.sort(
             key=lambda inventory: (
                 -inventory.change_score.score,
-                -inventory.change_score.nmi_time_sense,
+                -inventory.change_score.nmi_bin_sense,
                 -inventory.available_nodes,
                 inventory.concept_id,
             )
@@ -461,6 +505,7 @@ def sense_report(
             pill_text = "ranking eligible" if eligible else "not ranked"
             row_pill_text = "eligible" if eligible else "not ranked"
             band = score_band(inventory.change_score.score).capitalize()
+            counted = "groups" if inventory.metadata_dtype == "category" else "occurrences"
             sections.append(
                 "\n".join(
                     [
@@ -474,11 +519,12 @@ def sense_report(
                             f"score {inventory.change_score.score:.4f} · {band}</span>"
                             f'<span class="pill {pill_class}">{pill_text}</span>'
                             f'<span class="targetOccurrences">'
-                            f"{inventory.available_nodes:,} occurrences</span>"
+                            f"{inventory.available_nodes:,} {counted}"
+                            "</span>"
                             "</span>"
                             "</summary>"
                         ),
-                        render_timeline_sense_inventory_html(inventory),
+                        render_binned_sense_inventory_html(inventory),
                         "</details>",
                     ]
                 )
@@ -522,13 +568,16 @@ def sense_report(
                 concept_count=len(sections),
                 hero_meta=_hero_meta(
                     db=db,
-                    ranking_bin=ranking_bin,
+                    axis=inputs.axis_values.axis_spec,
+                    bins=inputs.axis_values.bin_description,
                     max_sample=max_sample,
                     null_permutations=null_permutations,
                     seed=seed,
                 ),
                 overview_rows=overview_rows,
                 sections=sections,
+                settings=summary,
+                categorical=inputs.metadata_dtype == "category",
             ),
             encoding="utf-8",
         )
@@ -546,7 +595,8 @@ def _score_bar_percent(score: float, top_score: float) -> float:
 def _hero_meta(
     *,
     db: Path,
-    ranking_bin: str,
+    axis: str,
+    bins: str,
     max_sample: int,
     null_permutations: int,
     seed: int,
@@ -558,7 +608,8 @@ def _hero_meta(
         [
             f"generated {generated}",
             f"database {db.name}",
-            f"{ranking_bin} bins",
+            f"axis {axis}",
+            bins,
             f"sample cap {max_sample:,}",
             f"{null_permutations} permutations",
             f"seed {seed}",
@@ -573,6 +624,8 @@ def _sense_report_html(
     hero_meta: str,
     overview_rows: list[str],
     sections: list[str],
+    settings: Sequence[str] = (),
+    categorical: bool = False,
 ) -> str:
     from tracecc.report_styles import REPORT_CSS
 
@@ -589,8 +642,10 @@ def _sense_report_html(
                 '<section class="overview">',
                 "<table>",
                 "<thead>",
-                "<tr><th>#</th><th>Concept</th><th>Change score</th>"
-                "<th>Occurrences</th><th>Ranking</th></tr>",
+                "<tr><th>#</th><th>Concept</th>"
+                f"<th>{'Association score' if categorical else 'Change score'}</th>"
+                f"<th>{'Groups' if categorical else 'Occurrences'}</th>"
+                "<th>Ranking</th></tr>",
                 "</thead>",
                 "<tbody>",
                 *overview_rows,
@@ -618,12 +673,30 @@ def _sense_report_html(
             f"<p>{concept_count} concepts.</p>",
             f'<p class="heroMeta">{_html_escape(hero_meta)}</p>',
             "</header>",
+            _settings_html(settings),
             overview,
             *body,
             "</main>",
             "</body>",
             "</html>",
         ]
+    )
+
+
+def _settings_html(settings: Sequence[str]) -> str:
+    if not settings:
+        return ""
+    # Warnings (such as corpus order mixing source files) stand above the settings.
+    warnings = "".join(
+        f'<p class="reportWarning">{_html_escape(line)}</p>'
+        for line in settings
+        if line.startswith("Warning:")
+    )
+    items = "".join(
+        f"<li>{_html_escape(line)}</li>" for line in settings if not line.startswith("Warning:")
+    )
+    return (
+        f'{warnings}<section class="legend"><h2>Report settings</h2><ul>{items}</ul></section>'
     )
 
 

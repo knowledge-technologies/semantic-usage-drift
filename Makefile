@@ -35,7 +35,7 @@ help:
 >   '  make ml-report-only regenerate sense report from existing DuckDB' \
 >   '' \
 >   'Common parameters:' \
->   '  ML_SENSE_RANKING_BIN=quarter ML_SENSE_MAX_SAMPLE=50000' \
+>   '  ML_SENSE_BINS=3M ML_SENSE_MAX_SAMPLE=50000' \
 >   '  ML_SENSE_CONTEXT_WORDS=10 ML_SENSE_NULL_PERMUTATIONS=100' \
 >   '  ML_EMBED_THREADS=32 ML_EMBEDDING_DEVICES=0' \
 >   '' \

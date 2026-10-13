@@ -1,3 +1,5 @@
+import random
+from bisect import bisect_left, bisect_right
 from dataclasses import replace
 
 import duckdb
@@ -9,8 +11,10 @@ from tracecc.dedup import (
     HASHES_PER_FEATURE,
     MAX_HASH16,
     _feature_signature,
-    classify_occurrences,
+    context_window,
     iter_occurrence_contexts,
+    normalized_context,
+    span_signature,
 )
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
 
@@ -51,13 +55,13 @@ def test_derived_signatures_track_set_similarity() -> None:
 def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
     with duckdb.connect(":memory:") as connection:
         connection.execute(
-            "CREATE TABLE documents AS SELECT i::VARCHAR AS document_id, "
+            "CREATE TABLE documents AS SELECT i::VARCHAR AS document_id, i AS position, "
             "'before target after' AS body FROM range(1001) AS t(i)"
         )
         connection.execute(
             "CREATE TEMP TABLE spans AS "
             "SELECT i * 2 + j AS occurrence_id, "
-            "i::VARCHAR AS document_id, TIMESTAMP '2020-01-01' AS timestamp, "
+            "i::VARCHAR AS document_id, "
             "7 AS char_start, 13 AS char_end "
             "FROM range(1001) AS t(i) CROSS JOIN range(2) AS u(j)"
         )
@@ -65,7 +69,8 @@ def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
         rows = list(iter_occurrence_contexts(connection, "spans"))
         expected = [
             (document_id, int(document_id) * 2 + j)
-            for document_id in sorted(str(i) for i in range(1001))
+            # Documents follow their positions, not their IDs.
+            for document_id in (str(i) for i in range(1001))
             for j in range(2)
         ]
         assert [(row.document_id, row.occurrence_id) for row in rows] == expected
@@ -82,13 +87,15 @@ def test_occurrence_contexts_preserve_order_across_document_batches() -> None:
     ],
     ids=["dense-unicode", "mixed-whitespace", "no-tokens"],
 )
-def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: str) -> None:
+def test_compact_dedup_contexts_preserve_spans_order_and_signatures(body: str) -> None:
     with duckdb.connect(":memory:") as connection:
-        connection.execute("CREATE TABLE documents (document_id TEXT, body TEXT)")
+        connection.execute(
+            "CREATE TABLE documents (document_id TEXT, position BIGINT, body TEXT)"
+        )
         connection.execute(
             "CREATE TEMP TABLE spans "
             "(occurrence_id BIGINT, document_id TEXT, "
-            "timestamp TIMESTAMP, char_start INTEGER, char_end INTEGER)"
+            "char_start INTEGER, char_end INTEGER)"
         )
         tokens = list(WORD_PATTERN.finditer(body))
         spans = [token.span() for token in tokens]
@@ -105,22 +112,26 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
             spans = [(1, 2)]
         original: dict[int, tuple[int, int]] = {}
         for document_index, document_id in enumerate(["later", "earlier"]):
-            connection.execute("INSERT INTO documents VALUES (?, ?)", [document_id, body])
-            timestamp = "2021-01-01" if document_id == "later" else "2020-01-01"
+            connection.execute(
+                "INSERT INTO documents VALUES (?, ?, ?)",
+                [document_id, 2 - document_index, body],
+            )
             for index, (start, end) in reversed(list(enumerate(spans))):
                 row_id = document_index * len(spans) + index
                 original[row_id] = (start, end)
                 connection.execute(
-                    "INSERT INTO spans VALUES (?, ?, ?, ?, ?)",
-                    [row_id, document_id, timestamp, start, end],
+                    "INSERT INTO spans VALUES (?, ?, ?, ?)",
+                    [row_id, document_id, start, end],
                 )
 
         compact = list(iter_occurrence_contexts(connection, "spans"))
+        # "earlier" has the earlier position although it was inserted second.
+        position = {"earlier": 1, "later": 2}
         assert [
-            (row.timestamp, row.document_id, row.char_start, row.char_end, row.occurrence_id)
+            (position[row.document_id], row.char_start, row.char_end, row.occurrence_id)
             for row in compact
         ] == sorted(
-            (row.timestamp, row.document_id, row.char_start, row.char_end, row.occurrence_id)
+            (position[row.document_id], row.char_start, row.char_end, row.occurrence_id)
             for row in compact
         )
         for row in compact:
@@ -136,9 +147,34 @@ def test_compact_dedup_contexts_preserve_spans_order_and_classification(body: st
             ]
             assert max(len(row.text) for row in single_word_rows) < len(body) / 4
 
-        full = [replace(row, text=body, context_span=None) for row in compact]
-        compact_results = classify_occurrences(iter(compact))
-        full_results = classify_occurrences(full)
-        assert [
-            (item.left_minhash, item.right_minhash, item.duplicate_of) for item in compact_results
-        ] == [(item.left_minhash, item.right_minhash, item.duplicate_of) for item in full_results]
+        # Compact windows give the same fuzzy text and signatures as the full body.
+        for row in compact:
+            full = replace(row, text=body, context_span=None)
+            assert normalized_context(row) == normalized_context(full)
+            assert span_signature(body, row.char_start, row.char_end) == span_signature(
+                row.text, row.context_span.start, row.context_span.end
+            )
+
+
+def _reference_context_window(body: str, char_start: int, char_end: int) -> tuple[int, int]:
+    """Context bounds from tokenizing the whole body (the original definition)."""
+    starts = [token.start() for token in WORD_PATTERN.finditer(body)]
+    ends = [token.end() for token in WORD_PATTERN.finditer(body)]
+    first = bisect_right(ends, char_start)
+    stop = bisect_left(starts, char_end)
+    if not starts:
+        return 0, len(body)
+    if first >= stop:
+        return max(char_start - 256, 0), min(char_end + 256, len(body))
+    return starts[max(first - CONTEXT_WORDS, 0)], ends[min(stop + CONTEXT_WORDS, len(ends)) - 1]
+
+
+def test_local_context_windows_equal_whole_body_tokenization() -> None:
+    rng = random.Random(7)
+    pieces = ["a", "bb", "žeton", "x-y", " ", "  ", "\n", chr(0x2003), chr(0xA0), "\t", "."]
+    for _ in range(3000):
+        size = rng.choice([1, 3, 20, 200, 3000])
+        body = "".join(rng.choice(pieces) for _ in range(size))
+        start = rng.randrange(len(body))
+        end = rng.randrange(start + 1, len(body) + 1)
+        assert context_window(body, start, end) == _reference_context_window(body, start, end)

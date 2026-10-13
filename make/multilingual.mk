@@ -11,25 +11,24 @@ ML_CONTEXT_RADIUS ?= 64
 ML_CLEAN_THREADS ?= 32
 ML_EMBED_THREADS ?= $(ML_CLEAN_THREADS)
 ML_INDEX_WORKERS ?= 1
-ML_RESTRICT_TO_CATEGORIES ?= 0
-ML_CATEGORY_FIELD ?= $$.categories
 ML_EMBEDDING_DTYPE ?= bfloat16
 ML_EMBEDDING_DEVICES ?= 0
 ML_REPORT_DIR ?= reports/ml_keyword_senses
 ML_SENSE_REPORT ?= $(ML_REPORT_DIR)/sense_report.html
 ML_SENSE_MAX_SAMPLE ?= 50000
 ML_SENSE_CONTEXT_WORDS ?= 10
-ML_SENSE_RANKING_BIN ?= quarter
+ML_SENSE_BINS ?= 3M
 ML_SENSE_NULL_PERMUTATIONS ?= 100
-ML_SENSE_REPORT_TITLE ?= Whole-Timeline Multilingual Sense Report
+ML_SENSE_REPORT_TITLE ?= Multilingual Sense Report
 ML_SENSE_SHOW_FIELDS ?= $$.media_name $$.language
 ML_SENSE_REPORT_ARGS = \
 	--db $(ML_DB) \
 	--out $(ML_SENSE_REPORT) \
 	--max-sample $(ML_SENSE_MAX_SAMPLE) \
 	--context-words $(ML_SENSE_CONTEXT_WORDS) \
-	--ranking-bin $(ML_SENSE_RANKING_BIN) \
+	--bins $(ML_SENSE_BINS) \
 	--null-permutations $(ML_SENSE_NULL_PERMUTATIONS) \
+	--axis '$$.canonical_date:date' \
 	$(foreach field,$(ML_SENSE_SHOW_FIELDS),--show-field '$(field)') \
 	--title "$(ML_SENSE_REPORT_TITLE)"
 ML_INDEX_STAMP := $(STATE_DIR)/ml-index.stamp
@@ -60,6 +59,7 @@ ML_EMBED_SOURCES := \
 ML_REPORT_SOURCES := \
 	src/tracecc/cli.py \
 	$(wildcard src/tracecc/inventory/*.py) \
+	src/tracecc/axis.py \
 	src/tracecc/report_data.py \
 	src/tracecc/resolution.py
 
@@ -90,9 +90,7 @@ $(STATE_DIR)/ml-index.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > $(call write_param_file,ML_CLEANED=$(ML_CLEANED)
 > ML_DB=$(ML_DB)
 > ML_TARGETS=$(ML_TARGETS)
-> ML_INDEX_WORKERS=$(ML_INDEX_WORKERS)
-> ML_RESTRICT_TO_CATEGORIES=$(ML_RESTRICT_TO_CATEGORIES)
-> ML_CATEGORY_FIELD=$(ML_CATEGORY_FIELD))
+> ML_INDEX_WORKERS=$(ML_INDEX_WORKERS))
 
 $(STATE_DIR)/ml-embed.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > $(call write_param_file,ML_DB=$(ML_DB)
@@ -108,7 +106,7 @@ $(STATE_DIR)/ml-report.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > ML_SENSE_REPORT=$(ML_SENSE_REPORT)
 > ML_SENSE_MAX_SAMPLE=$(ML_SENSE_MAX_SAMPLE)
 > ML_SENSE_CONTEXT_WORDS=$(ML_SENSE_CONTEXT_WORDS)
-> ML_SENSE_RANKING_BIN=$(ML_SENSE_RANKING_BIN)
+> ML_SENSE_BINS=$(ML_SENSE_BINS)
 > ML_SENSE_NULL_PERMUTATIONS=$(ML_SENSE_NULL_PERMUTATIONS)
 > ML_SENSE_SHOW_FIELDS=$(ML_SENSE_SHOW_FIELDS)
 > ML_SENSE_REPORT_TITLE=$(ML_SENSE_REPORT_TITLE))
@@ -154,14 +152,11 @@ $(ML_INDEX_STAMP): $(ML_CLEANED) $(ML_TARGETS) $(STATE_DIR)/ml-index.params $(ML
 >   --db $(ML_DB) \
 >   --id-col uuid \
 >   --title-col title \
->   --text-col body \
->   --timestamp-col published \
->   --timestamp-col created
+>   --text-col body
 > python -m tracecc.cli index \
 >   --db $(ML_DB) \
 >   --targets $(ML_TARGETS) \
->   --index-workers $(ML_INDEX_WORKERS) \
->   $(if $(filter 1,$(ML_RESTRICT_TO_CATEGORIES)),--category-field '$(ML_CATEGORY_FIELD)',)
+>   --index-workers $(ML_INDEX_WORKERS)
 > touch $@
 
 ml-index: $(ML_INDEX_STAMP)

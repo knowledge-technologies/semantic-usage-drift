@@ -159,7 +159,6 @@ def test_transformer_span_embedder_passes_max_length() -> None:
                 occurrence_id="o1",
                 document_id="d1",
                 concept_id="c1",
-                timestamp=None,
                 text="climate",
                 target_span=TextSpan(0, 7),
             )

@@ -76,7 +76,7 @@ def index_word_occurrences(
     chunk_size: int = 1000,
     language: str | None = None,
 ) -> int:
-    """Deduplicate documents, then write context-free word occurrence rows."""
+    """Write context-free word occurrence rows."""
     return run_occurrence_indexing_pipeline(
         connection,
         rules_from_lines(["+*:match=lemma"]),
@@ -91,7 +91,7 @@ def index_mwe_occurrences(
     terms: Sequence[str],
     chunk_size: int = 1000,
 ) -> int:
-    """Deduplicate documents, then index exact multiword expressions."""
+    """Index exact multiword expressions."""
     if chunk_size <= 0:
         raise ValueError("chunk_size must be positive")
 
@@ -167,7 +167,7 @@ def embed_word_occurrences(
             ):
                 rows = connection.execute(
                     f"""
-                    SELECT window_id, occurrence_id, document_id, timestamp,
+                    SELECT window_id, occurrence_id, document_id,
                            input_ids, attention_mask, token_type_ids, target_token_ids
                     FROM {candidate_table}
                     WHERE window_id >= ? AND window_id < ?
@@ -240,7 +240,6 @@ def embed_word_occurrences(
                 SELECT
                     occurrence_id,
                     document_id,
-                    timestamp,
                     context_text,
                     target_start,
                     target_end
@@ -510,7 +509,6 @@ def _materialize_token_window_candidates(
             window_id BIGINT NOT NULL,
             occurrence_id BIGINT NOT NULL,
             document_id TEXT NOT NULL,
-            timestamp TIMESTAMP NOT NULL,
             input_ids INTEGER[] NOT NULL,
             attention_mask INTEGER[] NOT NULL,
             token_type_ids INTEGER[] NOT NULL,
@@ -571,7 +569,6 @@ def _materialize_token_window_candidates(
                 "window_id",
                 "occurrence_id",
                 "document_id",
-                "timestamp",
                 "input_ids",
                 "attention_mask",
                 "token_type_ids",
@@ -591,7 +588,7 @@ def _materialize_token_window_candidates(
     for start in range(0, document_count, document_chunk_size):
         rows = connection.execute(
             f"""
-            SELECT o.occurrence_id, o.document_id, o.timestamp,
+            SELECT o.occurrence_id, o.document_id,
                    o.char_start, o.char_end, d.title, d.body
             FROM _tracecc_embedding_document_ids i
             JOIN documents d USING (document_id)
@@ -626,8 +623,8 @@ def _token_window_records_for_document(
 ) -> tuple[list[tuple[object, ...]], int]:
     """Build target-bearing, whitespace-aligned windows for one document."""
     document_id = str(rows[0][1])
-    title = "" if rows[0][5] is None else str(rows[0][5])
-    body = str(rows[0][6])
+    title = "" if rows[0][4] is None else str(rows[0][4])
+    body = str(rows[0][5])
     source_word_matches = re.finditer(r"\S+", body)
     encoded = tokenizer(
         body,
@@ -733,7 +730,7 @@ def _token_window_records_for_document(
 
     target_rows: list[tuple[tuple[object, ...], list[int]]] = []
     for row in rows:
-        char_start, char_end = int(row[3]), int(row[4])
+        char_start, char_end = int(row[2]), int(row[3])
         token_start = bisect_right(offset_ends, char_start)
         token_end = bisect_left(offset_starts, char_end)
         token_ids = [
@@ -754,10 +751,10 @@ def _token_window_records_for_document(
     next_spec = 0
     for row_index in sorted(
         range(len(target_rows)),
-        key=lambda index: (int(target_rows[index][0][3]), int(target_rows[index][0][4])),
+        key=lambda index: (int(target_rows[index][0][2]), int(target_rows[index][0][3])),
     ):
         row, _token_ids = target_rows[row_index]
-        char_start, char_end = int(row[3]), int(row[4])
+        char_start, char_end = int(row[2]), int(row[3])
         while next_spec < len(sorted_specs) and sorted_specs[next_spec][0] <= char_start:
             spec = sorted_specs[next_spec]
             active_specs.add(spec)
@@ -864,7 +861,6 @@ def _token_window_records_for_document(
                 window_ids[key],
                 int(row[0]),
                 document_id,
-                row[2],
                 input_ids,
                 attention_mask,
                 token_type_ids,
@@ -902,7 +898,6 @@ def _materialize_embedding_candidates(
             SELECT
                 o.occurrence_id,
                 o.document_id,
-                o.timestamp,
                 substring(d.body, 1, o.char_start) AS left_text,
                 substring(d.body, o.char_start + 1, o.char_end - o.char_start)
                     AS target_text,
@@ -915,7 +910,6 @@ def _materialize_embedding_candidates(
             SELECT
                 occurrence_id,
                 document_id,
-                timestamp,
                 array_to_string(
                     list_slice(
                         regexp_extract_all(left_text, '\\S+'),
@@ -943,7 +937,6 @@ def _materialize_embedding_candidates(
             SELECT
                 occurrence_id,
                 document_id,
-                timestamp,
                 array_to_string(
                     list_filter(
                         [left_context, target_text, right_context],
@@ -961,7 +954,6 @@ def _materialize_embedding_candidates(
         SELECT
             occurrence_id,
             document_id,
-            timestamp,
             context_text,
             target_start,
             target_start + length(target_text) AS target_end
@@ -972,16 +964,15 @@ def _materialize_embedding_candidates(
 
 
 def _candidate_contexts_from_rows(
-    rows: Sequence[tuple[object, object, object, object, object, object, object]],
+    rows: Sequence[tuple[object, object, object, object, object]],
 ) -> list[OccurrenceContext]:
     contexts: list[OccurrenceContext] = []
-    for occurrence_id, document_id, timestamp, text, target_start, target_end in rows:
+    for occurrence_id, document_id, text, target_start, target_end in rows:
         contexts.append(
             OccurrenceContext(
                 occurrence_id=str(occurrence_id),
                 document_id=str(document_id),
                 concept_id="",
-                timestamp=timestamp,
                 text=str(text),
                 target_span=TextSpan(int(target_start), int(target_end)),
             )
@@ -997,7 +988,6 @@ def _token_window_contexts_from_rows(
         window_id,
         occurrence_id,
         document_id,
-        timestamp,
         input_ids,
         attention_mask,
         token_type_ids,
@@ -1008,7 +998,6 @@ def _token_window_contexts_from_rows(
                 occurrence_id=str(occurrence_id),
                 document_id=str(document_id),
                 concept_id="",
-                timestamp=timestamp,
                 window_id=int(window_id),
                 input_ids=[int(value) for value in input_ids],
                 attention_mask=[int(value) for value in attention_mask],
@@ -1127,7 +1116,6 @@ def _embed_word_occurrence_gpu_worker(
                     window_id,
                     occurrence_id,
                     document_id,
-                    timestamp,
                     input_ids,
                     attention_mask,
                     token_type_ids,

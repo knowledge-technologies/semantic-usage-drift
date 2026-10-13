@@ -19,6 +19,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+from tracecc.axis import parse_axis  # noqa: E402
 from tracecc.db import connect  # noqa: E402
 from tracecc.embeddings import TransformerSpanEmbedder  # noqa: E402
 from tracecc.indexing import run_occurrence_indexing_pipeline  # noqa: E402
@@ -231,18 +232,11 @@ def best_fuzzy_token(sentence: str, lemma: str) -> tuple[re.Match[str] | None, f
 
 
 def build_trace_inputs(matches: list[Match]) -> tuple[pd.DataFrame, list[str]]:
-    totals = {year: sum(match.year == year for match in matches) for year in YEAR_COLUMNS}
-    ordinals = {year: 0 for year in YEAR_COLUMNS}
     records: list[dict[str, object]] = []
     for match in matches:
-        ordinal = ordinals[match.year]
-        ordinals[match.year] += 1
         records.append(
             {
                 "document_id": f"{match.row_id}:{match.year}",
-                "timestamp": synthetic_timestamp(
-                    year=int(match.year), ordinal=ordinal, total=totals[match.year]
-                ).strftime("%Y-%m-%d"),
                 "text": replace_span_with_marker(
                     match.sentence,
                     match.span,
@@ -256,7 +250,7 @@ def build_trace_inputs(matches: list[Match]) -> tuple[pd.DataFrame, list[str]]:
             }
         )
     corpus = pd.DataFrame.from_records(records).sort_values(
-        ["timestamp", "document_id"]
+        ["source_year", "document_id"]
     ).reset_index(drop=True)
     rules = [
         "-*",
@@ -274,13 +268,6 @@ def marker_for_lemma(lemma: str) -> str:
 
 def replace_span_with_marker(text: str, span: TextSpan, marker: str) -> str:
     return f"{text[:span.start]}{marker}{text[span.end:]}"
-
-
-def synthetic_timestamp(*, year: int, ordinal: int, total: int) -> pd.Timestamp:
-    start = pd.Timestamp(f"{year}-01-01")
-    if total <= 1:
-        return start
-    return start + pd.Timedelta(days=round((ordinal * 364) / (total - 1)))
 
 
 def run_occurrence_pipeline(
@@ -304,8 +291,9 @@ def run_occurrence_pipeline(
             corpus_path,
             id_col="document_id",
             text_col="text",
-            timestamp_col="timestamp",
-            metadata_cols=["lemma", "source_year", "matched_form", "similarity", "row_id"],
+            metadata_cols=[
+                "lemma", "source_year", "matched_form", "similarity", "row_id",
+            ],
         )
         run_occurrence_indexing_pipeline(connection, rules_from_lines(rule_lines))
         embedder = TransformerSpanEmbedder(
@@ -336,7 +324,10 @@ def build_comparisons(
 ) -> list[ManualSenseAnalysis]:
     connection = connect(db_path)
     try:
-        inputs = prepare_report_inputs(connection)
+        # Each sentence is dated only by its year; year bins compare whole years.
+        inputs = prepare_report_inputs(
+            connection, axis=parse_axis("$.source_year:date"), bins="1Y"
+        )
         lemmas = concepts_observed_in_periods(
             connection,
             inputs,
@@ -376,7 +367,7 @@ def render_report(analyses: list[ManualSenseAnalysis]) -> str:
         )
         snippets = "".join(
             f"<li><strong>{html.escape(str(row.side))}</strong> "
-            f"({html.escape(str(row.timestamp))}): {html.escape(str(row.snippet))}</li>"
+            f"({html.escape(str(row.passage_value))}): {html.escape(str(row.snippet))}</li>"
             for row in analysis.snippets.itertuples(index=False)
         )
         sections.append(

@@ -6,7 +6,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tracecc.axis import parse_axis
 from tracecc.db import ensure_schema
+from tracecc.dedup import ensure_grouped
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
@@ -37,10 +39,12 @@ from tracecc.target_rules import (
 
 
 def _index(connection, rules: TargetRuleSet | list[str], **kwargs) -> int:
-    """Run the shared indexing pipeline and return the number of new spans."""
+    """Run the shared indexing pipeline, group, and return the number of new spans."""
     if isinstance(rules, list):
         rules = rules_from_lines(rules)
-    return run_occurrence_indexing_pipeline(connection, rules, **kwargs).indexed_occurrences
+    indexed = run_occurrence_indexing_pipeline(connection, rules, **kwargs).indexed_occurrences
+    ensure_grouped(connection)
+    return indexed
 
 
 def _concept_rows(connection, concept: str | None = None) -> list[tuple]:
@@ -53,7 +57,7 @@ def _concept_rows(connection, concept: str | None = None) -> list[tuple]:
         FROM {CONCEPT_OCCURRENCES} c
         LEFT JOIN occurrence_embeddings e USING (occurrence_id)
         WHERE ? IS NULL OR c.concept_id = ?
-        ORDER BY c.concept_id, c.timestamp, c.document_id, c.char_start, c.char_end
+        ORDER BY c.concept_id, c.position, c.char_start, c.char_end
         """,
         [concept, concept],
     ).fetchall()
@@ -238,7 +242,6 @@ def _window_test_row(
     return (
         occurrence_id,
         "document",
-        pd.Timestamp("2020-01-01"),
         char_start,
         char_end,
         title,
@@ -263,8 +266,8 @@ def test_shared_windows_put_title_before_start_and_after_end_targets() -> None:
     )
 
     title_ids = {tokenizer.token_ids["title"], tokenizer.token_ids["first"]}
-    start_input, start_target = records[0][4], records[0][7]
-    end_input, end_target = records[1][4], records[1][7]
+    start_input, start_target = records[0][3], records[0][6]
+    end_input, end_target = records[1][3], records[1][6]
     assert window_count == 2
     assert max(index for index, token in enumerate(start_input) if token in title_ids) < min(
         start_target
@@ -293,8 +296,8 @@ def test_nearby_occurrences_share_one_prepared_window() -> None:
 
     assert window_count == 1
     assert records[0][0] == records[1][0] == 20
-    assert records[0][4] == records[1][4]
-    assert records[0][7] != records[1][7]
+    assert records[0][3] == records[1][3]
+    assert records[0][6] != records[1][6]
 
 
 def test_shared_window_boundaries_do_not_split_whitespace_words() -> None:
@@ -310,12 +313,12 @@ def test_shared_window_boundaries_do_not_split_whitespace_words() -> None:
         first_window_id=1,
     )
 
-    input_ids = records[0][4]
-    attended = sum(records[0][5])
+    input_ids = records[0][3]
+    attended = sum(records[0][4])
     assert window_count == 1
     assert input_ids[1] in tokenizer.first_piece_ids
     assert input_ids[attended - 2] not in tokenizer.first_piece_ids
-    assert len(records[0][7]) == 2
+    assert len(records[0][6]) == 2
 
 
 @pytest.mark.parametrize("control", ["\ufeff", "\u200b", "\x07"])
@@ -326,7 +329,6 @@ def test_tokenless_ocr_fragments_do_not_abort_window_assignment(control: str) ->
     row = (
         1,
         "document",
-        pd.Timestamp("2020-01-01"),
         target_start,
         target_start + len("alpha beta"),
         "",
@@ -343,8 +345,8 @@ def test_tokenless_ocr_fragments_do_not_abort_window_assignment(control: str) ->
 
     assert window_count == 1
     assert records[0][0] == 10
-    assert records[0][7] == [1, 2]
-    assert records[0][4][1:5] == [
+    assert records[0][6] == [1, 2]
+    assert records[0][3][1:5] == [
         tokenizer.token_ids[word] for word in ("alpha", "beta", "is", "real")
     ]
 
@@ -357,7 +359,6 @@ def test_dense_document_assigns_every_target_to_a_shared_window() -> None:
         (
             index + 1,
             "document",
-            pd.Timestamp("2020-01-01"),
             match.start(),
             match.end(),
             "document title",
@@ -378,7 +379,7 @@ def test_dense_document_assigns_every_target_to_a_shared_window() -> None:
     assert window_count < len(rows) // 2
     for index, record in enumerate(records):
         assert record[1] == index + 1
-        assert [record[4][token_id] for token_id in record[7]] == [
+        assert [record[3][token_id] for token_id in record[6]] == [
             tokenizer.token_ids[f"word{index}"]
         ]
 
@@ -399,7 +400,6 @@ def test_occurrence_embedding_encodes_each_occupied_window_once(tmp_path: Path) 
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
     connection.execute("UPDATE documents SET title = 'A useful headline'")
     _index(connection, ["-*", "+alpha", "+beta"])
@@ -440,7 +440,6 @@ def _ingest_small_corpus(connection: duckdb.DuckDBPyConnection, tmp_path: Path) 
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
 
 
@@ -581,7 +580,6 @@ def test_dedup_recipe_change_regroups_without_rescanning_or_reembedding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import tracecc.dedup as dedup
-    import tracecc.occurrences as occurrences
 
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
@@ -596,13 +594,13 @@ def test_dedup_recipe_change_regroups_without_rescanning_or_reembedding(
         "timestamp": ["2020-01-01", "2020-01-02"],
     }).to_csv(corpus, index=False)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
     )
     rules = rules_from_lines(["-*", "+alpha:concept=alpha"])
     with monkeypatch.context() as legacy:
         # A stricter legacy recipe keeps the OCR reprint in its own group.
-        legacy.setattr(occurrences, "DEDUP_CONFIG", {**dedup.DEDUP_CONFIG, "feature_hash": "x"})
-        legacy.setattr(dedup, "RAPIDFUZZ_THRESHOLD", 101.0)
+        legacy.setattr(dedup, "DEDUP_CONFIG", {**dedup.DEDUP_CONFIG, "feature_hash": "x"})
+        legacy.setattr(dedup, "RAPIDFUZZ_THRESHOLD", 100.0)
         _index(connection, rules)
         assert embed_word_occurrences(
             connection, FakeOccurrenceEmbedder(), model_name="fake"
@@ -610,7 +608,7 @@ def test_dedup_recipe_change_regroups_without_rescanning_or_reembedding(
 
     def groups() -> list[tuple[int, int]]:
         return connection.execute(
-            "SELECT occurrence_id, group_id FROM occurrence_spans ORDER BY occurrence_id"
+            "SELECT occurrence_id, near_duplicate_id FROM occurrence_spans ORDER BY occurrence_id"
         ).fetchall()
 
     before_groups = groups()
@@ -685,7 +683,6 @@ def test_occurrence_embeddings_keep_multiple_occurrences_in_one_document(
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
     index_word_occurrences(connection)
 
@@ -724,11 +721,11 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
     )
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, axis=parse_axis("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
-        start="2020-01-03",
-        end="2020-01-05",
-        limit=5,
+        start="2020-01-01",
+        end="2020-02-01",
+        limit=20,
     )
     representatives = connection.execute(
         f"SELECT count(DISTINCT occurrence_id) FROM {CONCEPT_OCCURRENCES} WHERE representative"
@@ -775,7 +772,6 @@ def test_occurrence_embedding_uses_only_canonical_target_contexts(tmp_path: Path
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
     embedder = CountingOccurrenceEmbedder()
@@ -822,7 +818,6 @@ def test_occurrence_embedding_drops_near_duplicate_target_contexts(
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
     embedder = CountingOccurrenceEmbedder()
@@ -866,7 +861,6 @@ def test_occurrence_embedding_drops_near_duplicate_document_context_groups(
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
     embedder = CountingOccurrenceEmbedder()
@@ -885,22 +879,23 @@ def test_occurrence_embedding_drops_near_duplicate_document_context_groups(
 
     occurrence_rows = connection.execute(
         """
-        SELECT occurrence_id, document_id, group_id,
-               octet_length(left_minhash), octet_length(right_minhash)
+        SELECT occurrence_id, document_id, near_duplicate_id,
+               len(left_minhash), len(right_minhash)
         FROM occurrence_spans
-        ORDER BY timestamp, document_id
+        ORDER BY document_id
         """
     ).fetchall()
     first_id = int(occurrence_rows[0][0])
     assert occurrence_rows == [
-        (first_id, "d1", first_id, 24, 24),
-        (int(occurrence_rows[1][0]), "d2", first_id, None, None),
-        (int(occurrence_rows[2][0]), "d3", int(occurrence_rows[2][0]), 24, 24),
+        (first_id, "d1", first_id, 6, 6),
+        # Every span stores its signatures, duplicates included.
+        (int(occurrence_rows[1][0]), "d2", first_id, 6, 6),
+        (int(occurrence_rows[2][0]), "d3", int(occurrence_rows[2][0]), 6, 6),
     ]
     assert [row[4] for row in _concept_rows(connection, "alpha")] == [True, False, True]
 
 
-def test_reindex_preserves_ids_and_a_late_older_reprint_becomes_representative(
+def test_reindex_preserves_ids_and_a_later_ingested_reprint_joins_the_group(
     tmp_path: Path,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -916,7 +911,7 @@ def test_reindex_preserves_ids_and_a_late_older_reprint_becomes_representative(
         "timestamp": ["2020-01-02"],
     }).to_csv(corpus, index=False)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
     )
     rules = rules_from_lines(["-*", "+alpha:concept=alpha"])
     _index(connection, rules)
@@ -933,25 +928,32 @@ def test_reindex_preserves_ids_and_a_late_older_reprint_becomes_representative(
         "timestamp": ["2020-01-01"],
     }).to_csv(corpus, index=False)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
     )
     _index(connection, rules)
     rows = connection.execute(
-        "SELECT occurrence_id, document_id, group_id FROM occurrence_spans ORDER BY timestamp"
+        """
+        SELECT o.occurrence_id, o.document_id, o.near_duplicate_id
+        FROM occurrence_spans o JOIN documents d USING (document_id)
+        ORDER BY d.position
+        """
     ).fetchall()
-    older_id = int(rows[0][0])
-    assert rows == [(older_id, "older", older_id), (later_id, "later", older_id)]
-    # The older reprint now represents the group; the later copy keeps its vector.
+    older_id = int(rows[1][0])
+    assert rows == [(later_id, "later", later_id), (older_id, "older", later_id)]
+    # Earliest means first ingested: an older date arriving later never moves
+    # the representative, so no new vector is needed.
     assert [(row[1], row[4]) for row in _concept_rows(connection, "alpha")] == [
-        ("older", True),
-        ("later", False),
+        ("later", True),
+        ("older", False),
     ]
-    assert embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake") == 1
-    assert {row[0] for row in _vectors(connection)} == {older_id, later_id}
+    assert embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake") == 0
+    assert {row[0] for row in _vectors(connection)} == {later_id}
 
 
 @pytest.mark.parametrize("kind", ["words", "mwe"])
-def test_convenience_indexers_remove_exact_duplicate_documents(tmp_path: Path, kind: str) -> None:
+def test_convenience_indexers_scan_only_exact_duplicate_representatives(
+    tmp_path: Path, kind: str
+) -> None:
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     corpus = tmp_path / "duplicates.csv"
@@ -961,20 +963,23 @@ def test_convenience_indexers_remove_exact_duplicate_documents(tmp_path: Path, k
         "timestamp": ["2020-01-02", "2020-01-01"],
     }).to_csv(corpus, index=False)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
     )
     if kind == "words":
         assert index_word_occurrences(connection) == 2
     else:
         assert index_mwe_occurrences(connection, terms=["socialno varstvo"]) == 1
-    assert connection.execute("SELECT document_id FROM documents").fetchall() == [("early",)]
+    # Both copies are kept; the first ingested represents them, whatever the dates say.
+    assert connection.execute(
+        "SELECT document_id, exact_duplicate_id FROM documents ORDER BY position"
+    ).fetchall() == [("late", "late"), ("early", "late")]
     assert connection.execute(
         "SELECT DISTINCT document_id FROM occurrence_spans"
-    ).fetchall() == [("early",)]
+    ).fetchall() == [("late",)]
 
 
 @pytest.mark.parametrize("preindex", [False, True])
-def test_shared_indexing_pipeline_deduplicates_documents_and_reconciles(
+def test_shared_indexing_pipeline_keeps_exact_duplicates_and_reconciles(
     tmp_path: Path, preindex: bool,
 ) -> None:
     connection = duckdb.connect(":memory:")
@@ -996,28 +1001,23 @@ def test_shared_indexing_pipeline_deduplicates_documents_and_reconciles(
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
 
     rules = rules_from_lines(["-*", "+alpha:concept=alpha", "+beta:concept=beta"])
     if preindex:
-        # The lower-level indexer retains documents; the pipeline deletes them.
-        assert index_occurrences(connection, rules).new_occurrences == 3
-        assert connection.execute(
-            "SELECT document_id FROM documents ORDER BY document_id"
-        ).fetchall() == [("d1",), ("d2",), ("d3",)]
+        assert index_occurrences(connection, rules).new_occurrences == 2
     result = run_occurrence_indexing_pipeline(connection, rules)
-    assert result.removed_documents == 1
     assert result.indexed_occurrences == (0 if preindex else 2)
+    # Nothing is deleted; d2 is an exact copy of d1 and owns no spans.
     assert connection.execute(
-        "SELECT document_id FROM documents ORDER BY document_id"
+        "SELECT document_id, exact_duplicate_id FROM documents ORDER BY document_id"
     ).fetchall() == [
-        ("d2",),
-        ("d3",),
+        ("d1", "d1"),
+        ("d2", "d1"),
+        ("d3", "d3"),
     ]
     assert connection.execute("SELECT count(*) FROM occurrence_spans").fetchone() == (2,)
     repeated = run_occurrence_indexing_pipeline(connection, rules)
-    assert repeated.removed_documents == 0
     assert repeated.indexed_occurrences == 0
 
 
@@ -1040,7 +1040,6 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
         title_col="title",
     )
     occurrence_count = _index(connection, ["-*", "+alpha:concept=alpha"])
@@ -1048,10 +1047,10 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
 
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, axis=parse_axis("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
         start="2020-01-01",
-        end="2020-01-02",
+        end="2020-02-01",
         limit=1,
         context_words=2,
         show_fields=["$.media_name", "$.language"],
@@ -1065,10 +1064,10 @@ def test_sample_occurrence_contexts_stores_debug_context_and_metadata(tmp_path: 
     assert contexts.iloc[0]["$.language"] == "sl"
     assert "media_name" not in sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, axis=parse_axis("$.timestamp:date"), bins="1M"),
         concept_id="alpha",
         start="2020-01-01",
-        end="2020-01-02",
+        end="2020-02-01",
     ).columns.str.cat()
 
 
@@ -1091,7 +1090,6 @@ def test_occurrence_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: P
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
 
     occurrence_count = _index(connection, ["-*", "+val:match=lemma"], language="sl")
@@ -1129,7 +1127,6 @@ def test_ordered_rules_allow_exact_slovene_override(tmp_path: Path) -> None:
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
 
     occurrence_count = _index(connection, ["-*", "+val:match=lemma"], language="sl")
@@ -1156,7 +1153,6 @@ def test_ordered_rules_skip_matching_slovene_lemmas(
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
 
     _index(
@@ -1188,7 +1184,6 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
 
     occurrence_count = index_mwe_occurrences(connection, terms=["socialno varstvo"])
@@ -1202,10 +1197,10 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
     (lemma,) = {row[0] for row in _concept_rows(connection)}
     contexts = sample_occurrence_contexts(
         connection,
-        prepare_report_inputs(connection),
+        prepare_report_inputs(connection, axis=parse_axis("$.timestamp:date"), bins="1M"),
         concept_id=lemma,
         start="2020-01-01",
-        end="2020-01-03",
+        end="2020-02-01",
         limit=10,
     )
 
@@ -1237,7 +1232,6 @@ def test_mwe_occurrences_can_be_filtered_with_target_rules(
         corpus,
         id_col="document_id",
         text_col="text",
-        timestamp_col="timestamp",
     )
 
     occurrence_count = _index(connection, ["+socialno varstvo:concept=socialno varstvo"])
@@ -1320,14 +1314,14 @@ def test_denying_a_groups_earliest_copy_embeds_the_next_included_copy(
         "timestamp": ["2020-01-01", "2020-01-02"],
     }).to_csv(corpus, index=False)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
     )
     _index(connection, ["-*", "+Tesla:concept=tesla"])
     early_id, late_id = [row[0] for row in connection.execute(
-        "SELECT occurrence_id FROM occurrence_spans ORDER BY timestamp"
+        "SELECT occurrence_id FROM occurrence_spans ORDER BY document_id"
     ).fetchall()]
     assert connection.execute(
-        "SELECT group_id FROM occurrence_spans WHERE occurrence_id = ?", [late_id]
+        "SELECT near_duplicate_id FROM occurrence_spans WHERE occurrence_id = ?", [late_id]
     ).fetchone() == (early_id,)
     embedder = CountingWindowEmbedder() if prepared_windows else CountingOccurrenceEmbedder()
     assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 1
@@ -1357,7 +1351,7 @@ def test_rule_edits_embed_only_new_representatives_and_keep_vectors(
         }
     ).to_csv(corpus, index=False)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
     )
     rules = rules_from_lines(["-*", "+Tesla:concept=tesla", "+NATO:concept=nato"])
     _index(connection, rules)
@@ -1417,7 +1411,7 @@ def test_mwe_terms_with_rule_syntax_characters_match_literally(tmp_path: Path) -
         "timestamp": ["2020-01-01"],
     }).to_csv(corpus, index=False)
     ingest_corpus(
-        connection, corpus, id_col="document_id", text_col="text", timestamp_col="timestamp"
+        connection, corpus, id_col="document_id", text_col="text",
     )
 
     assert index_mwe_occurrences(connection, terms=["kdo? zakaj", "{in tako}"]) == 2

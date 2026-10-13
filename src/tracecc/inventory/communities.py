@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, cast
 
 import numpy as np
@@ -12,11 +13,12 @@ from tracecc.inventory.model import (
     EXAMPLE_POOL,
     MAX_DISPLAY_COMMUNITY_THRESHOLD,
     MAX_DISPLAY_SENSES,
-    TIMELINE_CLUSTER_PALETTE,
+    SENSE_PALETTE,
+    BinnedCommunitySummary,
     CommunityExample,
     CommunitySummary,
-    TimelineCommunitySummary,
 )
+from tracecc.inventory.selection import displayed_frame_labels
 
 
 def summarize_joint_communities(
@@ -105,35 +107,38 @@ def _filter_display_communities(communities: list[dict[str, Any]]) -> list[dict[
     return ordered[:MAX_DISPLAY_SENSES]
 
 
-def _summarize_timeline_communities(
+def _summarize_binned_communities(
     frame: pd.DataFrame,
     labels: np.ndarray,
     *,
     context_examples: dict[str, dict[str, object]] | None = None,
     fallback_term: str = "",
-) -> list[TimelineCommunitySummary]:
+    categorical: bool = False,
+    display_labels: Sequence[int] | None = None,
+) -> list[BinnedCommunitySummary]:
     if frame.empty:
         return []
+    if categorical:
+        unique = ~frame["occurrence_id"].duplicated().to_numpy()
+        frame = frame.iloc[np.flatnonzero(unique)]
+        labels = labels[unique]
+    if display_labels is None:
+        display_labels = displayed_frame_labels(labels)
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
     total = len(frame)
-    summaries: list[TimelineCommunitySummary] = []
-    for index, label in enumerate(
-        sorted(np.unique(labels), key=lambda value: (-int((labels == value).sum()), int(value))),
-        start=1,
-    ):
-        if index > MAX_DISPLAY_SENSES:
-            break
+    summaries: list[BinnedCommunitySummary] = []
+    for index, label in enumerate(display_labels, start=1):
         member_mask = labels == label
         members = cast(pd.DataFrame, frame[member_mask]).reset_index(drop=True)
         centroid = _community_centroid(vectors[member_mask])
         size = int(member_mask.sum())
         summaries.append(
-            TimelineCommunitySummary(
+            BinnedCommunitySummary(
                 label=f"S{index}",
                 raw_label=int(label),
                 size=size,
                 share=size / float(total) if total else 0.0,
-                color=TIMELINE_CLUSTER_PALETTE[(index - 1) % len(TIMELINE_CLUSTER_PALETTE)],
+                color=SENSE_PALETTE[(index - 1) % len(SENSE_PALETTE)],
                 plot_uri="",
                 examples=_community_examples(
                     members,
@@ -166,7 +171,7 @@ def _community_examples(
         occurrence_id = str(row.get("occurrence_id", ""))
         document_id = str(row.get("document_id", ""))
         loaded = context_examples.get(occurrence_id, {}) if context_examples is not None else {}
-        timestamp = _format_date(_timestamp(row["timestamp"]))
+        label = _example_label(row)
         term = str(loaded.get("term", row.get("term", fallback_term)))
         context_text = str(loaded.get("context_text", row.get("context_text", term)))
         highlight_start = _optional_int(loaded.get("highlight_start", row.get("highlight_start")))
@@ -177,7 +182,7 @@ def _community_examples(
         )
         examples.append(
             CommunityExample(
-                timestamp=timestamp,
+                label=label,
                 context_text=context_text,
                 highlight_start=highlight_start,
                 highlight_end=highlight_end,
@@ -201,9 +206,46 @@ def _optional_int(value: object) -> int | None:
     return int(cast(Any, value))
 
 
-def _timestamp(value: object) -> pd.Timestamp:
-    return cast(pd.Timestamp, pd.Timestamp(cast(Any, value)))
+def _example_label(row: pd.Series) -> str:
+    """The passage's own axis value, and the axis source when it differs.
+
+    Rows from the report data layer carry raw values and positions and say
+    whether the passage's own document passes the report filters; bare frames
+    show their bin label.
+    """
+    if "axis_document_id" not in row.index:
+        return str(row.get("bin_label", row.get("bin", "")))
+    if row.get("metadata_dtype") == "category":
+        own = "no category" if _missing(row.get("embedding_raw")) else str(row["embedding_raw"])
+        label = f"{own} · group category {row['bin_label']}"
+        if str(row["axis_document_id"]) != str(row.get("document_id", "")):
+            label += f" by {row['axis_document_id']}"
+        if not _missing(row.get("embedding_passes_filters")) and not bool(
+            row["embedding_passes_filters"]
+        ):
+            label += " · passage's own source is outside the report filters"
+        return label
+    dated = "embedding_raw" in row.index and not _missing(row.get("axis_raw"))
+    if dated:
+        own = "no date" if _missing(row["embedding_raw"]) else str(row["embedding_raw"])
+        axis_value = str(row["axis_raw"])
+    else:
+        own = f"position {int(row['embedding_position']):,}"
+        axis_value = f"position {int(row['axis_position']):,}"
+    label = own
+    if str(row["axis_document_id"]) != str(row.get("document_id", "")):
+        verb = "dated" if dated else "placed"
+        label = f"{own} (group {verb} {axis_value} by {row['axis_document_id']})"
+    passes = row.get("embedding_passes_filters")
+    if not _missing(passes) and not bool(passes):
+        label += " · passage's own source is outside the report filters"
+    return label
 
 
-def _format_date(value: pd.Timestamp) -> str:
-    return value.strftime("%Y-%m-%d")
+def _missing(value: object) -> bool:
+    if value is None:
+        return True
+    try:
+        return bool(pd.isna(cast(Any, value)))
+    except (TypeError, ValueError):
+        return False

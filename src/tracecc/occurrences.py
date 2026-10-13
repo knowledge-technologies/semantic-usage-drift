@@ -17,9 +17,14 @@ from typing import Literal
 
 import duckdb
 import pandas as pd
+import pyarrow as pa
 
-from tracecc.db import invalidate_concept_occurrences, warn_if_import_incomplete
-from tracecc.dedup import DEDUP_CONFIG, group_occurrences
+from tracecc.db import (
+    invalidate_concept_occurrences,
+    update_exact_membership,
+    warn_if_import_incomplete,
+)
+from tracecc.dedup import DEDUP_CONFIG, SIGNATURES_STEP, span_signature
 from tracecc.lexical import slovene_lemma
 from tracecc.matcher import _matches, _surface_target_regex
 from tracecc.pipeline_state import load_step_state, record_step_state
@@ -27,10 +32,22 @@ from tracecc.progress import progress_iter
 from tracecc.rules import TargetRule, TargetRuleSet, target_words
 from tracecc.text import normalize_for_match, normalize_for_match_with_offsets
 
+_SCANNED_SPAN_SCHEMA = pa.schema(
+    [
+        ("document_id", pa.string()),
+        ("char_start", pa.int32()),
+        ("char_end", pa.int32()),
+        ("matched_text", pa.string()),
+        ("hyphen_joined", pa.bool_()),
+        ("lemma", pa.string()),
+        ("left_minhash", pa.list_(pa.uint32())),
+        ("right_minhash", pa.list_(pa.uint32())),
+        ("context_hash", pa.binary()),
+    ]
+)
 ScanKind = Literal["occurrence", "context"]
 ScanMode = Literal["regex", "token_surface", "token_lemma"]
 INDEX_STEP = "occurrence-patterns"
-GROUPS_STEP = "occurrence-groups"
 INDEX_VERSION = "occurrence-scan-v1"
 
 
@@ -56,7 +73,6 @@ class OccurrenceIndexResult:
     scanned_documents: int
     new_patterns: int
     new_occurrences: int
-    groups: int
 
 
 def is_context_rule(rule: TargetRule) -> bool:
@@ -358,20 +374,25 @@ def _scan_chunk(
     new_patterns = tuple(item for item in all_patterns if item.pattern.key in new_keys)
     occurrences: list[dict[str, object]] = []
     contexts: list[dict[str, object]] = []
-    for document_id, timestamp, body, dirty in chunk:
+    for document_id, body, dirty in chunk:
         text = str(body)
         found, context_found = scan_document(text, all_patterns if dirty else new_patterns)
         for start, end, lemma in found:
+            # Grouping signatures are computed here, in parallel and with the
+            # text in memory, and stored with the span.
+            signature = span_signature(text, start, end)
             occurrences.append({
                 "document_id": str(document_id),
                 "char_start": start,
                 "char_end": end,
-                "timestamp": timestamp,
                 "matched_text": text[start:end],
                 # Single-word rules never match a word joined by a hyphen.
                 "hyphen_joined": (start > 0 and text[start - 1] == "-")
                 or (end < len(text) and text[end] == "-"),
                 "lemma": lemma,
+                "left_minhash": signature.left,
+                "right_minhash": signature.right,
+                "context_hash": signature.context_hash,
             })
         for key, start, end in context_found:
             contexts.append({
@@ -396,7 +417,11 @@ def index_occurrences(
     index_workers: int = 1,
     show_progress: bool = False,
 ) -> OccurrenceIndexResult:
-    """Index occurrences for every pattern of the rule set, then regroup duplicates.
+    """Index occurrences for every pattern of the rule set.
+
+    Only exact-duplicate representatives are scanned. New spans are stored
+    ungrouped; near-duplicate grouping runs lazily before concepts are resolved
+    (``tracecc.dedup.ensure_grouped``).
 
     New and changed documents are scanned for all patterns; already scanned
     documents only for patterns added since the last run. Concept names, deny
@@ -417,6 +442,8 @@ def index_occurrences(
 
     connection.execute("BEGIN TRANSACTION")
     try:
+        # Documents written without ingestion get their exact-duplicate labels.
+        update_exact_membership(connection)
         if full_rebuild:
             for table in ("occurrence_embeddings", "occurrence_spans", "context_matches"):
                 connection.execute(f"DELETE FROM {table}")
@@ -432,12 +459,20 @@ def index_occurrences(
             SELECT row_number() OVER (ORDER BY d.document_id) AS rn, d.document_id,
                    s.document_id IS NULL AS dirty
             FROM documents d LEFT JOIN scanned_documents s USING (document_id)
-            WHERE s.document_id IS NULL OR ?
+            WHERE d.exact_duplicate_id = d.document_id AND (s.document_id IS NULL OR ?)
             """,
             [bool(new_keys)],
         )
         count = int(connection.execute("SELECT count(*) FROM _tracecc_scan_ids").fetchone()[0])
         before = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
+        connection.execute(
+            """
+            CREATE OR REPLACE TEMP TABLE _tracecc_scanned_spans AS
+            SELECT document_id, char_start, char_end, matched_text, hyphen_joined, lemma,
+                   left_minhash, right_minhash, context_hash
+            FROM occurrence_spans LIMIT 0
+            """
+        )
 
         def chunks() -> Iterable[list[tuple[object, ...]]]:
             for start in progress_iter(
@@ -448,7 +483,7 @@ def index_occurrences(
             ):
                 yield connection.execute(
                     """
-                    SELECT d.document_id, d.timestamp, d.body, i.dirty
+                    SELECT d.document_id, d.body, i.dirty
                     FROM _tracecc_scan_ids i JOIN documents d USING (document_id)
                     WHERE i.rn > ? AND i.rn <= ? ORDER BY i.rn
                     """,
@@ -477,40 +512,58 @@ def index_occurrences(
                     for future in done:
                         store(future.result())
 
-        dirty = int(connection.execute(
-            "SELECT count(*) FROM _tracecc_scan_ids WHERE dirty"
-        ).fetchone()[0])
         connection.execute(
             """
             INSERT INTO scanned_documents
             SELECT document_id FROM _tracecc_scan_ids WHERE dirty
             """
         )
+        _merge_scanned_spans(connection)
         after = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
-        ungrouped = int(connection.execute(
-            "SELECT count(*) FROM occurrence_spans WHERE group_id IS NULL"
-        ).fetchone()[0])
-        grouped_with = load_step_state(connection, step_name=GROUPS_STEP)
-        recipe_changed = grouped_with is None or grouped_with.config != DEDUP_CONFIG
-        if after != before or dirty or ungrouped or recipe_changed:
-            groups = group_occurrences(connection)
-            record_step_state(connection, step_name=GROUPS_STEP, config=DEDUP_CONFIG)
-        else:
-            groups = int(connection.execute(
-                "SELECT count(DISTINCT group_id) FROM occurrence_spans"
-            ).fetchone()[0])
         record_step_state(
             connection,
             step_name=INDEX_STEP,
             config={"settings": settings, "patterns": sorted(keys)},
         )
+        if load_step_state(connection, step_name=SIGNATURES_STEP) is None:
+            # New spans carry signatures of the current recipe. If older ones
+            # exist under another recipe, grouping recomputes all of them.
+            record_step_state(connection, step_name=SIGNATURES_STEP, config=DEDUP_CONFIG)
         connection.execute("DROP TABLE _tracecc_scan_ids")
         invalidate_concept_occurrences(connection)
     except Exception:
         connection.execute("ROLLBACK")
         raise
     connection.execute("COMMIT")
-    return OccurrenceIndexResult(count, len(new_keys), after - before, groups)
+    return OccurrenceIndexResult(count, len(new_keys), after - before)
+
+
+def _merge_scanned_spans(connection: duckdb.DuckDBPyConnection) -> None:
+    """Add the run's new spans; spans found again by a new pattern only gain a lemma.
+
+    One anti-join per indexing run instead of a uniqueness index on the span
+    table, which would make every later label update slow.
+    """
+    connection.execute(
+        """
+        INSERT INTO occurrence_spans (
+            document_id, char_start, char_end, matched_text,
+            hyphen_joined, lemma, left_minhash, right_minhash, context_hash
+        )
+        SELECT n.* FROM _tracecc_scanned_spans n
+        ANTI JOIN occurrence_spans o USING (document_id, char_start, char_end)
+        ORDER BY n.document_id, n.char_start, n.char_end
+        """
+    )
+    connection.execute(
+        """
+        UPDATE occurrence_spans o SET lemma = n.lemma
+        FROM _tracecc_scanned_spans n
+        WHERE o.document_id = n.document_id AND o.char_start = n.char_start
+          AND o.char_end = n.char_end AND o.lemma IS NULL AND n.lemma IS NOT NULL
+        """
+    )
+    connection.execute("DROP TABLE _tracecc_scanned_spans")
 
 
 def _store_scan(
@@ -519,22 +572,11 @@ def _store_scan(
     contexts: list[dict[str, object]],
 ) -> None:
     if occurrences:
-        frame = pd.DataFrame.from_records(occurrences)
-        frame["lemma"] = frame["lemma"].astype(object)
-        connection.register("_tracecc_scanned_occurrences", frame)
+        table = pa.Table.from_pylist(occurrences, schema=_SCANNED_SPAN_SCHEMA)
+        connection.register("_tracecc_scanned_occurrences", table)
         try:
             connection.execute(
-                """
-                INSERT INTO occurrence_spans (
-                    document_id, char_start, char_end, timestamp, matched_text,
-                    hyphen_joined, lemma
-                )
-                SELECT document_id, char_start, char_end, timestamp, matched_text,
-                       hyphen_joined, lemma
-                FROM _tracecc_scanned_occurrences
-                ON CONFLICT (document_id, char_start, char_end) DO UPDATE SET
-                    lemma = coalesce(occurrence_spans.lemma, excluded.lemma)
-                """
+                "INSERT INTO _tracecc_scanned_spans SELECT * FROM _tracecc_scanned_occurrences"
             )
         finally:
             connection.unregister("_tracecc_scanned_occurrences")

@@ -1,3 +1,4 @@
+import pytest
 from typer.testing import CliRunner
 
 from tracecc.cli import app
@@ -14,8 +15,9 @@ def test_sense_report_help_uses_document_embedding_run() -> None:
     result = CliRunner().invoke(app, ["sense-report", "--help"])
 
     assert result.exit_code == 0
-    assert "Render a whole-timeline sense-cluster report" in result.stdout
-    assert "--ranking-bin" in result.stdout
+    assert "Render a sense-cluster report over the report axis" in result.stdout
+    assert "--axis" in result.stdout and "--ordering" not in result.stdout
+    assert "--bins" in result.stdout and "--ranking-bin" not in result.stdout
 
 
 def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
@@ -42,8 +44,9 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
     connection.register("frame", frame)
     connection.execute(
         """
-        INSERT INTO documents (document_id, timestamp, title, body, metadata, source_file)
-        SELECT document_id, timestamp, NULL, body, '{}'::JSON, 'test' FROM frame
+        INSERT INTO documents (document_id, title, body, metadata, source_file)
+        SELECT document_id, NULL, body, json_object('date', timestamp), 'test' FROM frame
+        ORDER BY timestamp
         """
     )
     rules = ["-*", "+tesla:concept=tesla", "-Nikola Tesla:concept=tesla,scope=document"]
@@ -65,7 +68,7 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
     result = CliRunner().invoke(
         app,
         ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html"),
-         "--targets", str(targets)],
+         "--targets", str(targets), "--axis", "$.date:date"],
     )
 
     assert result.exit_code == 1
@@ -108,27 +111,36 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
         app,
         [
             "ingest", str(corpus), "--db", str(db), "--id-col", "uuid", "--title-col", "title",
-            "--text-col", "body", "--timestamp-col", "published", "--timestamp-col", "created",
+            "--text-col", "body",
         ],
+    )
+    bad_axis = runner.invoke(
+        app,
+        ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html"),
+         "--axis", "$.x:weekday"],
+    )
+    corpus_order_report = runner.invoke(
+        app, ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html")]
     )
     unchecked = runner.invoke(app, ["index", "--db", str(db), "--targets", str(targets),
                                     "--check-config"])
     indexed = runner.invoke(
         app,
-        ["index", "--db", str(db), "--targets", str(targets), "--no-progress",
-         "--category-field", "$.categories"],
+        ["index", "--db", str(db), "--targets", str(targets), "--no-progress"],
     )
     current = runner.invoke(
         app,
-        ["index", "--db", str(db), "--targets", str(targets), "--check-config",
-         "--category-field", "$.categories"],
+        ["index", "--db", str(db), "--targets", str(targets), "--check-config"],
     )
+    targets.write_text(targets.read_text() + "\n+NATO:concept=nato\n")
     changed = runner.invoke(app, ["index", "--db", str(db), "--targets", str(targets),
                                   "--check-config"])
     embed_check = runner.invoke(app, ["embed", "--db", str(db), "--check-config"])
 
     assert ingested.exit_code == 0, ingested.output
     assert "Ingested 3 documents" in ingested.output
+    assert bad_axis.exit_code == 2
+    assert "Unknown metadata dtype" in bad_axis.output
     assert unchecked.output.strip() == "index config: missing"
     assert indexed.exit_code == 0, indexed.output
     assert current.output.strip() == "index config: current"
@@ -136,20 +148,30 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
     assert embed_check.output.strip() == "embedding config: missing"
     connection = duckdb.connect(str(db))
     rows = connection.execute(
-        "SELECT document_id, title, body, timestamp, metadata FROM documents ORDER BY 1"
+        "SELECT document_id, position, title, body, metadata FROM documents ORDER BY 1"
     ).fetchall()
-    # Published wins, created is the fallback; ID, title and text stay out of metadata.
-    assert [(row[0], row[1], row[2], str(row[3])) for row in rows] == [
-        ("a", "Tesla", "Tesla in Europe.", "2020-01-01 10:00:00"),
-        ("b", None, "Tesla again.", "2020-02-02 00:00:00"),
-        ("c", None, "", "2020-03-03 00:00:00"),
+    # Dates stay raw in metadata; ID, title and text stay out of it.
+    assert [row[:4] for row in rows] == [
+        ("a", 1, "Tesla", "Tesla in Europe."),
+        ("b", 2, None, "Tesla again."),
+        ("c", 3, None, ""),
     ]
-    assert set(json.loads(rows[0][4])) == {"published", "created", "categories", "media_name"}
+    assert json.loads(rows[2][4]) == {
+        "published": "not a date",
+        "created": "2020-03-03",
+        "categories": "[]",
+        "media_name": None,
+    }
+    connection.close()
+    # Without --axis a report uses corpus order; before indexing it stops clearly.
+    assert corpus_order_report.exit_code == 1
+    assert "no concept rules are stored" in corpus_order_report.output
+    connection = duckdb.connect(str(db))
     ensure_concept_occurrences(connection)
-    # The stored category field keeps only documents listing the concept.
+    # Text rules qualify both documents, regardless of their metadata labels.
     assert connection.execute(
-        f"SELECT document_id FROM {CONCEPT_OCCURRENCES}"
-    ).fetchall() == [("a",)]
+        f"SELECT document_id FROM {CONCEPT_OCCURRENCES} ORDER BY document_id"
+    ).fetchall() == [("a",), ("b",)]
     connection.close()
 
 
@@ -167,7 +189,12 @@ def test_embedding_device_names_normalize_cuda_ordinals() -> None:
     assert embedding_device_names("") == []
 
 
-def test_legacy_category_flag_must_name_a_field(tmp_path) -> None:
+@pytest.mark.parametrize("legacy", [
+    {"category_field": "$.categories"},
+    {"restrict_to_categories": True},
+    {"restrict_to_categories": True, "category_field": None},
+])
+def test_legacy_category_restriction_requires_reindexing(tmp_path, legacy) -> None:
     import duckdb
     import pytest
 
@@ -184,9 +211,120 @@ def test_legacy_category_flag_must_name_a_field(tmp_path) -> None:
         config={
             "rules": rules_from_lines(["+a:concept=a"]).as_config(),
             "language": None,
-            "restrict_to_categories": True,
+            **legacy,
         },
     )
 
-    with pytest.raises(ResolutionError, match="without naming the field"):
+    with pytest.raises(ResolutionError, match="rerun tracecc index"):
         load_concept_rules(connection)
+
+
+def test_sense_report_states_its_axis_filters_and_exclusions(tmp_path) -> None:
+    import duckdb
+    from refactor_fixture import build_fixture_database
+
+    db = tmp_path / "fixture.duckdb"
+    connection = duckdb.connect(str(db))
+    build_fixture_database(connection)
+    connection.close()
+    out = tmp_path / "report.html"
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "sense-report", "--db", str(db), "--out", str(out),
+            "--axis", '$."publication date"', "--bins", "3M",
+            "--filter", "$.source=Morning Post,Daily Echo,Evening Herald",
+            "--null-permutations", "0",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert (
+        'Axis: $."publication date", dtype date (detected: 100% of 12 non-empty values '
+        "parsed as dates)." in result.output
+    )
+    assert "year-only value in bins finer than a year: 1 of" in result.output
+    html = out.read_text(encoding="utf-8")
+    assert "Report settings" in html
+    assert "Filters: $.source=Morning Post,Daily Echo,Evening Herald" in html
+
+
+def test_corpus_order_sense_report_uses_position_bins_and_warns_about_files(tmp_path) -> None:
+    import re
+
+    import duckdb
+    from refactor_fixture import build_fixture_database
+
+    db = tmp_path / "fixture.duckdb"
+    connection = duckdb.connect(str(db))
+    build_fixture_database(connection)  # The corpus and its update are two source files.
+    connection.close()
+    out = tmp_path / "report.html"
+
+    result = CliRunner().invoke(
+        app,
+        ["sense-report", "--db", str(db), "--out", str(out), "--bins", "4",
+         "--null-permutations", "0"],
+    )
+    bad_bins = CliRunner().invoke(
+        app, ["sense-report", "--db", str(db), "--out", str(out), "--bins", "1Y"]
+    )
+    position = CliRunner().invoke(
+        app, ["sense-report", "--db", str(db), "--out", str(out), "--axis", "position"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "Axis: none (corpus order, ingestion position)." in result.output
+    html = out.read_text(encoding="utf-8")
+    assert '<p class="reportWarning">Warning: corpus order mixes 2 source files' in html
+    assert "4 equal-width position bins" in html
+    assert "in corpus order" in html
+    # Examples are placed by position; no corpus date appears anywhere.
+    assert 'class="exampleTimestamp">position ' in html
+    assert "2020-0" not in re.sub(r'src="data:[^"]*"', "", html)
+    assert bad_bins.exit_code == 1
+    assert "corpus order (no --axis) takes a count" in bad_bins.output
+    assert position.exit_code == 2
+    assert "omit --axis to use corpus order" in position.output
+
+
+@pytest.mark.parametrize("command", ["embed", "sense-report"])
+def test_cli_rejects_stored_metadata_restrictions_before_loading_a_model(
+    tmp_path, monkeypatch, command
+) -> None:
+    import duckdb
+
+    import tracecc.embeddings as embeddings
+    from tracecc.db import ensure_schema
+    from tracecc.indexing import run_occurrence_indexing_pipeline
+    from tracecc.pipeline_state import load_step_state, record_step_state
+    from tracecc.resolution import CONCEPT_RULES_STEP
+    from tracecc.rules import rules_from_lines
+
+    db = tmp_path / "restricted.duckdb"
+    connection = duckdb.connect(str(db))
+    ensure_schema(connection)
+    connection.execute(
+        "INSERT INTO documents(document_id, body, source_file) VALUES ('a', 'climate', 'test')"
+    )
+    run_occurrence_indexing_pipeline(
+        connection, rules_from_lines(["-*", "+climate:concept=climate"])
+    )
+    stored = load_step_state(connection, step_name=CONCEPT_RULES_STEP)
+    record_step_state(connection, step_name=CONCEPT_RULES_STEP, config={
+        **stored.config, "category_field": "$.categories",
+    })
+    connection.close()
+
+    def unexpected_model(*args, **kwargs):
+        pytest.fail("a legacy metadata restriction must be rejected before model loading")
+
+    monkeypatch.setattr(embeddings, "TransformerSpanEmbedder", unexpected_model)
+    args = [command, "--db", str(db)]
+    if command == "sense-report":
+        args += ["--out", str(tmp_path / "report.html")]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1
+    assert "stored rules restrict concepts by metadata" in result.output
+    assert "rerun tracecc index" in result.output

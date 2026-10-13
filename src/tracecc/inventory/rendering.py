@@ -8,15 +8,15 @@ from tracecc.inventory.model import (
     EXAMPLE_SNIPPET_WIDTH,
     MAX_DISPLAY_SENSES,
     VISIBLE_EXAMPLES,
+    BinnedCommunitySummary,
+    BinnedSenseInventory,
     CommunityExample,
     GeometryEndpointExample,
-    TimelineCommunitySummary,
-    TimelineSenseInventory,
 )
 from tracecc.inventory.scoring import score_band
 
 
-def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | None) -> str:
+def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -> str:
     if inventory is None:
         return ""
     change_score = inventory.change_score
@@ -25,26 +25,26 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
         _metric_chip(
             "Score",
             f"{change_score.score:.4f} · {band.capitalize()}",
-            "Ranking score: NMI(T;S) above the permutation null mean, times reliability. "
+            "Ranking score: NMI(B;S) above the permutation null mean, times reliability. "
             "Zero when the concept is ineligible for ranking gates. Qualitative band: "
             "very low < 0.01, low < 0.05, medium < 0.15, high < 0.30, otherwise very high.",
         ),
         _metric_chip(
-            "NMI(T;S)",
-            f"{change_score.nmi_time_sense:.4f}",
-            "Normalized mutual information between time bins and senses: how much "
-            "knowing the time of an occurrence tells you about its sense. Minor senses "
+            "NMI(B;S)",
+            f"{change_score.nmi_bin_sense:.4f}",
+            "Normalized mutual information between axis bins and senses: how much "
+            "knowing the bin of an occurrence tells you about its sense. Minor senses "
             "beyond the top 10 are aggregated into an 'other' bucket.",
         ),
         _metric_chip(
             "null z",
             f"{change_score.null_z:.2f}",
-            "Standard deviations above the mean score of time-shuffled permutation nulls.",
+            "Standard deviations above the mean score of bin-shuffled permutation nulls.",
         ),
         _metric_chip(
             "reliability",
             f"{change_score.reliability:.2f}",
-            "Product of coverage gates: effective documents, active time bins, "
+            "Product of coverage gates: effective documents, active bins, "
             "sense entropy, and non-dominant mass.",
         ),
         _metric_chip(
@@ -60,11 +60,15 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
             "Share of occurrences outside the dominant sense.",
         ),
         _metric_chip(
-            "change type",
+            "association type" if inventory.metadata_dtype == "category" else "change type",
             change_score.dominant_change_type,
-            "Temporal diagnostic with the largest advantage over its time-shuffle null "
+            ("Category association: NMI above its group-label permutation null (z >= 2). "
+             "Each fixed vector keeps the same label across all its categories. "
+             "With zero null variance, the excess must exceed 0.01; descriptive only.")
+            if inventory.metadata_dtype == "category" else
+            "Axis diagnostic with the largest advantage over its bin-shuffle null "
             "(z >= 2), among supported senses (>= 5% of occurrences): early-late "
-            "redistribution, sense emergence, or temporal concentration. When null "
+            "redistribution, sense emergence, or concentration in few bins. When null "
             "variance is zero (including disabled permutations), the excess must exceed "
             "0.01; this fallback is descriptive, not a significance test.",
         ),
@@ -79,22 +83,25 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
         )
     )
     sampling_note = (
-        f"Leiden inventory over {inventory.sampled_nodes:,} sampled occurrences "
+        f"Leiden inventory over {inventory.sampled_nodes:,} sampled "
+        f"{'groups' if inventory.metadata_dtype == 'category' else 'occurrences'} "
         f"from {inventory.available_nodes:,} available "
         f"(cap {inventory.max_sample:,}, mutual k={inventory.realized_mutual_k}, "
         f"density {inventory.graph_density:.3f}, CPM resolution {inventory.resolution:g}, "
-        f"{change_score.ranking_bin} bins). "
-        "Sense metrics use a Laplace-smoothed (alpha = 0.5) time x sense table; "
+        f"{change_score.bins}). "
+        + ("Groups can occur in several categories; the sampling cap applies to unique groups. "
+           if inventory.metadata_dtype == "category" else "")
+        + "Sense metrics use a Laplace-smoothed (alpha = 0.5) bin x sense table; "
         "senses beyond the top 10 aggregate into an 'other' bucket."
     )
     community_rows = "\n".join(
-        _render_timeline_community_row(community)
+        _render_binned_community_row(community, categorical=inventory.metadata_dtype == "category")
         for community in inventory.communities[:MAX_DISPLAY_SENSES]
     )
     return "\n".join(
         [
-            '<section class="senseInventory timelineSenseInventory">',
-            "<h4>Whole-timeline sense mix</h4>",
+            '<section class="senseInventory binnedSenseInventory">',
+            "<h4>Sense mix over the axis</h4>",
             '<div class="senseInventoryIntro">',
             f'<p class="inventorySampling">{html_escape(sampling_note)}</p>',
             '<div class="chipGrid">',
@@ -102,27 +109,30 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
             "</div>",
             status,
             "</div>",
-            '<div class="timelineSensePlot">',
+            '<div class="binnedSensePlot">',
             (
                 f'<img src="{inventory.plot_uri}" '
-                f'alt="Whole-timeline sense mix for {html_escape(inventory.concept_id)}">'
+                f'alt="Sense mix over the axis for {html_escape(inventory.concept_id)}">'
             ),
-            f'<p class="plotCaption">Plot smoothing: {html_escape(inventory.bucket_label)}.</p>',
+            f'<p class="plotCaption">Plotted: {html_escape(inventory.bucket_label)}.</p>',
             "</div>",
-            '<div class="timelineSensePlot geometryPcaPlot">',
+            '<div class="binnedSensePlot geometryPcaPlot">',
             "<h4>Context geometry</h4>",
             (
                 f'<img src="{inventory.geometry_plot_uri}" '
-                f'alt="PCA of contextual occurrences and yearly frame paths for '
+                f'alt="PCA of contextual occurrences and per-bin frame '
+                f'{"centroids" if inventory.metadata_dtype == "category" else "paths"} for '
                 f'{html_escape(inventory.concept_id)}">'
             ),
             f'<p class="plotCaption">{html_escape(inventory.geometry_plot_caption)}</p>',
             "</div>",
             (
-                _render_geometry_endpoint_examples(inventory.geometry_examples)
+                _render_geometry_endpoint_examples(
+                    inventory.geometry_examples, categorical=inventory.metadata_dtype == "category"
+                )
                 if inventory.geometry_examples else ""
             ),
-            '<div class="timelineSenseClusters">',
+            '<div class="binnedSenseClusters">',
             community_rows or '<p class="inventoryEmpty">No communities were detected.</p>',
             "</div>",
             "</section>",
@@ -130,7 +140,9 @@ def render_timeline_sense_inventory_html(inventory: TimelineSenseInventory | Non
     )
 
 
-def _render_geometry_endpoint_examples(examples: list[GeometryEndpointExample]) -> str:
+def _render_geometry_endpoint_examples(
+    examples: list[GeometryEndpointExample], *, categorical: bool = False,
+) -> str:
     by_frame: dict[str, list[GeometryEndpointExample]] = {}
     for item in examples:
         by_frame.setdefault(item.frame_label, []).append(item)
@@ -141,7 +153,7 @@ def _render_geometry_endpoint_examples(examples: list[GeometryEndpointExample]) 
             endpoint_rows.append(
                 '<div class="geometryEndpoint">'
                 f'<span class="geometryEndpointTitle">{html_escape(item.position)} '
-                f'· {item.year}</span>'
+                f'· {html_escape(item.bin_label)}</span>'
                 f'<p>{_render_example(item.example)}</p>'
                 '</div>'
             )
@@ -154,9 +166,10 @@ def _render_geometry_endpoint_examples(examples: list[GeometryEndpointExample]) 
         )
     return "\n".join([
         '<div class="geometryExamples">',
-        '<h5>Passages at the path endpoints</h5>',
+        "<h5>Passages near category centroids</h5>" if categorical else
+        "<h5>Passages at the path endpoints</h5>",
         '<p class="plotCaption">Each passage is a real occurrence nearest its '
-        'frame-year average in the full frame-processed embedding space.</p>',
+        'frame average in its bin, in the full frame-processed embedding space.</p>',
         '<div class="geometryExamplesGrid">',
         *cards,
         '</div>',
@@ -175,7 +188,9 @@ def _metric_chip(label: str, value: str, tooltip: str) -> str:
     )
 
 
-def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
+def _render_binned_community_row(
+    community: BinnedCommunitySummary, *, categorical: bool = False,
+) -> str:
     visible_examples = community.examples[:VISIBLE_EXAMPLES]
     hidden_examples = community.examples[VISIBLE_EXAMPLES:]
     visible_lines = "\n".join(
@@ -199,7 +214,7 @@ def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
         )
     return "\n".join(
         [
-            '<div class="timelineSenseCluster">',
+            '<div class="binnedSenseCluster">',
             '<div class="inventoryCommunityHeader">',
             (
                 '<strong class="inventoryCommunityLabel">'
@@ -207,7 +222,8 @@ def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
                 f'style="background: {html_escape(community.color)}"></span>'
                 f"{html_escape(community.label)}</strong>"
             ),
-            f'<span class="inventoryCommunitySize">{community.size:,} samples</span>',
+            f'<span class="inventoryCommunitySize">{community.size:,} '
+            f'{"groups" if categorical else "samples"}</span>',
             f'<span class="inventoryShare">{community.share * 100:.1f}%</span>',
             "</div>",
             (
@@ -215,10 +231,10 @@ def _render_timeline_community_row(community: TimelineCommunitySummary) -> str:
                 f'<span style="width: {community.share * 100:.1f}%; '
                 f'background: {html_escape(community.color)}"></span></div>'
             ),
-            '<div class="timelineSensePlot">',
+            '<div class="binnedSensePlot">',
             (
                 f'<img src="{community.plot_uri}" '
-                f'alt="Timeline for {html_escape(community.label)}">'
+                f'alt="{html_escape(community.label)} over the axis">'
                 if community.plot_uri
                 else ""
             ),
@@ -281,9 +297,9 @@ def _render_example(example: CommunityExample) -> str:
         )
     else:
         snippet = _centered_snippet(example.context_text, example.term)
-    label = " · ".join([example.timestamp, *example.fields])
-    timestamp = f'<span class="exampleTimestamp">{html_escape(label)}</span>'
-    return f"{timestamp}{snippet}"
+    label = " · ".join([example.label, *example.fields])
+    value = f'<span class="exampleTimestamp">{html_escape(label)}</span>'
+    return f"{value}{snippet}"
 
 
 def html_escape(value: str) -> str:

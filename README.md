@@ -5,11 +5,11 @@ terms vary over time. The maintained workflow is multilingual and occurrence
 oriented:
 
 1. clean source documents;
-2. ingest timestamped documents into DuckDB;
+2. ingest documents with their raw metadata into DuckDB;
 3. resolve ordered target rules into exact source-text occurrences;
 4. embed each target span in context;
 5. optionally suppress near-duplicate occurrence embeddings; and
-6. cluster occurrences and render a whole-timeline HTML sense report.
+6. cluster occurrences and render an HTML sense report over a date or corpus-order axis.
 
 The older social-services, PELT segmentation, prototype-sketch, AUC, and heatmap
 workflow has been removed.
@@ -40,8 +40,7 @@ The core package lives under `src/tracecc`:
   text is kept as JSON metadata under its original name (CSV values as written, Parquet
   and JSON values with their types) unless `--metadata-cols` selects columns.
   Re-ingesting a changed body or title drops that document's spans and vectors so
-  it is rescanned; a changed timestamp only updates the spans and regroups them on
-  the next indexing run, and other metadata changes keep everything.
+  it is rescanned; metadata changes, dates included, keep everything.
 - Ingestion runs in DuckDB. Corpus adapters are generators of staged batches;
   `ingest_batches` validates and upserts each batch and advances the import's
   checkpoint in one transaction. An interrupted import resumes from its last
@@ -59,8 +58,10 @@ The core package lives under `src/tracecc`:
   same rule semantics. `indexing.py` is the shared indexing workflow and
   `target_rules.py` re-exports the public API for existing callers. `lexical.py`
   provides optional language lemmatization. Only article bodies create
-  occurrences. The shared workflow removes exact duplicate articles before
-  indexing; the indexer itself never deletes documents.
+  occurrences. Nothing is deleted: documents with the same title and body form
+  an exact-duplicate group (`documents.exact_duplicate_id`, the earliest member
+  by position), only its representative is scanned, and resolution expands its
+  occurrences to every member, whose metadata decides categories and dates.
 - `embeddings.py` tokenizes each complete article body once, then derives
   overlapping windows of at most 128 model tokens with an approximately 64-token
   stride adjusted to whitespace-word boundaries. Windows without a target are
@@ -77,10 +78,10 @@ The core package lives under `src/tracecc`:
 - `dedup.py` groups occurrences whose surrounding text is a near duplicate,
   whatever word they match, using a temporary MinHash sidecar verified with
   RapidFuzz. A group is identified by its oldest member.
-- The `inventory` package builds whole-timeline sense inventories: `loading`
+- The `inventory` package builds sense inventories over the report's bins: `loading`
   queries vectors and contexts, `clustering`, `communities`, `scoring` and
   `geometry` hold the steps below, `rendering` writes the HTML, `model` holds the
-  shared data classes and constants, and `timeline` assembles a concept's
+  shared data classes and constants, and `binned` assembles a concept's
   inventory. It prepares framing vectors by removing frequent target-form
   centroids and applying partial PCA whitening, constructs an unweighted
   reciprocal nearest-neighbor graph, and stabilizes Leiden with edge consensus:
@@ -93,18 +94,23 @@ The core package lives under `src/tracecc`:
   group by average centroid distance, and
   deterministic ordering makes the result independent of Leiden's numeric labels.
   It then selects representative contexts and measures how strongly the resulting
-  sense distribution depends on calendar time. Ranking
+  sense distribution depends on the report's bins (calendar or corpus-order). Ranking
   uses a reliability-gated, permutation-corrected normalized mutual-information
   score, with additional emergence and early-versus-late diagnostics. Change-type
   labels require a diagnostic at least two null standard deviations above its
   mean. If null variance is zero (including `--null-permutations 0`), they instead
   require an excess greater than 0.01 and describe effect size rather than
   statistical significance.
+- `axis.py` interprets corpus metadata for a report: it parses the axis
+  and filters, resolves the axis field's metadata dtype (date or category), and
+  gives every document passing the filters its axis value and bin (calendar
+  bins of whole months or years, one bin per category, or equal-width position
+  bins in corpus order when there is no axis).
 - `report_data.py` holds every query reports read occurrences through. It
-  prepares document coordinates and one observation per concept and
-  near-duplicate group (the vector-bearing representative plus the document that
-  dates the group), from the legacy timestamp or a JSON metadata path, and stops
-  when a representative has no vector instead of silently leaving it out.
+  prepares one observation per concept and near-duplicate group (the
+  vector-bearing representative plus the member that supplies the group's bin),
+  exposes all members in `report_group_members`, and stops when a
+  representative has no vector instead of silently leaving it out.
 - `inventory/manual.py` implements balanced baseline/current period comparisons,
   used by the Slovene demo.
 - `pipeline_state.py` records stable hashes of input and model configuration so a
@@ -150,29 +156,31 @@ make ml-report   # write the HTML sense report
 make ml-run      # run all of the above
 ```
 
+The cleaner drops rows whose published and created dates are more than six
+months apart and adds `canonical_date` (published, else created). The report
+target passes `--axis '$.canonical_date:date'`.
+
 Important defaults can be overridden on the command line or in `.config.mk`:
 
 ```make
 ML_MODEL = /path/to/local/model
 ML_INDEX_WORKERS = 1
-ML_RESTRICT_TO_CATEGORIES = 0
 ML_EMBEDDING_DEVICES = 0,1
 ML_BATCH_SIZE = 512
 ML_SENSE_MAX_SAMPLE = 50000
-ML_SENSE_RANKING_BIN = quarter
+ML_SENSE_BINS = 3M
 ```
 
 Indexing defaults to one worker and runs in the main process. This avoids sending
 every document body to a process pool. If indexing is still a bottleneck, compare
 two to four workers on your corpus before increasing `ML_INDEX_WORKERS` further.
 
-Category filtering is disabled by default, so concept IDs need not match dataset
-labels. Enable it with `ML_RESTRICT_TO_CATEGORIES=1`, which passes
-`--category-field '$.categories'` (`ML_CATEGORY_FIELD`) to `tracecc index`. The
-field must hold a list of strings (native, JSON, or a Python list literal such as
-`['zda']`); labels match concept IDs exactly.
-Missing, empty, or unmatched lists select no concepts. Malformed values raise an
-error. Changing this option triggers occurrence re-indexing.
+Concepts are detected from text rules only. Metadata such as newspaper,
+publisher, or language can be selected at report time with `--filter`, for
+example `--filter '$.media_name=Daily News,Weekly Review'`. Several values within
+one filter are OR-ed; separate filters are AND-ed. A native JSON array matches
+when one element equals a requested value. Changing report filters never changes
+the embedded representative or its vector.
 
 Generated state defaults to:
 
@@ -184,12 +192,12 @@ The Make targets run the generic commands; the stages can also be run directly:
 
 ```bash
 tracecc ingest data/ml-kw-match.duckdb-fast.cleaned.parquet --db data/ml_keyword_senses.duckdb \
-  --id-col uuid --title-col title --text-col body \
-  --timestamp-col published --timestamp-col created
+  --id-col uuid --title-col title --text-col body
 tracecc index --db data/ml_keyword_senses.duckdb --targets data/ml_kw_targets.txt
 tracecc embed --db data/ml_keyword_senses.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
   --embedding-devices 0,1
 tracecc sense-report --db data/ml_keyword_senses.duckdb --out report.html \
+  --axis '$.canonical_date:date' \
   --show-field '$.media_name' --show-field '$.language'
 ```
 
@@ -289,7 +297,7 @@ What a change costs:
 
 | Change | Rescanning | Embedding |
 |---|---|---|
-| Rename, merge or re-layer concepts, edit denies, change category restriction | none | new representatives only, usually none |
+| Rename, merge or re-layer concepts, edit denies | none | new representatives only, usually none |
 | Add a target or context pattern | that pattern only | new representatives only |
 | New or changed documents | those documents | their representatives |
 | Edit comments or reorder unrelated lines | none | none |
@@ -305,14 +313,19 @@ entry point used by both multilingual pipelines:
 from tracecc.indexing import run_occurrence_indexing_pipeline
 
 result = run_occurrence_indexing_pipeline(connection, rule_set)
-print(result.removed_documents, result.indexed_occurrences)
+print(result.indexed_occurrences)
 ```
 
-It deletes exact duplicate documents, keeping the earliest article, indexes the
-remaining corpus and stores the rules and category field. Reports and embedding
-resolve concepts with the stored rules unless given others. The steps commit
-independently. `tracecc.occurrences.index_occurrences` indexes without deleting
-documents. The convenience helpers `index_word_occurrences` and
+It indexes the exact-duplicate representatives and stores the text rules.
+Reports and embedding resolve concepts from text only, with the stored rules
+unless given others. Metadata never qualifies a passage for a concept; use
+report filters such as `--filter '$.newspaper=Daily News,Weekly Review'` to
+select sources. Values within a filter are OR-ed; separate filters are AND-ed.
+Old stored rules with a category restriction are rejected: rerun `tracecc index`
+with the same targets, then `tracecc embed` to fill newly required vectors while
+reusing compatible existing ones. The steps commit independently.
+`tracecc.occurrences.index_occurrences` indexes without storing
+the rules. The convenience helpers `index_word_occurrences` and
 `index_mwe_occurrences`, and the Slovene demo, use the shared workflow. Importing
 `tracecc.indexing` does not load the embedding models or their Torch/Transformers
 dependencies.
@@ -322,7 +335,7 @@ To resolve concepts yourself:
 ```python
 from tracecc.resolution import resolve_concepts
 
-resolve_concepts(connection, rule_set, category_field="$.categories")
+resolve_concepts(connection, rule_set)
 connection.execute("SELECT * FROM concept_occurrences WHERE representative")
 ```
 
@@ -338,16 +351,70 @@ and report generation:
 tracecc init-db --db trace.duckdb
 tracecc clean-corpus raw.parquet cleaned.parquet --text-col body
 tracecc ingest corpus.parquet --db trace.duckdb \
-  --id-col document_id --text-col text --timestamp-col timestamp
+  --id-col document_id --text-col text
 tracecc ingest part-1.csv part-2.csv --db trace.duckdb --restart
 tracecc index --db trace.duckdb --targets targets.txt
 tracecc embed --db trace.duckdb --model /path/to/model
-tracecc sense-report --db trace.duckdb --out reports/sense_report.html
+tracecc sense-report --db trace.duckdb --out reports/sense_report.html \
+  --axis '$.published:date'
 ```
 
 `--title-col` names an optional title column, which is model input like the text.
-`--timestamp-col` can be repeated: the first parseable value wins. Report
-examples show only metadata named with `--show-field` JSON paths.
+Every other column is kept as metadata under its original name; dates are not
+parsed at ingestion. Each new document ID gets the next ingestion position, kept
+when the ID is updated. The axis is a report setting: `sense-report --axis
+PATH[:dtype]` names a metadata field by its JSON path, such as `'$.published'`.
+Without `--axis`, reports use corpus order (ingestion position). The field's
+metadata dtype is `date` when more than half of its non-empty values parse as
+dates (date-times, dates, `1923-05` or `1923`) and `category` otherwise;
+`:date` or `:category` forces it. Category axes compare metadata values such as
+outlets or publishers. Dates are read wall-clock, ignoring offsets.
+`--axis` replaces the former `--ordering` option, and `--axis position` is gone:
+omit `--axis` for corpus order.
+
+For a category axis, omit `--bins`: each distinct value is a bin. Scalar values
+are compared as text; JSON arrays contribute each distinct nonempty scalar
+value. Strings such as `"['zda']"` stay literal strings; prepare real JSON arrays
+if you want list membership. Missing values and values with no usable scalar
+category are excluded and counted. Categories follow first appearance by
+position (and array order within a document). `--categories 'A,B,C'` sets the
+complete display order and must list every category passing the filters exactly
+once. Use `--filter` to restrict membership.
+
+```bash
+tracecc sense-report --db trace.duckdb --out reports/by_outlet.html \
+  --concept poverty --axis '$.newspaper:category' \
+  --filter '$.language=sl' --show-field '$.newspaper'
+```
+
+Each concept/duplicate group contributes once per category represented by its
+members passing all filters. Its vector is reused across categories. Sampling
+and clustering use unique groups; category totals count memberships and can
+exceed the number of groups. The displayed top 10 frames are chosen by unique
+groups and shared by scores, plots, and cards. Frame-card sizes, shares, and
+general examples also use unique groups; reprinting does not increase frame
+support. Category plots use bars and labeled PCA centroids without temporal
+paths. The association score uses NMI with permutations of
+labels between whole groups, preserving overlap between categories; reliability
+counts unique groups. Ranking requires at least two populated categories;
+other reliability gates still apply. Manual period comparisons require a date
+axis or corpus order.
+
+`--bins` sets the analysis bins: for dates a size such as `1M`, `3M` (the
+default), `6M`, `1Y` or `2Y`, counted from a fixed calendar epoch so bins never
+shift with the data (`3M` are quarters, `2Y` are 2018-2019, 2020-2021, ...);
+for corpus order (no `--axis`) a count of equal-width bins over the positions of
+the documents passing the filters (default 20). A group falls in the earliest bin among its members, ties broken
+by position. Missing or unparseable dates, and year-only dates in bins finer
+than a year, are left out and listed in the report settings. Scores, plots
+(sampled occurrences per bin) and PCA paths use these bins; reports without an
+axis are labelled as corpus order and warn when that order mixes source files.
+`--filter 'PATH=V1,V2'` (repeatable, equality only) keeps groups with a member
+passing every filter; the embedded passage never changes.
+Every ingested document is processed; drop unwanted rows when preparing the
+corpus. A document whose text or title changes loses its spans, scan state and
+vectors and is rescanned as new input.
+Report examples show only metadata named with `--show-field` JSON paths.
 
 `sense-report` resolves concepts with the rules stored at indexing time; pass
 `--targets other_rules.txt` to try different rules without re-indexing, as long as
@@ -355,20 +422,32 @@ they need no new patterns. Other rules can make a different near-duplicate the
 representative of a concept; if any representative has no vector yet, the report
 stops and lists the affected concepts instead of silently leaving them out.
 
-Occurrence deduplication runs during target indexing, before embedding. The target
-itself is excluded and the left and right contexts are normalized separately for
-OCR noise (Unicode NFKC, soft-hyphen removal, line-break dehyphenation, casefolding,
-and Unicode letter/number filtering). Each side stores a 24-byte signature: six
-16-bit token-bigram MinHashes plus six 16-bit character-fivegram MinHashes. Each
-feature is hashed once with xxHash64, then six rankings are derived with
-vectorized SplitMix64 mixing. Minima are taken at 64 bits before storage at 16
-bits. The temporary sidecar uses strict three-value or paired two-value bands to
-generate candidates, and RapidFuzz verifies them at 80% similarity. Grouping
-ignores the matched word, so OCR or inflection variants of a reprinted passage
-share a group. Each span stores its `group_id`, the id of the group's oldest
-member, and group anchors keep their signatures. The dedup recipe is versioned:
-when it changes, the next indexing run regroups existing spans without
-rescanning documents or deleting vectors.
+Near-duplicate grouping runs lazily, before concepts are resolved for embedding
+or a report; indexing only scans. While scanning, each span stores its grouping
+signatures: the left and right contexts (ten whitespace tokens each, target
+excluded) are normalized for OCR noise (Unicode NFKC, soft-hyphen removal,
+line-break dehyphenation, casefolding, and Unicode letter/number filtering), and
+each side gets six 16-bit token-bigram plus six 16-bit character-fivegram
+MinHashes (xxHash64 features, SplitMix64-derived rankings), stored as six 32-bit
+band words, together with a hash of the normalized sides and window. Grouping
+then runs three stages in the database: candidate pairs from a DuckDB self-join
+on the band words (spans with identical normalized contexts are collapsed first
+and linked directly; a pair is shortlisted when a two-hash band matches on both
+sides, or on one side with a matching three-hash band), a RapidFuzz check of
+every candidate pair at 80% similarity over the normalized context window with
+the matched word included (batched and multithreaded, reading text only for
+candidate spans), and connected components (SciPy) over the verified pairs. A
+group is everything linked directly or through other spans, so membership does
+not depend on ingestion order; its `near_duplicate_id` is its earliest span by
+position, offsets and occurrence ID. Grouping ignores the matched word for
+candidates, so OCR or inflection variants of a reprinted passage share a group.
+Only pairs involving ungrouped spans are generated, with existing groups acting
+as single nodes, so new spans join or merge groups without a full regroup; when
+spans are forgotten, the remaining members of their groups are recomputed. The
+largest group sizes are reported, with a warning above 10,000 spans. The recipe
+is versioned: when it changes, signatures are recomputed and spans regrouped
+without rescanning documents or deleting vectors. A read-only connection that
+would need to group stops with a message instead of using stale groups.
 
 The project is pre-release and does not maintain schema compatibility. Rebuild an
 older database when the schema changes; unrelated durable tables are not dropped.
@@ -376,7 +455,9 @@ older database when the schema changes; unrelated durable tables are not dropped
 ## Slovene 1997/2018 demo
 
 The tracked demo uses RapidFuzz to resolve inflected forms, then runs the same
-occurrence embedding and sense-comparison path:
+occurrence embedding and sense-comparison path. Each sentence is dated only by
+its year (`source_year`), so the comparison orders by `$.source_year:date` with
+`1Y` bins:
 
 ```bash
 python slovene-demo/trace_word_usage_report.py --local-files-only

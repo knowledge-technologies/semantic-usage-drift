@@ -14,6 +14,7 @@ from tracecc.rules import rules_from_lines
 
 
 def _connection(documents: list[tuple[str, str, str, list[str] | None]]):
+    """Documents (id, date, body, categories), positioned in date order."""
     connection = duckdb.connect(":memory:")
     ensure_schema(connection)
     frame = pd.DataFrame(
@@ -32,8 +33,10 @@ def _connection(documents: list[tuple[str, str, str, list[str] | None]]):
     connection.register("frame", frame)
     connection.execute(
         """
-        INSERT INTO documents (document_id, timestamp, title, body, metadata, source_file)
-        SELECT document_id, timestamp, title, body, metadata::JSON, source_file FROM frame
+        INSERT INTO documents (document_id, position, title, body, metadata, source_file)
+        SELECT document_id, row_number() OVER (ORDER BY timestamp, document_id),
+               title, body, metadata::JSON, source_file
+        FROM frame
         """
     )
     connection.unregister("frame")
@@ -41,10 +44,14 @@ def _connection(documents: list[tuple[str, str, str, list[str] | None]]):
 
 
 def _resolved(connection, rules, **kwargs) -> set[tuple[str, str, int, int]]:
+    """Resolved occurrences expanded to the exact-duplicate members that qualify."""
     resolve_concepts(connection, rules, **kwargs)
     return set(
         connection.execute(
-            "SELECT concept_id, document_id, char_start, char_end FROM concept_occurrences"
+            """
+            SELECT c.concept_id, m.document_id, c.char_start, c.char_end
+            FROM concept_occurrences c JOIN concept_members m USING (concept_id, occurrence_id)
+            """
         ).fetchall()
     )
 
@@ -54,7 +61,7 @@ def _matcher(documents, rules, **kwargs) -> set[tuple[str, str, int, int]]:
     return {
         (item.concept_id, doc, item.span.start, item.span.end)
         for doc, _, body, cats in documents
-        for item in matcher.resolve(body, categories=str(cats) if cats else None, **kwargs)
+        for item in matcher.resolve(body, **kwargs)
     }
 
 
@@ -144,21 +151,6 @@ def test_document_lemma_deny_excludes_by_lemma() -> None:
     assert {doc for _, doc, _, _ in _resolved(connection, rules, language="sl")} == {"s4"}
 
 
-def test_category_restriction_matches_the_document_matcher() -> None:
-    documents = [
-        ("a", "2020-01-01", "Tesla in IKEA.", ["tesla"]),
-        ("b", "2020-01-02", "Tesla in IKEA.", ["ikea"]),
-        ("c", "2020-01-03", "Tesla in IKEA.", []),
-    ]
-    rules = rules_from_lines(["-*", "+tesla:concept=tesla", "+ikea:concept=ikea"])
-    connection = _connection(documents)
-    index_occurrences(connection, rules)
-
-    assert _resolved(connection, rules, category_field="$.categories") == _matcher(
-        documents, rules, restrict_to_categories=True
-    ) == {("tesla", "a", 0, 5), ("ikea", "b", 9, 13)}
-
-
 def test_context_denies_always_win_regardless_of_position() -> None:
     rules = rules_from_lines(
         ["-*", "-Nikola Tesla:concept=tesla,scope=document", "+tesl*:concept=tesla"]
@@ -235,7 +227,7 @@ def test_changed_documents_are_rescanned_for_every_pattern(tmp_path: Path) -> No
     pd.DataFrame(
         {"id": ["a", "b"], "text": ["Tesla.", "IKEA."], "ts": ["2020-01-01", "2020-01-02"]}
     ).to_csv(corpus, index=False)
-    ingest_corpus(connection, corpus, id_col="id", text_col="text", timestamp_col="ts")
+    ingest_corpus(connection, corpus, id_col="id", text_col="text")
     rules = rules_from_lines(["-*", "+tesla:concept=tesla", "+ikea:concept=ikea"])
     index_occurrences(connection, rules)
     untouched = _occurrence_ids(connection)[("b", 0, 4)]
@@ -247,7 +239,7 @@ def test_changed_documents_are_rescanned_for_every_pattern(tmp_path: Path) -> No
             "ts": ["2020-01-01", "2020-01-02"],
         }
     ).to_csv(corpus, index=False)
-    ingest_corpus(connection, corpus, id_col="id", text_col="text", timestamp_col="ts")
+    ingest_corpus(connection, corpus, id_col="id", text_col="text")
     result = index_occurrences(connection, rules)
 
     assert result.scanned_documents == 1
@@ -301,7 +293,8 @@ def test_each_concept_is_represented_by_its_earliest_included_reprint() -> None:
     resolve_concepts(connection, rules)
 
     assert connection.execute(
-        "SELECT count(DISTINCT group_id) FROM occurrence_spans WHERE char_start = ?", [position]
+        "SELECT count(DISTINCT near_duplicate_id) FROM occurrence_spans WHERE char_start = ?",
+        [position],
     ).fetchone()[0] == 1
     representatives = connection.execute(
         """
@@ -322,7 +315,9 @@ def test_ocr_variants_of_a_reprint_share_a_group() -> None:
     connection = _connection(documents)
     index_occurrences(connection, rules)
 
-    groups = connection.execute("SELECT DISTINCT group_id FROM occurrence_spans").fetchall()
+    groups = connection.execute(
+        "SELECT DISTINCT near_duplicate_id FROM occurrence_spans"
+    ).fetchall()
     assert len(groups) == 1
     resolve_concepts(connection, rules)
     assert connection.execute(

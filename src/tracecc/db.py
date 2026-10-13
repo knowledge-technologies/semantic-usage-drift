@@ -13,14 +13,42 @@ def connect(db_path: Path | str) -> duckdb.DuckDBPyConnection:
     return connection
 
 
+# The exact-duplicate key: the model input (title and body, a missing title
+# equal to an empty one), length-prefixed so title and body cannot run together.
+EXACT_KEY_SQL = (
+    "md5_number(length(coalesce(title, ''))::TEXT || ':' || coalesce(title, '') || body)"
+)
+
+
 def forget_document_occurrences(
     connection: duckdb.DuckDBPyConnection, document_ids_query: str
-) -> None:
+) -> int:
     """Drop concept-free occurrences, vectors and scan state for some documents.
 
-    ``document_ids_query`` is a SELECT returning one ``document_id`` column. The
-    documents are rescanned for every pattern on the next indexing run.
+    ``document_ids_query`` is a SELECT returning one ``document_id`` column.
+    Representatives among them are rescanned for every pattern on the next
+    indexing run. Other members of the forgotten spans' near-duplicate groups
+    become ungrouped, so they are regrouped before next use. Returns how many
+    of the documents had been scanned.
     """
+    scanned = int(
+        connection.execute(
+            f"""
+            SELECT count(*) FROM scanned_documents
+            WHERE document_id IN ({document_ids_query})
+            """
+        ).fetchone()[0]
+    )
+    connection.execute(
+        f"""
+        UPDATE occurrence_spans SET near_duplicate_id = NULL
+        WHERE near_duplicate_id IN (
+            SELECT near_duplicate_id FROM occurrence_spans
+            WHERE document_id IN ({document_ids_query})
+        )
+        AND document_id NOT IN ({document_ids_query})
+        """
+    )
     connection.execute(
         f"""
         DELETE FROM occurrence_embeddings
@@ -35,11 +63,65 @@ def forget_document_occurrences(
             f"DELETE FROM {table} WHERE document_id IN ({document_ids_query})"
         )
     invalidate_concept_occurrences(connection)
+    return scanned
+
+
+def update_exact_membership(
+    connection: duckdb.DuckDBPyConnection, affected_keys_query: str | None = None
+) -> int:
+    """Set ``exact_duplicate_id`` for the exact-duplicate groups that may have changed.
+
+    Documents with the same model input form a group labelled with its
+    earliest member by position; every member, the representative included,
+    stores that label. Only representatives own scan rows, so a document that
+    stops being its group's representative forgets its rows, and the new
+    representative is scanned as new input. Nothing moves between documents.
+
+    ``affected_keys_query`` is a SELECT of ``exact_key`` values to recompute;
+    by default, the groups of documents without a label. Missing keys are
+    computed first. The caller owns the transaction. Returns the number of
+    scanned documents whose rows were forgotten.
+    """
+    connection.execute(
+        f"UPDATE documents SET exact_key = {EXACT_KEY_SQL} WHERE exact_key IS NULL"
+    )
+    if affected_keys_query is None:
+        affected_keys_query = (
+            "SELECT exact_key FROM documents WHERE exact_duplicate_id IS NULL"
+        )
+    connection.execute(
+        f"""
+        CREATE OR REPLACE TEMP TABLE _tracecc_exact_labels AS
+        SELECT document_id, exact_duplicate_id AS old_label,
+               first_value(document_id) OVER (
+                   PARTITION BY exact_key ORDER BY position
+               ) AS label
+        FROM documents
+        WHERE exact_key IN ({affected_keys_query})
+        """
+    )
+    forgotten = forget_document_occurrences(
+        connection,
+        """
+        SELECT document_id FROM _tracecc_exact_labels
+        WHERE old_label = document_id AND label <> document_id
+        """,
+    )
+    connection.execute(
+        """
+        UPDATE documents d SET exact_duplicate_id = l.label
+        FROM _tracecc_exact_labels l
+        WHERE d.document_id = l.document_id AND l.old_label IS DISTINCT FROM l.label
+        """
+    )
+    connection.execute("DROP TABLE _tracecc_exact_labels")
+    return forgotten
 
 
 def invalidate_concept_occurrences(connection: duckdb.DuckDBPyConnection) -> None:
     """Drop this connection's resolved concepts after occurrences or rules change."""
     connection.execute("DROP TABLE IF EXISTS temp.concept_occurrences")
+    connection.execute("DROP TABLE IF EXISTS temp.concept_members")
 
 
 def import_status(connection: duckdb.DuckDBPyConnection) -> tuple[int, str] | None:
@@ -67,61 +149,29 @@ def warn_if_import_incomplete(connection: duckdb.DuckDBPyConnection) -> bool:
     return True
 
 
-def deduplicate_documents(connection: duckdb.DuckDBPyConnection) -> int:
-    """Delete exact duplicate article texts, keeping the earliest stable row."""
-    connection.execute("BEGIN TRANSACTION")
-    try:
-        connection.execute(
-            """
-            CREATE OR REPLACE TEMP TABLE _tracecc_duplicate_documents AS
-        SELECT document_id
-        FROM (
-            SELECT
-                document_id,
-                row_number() OVER (
-                    PARTITION BY title, body
-                    ORDER BY timestamp, document_id
-                ) AS duplicate_rank
-            FROM documents
-        )
-        WHERE duplicate_rank > 1
-            """
-        )
-        row = connection.execute(
-            "SELECT count(*) FROM _tracecc_duplicate_documents"
-        ).fetchone()
-        duplicate_count = int(row[0]) if row is not None else 0
-        if duplicate_count:
-            forget_document_occurrences(
-                connection, "SELECT document_id FROM _tracecc_duplicate_documents"
-            )
-            connection.execute(
-                """
-                DELETE FROM documents
-                WHERE document_id IN (SELECT document_id FROM _tracecc_duplicate_documents)
-                """
-            )
-        connection.execute("DROP TABLE IF EXISTS _tracecc_duplicate_documents")
-    except Exception:
-        connection.execute("ROLLBACK")
-        raise
-    connection.execute("COMMIT")
-    return duplicate_count
+_REQUIRED_COLUMNS = {
+    "documents": {"title", "body", "position", "exact_key", "exact_duplicate_id"},
+    "occurrence_spans": {"near_duplicate_id", "context_hash"},
+}
+_OBSOLETE_COLUMNS = {"documents": {"timestamp"}, "occurrence_spans": {"group_id", "timestamp"}}
 
 
 def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     """Create the current pre-release schema, rejecting obsolete layouts."""
-    document_columns = {
-        str(row[0])
-        for row in connection.execute(
-            """
-            SELECT column_name FROM duckdb_columns()
-            WHERE table_name = 'documents'
-            """
-        ).fetchall()
-    }
-    if document_columns and not {"title", "body"}.issubset(document_columns):
-        raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
+    columns: dict[str, set[str]] = {}
+    for table, column in connection.execute(
+        """
+        SELECT table_name, column_name FROM duckdb_columns()
+        WHERE table_name IN ('documents', 'occurrence_spans') AND NOT internal
+        """
+    ).fetchall():
+        columns.setdefault(str(table), set()).add(str(column))
+    document_columns = columns.get("documents", set())
+    for table, required in _REQUIRED_COLUMNS.items():
+        present = columns.get(table)
+        if present and (not required <= present or present & _OBSOLETE_COLUMNS[table]):
+            # No schema conversion: older databases are rebuilt from their sources.
+            raise RuntimeError("Obsolete TRACE database schema; rebuild the database")
     obsolete_tables = {
         str(row[0])
         for row in connection.execute(
@@ -157,6 +207,14 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
         connection.execute(
             f"CREATE SEQUENCE IF NOT EXISTS import_id_sequence START {next_import_id}"
         )
+        next_position = 1
+        if document_columns:
+            next_position = int(connection.execute(
+                "SELECT coalesce(max(position), 0) + 1 FROM documents"
+            ).fetchone()[0])
+        connection.execute(
+            f"CREATE SEQUENCE IF NOT EXISTS document_position_sequence START {next_position}"
+        )
         _create_schema(connection)
     except Exception:
         connection.execute("ROLLBACK")
@@ -170,19 +228,25 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
         """
         CREATE TABLE IF NOT EXISTS documents (
             document_id TEXT PRIMARY KEY,
-            timestamp TIMESTAMP NOT NULL,
+            -- Ingestion order: assigned once from document_position_sequence
+            -- when an ID is first imported and kept when it is updated.
+            -- Ingestion assigns it explicitly in input order.
+            position BIGINT NOT NULL UNIQUE DEFAULT nextval('document_position_sequence'),
             title TEXT,
             body TEXT NOT NULL,
             metadata JSON,
             source_file TEXT NOT NULL,
             ingested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            import_id BIGINT
+            import_id BIGINT,
+            -- Exact duplicates: documents with the same model input (EXACT_KEY_SQL)
+            -- share the ID of their earliest member by position, which is the
+            -- group's representative (exact_duplicate_id = document_id) and the
+            -- only member owning scan rows. Set by ingestion and indexing.
+            exact_key UHUGEINT,
+            exact_duplicate_id TEXT
         )
         """
     )
-    # Databases created before import tracking gain the column; their existing
-    # documents keep no import.
-    connection.execute("ALTER TABLE documents ADD COLUMN IF NOT EXISTS import_id BIGINT")
     # One row per import: its ordered sources with fingerprints, loader settings,
     # status (running, complete or failed) and the last committed input row, so
     # an interrupted import can resume.
@@ -209,14 +273,19 @@ def _create_schema(connection: duckdb.DuckDBPyConnection) -> None:
             document_id TEXT NOT NULL,
             char_start INTEGER NOT NULL,
             char_end INTEGER NOT NULL,
-            timestamp TIMESTAMP NOT NULL,
             matched_text TEXT NOT NULL,
             hyphen_joined BOOLEAN NOT NULL,
             lemma TEXT,
-            group_id BIGINT,
-            left_minhash BLOB,
-            right_minhash BLOB,
-            UNIQUE (document_id, char_start, char_end),
+            -- Near-duplicate group label: the group's earliest span. NULL means
+            -- the span still needs grouping.
+            near_duplicate_id BIGINT,
+            -- Grouping signatures, stored at scan time: six 32-bit band words
+            -- per side and a hash of the normalized context.
+            left_minhash UINTEGER[],
+            right_minhash UINTEGER[],
+            context_hash BLOB,
+            -- (document_id, char_start, char_end) is unique by construction;
+            -- a uniqueness index would make label updates very slow.
             CHECK (char_start >= 0 AND char_end > char_start)
         )
         """

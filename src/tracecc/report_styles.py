@@ -14,6 +14,9 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .heroMeta { margin: 6px 0 0; font-size: 13px; }
 .legend { margin: 0 0 28px; padding: 16px 18px; background: var(--panel);
   border: 1px solid var(--line); border-radius: 8px; }
+.reportWarning { margin: 0 0 16px; padding: 14px 18px; background: var(--baseline-soft);
+  border: 2px solid var(--baseline); border-radius: 8px; color: var(--baseline);
+  font-weight: 600; }
 .overview { margin: 0 0 28px; padding: 6px 18px; background: var(--panel);
   border: 1px solid var(--line); border-radius: 8px; }
 .overview table { width: 100%; border-collapse: collapse; font-size: 14px; }
@@ -49,7 +52,7 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .pillScore { background: var(--current-soft); color: var(--accent-strong); }
 .pillEligible { background: var(--ok-soft); color: var(--ok); }
 .pillIneligible { background: var(--baseline-soft); color: var(--baseline); }
-.timelineSenseInventory { margin: 14px 16px 18px; }
+.binnedSenseInventory { margin: 14px 16px 18px; }
 .inventorySampling { margin: 0; color: var(--muted); font-size: 13px; }
 .chipGrid { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
 .chip { display: grid; gap: 2px; padding: 7px 12px; border: 1px solid var(--line);
@@ -60,7 +63,7 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .inventoryStatus { margin: 10px 0 0; font-size: 12px; }
 .inventoryStatusOk { color: var(--ok); }
 .inventoryStatusWarn { color: var(--baseline); }
-.timelineSensePlot img { display: block; width: 100%; border: 1px solid var(--line);
+.binnedSensePlot img { display: block; width: 100%; border: 1px solid var(--line);
   border-radius: 6px; background: white; }
 .plotCaption { margin: 6px 2px 0; color: var(--muted); font-size: 12px; }
 .geometryExamples { margin: 14px 0 18px; }
@@ -75,9 +78,9 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .geometryEndpoint p { margin: 5px 0 0; font-size: 13px; line-height: 1.5; }
 .geometryEndpoint .exampleTerm { padding: 0 2px; border-radius: 3px;
   background: var(--current-soft); color: var(--accent-strong); }
-.timelineSenseClusters { display: grid; grid-template-columns: 1fr;
+.binnedSenseClusters { display: grid; grid-template-columns: 1fr;
   gap: 12px; align-items: start; margin-top: 12px; }
-.timelineSenseCluster { display: grid; gap: 8px; padding: 12px;
+.binnedSenseCluster { display: grid; gap: 8px; padding: 12px;
   border: 1px solid var(--line); border-radius: 6px; background: white; }
 .inventoryCommunityHeader { display: flex; align-items: center; gap: 10px; }
 .inventoryCommunityLabel { font-size: 15px; }

@@ -9,7 +9,9 @@ import numpy as np
 
 @dataclass(frozen=True)
 class CommunityExample:
-    timestamp: str
+    # Where the passage sits on the report axis: its own raw value, and the
+    # group's axis source when another member places the group on the axis.
+    label: str
     context_text: str
     highlight_start: int | None = None
     highlight_end: int | None = None
@@ -33,7 +35,7 @@ class CommunitySummary:
 
 
 @dataclass(frozen=True)
-class TimelineCommunitySummary:
+class BinnedCommunitySummary:
     label: str
     raw_label: int
     size: int
@@ -48,7 +50,7 @@ class GeometryEndpointSelection:
     frame_label: str
     color: str
     position: str
-    year: int
+    bin_label: str
     row_index: int
 
 
@@ -57,22 +59,22 @@ class GeometryEndpointExample:
     frame_label: str
     color: str
     position: str
-    year: int
+    bin_label: str
     example: CommunityExample
 
 
 @dataclass(frozen=True)
-class TimelineChangeScore:
+class ChangeScore:
     score: float
-    nmi_time_sense: float
+    nmi_bin_sense: float
     null_mean: float
     null_z: float
-    ranking_bin: str
+    bins: str
     eligible: bool
     ineligibility_reasons: tuple[str, ...]
     reliability: float
     effective_docs: float
-    active_time_bins: int
+    active_bins: int
     sense_entropy: float
     non_dominant_sense_mass: float
     supported_clusters: int
@@ -83,7 +85,7 @@ class TimelineChangeScore:
 
 
 @dataclass(frozen=True)
-class TimelineSenseInventory:
+class BinnedSenseInventory:
     concept_id: str
     sampled_nodes: int
     available_nodes: int
@@ -93,11 +95,12 @@ class TimelineSenseInventory:
     geometry_plot_uri: str
     geometry_plot_caption: str
     geometry_examples: list[GeometryEndpointExample]
-    communities: list[TimelineCommunitySummary]
+    communities: list[BinnedCommunitySummary]
     realized_mutual_k: int
     graph_density: float
     resolution: float
-    change_score: TimelineChangeScore
+    change_score: ChangeScore
+    metadata_dtype: str | None = None
 
 
 @dataclass(frozen=True)
@@ -111,7 +114,7 @@ class _ClusterResult:
 
 
 @dataclass(frozen=True)
-class _TimelineNullDiagnostics:
+class _NullDiagnostics:
     nmi_mean: float
     nmi_std: float
     jsd_mean: float
@@ -127,10 +130,10 @@ MAX_DISPLAY_SENSES = 10
 VISIBLE_EXAMPLES = 5
 EXAMPLE_POOL = 15
 EXAMPLE_SNIPPET_WIDTH = 200
-GEOMETRY_MIN_YEAR_OCCURRENCES = 300
-GEOMETRY_MIN_FRAME_YEAR_OCCURRENCES = 25
-GEOMETRY_MAX_PCA_PER_YEAR = 300
-TIMELINE_CLUSTER_PALETTE = [
+GEOMETRY_MIN_BIN_OCCURRENCES = 300
+GEOMETRY_MIN_FRAME_BIN_OCCURRENCES = 25
+GEOMETRY_MAX_PCA_PER_BIN = 300
+SENSE_PALETTE = [
     "#2563eb",
     "#f97316",
     "#10b981",

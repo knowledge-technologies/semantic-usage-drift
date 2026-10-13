@@ -1,12 +1,17 @@
-"""Time/sense change scores and their permutation diagnostics."""
+"""Change scores between axis bins and senses, with permutation diagnostics.
+
+Every occurrence carries the report bin it falls in (``bin``, a sortable key);
+scores compare those bins, whether they are calendar or corpus-order bins.
+"""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
 
 from tracecc.inventory.model import (
-    MAX_DISPLAY_SENSES,
     MIN_DIAGNOSTIC_EFFECT,
     MIN_DIAGNOSTIC_Z,
     MIN_RANKING_ACTIVE_BINS,
@@ -19,32 +24,38 @@ from tracecc.inventory.model import (
     SCORE_BAND_LOW,
     SCORE_BAND_MEDIUM,
     SCORE_BAND_VERY_LOW,
-    TimelineChangeScore,
-    _TimelineNullDiagnostics,
+    ChangeScore,
+    _NullDiagnostics,
 )
+from tracecc.inventory.selection import displayed_frame_labels
 
 
-def _timeline_change_score(
+def _bin_change_score(
     frame: pd.DataFrame,
     labels: np.ndarray,
     *,
-    ranking_bin: str,
+    bins: str,
     null_permutations: int,
     seed: int,
-) -> TimelineChangeScore:
-    ranking_bin = _normalize_ranking_bin(ranking_bin)
+    categorical: bool = False,
+    display_labels: Sequence[int] | None = None,
+) -> ChangeScore:
+    """Score how much an occurrence's bin (``frame["bin"]``) tells about its sense.
+
+    ``bins`` describes the report's bins for display.
+    """
     if frame.empty or len(labels) == 0:
-        return TimelineChangeScore(
+        return ChangeScore(
             score=0.0,
-            nmi_time_sense=0.0,
+            nmi_bin_sense=0.0,
             null_mean=0.0,
             null_z=0.0,
-            ranking_bin=ranking_bin,
+            bins=bins,
             eligible=False,
             ineligibility_reasons=("insufficient data",),
             reliability=0.0,
             effective_docs=0.0,
-            active_time_bins=0,
+            active_bins=0,
             sense_entropy=0.0,
             non_dominant_sense_mass=0.0,
             supported_clusters=0,
@@ -54,34 +65,39 @@ def _timeline_change_score(
             dominant_change_type="insufficient data",
         )
 
-    working = frame.copy()
-    working["timestamp"] = pd.to_datetime(working["timestamp"])
-    weights = _occurrence_sense_weights(working)
-    binned = _timeline_score_bins(working["timestamp"], ranking_bin=ranking_bin)
-    score_labels = _score_cluster_labels(labels)
-    counts = _weighted_time_cluster_counts(
-        time_bins=binned,
+    weights = _occurrence_sense_weights(frame)
+    binned = frame["bin"].to_numpy()
+    unique = ~frame["occurrence_id"].duplicated().to_numpy() if categorical else np.ones(
+        len(frame), dtype=bool
+    )
+    if display_labels is None:
+        display_labels = displayed_frame_labels(labels[unique])
+    kept_labels = set(display_labels)
+    score_labels = np.asarray([label if label in kept_labels else -1 for label in labels])
+    counts = _weighted_bin_cluster_counts(
+        bin_keys=binned,
         cluster_labels=score_labels,
         weights=weights,
     )
-    nmi = _normalized_time_sense_mi(counts)
-    early_late_jsd = _early_late_jsd(counts)
-    max_emergence = _max_emergence(counts)
+    nmi = _normalized_bin_sense_mi(counts)
+    early_late_jsd = 0.0 if categorical else _early_late_jsd(counts)
+    max_emergence = 0.0 if categorical else _max_emergence(counts)
     max_concentration = _max_cluster_concentration(counts)
-    null = _timeline_null_stats(
-        time_bins=binned,
+    null = _bin_null_stats(
+        bin_keys=binned,
         cluster_labels=score_labels,
         weights=weights,
         null_permutations=null_permutations,
         seed=seed,
+        group_ids=frame["occurrence_id"].to_numpy() if categorical else None,
     )
     null_mean = null.nmi_mean
     null_z = (nmi - null_mean) / null.nmi_std if null.nmi_std > 0.0 else 0.0
     active_bins = int((counts.sum(axis=1) > 0).sum())
-    effective_docs = _effective_sample_size(weights)
+    effective_docs = _effective_sample_size(weights[unique])
     sense_entropy, non_dominant_mass, supported_clusters = _cluster_support_metrics(
-        cluster_labels=score_labels,
-        weights=weights,
+        cluster_labels=score_labels[unique],
+        weights=weights[unique],
     )
     ineligibility_reasons = _ranking_ineligibility_reasons(
         effective_docs=effective_docs,
@@ -89,33 +105,39 @@ def _timeline_change_score(
         sense_entropy=sense_entropy,
         non_dominant_mass=non_dominant_mass,
         supported_clusters=supported_clusters,
+        min_active_bins=2 if categorical else MIN_RANKING_ACTIVE_BINS,
     )
     eligible = not ineligibility_reasons
-    reliability = _timeline_reliability(
+    reliability = _ranking_reliability(
         effective_docs=effective_docs,
         active_bins=active_bins,
         sense_entropy=sense_entropy,
         non_dominant_mass=non_dominant_mass,
+        bin_coverage_target=2 if categorical else 8,
     )
     adjusted = max(0.0, nmi - null_mean)
-    return TimelineChangeScore(
+    return ChangeScore(
         score=float(reliability * adjusted) if eligible else 0.0,
-        nmi_time_sense=float(nmi),
+        nmi_bin_sense=float(nmi),
         null_mean=float(null_mean),
         null_z=float(null_z),
-        ranking_bin=ranking_bin,
+        bins=bins,
         eligible=eligible,
         ineligibility_reasons=ineligibility_reasons,
         reliability=float(reliability),
         effective_docs=float(effective_docs),
-        active_time_bins=active_bins,
+        active_bins=active_bins,
         sense_entropy=float(sense_entropy),
         non_dominant_sense_mass=float(non_dominant_mass),
         supported_clusters=supported_clusters,
         early_late_jsd=float(early_late_jsd),
         max_emergence=float(max_emergence),
         max_cluster_concentration=float(max_concentration),
-        dominant_change_type=_dominant_change_type(
+        dominant_change_type=(
+            "category association"
+            if _diagnostic_z(nmi, null_mean, null.nmi_std) >= MIN_DIAGNOSTIC_Z
+            else "weak dependence on the axis"
+        ) if categorical else _dominant_change_type(
             early_late_jsd=early_late_jsd,
             max_emergence=max_emergence,
             max_cluster_concentration=max_concentration,
@@ -128,76 +150,41 @@ def _occurrence_sense_weights(frame: pd.DataFrame) -> np.ndarray:
     return np.ones(len(frame), dtype=float)
 
 
-def _normalize_ranking_bin(ranking_bin: str) -> str:
-    normalized = ranking_bin.strip().lower()
-    aliases = {
-        "m": "month",
-        "monthly": "month",
-        "q": "quarter",
-        "quarterly": "quarter",
-        "y": "year",
-        "annual": "year",
-        "yearly": "year",
-    }
-    normalized = aliases.get(normalized, normalized)
-    if normalized not in {"month", "quarter", "year"}:
-        raise ValueError("ranking_bin must be one of: month, quarter, year")
-    return normalized
-
-
-def _timeline_score_bins(timestamps: pd.Series, *, ranking_bin: str) -> np.ndarray:
-    values = pd.to_datetime(timestamps)
-    if values.empty:
-        return np.asarray([], dtype=object)
-    ranking_bin = _normalize_ranking_bin(ranking_bin)
-    if ranking_bin == "month":
-        periods = values.dt.to_period("M")
-    elif ranking_bin == "quarter":
-        periods = values.dt.to_period("Q")
-    else:
-        periods = values.dt.to_period("Y")
-    return periods.astype(str).to_numpy(dtype=object)
-
-
 def _score_cluster_labels(labels: np.ndarray) -> np.ndarray:
     if len(labels) == 0:
         return labels
-    ordered = sorted(
-        np.unique(labels),
-        key=lambda value: (-int((labels == value).sum()), int(value)),
-    )
-    keep = {int(label) for label in ordered[:MAX_DISPLAY_SENSES]}
+    keep = set(displayed_frame_labels(labels))
     return np.asarray([int(label) if int(label) in keep else -1 for label in labels], dtype=int)
 
 
-def _weighted_time_cluster_counts(
+def _weighted_bin_cluster_counts(
     *,
-    time_bins: np.ndarray,
+    bin_keys: np.ndarray,
     cluster_labels: np.ndarray,
     weights: np.ndarray,
     alpha: float = 0.5,
 ) -> np.ndarray:
-    if len(time_bins) == 0 or len(cluster_labels) == 0:
+    if len(bin_keys) == 0 or len(cluster_labels) == 0:
         return np.zeros((0, 0), dtype=float)
-    unique_times = {value: index for index, value in enumerate(sorted(set(time_bins)))}
+    unique_bins = {value: index for index, value in enumerate(sorted(set(bin_keys)))}
     unique_clusters = {
         value: index
         for index, value in enumerate(sorted(set(int(label) for label in cluster_labels)))
     }
-    counts = np.full((len(unique_times), len(unique_clusters)), alpha, dtype=float)
-    for time_bin, cluster_label, weight in zip(time_bins, cluster_labels, weights, strict=True):
-        counts[unique_times[time_bin], unique_clusters[int(cluster_label)]] += float(weight)
+    counts = np.full((len(unique_bins), len(unique_clusters)), alpha, dtype=float)
+    for bin_key, cluster_label, weight in zip(bin_keys, cluster_labels, weights, strict=True):
+        counts[unique_bins[bin_key], unique_clusters[int(cluster_label)]] += float(weight)
     return counts
 
 
-def _normalized_time_sense_mi(counts: np.ndarray) -> float:
+def _normalized_bin_sense_mi(counts: np.ndarray) -> float:
     total = float(counts.sum())
     if total <= 0.0 or counts.shape[0] <= 1 or counts.shape[1] <= 1:
         return 0.0
     probabilities = counts / total
-    p_time = probabilities.sum(axis=1)
+    p_bin = probabilities.sum(axis=1)
     p_cluster = probabilities.sum(axis=0)
-    expected = np.outer(p_time, p_cluster)
+    expected = np.outer(p_bin, p_cluster)
     positive = probabilities > 0.0
     mutual_information = float(
         np.sum(probabilities[positive] * np.log(probabilities[positive] / expected[positive]))
@@ -211,16 +198,17 @@ def _normalized_time_sense_mi(counts: np.ndarray) -> float:
     return float(np.clip(mutual_information / cluster_entropy, 0.0, 1.0))
 
 
-def _timeline_null_stats(
+def _bin_null_stats(
     *,
-    time_bins: np.ndarray,
+    bin_keys: np.ndarray,
     cluster_labels: np.ndarray,
     weights: np.ndarray,
     null_permutations: int,
     seed: int,
-) -> _TimelineNullDiagnostics:
+    group_ids: np.ndarray | None = None,
+) -> _NullDiagnostics:
     if null_permutations <= 0 or len(cluster_labels) <= 1:
-        return _TimelineNullDiagnostics(
+        return _NullDiagnostics(
             nmi_mean=0.0,
             nmi_std=0.0,
             jsd_mean=0.0,
@@ -235,15 +223,21 @@ def _timeline_null_stats(
     jsd_scores = np.empty(null_permutations, dtype=float)
     emergence_scores = np.empty(null_permutations, dtype=float)
     concentration_scores = np.empty(null_permutations, dtype=float)
+    if group_ids is not None:
+        _, first, inverse = np.unique(group_ids, return_index=True, return_inverse=True)
+        group_labels = cluster_labels[first]
     for index in range(null_permutations):
         shuffled = np.asarray(cluster_labels).copy()
-        rng.shuffle(shuffled)
-        null_counts = _weighted_time_cluster_counts(
-            time_bins=time_bins,
+        if group_ids is None:
+            rng.shuffle(shuffled)
+        else:
+            shuffled = rng.permutation(group_labels)[inverse]
+        null_counts = _weighted_bin_cluster_counts(
+            bin_keys=bin_keys,
             cluster_labels=shuffled,
             weights=weights,
         )
-        nmi_scores[index] = _normalized_time_sense_mi(null_counts)
+        nmi_scores[index] = _normalized_bin_sense_mi(null_counts)
         jsd_scores[index] = _early_late_jsd(null_counts)
         emergence_scores[index] = _max_emergence(null_counts)
         concentration_scores[index] = _max_cluster_concentration(null_counts)
@@ -257,7 +251,7 @@ def _timeline_null_stats(
     jsd_mean, jsd_std = mean_std(jsd_scores)
     emergence_mean, emergence_std = mean_std(emergence_scores)
     concentration_mean, concentration_std = mean_std(concentration_scores)
-    return _TimelineNullDiagnostics(
+    return _NullDiagnostics(
         nmi_mean=nmi_mean,
         nmi_std=nmi_std,
         jsd_mean=jsd_mean,
@@ -302,12 +296,13 @@ def _ranking_ineligibility_reasons(
     sense_entropy: float,
     non_dominant_mass: float,
     supported_clusters: int,
+    min_active_bins: int = MIN_RANKING_ACTIVE_BINS,
 ) -> tuple[str, ...]:
     reasons: list[str] = []
     if effective_docs < MIN_RANKING_EFFECTIVE_DOCS:
         reasons.append(f"effective sample size < {MIN_RANKING_EFFECTIVE_DOCS:.0f}")
-    if active_bins < MIN_RANKING_ACTIVE_BINS:
-        reasons.append(f"active bins < {MIN_RANKING_ACTIVE_BINS}")
+    if active_bins < min_active_bins:
+        reasons.append(f"active bins < {min_active_bins}")
     if sense_entropy < MIN_RANKING_SENSE_ENTROPY:
         reasons.append(f"sense entropy < {MIN_RANKING_SENSE_ENTROPY:.2f}")
     if non_dominant_mass < MIN_RANKING_NON_DOMINANT_MASS:
@@ -320,16 +315,17 @@ def _ranking_ineligibility_reasons(
     return tuple(reasons)
 
 
-def _timeline_reliability(
+def _ranking_reliability(
     *,
     effective_docs: float,
     active_bins: int,
     sense_entropy: float,
     non_dominant_mass: float,
+    bin_coverage_target: int = 8,
 ) -> float:
     return float(
         min(1.0, effective_docs / 1000.0)
-        * min(1.0, active_bins / 8.0)
+        * min(1.0, active_bins / bin_coverage_target)
         * min(1.0, sense_entropy / 0.70)
         * min(1.0, non_dominant_mass / 0.25)
     )
@@ -368,9 +364,9 @@ def _max_cluster_concentration(counts: np.ndarray) -> float:
     total = float(counts.sum())
     if total <= 0.0 or counts.shape[0] <= 1:
         return 0.0
-    p_time = counts.sum(axis=1) / total
-    time_entropy = _entropy(p_time)
-    if time_entropy <= 0.0:
+    p_bin = counts.sum(axis=1) / total
+    bin_entropy = _entropy(p_bin)
+    if bin_entropy <= 0.0:
         return 0.0
     support_mass = MIN_RANKING_CLUSTER_MASS * total
     cluster_totals = counts.sum(axis=0)
@@ -378,8 +374,8 @@ def _max_cluster_concentration(counts: np.ndarray) -> float:
     for index, cluster_total in enumerate(cluster_totals):
         if cluster_total < support_mass:
             continue
-        time_given_cluster = counts[:, index] / cluster_total
-        concentrations.append(1.0 - (_entropy(time_given_cluster) / time_entropy))
+        bin_given_cluster = counts[:, index] / cluster_total
+        concentrations.append(1.0 - (_entropy(bin_given_cluster) / bin_entropy))
     return float(max(0.0, max(concentrations, default=0.0)))
 
 
@@ -420,13 +416,13 @@ def _dominant_change_type(
     early_late_jsd: float,
     max_emergence: float,
     max_cluster_concentration: float,
-    null: _TimelineNullDiagnostics,
+    null: _NullDiagnostics,
 ) -> str:
     diagnostics = [
         ("early-late redistribution", early_late_jsd, null.jsd_mean, null.jsd_std),
         ("sense emergence", max_emergence, null.emergence_mean, null.emergence_std),
         (
-            "temporal concentration",
+            "concentration in few bins",
             max_cluster_concentration,
             null.concentration_mean,
             null.concentration_std,
@@ -437,7 +433,7 @@ def _dominant_change_type(
         for label, value, mean, std in diagnostics
     ]
     best_z, _, best_label = max(scored, key=lambda item: (item[0], item[1]))
-    return best_label if best_z >= MIN_DIAGNOSTIC_Z else "weak temporal dependence"
+    return best_label if best_z >= MIN_DIAGNOSTIC_Z else "weak dependence on the axis"
 
 
 def score_band(score: float) -> str:
