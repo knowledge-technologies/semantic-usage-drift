@@ -14,27 +14,27 @@ endif
 -include .config.mk
 
 include make/common.mk
-include make/multilingual.mk
 
 default: help
 .PHONY: default
 
 help:
 > @printf '%s\n' \
->   'Main targets:' \
->   '  make                show this help' \
->   '  make sync-remote    sync code and target rules to the GPU server' \
->   '  make run-remote-ml  sync, then start the multilingual run on the server in tmux' \
->   '  make remote-ml-run  server side: build the container and start the tmux run' \
->   '  make ml-cleaned     clean multilingual shards into one Parquet file' \
->   '  make ml-index       ingest and index existing cleaned Parquet into DuckDB' \
->   '  make ml-embed       embed existing indexed DuckDB occurrences' \
->   '  make ml-run         clean, ingest, index, embed, and report (skips what is current)' \
+>   'Run an analysis locally with: tracecc run runs/NAME.toml [--devices 0]' \
 >   '' \
->   'Common parameters:' \
->   '  ML_SENSE_BINS=3M ML_SENSE_MAX_SAMPLE=50000' \
->   '  ML_SENSE_CONTEXT_WORDS=10 ML_SENSE_NULL_PERMUTATIONS=100' \
->   '  ML_EMBED_THREADS=32 ML_EMBEDDING_DEVICES=0' \
+>   'Main targets:' \
+>   '  make                          show this help' \
+>   '  make remote-run RUN=runs/x.toml   sync, then start the run on the GPU server in tmux' \
+>   '  make remote-sync              sync code, rules/ and runs/ to the GPU server' \
+>   '  make tmux-run RUN=runs/x.toml     server side: build the container, run in tmux' \
+>   '  make container                build the Apptainer image' \
+>   '  make shell                    open a shell in the container' \
+>   '  make clean                    remove out/' \
+>   '' \
+>   'Parameters:' \
+>   '  REMOTE_HOST=$(REMOTE_HOST) REMOTE_DIR=$(REMOTE_DIR)' \
+>   '  REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) DEVICES=$(DEVICES)' \
+>   "  RUN_ARGS='--batch-size 2048 --index-workers 8' (more tracecc run flags)" \
 >   '' \
 >   'Put persistent local overrides in .config.mk.'
 .PHONY: help

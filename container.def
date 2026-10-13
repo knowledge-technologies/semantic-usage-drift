@@ -38,6 +38,6 @@ From: python:3.12
         apptainer build out/trace.sif container.def
 
     Run any step with the project directory bound at /work, for example:
-        apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif make ml-run
+        apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif tracecc run runs/kwmatch.toml --devices 0
         apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif \
             python -m tracecc.cli embed --db data/speriodika.duckdb --model model/...
