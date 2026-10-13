@@ -23,10 +23,9 @@ help:
 > @printf '%s\n' \
 >   'Main targets:' \
 >   '  make                show this help' \
->   '  make run-remote-preprocess' \
->   '                      sync code to remote, build preprocessing container, start tmux run' \
->   '  make remote-preprocess' \
->   '                      remote-side target: build container and start tmux' \
+>   '  make sync-remote    sync code and target rules to the GPU server' \
+>   '  make run-remote-ml  sync, then start the multilingual run on the server in tmux' \
+>   '  make remote-ml-run  server side: build the container and start the tmux run' \
 >   '  make ml-cleaned     clean multilingual shards into one Parquet file' \
 >   '  make ml-index       ingest and index existing cleaned Parquet into DuckDB' \
 >   '  make ml-embed       embed existing indexed DuckDB occurrences' \

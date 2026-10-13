@@ -62,34 +62,6 @@ ML_REPORT_SOURCES := \
 	src/tracecc/report_data.py \
 	src/tracecc/resolution.py
 
-ML_RSYNC_EXCLUDES := \
-	--exclude=.git \
-	--exclude=.claude/ \
-	--exclude=.cache/ \
-	--exclude=.agents/ \
-	--exclude=.codex/ \
-	--exclude=.make/ \
-	--exclude=.venv \
-	--exclude=__pycache__/ \
-	--exclude=.pytest_cache/ \
-	--exclude=.ruff_cache/ \
-	--exclude=.pyrefly/ \
-	--exclude=dist/ \
-	--exclude=build/ \
-	--exclude=*.egg-info/ \
-	--exclude=*.duckdb \
-	--exclude=*.duckdb.wal \
-	--exclude=*.csv \
-	--exclude=*.parquet \
-	--exclude=*.log \
-	--exclude=reports/ \
-	--exclude=out/ \
-	--exclude=model/ \
-	--include=data/ \
-	--include=data/ml_kw_targets.txt \
-	--exclude=data/** \
-	--exclude=slovene-demo/
-
 $(STATE_DIR)/ml-index.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > $(call write_param_file,ML_CLEANED=$(ML_CLEANED)
 > ML_DB=$(ML_DB)
@@ -115,17 +87,7 @@ $(STATE_DIR)/ml-report.params: Makefile make/multilingual.mk | $(STATE_DIR)
 > ML_SENSE_SHOW_FIELDS=$(ML_SENSE_SHOW_FIELDS)
 > ML_SENSE_REPORT_TITLE=$(ML_SENSE_REPORT_TITLE))
 
-prepare-remote-dir:
-> $(SSH) $(REMOTE_HOST) "mkdir -p $(REMOTE_DIR)"
-.PHONY: prepare-remote-dir
-
-sync-preprocess-to-remote: prepare-remote-dir
-> $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(ML_RSYNC_EXCLUDES) ./ $(REMOTE_HOST):$(REMOTE_DIR)/
-> # Mirror the package exactly so modules deleted locally do not linger remotely.
-> $(RSYNC) $(RSYNC_REMOTE_FLAGS) --delete --exclude=__pycache__/ src/ $(REMOTE_HOST):$(REMOTE_DIR)/src/
-.PHONY: sync-preprocess-to-remote
-
-remote-preprocess: $(PREPROCESS_CONTAINER_SIF)
+remote-ml-run: $(CONTAINER_SIF)
 > mkdir -p out reports
 > test -e data/ml-kw-match-00.csv || { echo "Missing remote data/ml-kw-match-00.csv"; exit 1; }
 > test -e data/ml-kw-match-75.csv || { echo "Missing remote data/ml-kw-match-75.csv"; exit 1; }
@@ -136,11 +98,11 @@ remote-preprocess: $(PREPROCESS_CONTAINER_SIF)
 >   echo "Log: $(REMOTE_LOG)"; \
 >   exit 1; \
 > fi
-> $(TMUX) new-session -d -s $(REMOTE_SESSION) "cd '$(CURDIR)' && CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) --bind '$(CURDIR)':/work $(PREPROCESS_CONTAINER_SIF) make ml-run > '$(REMOTE_LOG)' 2>&1"
+> $(TMUX) new-session -d -s $(REMOTE_SESSION) "cd '$(CURDIR)' && CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) --bind '$(CURDIR)':/work --pwd /work $(CONTAINER_SIF) make ml-run > '$(REMOTE_LOG)' 2>&1"
 > echo "Started tmux session: $(REMOTE_SESSION)"
 > echo "Attach with: $(TMUX) attach -t $(REMOTE_SESSION)"
 > echo "Log: $(REMOTE_LOG)"
-.PHONY: remote-preprocess
+.PHONY: remote-ml-run
 
 $(ML_CLEANED): $(ML_INPUTS) scripts/clean_ml_duckdb_fast.py | data
 > test -n "$(ML_INPUTS)" || { echo "No data/ml-kw-match-*.csv inputs found"; exit 1; }
@@ -196,6 +158,6 @@ ml-report-only:
 ml-run: ml-report
 .PHONY: ml-run
 
-run-remote-preprocess: sync-preprocess-to-remote
-> $(SSH) $(REMOTE_HOST) "cd $(REMOTE_DIR) && make remote-preprocess REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES)"
-.PHONY: run-remote-preprocess
+run-remote-ml: sync-remote
+> $(SSH) $(REMOTE_HOST) "cd $(REMOTE_DIR) && make remote-ml-run REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES)"
+.PHONY: run-remote-ml

@@ -1,10 +1,15 @@
 Bootstrap: docker
 From: python:3.12
 
+# One image for every TRACE step (cleaning, ingest, indexing, embedding,
+# reports). The image holds the dependencies; the code comes from the project
+# directory bound at /work, so synced code changes need no rebuild. Rebuild
+# when pyproject.toml changes.
+
 %files
     pyproject.toml /opt/tracecc/pyproject.toml
     README.md /opt/tracecc/README.md
-    src/ /opt/tracecc/src/
+    src /opt/tracecc/src
 
 %post
     export https_proxy=http://proxy.invalid:8080
@@ -19,10 +24,20 @@ From: python:3.12
 
 %environment
     export PATH="/opt/venv/bin:/root/.local/bin:/usr/local/bin:$PATH"
-    export PYTHONPATH="/opt/tracecc/src:/opt/venv/lib/python3.12/site-packages:$PYTHONPATH"
+    export PYTHONPATH="/work/src:/opt/tracecc/src:${PYTHONPATH:-}"
     export https_proxy=http://proxy.invalid:8080
     export http_proxy=http://proxy.invalid:8080
     export no_proxy=127.0.0.0/8,0.0.0.0,localhost
 
 %runscript
-    exec python "$@"
+    cd /work
+    exec "$@"
+
+%help
+    Build:
+        apptainer build out/trace.sif container.def
+
+    Run any step with the project directory bound at /work, for example:
+        apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif make ml-run
+        apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif \
+            python -m tracecc.cli embed --db data/speriodika.duckdb --model model/...

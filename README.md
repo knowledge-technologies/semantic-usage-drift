@@ -467,12 +467,14 @@ audit without loading a model.
 
 ## Containers and remote runs
 
-`preprocess.container.def` packages the complete Make workflow. Build and run it
-with a project directory mounted at `/work`:
+`container.def` is the single image for every step. It holds the
+dependencies; the code comes from the project directory mounted at `/work`, so
+synced code changes need no rebuild (Make rebuilds the image when
+`pyproject.toml` changes). Run any command inside it:
 
 ```bash
-apptainer build out/trace-preprocess.sif preprocess.container.def
-apptainer run --nv --bind /path/to/TRACE:/work out/trace-preprocess.sif
+apptainer build out/trace.sif container.def
+apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif make ml-run
 ```
 
 The remote targets and site-specific defaults are listed by `make help`. Persistent
