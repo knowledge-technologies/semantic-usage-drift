@@ -1,20 +1,21 @@
 """Report data layer: every query that reports read occurrences through.
 
-Report coordinates come from two prepared layers; documents store no date:
+Report axis values come from two prepared layers; documents store no date:
 
-- document coordinates (``tracecc.axis``): every document passing the
-  report filters with its raw value, precision and bin on the report axis;
+- axis values (``tracecc.axis``): every document passing the report filters
+  with its raw value, precision and bin on the report axis (corpus order
+  without one);
 - observations keyed by ``(concept_id, near_duplicate_id)``: one per concept and
   near-duplicate group, carrying the embedding occurrence (the group's concept
   representative, whose vector the group contributes, fixed before any report
-  setting applies) and the document that supplies the group's coordinate, with
-  provenance for both. Category axes add ``bin`` to that key, observing each
-  group once per category. ``report_group_members`` exposes retained members.
+  setting applies) and the axis source (the member that places the group on
+  the axis), with provenance for both. Category axes add ``bin`` to that key,
+  observing each group once per category. ``report_group_members`` exposes retained members.
 
 A group is observed when one of its qualifying members passes the filters and
 has a usable value. Its bin is the earliest bin among those members, ties
 broken by ingestion position, then span offsets and occurrence ID; that member
-is the coordinate document. For categories, choose that member separately
+is the axis source. For categories, choose that member separately
 within each category. Concept membership comes from text rules only.
 Representatives without a vector stop preparation, so no
 report silently drops them.
@@ -32,17 +33,16 @@ import numpy as np
 import pandas as pd
 
 from tracecc.axis import (
-    DOCUMENT_COORDINATES,
-    POSITION_AXIS,
+    AXIS_VALUES,
     TIMEZONE_POLICY,
     AnalysisAxis,
     Axis,
+    AxisValues,
     Bins,
-    DocumentCoordinates,
     ReportAxisError,
     ReportFilter,
     _filter_sql,
-    resolve_document_coordinates,
+    resolve_axis_values,
 )
 from tracecc.db import warn_if_import_incomplete
 from tracecc.resolution import (
@@ -57,13 +57,13 @@ REPORT_GROUP_MEMBERS = "report_group_members"
 NEAR_DUPLICATE_POLICY = (
     "each near-duplicate group counts once per concept; its vector comes from one fixed "
     "embedded occurrence (the earliest by position), while members passing the filters "
-    "decide inclusion and the coordinate, so a filtered report does not promise that "
+    "decide inclusion and the axis value, so a filtered report does not promise that "
     "the vector came from a member passing the filters"
 )
 
 # A date period is a half-open (start, end) pair of timestamps and selects the
 # observations whose whole bin lies inside it; a position period is a half-open
-# (start, end) pair of positions and selects by the coordinate document's position.
+# (start, end) pair of positions and selects by the axis source's position.
 Period = tuple[pd.Timestamp, pd.Timestamp] | tuple[int, int]
 
 
@@ -82,14 +82,14 @@ class MissingVectorsError(ValueError):
 
 @dataclass(frozen=True)
 class ReportInputs:
-    """Prepared coordinate and observation tables on one connection.
+    """Prepared axis-value and observation tables on one connection.
 
     ``groups`` counts concept groups considered, ``filtered_groups`` those with
     no member passing the filters and ``groups_without_value`` those whose
     members pass the filters but have no usable value; neither is observed.
     """
 
-    coordinates: DocumentCoordinates
+    axis_values: AxisValues
     groups: int = 0
     filtered_groups: int = 0
     groups_without_value: int = 0
@@ -98,67 +98,71 @@ class ReportInputs:
     members: str = REPORT_GROUP_MEMBERS
 
     @property
-    def axis(self) -> Axis:
-        return self.coordinates.axis
+    def axis(self) -> Axis | None:
+        """The axis field, or None for corpus order."""
+        return self.axis_values.axis
 
     @property
-    def kind(self) -> str:
-        return self.coordinates.kind
-
-    @property
-    def is_position(self) -> bool:
-        return self.coordinates.kind == "position"
+    def metadata_dtype(self) -> str | None:
+        """``"date"``, ``"category"``, or None for corpus order."""
+        return self.axis_values.metadata_dtype
 
     @property
     def analysis_axis(self) -> AnalysisAxis:
-        return self.coordinates.analysis_axis
+        return self.axis_values.analysis_axis
 
     def summary_lines(self) -> list[str]:
         """The report settings and exclusions, one plain-text statement per line."""
-        coordinates = self.coordinates
-        lines = [f"Axis: {coordinates.axis.spec}: {coordinates.kind_reason}."]
-        if coordinates.kind == "position":
-            edges = ", ".join(f"{edge:,}" for edge in coordinates.position_edges)
+        values = self.axis_values
+        if values.axis is None:
+            lines = ["Axis: none (corpus order, ingestion position)."]
+        else:
+            lines = [
+                f"Axis: {values.axis.path}, dtype {values.metadata_dtype} "
+                f"({values.dtype_reason})."
+            ]
+        if values.metadata_dtype is None:
+            edges = ", ".join(f"{edge:,}" for edge in values.position_edges)
             lines.append(
-                f"Bins: {coordinates.bin_description} over the positions of the "
+                f"Bins: {values.bin_description} over the positions of the "
                 f"documents passing the filters; edges {edges}."
             )
-            if coordinates.source_files > 1:
+            if values.source_files > 1:
                 lines.append(
-                    f"Warning: corpus order mixes {coordinates.source_files} source files; "
+                    f"Warning: corpus order mixes {values.source_files} source files; "
                     "file order can be arbitrary and is not evidence of chronology. "
                     "Prefer a date axis or reorder positions by a field."
                 )
-        elif coordinates.kind == "category":
+        elif values.metadata_dtype == "category":
             lines.append(
-                f"Bins: {coordinates.bin_description}; each group counts once in each "
+                f"Bins: {values.bin_description}; each group counts once in each "
                 "category represented by members passing the filters. Category order: "
-                + ", ".join(coordinates.analysis_axis.labels) + "."
+                + ", ".join(values.analysis_axis.labels) + "."
             )
             lines.append("Categories can overlap; totals across categories count memberships.")
         else:
             lines.append(
-                f"Bins: {coordinates.bin_description}, anchored to the calendar; a group's "
+                f"Bins: {values.bin_description}, anchored to the calendar; a group's "
                 "bin is the earliest bin among its members passing the filters, ties "
                 "broken by position."
             )
             lines.append(f"Timezone: {TIMEZONE_POLICY}.")
-        if coordinates.filters:
-            listed = " AND ".join(item.spec for item in coordinates.filters)
+        if values.filters:
+            listed = " AND ".join(item.spec for item in values.filters)
             lines.append(
-                f"Filters: {listed} ({coordinates.documents:,} documents pass); a group "
+                f"Filters: {listed} ({values.documents:,} documents pass); a group "
                 "counts if any of its qualifying members passes."
             )
         else:
             lines.append("Filters: none.")
-        for item in coordinates.excluded:
+        for item in values.excluded:
             examples = ", ".join(
                 document_id if raw is None else f"{document_id} ({raw!r})"
                 for document_id, raw in item.examples
             )
             lines.append(
                 f"Excluded documents, {_EXCLUSIONS[item.reason]}: {item.count:,} of "
-                f"{coordinates.documents:,} passing the filters; for example {examples}."
+                f"{values.documents:,} passing the filters; for example {examples}."
             )
         if self.groups_without_value:
             lines.append(
@@ -193,23 +197,21 @@ def prepare_report_inputs(
     filters: Sequence[ReportFilter] = (),
     categories: Sequence[str] = (),
 ) -> ReportInputs:
-    """Resolve document coordinates and per-group observations for a report.
+    """Resolve axis values and per-group observations for a report.
 
-    ``axis`` defaults to position. ``bins`` is the bin size (``3M``,
-    ``1Y``, ... for dates, default 3M; a count of equal-width bins for
-    positions, default 20); values are compared at that bin. ``filters``
-    select eligible members. ``concepts`` limits observations to those
-    concepts. Concepts are resolved with the stored rules unless the caller
-    already resolved them on this connection. Raises
-    ``ReportAxisError`` for axes reports cannot use and
+    ``axis`` is the axis field; None (the default) uses corpus order.
+    ``bins`` is the bin size (``3M``, ``1Y``, ... for dates, default 3M; a
+    count of equal-width bins for corpus order, default 20); values are
+    compared at that bin. ``filters`` select eligible members. ``concepts``
+    limits observations to those concepts. Concepts are resolved with the
+    stored rules unless the caller already resolved them on this connection.
+    Raises ``ReportAxisError`` for axes reports cannot use and
     ``MissingVectorsError`` when an observation's embedding occurrence has no
     vector.
     """
-    if axis is None:
-        axis = POSITION_AXIS
     incomplete = warn_if_import_incomplete(connection)
     ensure_concept_occurrences(connection)
-    coordinates = resolve_document_coordinates(
+    axis_values = resolve_axis_values(
         connection,
         axis,
         bins=bins,
@@ -228,19 +230,19 @@ def prepare_report_inputs(
                k.raw, k.precision, k.bin, k.bin_label, k.bin_start, k.bin_end
         FROM {CONCEPT_OCCURRENCES} c
         JOIN {CONCEPT_MEMBERS} m USING (concept_id, occurrence_id)
-        LEFT JOIN {DOCUMENT_COORDINATES} k ON k.document_id = m.document_id
+        LEFT JOIN {AXIS_VALUES} k ON k.document_id = m.document_id
         WHERE $concepts::TEXT[] IS NULL OR list_contains($concepts::TEXT[], c.concept_id)
         """,
         {"concepts": wanted},
     )
-    category_partition = ", bin" if coordinates.kind == "category" else ""
-    filter_where, filter_parameters = _filter_sql(coordinates.filters)
+    category_partition = ", bin" if axis_values.metadata_dtype == "category" else ""
+    filter_where, filter_parameters = _filter_sql(axis_values.filters)
     # The representative row (the embedded occurrence) exists for every group;
-    # the earliest usable member at the report's bin supplies the coordinate.
+    # the earliest usable member at the report's bin is the axis source.
     connection.execute(
         f"""
         CREATE OR REPLACE TEMP TABLE {REPORT_OBSERVATIONS} AS
-        WITH coordinate AS (
+        WITH axis_source AS (
             SELECT * FROM {REPORT_GROUP_MEMBERS}
             WHERE usable
             QUALIFY row_number() OVER (
@@ -253,7 +255,7 @@ def prepare_report_inputs(
             FROM {REPORT_GROUP_MEMBERS}
             GROUP BY ALL
         )
-        SELECT r.concept_id, r.near_duplicate_id, $kind AS axis_kind,
+        SELECT r.concept_id, r.near_duplicate_id, $dtype::TEXT AS metadata_dtype,
                k.bin, k.bin_label, k.bin_start, k.bin_end,
                r.occurrence_id AS embedding_occurrence_id,
                r.document_id AS embedding_document_id,
@@ -261,22 +263,27 @@ def prepare_report_inputs(
                CASE WHEN $path IS NOT NULL
                     THEN json_extract_string(d.metadata, $path) END AS embedding_raw,
                e.document_id IS NOT NULL AS embedding_passes_filters,
-               k.document_id AS coordinate_document_id,
-               k.position AS coordinate_position,
-               k.raw AS coordinate_raw,
-               k.precision AS coordinate_precision,
+               k.document_id AS axis_document_id,
+               k.position AS axis_position,
+               k.raw AS axis_raw,
+               k.precision AS axis_precision,
                reach.passes_filters
         FROM {CONCEPT_OCCURRENCES} r
         JOIN documents d ON d.document_id = r.document_id
         JOIN reach USING (concept_id, near_duplicate_id)
-        LEFT JOIN coordinate k USING (concept_id, near_duplicate_id)
+        LEFT JOIN axis_source k USING (concept_id, near_duplicate_id)
         LEFT JOIN (
             SELECT document_id FROM documents d {filter_where}
         ) e ON e.document_id = r.document_id
         WHERE r.representative
           AND ($concepts::TEXT[] IS NULL OR list_contains($concepts::TEXT[], r.concept_id))
         """,
-        {"concepts": wanted, "kind": coordinates.kind, "path": axis.path, **filter_parameters},
+        {
+            "concepts": wanted,
+            "dtype": axis_values.metadata_dtype,
+            "path": None if axis is None else axis.path,
+            **filter_parameters,
+        },
     )
     groups, filtered, without_value = connection.execute(
         f"""
@@ -294,24 +301,24 @@ def prepare_report_inputs(
     if groups and filtered + without_value == groups:
         raise ReportAxisError(
             f"No concept group has a member passing the filters with a usable value on "
-            f"the axis {axis.spec!r}: of {groups:,} groups, {filtered:,} have no "
+            f"the axis {axis_values.axis_spec!r}: of {groups:,} groups, {filtered:,} have no "
             f"member passing the filters and {without_value:,} no usable value"
         )
     missing = missing_observation_vectors(connection)
     if missing:
         raise MissingVectorsError(missing)
-    if coordinates.kind == "date":
+    if axis_values.metadata_dtype == "date":
         # Show only the calendar bins the included concepts reach; the bins
         # themselves stay fixed, and every concept shares the clipped axis.
         first, last = connection.execute(
             f"SELECT min(bin), max(bin) FROM {REPORT_OBSERVATIONS}"
         ).fetchone()
         if first is not None:
-            coordinates = replace(
-                coordinates, analysis_axis=coordinates.analysis_axis.clipped(int(first), int(last))
+            axis_values = replace(
+                axis_values, analysis_axis=axis_values.analysis_axis.clipped(int(first), int(last))
             )
     return ReportInputs(
-        coordinates,
+        axis_values,
         groups=int(groups),
         filtered_groups=int(filtered),
         groups_without_value=int(without_value),
@@ -322,7 +329,7 @@ def prepare_report_inputs(
 def missing_observation_vectors(connection: duckdb.DuckDBPyConnection) -> dict[str, int]:
     """Count prepared observations whose embedding occurrence has no vector, per concept.
 
-    Groups without a usable coordinate are not observations and need no vector.
+    Groups without a usable axis value are not observations and need no vector.
     """
     rows = connection.execute(
         f"""
@@ -338,21 +345,21 @@ def missing_observation_vectors(connection: duckdb.DuckDBPyConnection) -> dict[s
 
 def _period_clause(inputs: ReportInputs, alias: str = "") -> str:
     """SQL selecting observations in the half-open period ``[?, ?)``."""
-    if inputs.is_position:
-        return f"{alias}coordinate_position >= ? AND {alias}coordinate_position < ?"
+    if inputs.metadata_dtype is None:
+        return f"{alias}axis_position >= ? AND {alias}axis_position < ?"
     return f"{alias}bin_start >= ? AND {alias}bin_end <= ?"
 
 
 def _period_values(inputs: ReportInputs, period: Sequence[object]) -> list[object]:
-    if inputs.kind == "category":
+    if inputs.metadata_dtype == "category":
         raise ValueError("Category axes do not support period selections")
     start, end = period
-    if inputs.is_position:
+    if inputs.metadata_dtype is None:
         if isinstance(start, pd.Timestamp) or isinstance(end, pd.Timestamp):
-            raise ValueError("position axes select positions, not dates")
+            raise ValueError("corpus order periods select positions, not dates")
         return [int(cast(int, start)), int(cast(int, end))]
     bounds = [pd.Timestamp(cast(str, start)), pd.Timestamp(cast(str, end))]
-    bins = inputs.coordinates.bins
+    bins = inputs.axis_values.bins
     months = bins.months or 1
     for bound in bounds:
         if (
@@ -412,7 +419,11 @@ def concepts_observed_in_periods(
 def observation_count(
     connection: duckdb.DuckDBPyConnection, inputs: ReportInputs, *, concept_id: str
 ) -> int:
-    count = "count(DISTINCT embedding_occurrence_id)" if inputs.kind == "category" else "count(*)"
+    count = (
+        "count(DISTINCT embedding_occurrence_id)"
+        if inputs.metadata_dtype == "category"
+        else "count(*)"
+    )
     return int(
         connection.execute(
             f"SELECT {count} "
@@ -422,11 +433,11 @@ def observation_count(
     )
 
 
-_ORDER = "bin, coordinate_position, embedding_occurrence_id"
-# Coordinate and provenance columns every observation query returns.
-_COORDINATE_COLUMNS = """
-    {r}axis_kind, {r}bin, {r}bin_label,
-    {r}coordinate_document_id, {r}coordinate_position, {r}coordinate_raw,
+_ORDER = "bin, axis_position, embedding_occurrence_id"
+# Axis-value and provenance columns every observation query returns.
+_AXIS_COLUMNS = """
+    {r}metadata_dtype, {r}bin, {r}bin_label,
+    {r}axis_document_id, {r}axis_position, {r}axis_raw,
     {r}embedding_position, {r}embedding_raw, {r}embedding_passes_filters
 """
 
@@ -441,16 +452,16 @@ def sampled_observations(
     """Sample observations with vectors, returning category memberships together.
 
     For categories, indices select unique representatives in occurrence-ID order;
-    every category membership of the selected group is returned. Date/position
-    indices select observations in axis order.
+    every category membership of the selected group is returned. Date and
+    corpus-order indices select observations in axis order.
 
-    ``document_id`` is the embedding occurrence's document; the coordinate
-    columns describe the group's coordinate and its source.
+    ``document_id`` is the embedding occurrence's document; the ``axis_*``
+    columns describe the group's axis value and its axis source.
     """
     connection.register(
         "_tracecc_sample_indices", pd.DataFrame({"idx": list(sample_indices)})
     )
-    if inputs.kind == "category":
+    if inputs.metadata_dtype == "category":
         ordered_sql = f"""
             SELECT row_number() OVER (ORDER BY embedding_occurrence_id) - 1 AS idx,
                    concept_id, embedding_occurrence_id
@@ -476,7 +487,7 @@ def sampled_observations(
             SELECT
                 ordered.embedding_occurrence_id AS occurrence_id,
                 ordered.embedding_document_id AS document_id,
-                {_COORDINATE_COLUMNS.format(r="ordered.")},
+                {_AXIS_COLUMNS.format(r="ordered.")},
                 e.vector,
                 o.matched_text AS term
             FROM ordered
@@ -502,13 +513,13 @@ def occurrence_vectors(
     """A concept's observations in the period ``[start, end)``, with vectors and text.
 
     Dates select observations whose bin lies inside the period; positions select
-    by the coordinate document's position.
+    by the axis source's position.
     """
     return connection.execute(
         f"""
         SELECT r.embedding_occurrence_id AS occurrence_id,
             r.embedding_document_id AS document_id,
-            {_COORDINATE_COLUMNS.format(r="r.")},
+            {_AXIS_COLUMNS.format(r="r.")},
             o.matched_text AS term, d.body AS context_text, e.vector
         FROM {inputs.observations} r
         JOIN occurrence_spans o ON o.occurrence_id = r.embedding_occurrence_id
@@ -607,7 +618,7 @@ def sample_occurrence_contexts(
             r.concept_id,
             substring(d.body, o.char_start + 1, o.char_end - o.char_start) AS matched_text,
             o.document_id,
-            {_COORDINATE_COLUMNS.format(r="r.")},
+            {_AXIS_COLUMNS.format(r="r.")},
             o.char_start,
             o.char_end,
             d.title,

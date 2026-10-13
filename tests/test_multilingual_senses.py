@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tracecc.axis import parse_axis, resolve_document_coordinates
+from tracecc.axis import parse_axis, resolve_axis_values
 from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
@@ -276,12 +276,12 @@ def test_duckdb_cleanup_drops_large_date_gaps_and_empty_bodies(
         ("kept-exact", "2020-01-01 00:00:00"),
         ("kept-missing", "2024-05-22 05:17:33.877"),
     ]
-    coordinates = resolve_document_coordinates(
+    values = resolve_axis_values(
         connection, parse_axis("$.canonical_date:date"), bins="1M"
     )
-    assert coordinates.usable == 2
+    assert values.usable == 2
     assert connection.execute(
-        "SELECT precision, bin_label FROM report_document_coordinates ORDER BY position"
+        "SELECT precision, bin_label FROM report_axis_values ORDER BY position"
     ).fetchall() == [("datetime", "2020-01"), ("datetime", "2024-05")]
 
 

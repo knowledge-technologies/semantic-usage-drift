@@ -207,35 +207,35 @@ def _optional_int(value: object) -> int | None:
 
 
 def _example_label(row: pd.Series) -> str:
-    """The passage's own axis value, and the coordinate source when it differs.
+    """The passage's own axis value, and the axis source when it differs.
 
     Rows from the report data layer carry raw values and positions and say
     whether the passage's own document passes the report filters; bare frames
     show their bin label.
     """
-    if "coordinate_document_id" not in row.index:
+    if "axis_document_id" not in row.index:
         return str(row.get("bin_label", row.get("bin", "")))
-    if row.get("axis_kind") == "category":
+    if row.get("metadata_dtype") == "category":
         own = "no category" if _missing(row.get("embedding_raw")) else str(row["embedding_raw"])
         label = f"{own} · group category {row['bin_label']}"
-        if str(row["coordinate_document_id"]) != str(row.get("document_id", "")):
-            label += f" by {row['coordinate_document_id']}"
+        if str(row["axis_document_id"]) != str(row.get("document_id", "")):
+            label += f" by {row['axis_document_id']}"
         if not _missing(row.get("embedding_passes_filters")) and not bool(
             row["embedding_passes_filters"]
         ):
             label += " · passage's own source is outside the report filters"
         return label
-    dated = "embedding_raw" in row.index and not _missing(row.get("coordinate_raw"))
+    dated = "embedding_raw" in row.index and not _missing(row.get("axis_raw"))
     if dated:
         own = "no date" if _missing(row["embedding_raw"]) else str(row["embedding_raw"])
-        source = str(row["coordinate_raw"])
+        axis_value = str(row["axis_raw"])
     else:
         own = f"position {int(row['embedding_position']):,}"
-        source = f"position {int(row['coordinate_position']):,}"
+        axis_value = f"position {int(row['axis_position']):,}"
     label = own
-    if str(row["coordinate_document_id"]) != str(row.get("document_id", "")):
+    if str(row["axis_document_id"]) != str(row.get("document_id", "")):
         verb = "dated" if dated else "placed"
-        label = f"{own} (group {verb} {source} by {row['coordinate_document_id']})"
+        label = f"{own} (group {verb} {axis_value} by {row['axis_document_id']})"
     passes = row.get("embedding_passes_filters")
     if not _missing(passes) and not bool(passes):
         label += " · passage's own source is outside the report filters"

@@ -61,7 +61,7 @@ def _spans(connection) -> list[tuple]:
 def _observations(connection) -> list[tuple]:
     return connection.execute(
         """
-        SELECT concept_id, embedding_document_id, coordinate_document_id, coordinate_raw
+        SELECT concept_id, embedding_document_id, axis_document_id, axis_raw
         FROM report_observations ORDER BY concept_id, bin
         """
     ).fetchall()
@@ -94,7 +94,7 @@ def test_exact_copies_are_kept_and_scanned_once(tmp_path: Path) -> None:
         "SELECT count(*) FROM scanned_documents WHERE document_id IN ('b', 'c')"
     ).fetchone() == (0,)
     # Each member keeps its own metadata and dates the group: the earliest
-    # copy supplies the coordinate, the representative the vector.
+    # copy is the axis source, the representative supplies the vector.
     prepare_report_inputs(connection, axis=DATE, bins="1M")
     assert _observations(connection) == [
         ("climate", "a", "c", "2020-01-01"),
@@ -278,21 +278,21 @@ def test_copy_filters_use_metadata_and_keep_the_embedded_passage(tmp_path: Path)
         (["$.newspaper=Weekly Review"], "b", False),
         (["$.newspaper=Daily News,Weekly Review", "$.publisher=P2"], "b", False),
     ]
-    for filters, source, passes in cases:
+    for filters, axis_source, passes in cases:
         inputs = prepare_report_inputs(
             connection, axis=DATE, bins="1M",
             filters=[parse_filter(value) for value in filters],
         )
         assert connection.execute(
-            "SELECT embedding_document_id, coordinate_document_id, embedding_passes_filters "
+            "SELECT embedding_document_id, axis_document_id, embedding_passes_filters "
             "FROM report_observations WHERE concept_id = 'energy'"
-        ).fetchone() == ("a", source, passes)
+        ).fetchone() == ("a", axis_source, passes)
         label = _example_label(
             sampled_observations(connection, inputs, concept_id="energy", sample_indices=[0])
             .iloc[0]
         )
         assert ("outside the report filters" in label) == (not passes)
-        if source != "a":
+        if axis_source != "a":
             assert "by b" in label
     inputs = prepare_report_inputs(
         connection, axis=DATE, bins="1M", filters=[parse_filter("$.newspaper=Sports")]

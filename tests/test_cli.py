@@ -119,7 +119,7 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
         ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html"),
          "--axis", "$.x:weekday"],
     )
-    position_report = runner.invoke(
+    corpus_order_report = runner.invoke(
         app, ["sense-report", "--db", str(db), "--out", str(tmp_path / "r.html")]
     )
     unchecked = runner.invoke(app, ["index", "--db", str(db), "--targets", str(targets),
@@ -140,7 +140,7 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
     assert ingested.exit_code == 0, ingested.output
     assert "Ingested 3 documents" in ingested.output
     assert bad_axis.exit_code == 2
-    assert "Unknown axis type" in bad_axis.output
+    assert "Unknown metadata dtype" in bad_axis.output
     assert unchecked.output.strip() == "index config: missing"
     assert indexed.exit_code == 0, indexed.output
     assert current.output.strip() == "index config: current"
@@ -163,9 +163,9 @@ def test_generic_ingest_index_and_embed_commands(tmp_path) -> None:
         "media_name": None,
     }
     connection.close()
-    # Without --axis a report uses position; before indexing it stops clearly.
-    assert position_report.exit_code == 1
-    assert "no concept rules are stored" in position_report.output
+    # Without --axis a report uses corpus order; before indexing it stops clearly.
+    assert corpus_order_report.exit_code == 1
+    assert "no concept rules are stored" in corpus_order_report.output
     connection = duckdb.connect(str(db))
     ensure_concept_occurrences(connection)
     # Text rules qualify both documents, regardless of their metadata labels.
@@ -240,14 +240,17 @@ def test_sense_report_states_its_axis_filters_and_exclusions(tmp_path) -> None:
     )
 
     assert result.exit_code == 0, result.output
-    assert "date (detected): 100% of" in result.output
+    assert (
+        'Axis: $."publication date", dtype date (detected: 100% of 12 non-empty values '
+        "parsed as dates)." in result.output
+    )
     assert "year-only value in bins finer than a year: 1 of" in result.output
     html = out.read_text(encoding="utf-8")
     assert "Report settings" in html
     assert "Filters: $.source=Morning Post,Daily Echo,Evening Herald" in html
 
 
-def test_position_sense_report_uses_corpus_order_bins_and_warns_about_files(tmp_path) -> None:
+def test_corpus_order_sense_report_uses_position_bins_and_warns_about_files(tmp_path) -> None:
     import re
 
     import duckdb
@@ -267,8 +270,12 @@ def test_position_sense_report_uses_corpus_order_bins_and_warns_about_files(tmp_
     bad_bins = CliRunner().invoke(
         app, ["sense-report", "--db", str(db), "--out", str(out), "--bins", "1Y"]
     )
+    position = CliRunner().invoke(
+        app, ["sense-report", "--db", str(db), "--out", str(out), "--axis", "position"]
+    )
 
     assert result.exit_code == 0, result.output
+    assert "Axis: none (corpus order, ingestion position)." in result.output
     html = out.read_text(encoding="utf-8")
     assert '<p class="reportWarning">Warning: corpus order mixes 2 source files' in html
     assert "4 equal-width position bins" in html
@@ -277,7 +284,9 @@ def test_position_sense_report_uses_corpus_order_bins_and_warns_about_files(tmp_
     assert 'class="exampleTimestamp">position ' in html
     assert "2020-0" not in re.sub(r'src="data:[^"]*"', "", html)
     assert bad_bins.exit_code == 1
-    assert "position axes take a count" in bad_bins.output
+    assert "corpus order (no --axis) takes a count" in bad_bins.output
+    assert position.exit_code == 2
+    assert "omit --axis to use corpus order" in position.output
 
 
 @pytest.mark.parametrize("command", ["embed", "sense-report"])

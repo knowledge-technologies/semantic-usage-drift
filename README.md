@@ -102,8 +102,10 @@ The core package lives under `src/tracecc`:
   require an excess greater than 0.01 and describe effect size rather than
   statistical significance.
 - `axis.py` interprets corpus metadata for a report: it parses the axis
-  and filters and gives every document passing the filters its value and bin
-  (calendar bins of whole months or years, or equal-width position bins).
+  and filters, resolves the axis field's metadata dtype (date or category), and
+  gives every document passing the filters its axis value and bin (calendar
+  bins of whole months or years, one bin per category, or equal-width position
+  bins in corpus order when there is no axis).
 - `report_data.py` holds every query reports read occurrences through. It
   prepares one observation per concept and near-duplicate group (the
   vector-bearing representative plus the member that supplies the group's bin),
@@ -360,13 +362,15 @@ tracecc sense-report --db trace.duckdb --out reports/sense_report.html \
 `--title-col` names an optional title column, which is model input like the text.
 Every other column is kept as metadata under its original name; dates are not
 parsed at ingestion. Each new document ID gets the next ingestion position, kept
-when the ID is updated. The axis is a report setting: `sense-report --axis`
-takes `position` (the default) or a metadata JSON path such as `'$.published'`.
-A path is a date axis when most of its non-empty values parse as dates
-(date-times, dates, `1923-05` or `1923`); `:date` forces it, and category
-axes compare metadata values such as outlets or publishers. Dates are read
-wall-clock, ignoring offsets.
-`--axis` replaces the former `--ordering` option; update existing commands.
+when the ID is updated. The axis is a report setting: `sense-report --axis
+PATH[:dtype]` names a metadata field by its JSON path, such as `'$.published'`.
+Without `--axis`, reports use corpus order (ingestion position). The field's
+metadata dtype is `date` when more than half of its non-empty values parse as
+dates (date-times, dates, `1923-05` or `1923`) and `category` otherwise;
+`:date` or `:category` forces it. Category axes compare metadata values such as
+outlets or publishers. Dates are read wall-clock, ignoring offsets.
+`--axis` replaces the former `--ordering` option, and `--axis position` is gone:
+omit `--axis` for corpus order.
 
 For a category axis, omit `--bins`: each distinct value is a bin. Scalar values
 are compared as text; JSON arrays contribute each distinct nonempty scalar
@@ -394,17 +398,17 @@ paths. The association score uses NMI with permutations of
 labels between whole groups, preserving overlap between categories; reliability
 counts unique groups. Ranking requires at least two populated categories;
 other reliability gates still apply. Manual period comparisons require a date
-or position axis.
+axis or corpus order.
 
 `--bins` sets the analysis bins: for dates a size such as `1M`, `3M` (the
 default), `6M`, `1Y` or `2Y`, counted from a fixed calendar epoch so bins never
 shift with the data (`3M` are quarters, `2Y` are 2018-2019, 2020-2021, ...);
-for position a count of equal-width bins over the documents passing the filters
-(default 20). A group falls in the earliest bin among its members, ties broken
+for corpus order (no `--axis`) a count of equal-width bins over the positions of
+the documents passing the filters (default 20). A group falls in the earliest bin among its members, ties broken
 by position. Missing or unparseable dates, and year-only dates in bins finer
 than a year, are left out and listed in the report settings. Scores, plots
-(sampled occurrences per bin) and PCA paths use these bins; position reports are
-labelled as corpus order and warn when that order mixes source files.
+(sampled occurrences per bin) and PCA paths use these bins; reports without an
+axis are labelled as corpus order and warn when that order mixes source files.
 `--filter 'PATH=V1,V2'` (repeatable, equality only) keeps groups with a member
 passing every filter; the embedded passage never changes.
 Every ingested document is processed; drop unwanted rows when preparing the

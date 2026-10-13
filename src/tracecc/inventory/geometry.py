@@ -1,8 +1,8 @@
 """Geometry endpoints, sense-mix plots and PCA paths over the report's bins.
 
 Every function works on ``frame["bin"]``, the report bin of each occurrence,
-and the report's ``AnalysisAxis``: calendar bins for date axes, equal-width
-corpus-order bins for position axes. Nothing here reads dates.
+and the report's ``AnalysisAxis``: calendar bins for date axes, one bin per
+category, or equal-width position bins in corpus order. Nothing here reads dates.
 """
 
 from __future__ import annotations
@@ -248,7 +248,7 @@ def _geometry_pca_plot_uri(
 def _order_words(axis: AnalysisAxis) -> dict[str, str]:
     if axis.is_category:
         return {"sequence": "categories", "light": "labeled by category"}
-    if axis.is_position:
+    if axis.metadata_dtype is None:
         return {"sequence": "corpus order", "light": "corpus order, earlier light"}
     return {"sequence": "chronological order", "light": "earlier light, later dark"}
 

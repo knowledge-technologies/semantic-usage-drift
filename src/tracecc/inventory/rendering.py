@@ -60,12 +60,12 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             "Share of occurrences outside the dominant sense.",
         ),
         _metric_chip(
-            "association type" if inventory.axis_kind == "category" else "change type",
+            "association type" if inventory.metadata_dtype == "category" else "change type",
             change_score.dominant_change_type,
             ("Category association: NMI above its group-label permutation null (z >= 2). "
              "Each fixed vector keeps the same label across all its categories. "
              "With zero null variance, the excess must exceed 0.01; descriptive only.")
-            if inventory.axis_kind == "category" else
+            if inventory.metadata_dtype == "category" else
             "Axis diagnostic with the largest advantage over its bin-shuffle null "
             "(z >= 2), among supported senses (>= 5% of occurrences): early-late "
             "redistribution, sense emergence, or concentration in few bins. When null "
@@ -84,18 +84,18 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
     )
     sampling_note = (
         f"Leiden inventory over {inventory.sampled_nodes:,} sampled "
-        f"{'groups' if inventory.axis_kind == 'category' else 'occurrences'} "
+        f"{'groups' if inventory.metadata_dtype == 'category' else 'occurrences'} "
         f"from {inventory.available_nodes:,} available "
         f"(cap {inventory.max_sample:,}, mutual k={inventory.realized_mutual_k}, "
         f"density {inventory.graph_density:.3f}, CPM resolution {inventory.resolution:g}, "
         f"{change_score.bins}). "
         + ("Groups can occur in several categories; the sampling cap applies to unique groups. "
-           if inventory.axis_kind == "category" else "")
+           if inventory.metadata_dtype == "category" else "")
         + "Sense metrics use a Laplace-smoothed (alpha = 0.5) bin x sense table; "
         "senses beyond the top 10 aggregate into an 'other' bucket."
     )
     community_rows = "\n".join(
-        _render_binned_community_row(community, categorical=inventory.axis_kind == "category")
+        _render_binned_community_row(community, categorical=inventory.metadata_dtype == "category")
         for community in inventory.communities[:MAX_DISPLAY_SENSES]
     )
     return "\n".join(
@@ -121,14 +121,14 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             (
                 f'<img src="{inventory.geometry_plot_uri}" '
                 f'alt="PCA of contextual occurrences and per-bin frame '
-                f'{"centroids" if inventory.axis_kind == "category" else "paths"} for '
+                f'{"centroids" if inventory.metadata_dtype == "category" else "paths"} for '
                 f'{html_escape(inventory.concept_id)}">'
             ),
             f'<p class="plotCaption">{html_escape(inventory.geometry_plot_caption)}</p>',
             "</div>",
             (
                 _render_geometry_endpoint_examples(
-                    inventory.geometry_examples, categorical=inventory.axis_kind == "category"
+                    inventory.geometry_examples, categorical=inventory.metadata_dtype == "category"
                 )
                 if inventory.geometry_examples else ""
             ),

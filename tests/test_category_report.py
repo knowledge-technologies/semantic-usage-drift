@@ -64,7 +64,7 @@ def _state(connection):
 
 def _observations(connection):
     return connection.execute(
-        "SELECT concept_id, embedding_document_id, coordinate_document_id, bin_label, "
+        "SELECT concept_id, embedding_document_id, axis_document_id, bin_label, "
         "embedding_passes_filters FROM report_observations ORDER BY concept_id, bin"
     ).fetchall()
 

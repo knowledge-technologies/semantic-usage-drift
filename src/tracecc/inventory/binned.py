@@ -2,7 +2,7 @@
 
 An inventory clusters a concept's sampled observations once and describes how
 the senses spread over the report's bins (``AnalysisAxis``), for date and
-position axes alike.
+category axes and corpus order alike.
 """
 
 from __future__ import annotations
@@ -174,7 +174,7 @@ def _build_clustered_binned_sense_inventory(
         graph_density=cluster_result.graph_density,
         resolution=cluster_result.resolution,
         change_score=change_score,
-        axis_kind=axis.kind,
+        metadata_dtype=axis.metadata_dtype,
     )
 
 

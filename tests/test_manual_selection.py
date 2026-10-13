@@ -180,7 +180,7 @@ def test_manual_selection_on_positions_never_uses_dates() -> None:
     assert "timestamp" not in analysis.snippets.columns
     assert analysis.snippets["bin_label"].str.startswith("position").all()
     assert analysis.snippets["passage_value"].tolist() == analysis.snippets[
-        "coordinate_value"
+        "axis_value"
     ].tolist()
     with pytest.raises(ValueError, match="baseline selection is empty"):
         analyze_manual_selection(

@@ -356,7 +356,8 @@ def sense_report(
             "--bins",
             help="Analysis bins. Dates: a size such as 1M, 3M (default), 6M, 1Y or 2Y, "
             "counted from a fixed calendar epoch; year-only dates need whole-year bins. "
-            "Position: a count of equal-width bins (default 20). Categories: omit --bins.",
+            "Corpus order (no --axis): a count of equal-width bins (default 20). "
+            "Categories: omit --bins.",
         ),
     ] = None,
     null_permutations: Annotated[
@@ -393,9 +394,9 @@ def sense_report(
         str | None,
         typer.Option(
             "--axis",
-            help="Report axis: 'position' or a metadata JSON path, optionally typed, "
-            "such as '$.published:date'. A path's kind is detected from its values. "
-            "Default: position (corpus order).",
+            help="Report axis PATH[:dtype]: a metadata JSON path such as '$.published', "
+            "with dtype date or category detected from its values or forced with "
+            "':date' or ':category'. Default: no axis, corpus order (ingestion position).",
         ),
     ] = None,
     categories: Annotated[
@@ -423,10 +424,10 @@ def sense_report(
         raise typer.BadParameter("--context-words must be non-negative")
     if null_permutations < 0:
         raise typer.BadParameter("--null-permutations must be non-negative")
-    from tracecc.axis import POSITION_AXIS, parse_axis, parse_bins, parse_filter
+    from tracecc.axis import parse_axis, parse_bins, parse_filter
 
     try:
-        report_axis = POSITION_AXIS if axis is None else parse_axis(axis)
+        report_axis = None if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
         report_bins = None if bins is None else parse_bins(bins)
     except ValueError as error:
@@ -504,6 +505,7 @@ def sense_report(
             pill_text = "ranking eligible" if eligible else "not ranked"
             row_pill_text = "eligible" if eligible else "not ranked"
             band = score_band(inventory.change_score.score).capitalize()
+            counted = "groups" if inventory.metadata_dtype == "category" else "occurrences"
             sections.append(
                 "\n".join(
                     [
@@ -517,8 +519,7 @@ def sense_report(
                             f"score {inventory.change_score.score:.4f} · {band}</span>"
                             f'<span class="pill {pill_class}">{pill_text}</span>'
                             f'<span class="targetOccurrences">'
-                            f"{inventory.available_nodes:,} "
-                            f"{'groups' if inventory.axis_kind == 'category' else 'occurrences'}"
+                            f"{inventory.available_nodes:,} {counted}"
                             "</span>"
                             "</span>"
                             "</summary>"
@@ -567,8 +568,8 @@ def sense_report(
                 concept_count=len(sections),
                 hero_meta=_hero_meta(
                     db=db,
-                    axis=inputs.axis.spec,
-                    bins=inputs.coordinates.bin_description,
+                    axis=inputs.axis_values.axis_spec,
+                    bins=inputs.axis_values.bin_description,
                     max_sample=max_sample,
                     null_permutations=null_permutations,
                     seed=seed,
@@ -576,7 +577,7 @@ def sense_report(
                 overview_rows=overview_rows,
                 sections=sections,
                 settings=summary,
-                categorical=inputs.kind == "category",
+                categorical=inputs.metadata_dtype == "category",
             ),
             encoding="utf-8",
         )

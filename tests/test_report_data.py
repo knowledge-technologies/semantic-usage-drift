@@ -39,7 +39,7 @@ REPRINT = (
 def _observations(connection) -> list[tuple]:
     return connection.execute(
         """
-        SELECT concept_id, embedding_document_id, coordinate_document_id, bin_label
+        SELECT concept_id, embedding_document_id, axis_document_id, bin_label
         FROM report_observations ORDER BY concept_id, bin
         """
     ).fetchall()
@@ -86,7 +86,7 @@ def test_date_axis_dates_each_group_by_its_representative(tmp_path: Path) -> Non
         ("c", "lone", "lone"),
     ]
     assert connection.execute(
-        "SELECT DISTINCT precision FROM report_document_coordinates"
+        "SELECT DISTINCT precision FROM report_axis_values"
     ).fetchall() == [("day",)]
     vectors = occurrence_vectors(
         connection,
@@ -108,13 +108,13 @@ def test_metadata_path_dates_groups_by_earliest_member_but_keeps_the_vector(
     # The reprint's earlier date dates the group; the original keeps supplying the vector.
     assert _observations(connection) == [("c", "original", "reprint", "2019-12")]
     assert inputs.groups_without_value == 1
-    assert inputs.coordinates.kind_reason == (
-        "date (detected): 67% of 3 non-empty values parsed as dates"
+    assert inputs.axis_values.dtype_reason == (
+        "detected: 67% of 3 non-empty values parsed as dates"
     )
     contexts = sample_occurrence_contexts(
         connection, inputs, concept_id="c", start="2019-12-01", end="2020-01-01"
     )
-    assert contexts[["document_id", "coordinate_document_id"]].values.tolist() == [
+    assert contexts[["document_id", "axis_document_id"]].values.tolist() == [
         ["original", "reprint"]
     ]
     assert concepts_observed_in_periods(
@@ -137,7 +137,7 @@ def test_reports_refuse_representatives_without_vectors(tmp_path: Path) -> None:
 
     with pytest.raises(MissingVectorsError, match=r"1 representative .* no vector: c \(1\)"):
         prepare_report_inputs(connection, axis=TIMESTAMP, bins="1M")
-    # A group with no usable coordinate needs no vector.
+    # A group with no usable axis value needs no vector.
     connection.execute("DELETE FROM occurrence_embeddings")
     connection.execute(
         """
@@ -224,8 +224,8 @@ def test_dates_are_read_wall_clock_from_metadata_at_report_time(tmp_path: Path) 
         """
     )
 
-    # Without an axis, reports use position.
-    assert prepare_report_inputs(connection).kind == "position"
+    # Without an axis, reports use corpus order.
+    assert prepare_report_inputs(connection).metadata_dtype is None
     inputs = prepare_report_inputs(connection, axis=parse_axis("$.published"), bins="1M")
 
     assert [row[2:] for row in _observations(connection)] == [("a", "2020-03"), ("b", "2020-04")]
@@ -256,12 +256,12 @@ def _corpus(rows: list[dict[str, object]], *, embed: bool = True) -> duckdb.Duck
     return connection
 
 
-def _coordinates(connection) -> list[tuple]:
+def _axis_values(connection) -> list[tuple]:
     return connection.execute(
         """
-        SELECT embedding_document_id, coordinate_document_id, bin_label, coordinate_raw,
+        SELECT embedding_document_id, axis_document_id, bin_label, axis_raw,
                embedding_raw, embedding_passes_filters
-        FROM report_observations ORDER BY bin, coordinate_position
+        FROM report_observations ORDER BY bin, axis_position
         """
     ).fetchall()
 
@@ -299,7 +299,7 @@ def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path
     )
     # Within May, a is earlier by position than b although b has the earlier day.
     month = prepare_report_inputs(connection, axis=parse_axis("$.date"), bins="1M")
-    assert _coordinates(connection) == [("a", "a", "2020-05", "2020-05-20", "2020-05-20", True)]
+    assert _axis_values(connection) == [("a", "a", "2020-05", "2020-05-20", "2020-05-20", True)]
     assert month.groups_without_value == 0
     before = _state(connection)
     assert "year-only value in bins finer than a year: 1 of 4" in "\n".join(
@@ -307,16 +307,16 @@ def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path
     )
     # A year report uses the year-only copy; position still breaks the tie.
     prepare_report_inputs(connection, axis=parse_axis("$.date"), bins="1Y")
-    assert _coordinates(connection) == [("a", "a", "2020", "2020-05-20", "2020-05-20", True)]
+    assert _axis_values(connection) == [("a", "a", "2020", "2020-05-20", "2020-05-20", True)]
     # A filter excluding the embedded member keeps its vector; an eligible
-    # member supplies the coordinate and the passage keeps its own value.
+    # member is the axis source and the passage keeps its own value.
     filtered = prepare_report_inputs(
         connection, axis=parse_axis("$.date"), filters=[parse_filter("$.source=y")],
         bins="1M",
     )
-    assert _coordinates(connection) == [("a", "b", "2020-05", "2020-05-03", "2020-05-20", False)]
+    assert _axis_values(connection) == [("a", "b", "2020-05", "2020-05-03", "2020-05-20", False)]
     assert "Filters: $.source=y (3 documents pass)" in "\n".join(filtered.summary_lines())
-    # Examples show the passage's own raw value and the coordinate's source.
+    # Examples show the passage's own raw value and the axis source.
     sampled = sampled_observations(connection, filtered, concept_id="c", sample_indices=[0])
     assert _example_label(sampled.iloc[0]) == (
         "2020-05-20 (group dated 2020-05-03 by b) · passage's own source is outside the "
@@ -334,10 +334,10 @@ def test_groups_take_the_earliest_bin_with_position_breaking_ties(tmp_path: Path
         ("c", False, True, True, "2020-06"),
         ("d", False, True, False, None),
     ]
-    # Position axes date the group by its earliest eligible member.
+    # Corpus order places the group by its earliest member passing the filters.
     prepare_report_inputs(connection, filters=[parse_filter("$.source=y")], bins="2")
     assert connection.execute(
-        "SELECT embedding_document_id, coordinate_document_id, coordinate_position, bin_label "
+        "SELECT embedding_document_id, axis_document_id, axis_position, bin_label "
         "FROM report_observations"
     ).fetchall() == [("a", "b", 2, "positions 2-3")]
     # No report setting changes the embedding representatives or vectors.
@@ -359,7 +359,7 @@ def test_filters_drop_groups_without_an_eligible_member(tmp_path: Path) -> None:
         connection, axis=parse_axis("$.date:date"), filters=[parse_filter("$.source=y")]
     )
 
-    assert [row[:2] for row in _coordinates(connection)] == [("b", "b")]
+    assert [row[:2] for row in _axis_values(connection)] == [("b", "b")]
     assert (inputs.groups, inputs.filtered_groups, inputs.groups_without_value) == (3, 1, 1)
     summary = "\n".join(inputs.summary_lines())
     assert (
@@ -375,7 +375,7 @@ def test_filters_drop_groups_without_an_eligible_member(tmp_path: Path) -> None:
         )
 
 
-def test_position_bins_do_not_depend_on_the_included_concepts(tmp_path: Path) -> None:
+def test_corpus_order_bins_do_not_depend_on_the_included_concepts(tmp_path: Path) -> None:
     connection = _corpus(
         [{"id": f"d{index}", "text": f"Entry {index} without the keyword."} for index in range(8)]
         + [{"id": "late", "text": "Finally the climate."}]
@@ -385,18 +385,18 @@ def test_position_bins_do_not_depend_on_the_included_concepts(tmp_path: Path) ->
     other = prepare_report_inputs(connection, bins="3", concepts=["other"])
 
     edges = (1, 4, 7, 10)
-    assert everything.coordinates.position_edges == other.coordinates.position_edges == edges
+    assert everything.axis_values.position_edges == other.axis_values.position_edges == edges
     assert connection.execute("SELECT count(*) FROM report_observations").fetchone() == (0,)
     prepare_report_inputs(connection, bins="3")
     assert connection.execute(
-        "SELECT coordinate_position, bin, bin_label, bin_start FROM report_observations"
+        "SELECT axis_position, bin, bin_label, bin_start FROM report_observations"
     ).fetchall() == [(9, 2, "positions 7-9", None)]
     summary = "\n".join(everything.summary_lines())
     assert "3 equal-width position bins" in summary and "edges 1, 4, 7, 10" in summary
     assert "Timezone" not in summary
 
 
-def test_position_periods_select_positions_and_date_periods_whole_bins(tmp_path: Path) -> None:
+def test_corpus_order_periods_select_positions_and_date_periods_whole_bins(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
 
     inputs = prepare_report_inputs(connection)
@@ -455,7 +455,7 @@ def test_date_axis_shows_only_the_bins_included_concepts_reach(tmp_path: Path) -
 
     assert inputs.analysis_axis.labels == ("2020-Q1", "2020-Q2", "2020-Q3")
     assert inputs.analysis_axis.keys == (2020 * 4, 2020 * 4 + 1, 2020 * 4 + 2)
-    # Position axes keep every bin over the documents passing the filters.
+    # Corpus order keeps every bin over the documents passing the filters.
     assert len(prepare_report_inputs(connection, bins="4").analysis_axis.keys) == 4
 
 

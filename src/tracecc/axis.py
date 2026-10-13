@@ -1,12 +1,13 @@
-"""Report axes: settings and per-document coordinates.
+"""Report axes: settings and per-document axis values.
 
-An axis is a report setting, written ``PATH[:type]``: a DuckDB JSON path
-into document metadata, optionally forcing its kind with ``:date`` or
-``:category``, or ``position`` for corpus order (ingestion position), which is
-what reports use without one. The type is split at the last ``:`` outside
-double quotes, so ``$."a:b"`` is a path. Nothing about axes is stored.
+An axis is a report setting, written ``PATH[:dtype]``: a DuckDB JSON path into
+document metadata. Its metadata dtype, ``date`` or ``category``, is detected
+from the field's values or forced with ``:date`` or ``:category``. Without an
+axis, reports use corpus order (ingestion position); in code the metadata dtype
+is then ``None``. The dtype is split at the last ``:`` outside double quotes, so
+``$."a:b"`` is a path. Nothing about axes is stored.
 
-This module interprets corpus metadata for a report. ``resolve_document_coordinates``
+This module interprets corpus metadata for a report. ``resolve_axis_values``
 is the first of the two resolution layers: it gives every document that passes
 the report filters its value on the axis (``document_id -> raw value,
 precision, bin``), in bulk SQL. Observations per concept and near-duplicate group
@@ -19,7 +20,7 @@ compared at the report's bin, set by one bin size (``parse_bins``): a number of
 months or years for dates, counted from a fixed epoch so bins never shift with
 the data (``3M`` are quarters, ``2Y`` are 2018-2019, 2020-2021, ...), and a
 count of equal-width bins over the positions of the documents passing the
-filters for position axes. A value is usable when its precision fits the
+filters for corpus order. A value is usable when its precision fits the
 bin: year-only values only in whole-year bins.
 """
 
@@ -28,19 +29,17 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import Literal
 
 import duckdb
 
-AxisKind = Literal["position", "date", "category"]
-POSITION = "position"
-_TYPES: tuple[AxisKind, ...] = ("date", "category")
+METADATA_DTYPES = ("date", "category")
 DEFAULT_DATE_BINS = "3M"
-DEFAULT_POSITION_BINS = "20"
-DOCUMENT_COORDINATES = "report_document_coordinates"
+DEFAULT_CORPUS_ORDER_BINS = "20"
+AXIS_VALUES = "report_axis_values"
 REPORT_BINS = "report_bins"
 TIMEZONE_POLICY = "dates are read wall-clock: supplied offsets, including Z, are ignored"
 EXAMPLE_LIMIT = 5
+CORPUS_ORDER = "none (corpus order)"
 
 
 class ReportAxisError(ValueError):
@@ -49,48 +48,49 @@ class ReportAxisError(ValueError):
 
 @dataclass(frozen=True)
 class Axis:
-    """A report axis: ``position``, or a metadata path with an optional kind.
+    """A report axis: a metadata path, with its metadata dtype forced by a suffix.
 
-    ``kind`` is None when the kind of a path is to be detected from its values.
+    ``metadata_dtype`` is None when the dtype is to be detected from the values.
     """
 
-    path: str | None
-    kind: AxisKind | None
-
-    @property
-    def is_position(self) -> bool:
-        return self.kind == "position"
+    path: str
+    metadata_dtype: str | None = None
 
     @property
     def spec(self) -> str:
-        if self.path is None:
-            return POSITION
-        return self.path if self.kind is None else f"{self.path}:{self.kind}"
+        if self.metadata_dtype is None:
+            return self.path
+        return f"{self.path}:{self.metadata_dtype}"
 
 
-POSITION_AXIS = Axis(None, "position")
+def axis_spec(axis: Axis | None) -> str:
+    """The axis setting as written, or ``none (corpus order)`` without one."""
+    return CORPUS_ORDER if axis is None else axis.spec
 
 
 def parse_axis(value: str) -> Axis:
-    """Parse ``position`` or ``PATH[:date|:category]``."""
+    """Parse ``PATH[:date|:category]``; corpus order is the absence of an axis."""
     text = value.strip()
-    if text == POSITION:
-        return POSITION_AXIS
-    path, kind = text, None
+    if text == "position":
+        raise ValueError(
+            "'position' is not an axis: omit --axis to use corpus order (ingestion position)"
+        )
+    path, metadata_dtype = text, None
     split = _last_unquoted(text, ":")
     if split is not None:
         path, suffix = text[:split], text[split + 1 :]
-        if suffix not in _TYPES:
+        if suffix not in METADATA_DTYPES:
             raise ValueError(
-                f"Unknown axis type {suffix!r} in {value!r}; use :date or :category, "
+                f"Unknown metadata dtype {suffix!r} in {value!r}; use :date or :category, "
                 "and quote keys containing ':' as in '$.\"a:b\"'"
             )
-        kind = suffix
+        metadata_dtype = suffix
     if not path.startswith("$"):
         raise ValueError(
-            f"Axis {value!r} must be 'position' or a JSON path such as '$.published'"
+            f"Axis {value!r} must be a JSON path such as '$.published'; "
+            "omit --axis to use corpus order"
         )
-    return Axis(path, kind)
+    return Axis(path, metadata_dtype)
 
 
 @dataclass(frozen=True)
@@ -147,7 +147,7 @@ def _first_unquoted(text: str, character: str) -> int | None:
 
 @dataclass(frozen=True)
 class Bins:
-    """A report's bin size: ``months`` per date bin, or ``count`` position bins."""
+    """A report's bin size: ``months`` per date bin, or ``count`` corpus-order bins."""
 
     spec: str
     months: int | None = None
@@ -159,13 +159,13 @@ class Bins:
 
 
 def parse_bins(value: str) -> Bins:
-    """Parse ``N`` (position bins) or ``NM`` / ``NY`` (date bins of N months or years)."""
+    """Parse ``N`` (corpus-order bins) or ``NM`` / ``NY`` (date bins of N months or years)."""
     text = value.strip().upper()
     match = re.fullmatch(r"([1-9][0-9]*)([MY]?)", text)
     if match is None:
         raise ValueError(
-            f"Bins {value!r} must be a count such as 20 for position axes, or a "
-            "size such as 1M, 3M, 6M, 1Y or 2Y for date axes"
+            f"Bins {value!r} must be a count such as 20 for corpus order (no --axis), "
+            "or a size such as 1M, 3M, 6M, 1Y or 2Y for date axes"
         )
     number, unit = int(match.group(1)), match.group(2)
     if not unit:
@@ -193,11 +193,12 @@ def date_bin_label(key: int, months: int) -> str:
 class AnalysisAxis:
     """The bins every analysis of one report shares, in order, with their labels.
 
+    ``metadata_dtype`` is ``"date"``, ``"category"`` or None for corpus order.
     ``title`` names the axis ("Date" or "Corpus order (ingestion position)");
     ``description`` names the bins ("3M bins", "20 equal-width position bins").
     """
 
-    kind: AxisKind
+    metadata_dtype: str | None
     keys: tuple[int, ...]
     labels: tuple[str, ...]
     description: str
@@ -207,12 +208,8 @@ class AnalysisAxis:
         return self.labels[self.keys.index(key)]
 
     @property
-    def is_position(self) -> bool:
-        return self.kind == "position"
-
-    @property
     def is_category(self) -> bool:
-        return self.kind == "category"
+        return self.metadata_dtype == "category"
 
     def clipped(self, first: int, last: int) -> AnalysisAxis:
         """The same bins, displayed only from key ``first`` to ``last``."""
@@ -224,10 +221,13 @@ class AnalysisAxis:
         )
 
     @classmethod
-    def numbered(cls, keys: Sequence[int], *, kind: AxisKind = "position") -> AnalysisAxis:
+    def numbered(
+        cls, keys: Sequence[int], *, metadata_dtype: str | None = None
+    ) -> AnalysisAxis:
         """An axis over consecutive integer keys labelled by number (for tests and tools)."""
         span = tuple(range(min(keys), max(keys) + 1)) if len(keys) else ()
-        return cls(kind, span, tuple(str(key) for key in span), f"{len(span)} bins", "Bin")
+        labels = tuple(str(key) for key in span)
+        return cls(metadata_dtype, span, labels, f"{len(span)} bins", "Bin")
 
 
 @dataclass(frozen=True)
@@ -243,20 +243,21 @@ class ExcludedValues:
 
 
 @dataclass(frozen=True)
-class DocumentCoordinates:
+class AxisValues:
     """The first layer: documents passing filters, expanded per category for category axes.
 
-    ``kind`` is the effective axis kind and ``kind_reason`` says how it was
-    chosen. ``documents`` counts documents passing the filters and ``usable``
-    those with a value at the report's bin. ``analysis_axis`` lists the report's bins
-    (for dates, from the first to the last usable bin). ``position_edges``
-    (position axes) are the bin edges: bin ``i`` holds positions
-    ``edges[i] <= p < edges[i + 1]``.
+    ``axis`` is None for corpus order. ``metadata_dtype`` is the effective
+    dtype (``"date"``, ``"category"``, or None for corpus order) and
+    ``dtype_reason`` says how it was chosen. ``documents`` counts documents
+    passing the filters and ``usable`` those with a value at the report's bin.
+    ``analysis_axis`` lists the report's bins (for dates, from the first to the
+    last usable bin). ``position_edges`` (corpus order) are the bin edges: bin
+    ``i`` holds positions ``edges[i] <= p < edges[i + 1]``.
     """
 
-    axis: Axis
-    kind: AxisKind
-    kind_reason: str
+    axis: Axis | None
+    metadata_dtype: str | None
+    dtype_reason: str
     bins: Bins
     analysis_axis: AnalysisAxis
     documents: int
@@ -265,31 +266,38 @@ class DocumentCoordinates:
     filters: tuple[ReportFilter, ...] = ()
     source_files: int = 0
     excluded: tuple[ExcludedValues, ...] = field(default_factory=tuple)
-    table: str = DOCUMENT_COORDINATES
+    table: str = AXIS_VALUES
 
     @property
     def bin_description(self) -> str:
         return self.analysis_axis.description
 
+    @property
+    def axis_spec(self) -> str:
+        return axis_spec(self.axis)
 
-def resolve_document_coordinates(
+
+def resolve_axis_values(
     connection: duckdb.DuckDBPyConnection,
-    axis: Axis,
+    axis: Axis | None,
     *,
     bins: Bins | str | None = None,
     filters: Sequence[ReportFilter] = (),
     categories: Sequence[str] = (),
-) -> DocumentCoordinates:
-    """Create the temporary per-document coordinate table for a report.
+) -> AxisValues:
+    """Create the temporary per-document axis-value table for a report.
 
     Columns: document_id, position, raw (the metadata value as text), precision
-    (``datetime``, ``day``, ``month``, ``year`` or ``position``), status
-    (``usable``, ``missing``, ``unparseable`` or ``year only``), bin (a sortable
-    integer key), bin_label, and for dates bin_start and bin_end (the bin's
-    half-open calendar range). Only documents passing every filter get a row.
-    ``report_bins`` lists every bin of the axis with its label and range.
+    (``datetime``, ``day``, ``month``, ``year``, ``category`` or ``position``),
+    status (``usable``, ``missing``, ``unparseable``, ``year only`` or
+    ``invalid category``), bin (a sortable integer key), bin_label, and for dates
+    bin_start and bin_end (the bin's half-open calendar range). Only documents
+    passing every filter get a row. ``report_bins`` lists every bin of the axis
+    with its label and range.
 
-    ``bins`` defaults to 3M for dates and 20 for positions.
+    Without an axis (``None``) the values are corpus order; otherwise the
+    field's metadata dtype is resolved first and selects dates or categories.
+    ``bins`` defaults to 3M for dates and 20 for corpus order.
     Category axes expand arrays into distinct memberships and use one bin per
     value; ``bins`` must be omitted. ``categories`` sets their complete display
     order; otherwise first appearance by position determines the order.
@@ -309,22 +317,28 @@ def resolve_document_coordinates(
     ).fetchone()
     if not documents:
         raise ReportAxisError("No document passes the report filters")
-    if axis.path is None:
-        bins = bins or parse_bins(DEFAULT_POSITION_BINS)
+    if axis is None:
+        bins = bins or parse_bins(DEFAULT_CORPUS_ORDER_BINS)
         if bins.count is None:
             raise ReportAxisError(
-                f"Bins {bins.spec!r} are a date size; position axes take a count "
-                "such as --bins 20"
+                f"Bins {bins.spec!r} are a date size; corpus order (no --axis) takes "
+                "a count such as --bins 20"
             )
-        coordinates = _position_coordinates(
-            connection, axis, filtered, parameters, int(first), int(last), bins
+        values = _corpus_order_values(
+            connection, filtered, parameters, int(first), int(last), bins
         )
     else:
-        coordinates = _date_coordinates(connection, axis, filtered, parameters, bins, categories)
-    if categories and coordinates.kind != "category":
+        metadata_dtype, reason = _resolve_metadata_dtype(connection, axis, filtered, parameters)
+        if metadata_dtype == "date":
+            values = _date_values(connection, axis, filtered, parameters, bins, reason)
+        else:
+            values = _category_values(
+                connection, axis, filtered, parameters, bins, categories, reason
+            )
+    if categories and values.metadata_dtype != "category":
         raise ReportAxisError("--categories requires a category axis")
     return replace(
-        coordinates, filters=filters, documents=int(documents), source_files=int(source_files)
+        values, filters=filters, documents=int(documents), source_files=int(source_files)
     )
 
 
@@ -346,15 +360,14 @@ def _filter_sql(filters: Sequence[ReportFilter]) -> tuple[str, dict[str, object]
     return ("WHERE " + " AND ".join(clauses) if clauses else ""), parameters
 
 
-def _position_coordinates(
+def _corpus_order_values(
     connection: duckdb.DuckDBPyConnection,
-    axis: Axis,
     filtered: str,
     parameters: dict[str, object],
     first: int,
     last: int,
     bins: Bins,
-) -> DocumentCoordinates:
+) -> AxisValues:
     span = last - first + 1
     count = min(int(bins.count or 0), span)
     # Integer positions cannot fill more than one nonempty interval per value.
@@ -370,7 +383,7 @@ def _position_coordinates(
     _create_bins_table(connection, list(range(count)), list(labels), None)
     connection.execute(
         f"""
-        CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
+        CREATE OR REPLACE TEMP TABLE {AXIS_VALUES} AS
         SELECT c.document_id, c.position, NULL::TEXT AS raw, 'position' AS precision,
                'usable' AS status, c.bin, b.bin_label, b.bin_start, b.bin_end
         FROM (
@@ -381,14 +394,14 @@ def _position_coordinates(
         """,
         {**parameters, "first": first, "bins": count, "span": span},
     )
-    usable = int(connection.execute(f"SELECT count(*) FROM {DOCUMENT_COORDINATES}").fetchone()[0])
-    return DocumentCoordinates(
-        axis=axis,
-        kind="position",
-        kind_reason="position: corpus order (ingestion position)",
+    usable = int(connection.execute(f"SELECT count(*) FROM {AXIS_VALUES}").fetchone()[0])
+    return AxisValues(
+        axis=None,
+        metadata_dtype=None,
+        dtype_reason="corpus order (ingestion position)",
         bins=bins,
         analysis_axis=AnalysisAxis(
-            "position",
+            None,
             tuple(range(count)),
             labels,
             f"{count} equal-width position bins",
@@ -476,50 +489,57 @@ FROM classified
 """
 
 
-def _date_coordinates(
+def _resolve_metadata_dtype(
+    connection: duckdb.DuckDBPyConnection,
+    axis: Axis,
+    filtered: str,
+    parameters: dict[str, object],
+) -> tuple[str, str]:
+    """The axis field's metadata dtype and how it was chosen, as ``(dtype, reason)``.
+
+    A ``:date`` or ``:category`` suffix forces the dtype; otherwise the field is
+    a date when more than half of its non-empty values parse as dates.
+    """
+    non_empty, parsed = connection.execute(
+        f"SELECT count(raw), count(precision) FROM ({_DATE_SQL.format(filtered=filtered)})",
+        {**parameters, "path": axis.path, "months": 1},
+    ).fetchone()
+    if not non_empty:
+        raise ReportAxisError(
+            f"No document passing the report filters has a value at {axis.path}"
+        )
+    share = f"{100 * parsed / non_empty:.0f}% of {non_empty:,} non-empty values parsed as dates"
+    if axis.metadata_dtype is not None:
+        return axis.metadata_dtype, f"forced by :{axis.metadata_dtype}; {share}"
+    return ("date" if 2 * parsed > non_empty else "category"), f"detected: {share}"
+
+
+def _date_values(
     connection: duckdb.DuckDBPyConnection,
     axis: Axis,
     filtered: str,
     parameters: dict[str, object],
     bins: Bins | None,
-    categories: Sequence[str] = (),
-) -> DocumentCoordinates:
-    months = bins.months if bins is not None and bins.months is not None else 3
+    reason: str,
+) -> AxisValues:
+    if bins is not None and bins.months is None:
+        raise ReportAxisError(
+            f"Bins {bins.spec!r} are a count for corpus order; date axes take a size "
+            "such as --bins 3M or --bins 1Y"
+        )
+    bins = bins or parse_bins(DEFAULT_DATE_BINS)
+    months = int(bins.months or 0)
     connection.execute(
-        f"CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS "
+        f"CREATE OR REPLACE TEMP TABLE {AXIS_VALUES} AS "
         + _DATE_SQL.format(filtered=filtered),
         {**parameters, "path": axis.path, "months": months},
     )
     counts = dict(
         connection.execute(
-            f"SELECT status, count(*) FROM {DOCUMENT_COORDINATES} GROUP BY status"
+            f"SELECT status, count(*) FROM {AXIS_VALUES} GROUP BY status"
         ).fetchall()
     )
     documents = sum(counts.values())
-    non_empty = documents - counts.get("missing", 0)
-    if not non_empty:
-        raise ReportAxisError(
-            f"No document passing the report filters has a value at {axis.path}"
-        )
-    parsed = non_empty - counts.get("unparseable", 0)
-    share = f"{100 * parsed / non_empty:.0f}% of {non_empty:,} non-empty values parsed as dates"
-    if axis.kind == "date":
-        kind: AxisKind = "date"
-        reason = f"date (forced by :date): {share}"
-    elif axis.kind is None and 2 * parsed > non_empty:
-        kind, reason = "date", f"date (detected): {share}"
-    else:
-        how = "forced by :category" if axis.kind == "category" else "detected"
-        return _category_coordinates(
-            connection, axis, filtered, parameters, bins, categories,
-            f"category ({how}): {share}",
-        )
-    if bins is not None and bins.months is None:
-        raise ReportAxisError(
-            f"Bins {bins.spec!r} are a position count; date axes take a size such "
-            "as --bins 3M or --bins 1Y"
-        )
-    bins = bins or parse_bins(DEFAULT_DATE_BINS)
     usable = counts.get("usable", 0)
     excluded = tuple(
         ExcludedValues(reason=status, count=counts[status], examples=_examples(connection, status))
@@ -532,22 +552,22 @@ def _date_coordinates(
             f"No document has a value usable in {bins.spec} bins at {axis.path} ({detail})"
         )
     first, last = connection.execute(
-        f"SELECT min(bin), max(bin) FROM {DOCUMENT_COORDINATES}"
+        f"SELECT min(bin), max(bin) FROM {AXIS_VALUES}"
     ).fetchone()
     keys = list(range(int(first), int(last) + 1))
     labels = [date_bin_label(key, months) for key in keys]
     _create_bins_table(connection, keys, labels, months)
     connection.execute(
         f"""
-        CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
+        CREATE OR REPLACE TEMP TABLE {AXIS_VALUES} AS
         SELECT c.*, b.bin_label, b.bin_start, b.bin_end
-        FROM {DOCUMENT_COORDINATES} c LEFT JOIN {REPORT_BINS} b USING (bin)
+        FROM {AXIS_VALUES} c LEFT JOIN {REPORT_BINS} b USING (bin)
         """
     )
-    return DocumentCoordinates(
+    return AxisValues(
         axis=axis,
-        kind=kind,
-        kind_reason=reason,
+        metadata_dtype="date",
+        dtype_reason=reason,
         bins=bins,
         analysis_axis=AnalysisAxis("date", tuple(keys), tuple(labels), f"{bins.spec} bins", "Date"),
         documents=documents,
@@ -561,7 +581,7 @@ def _examples(
 ) -> tuple[tuple[str, str | None], ...]:
     rows = connection.execute(
         f"""
-        SELECT document_id, raw FROM {DOCUMENT_COORDINATES}
+        SELECT document_id, raw FROM {AXIS_VALUES}
         WHERE status = ? ORDER BY position LIMIT {EXAMPLE_LIMIT}
         """,
         [status],
@@ -569,7 +589,7 @@ def _examples(
     return tuple((str(document_id), raw) for document_id, raw in rows)
 
 
-def _category_coordinates(
+def _category_values(
     connection: duckdb.DuckDBPyConnection,
     axis: Axis,
     filtered: str,
@@ -577,13 +597,13 @@ def _category_coordinates(
     bins: Bins | None,
     categories: Sequence[str],
     reason: str,
-) -> DocumentCoordinates:
+) -> AxisValues:
     """Expand scalar/array metadata into distinct document/category memberships."""
     if bins is not None:
         raise ReportAxisError("Category axes use one bin per value; omit --bins")
     connection.execute(
         f"""
-        CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
+        CREATE OR REPLACE TEMP TABLE {AXIS_VALUES} AS
         WITH source AS (
             SELECT document_id, position, json_extract(metadata, $path) AS value
             FROM ({filtered})
@@ -611,7 +631,7 @@ def _category_coordinates(
     )
     labels = [str(row[0]) for row in connection.execute(
         f"""
-        SELECT raw FROM {DOCUMENT_COORDINATES} WHERE status = 'usable'
+        SELECT raw FROM {AXIS_VALUES} WHERE status = 'usable'
         GROUP BY raw ORDER BY min(position), arg_min(ordinal, position), raw
         """
     ).fetchall()]
@@ -628,21 +648,21 @@ def _category_coordinates(
     _create_bins_table(connection, keys, labels, None)
     connection.execute(
         f"""
-        CREATE OR REPLACE TEMP TABLE {DOCUMENT_COORDINATES} AS
+        CREATE OR REPLACE TEMP TABLE {AXIS_VALUES} AS
         SELECT c.* EXCLUDE (ordinal), b.bin, b.bin_label, b.bin_start, b.bin_end
-        FROM {DOCUMENT_COORDINATES} c LEFT JOIN {REPORT_BINS} b ON b.bin_label = c.raw
+        FROM {AXIS_VALUES} c LEFT JOIN {REPORT_BINS} b ON b.bin_label = c.raw
         """
     )
     usable = connection.execute(
-        f"SELECT count(DISTINCT document_id) FROM {DOCUMENT_COORDINATES} WHERE status = 'usable'"
+        f"SELECT count(DISTINCT document_id) FROM {AXIS_VALUES} WHERE status = 'usable'"
     ).fetchone()[0]
     excluded = tuple(ExcludedValues(status, int(count), _examples(connection, status))
         for status, count in connection.execute(
-            f"SELECT status, count(*) FROM {DOCUMENT_COORDINATES} "
+            f"SELECT status, count(*) FROM {AXIS_VALUES} "
             "WHERE status <> 'usable' GROUP BY status ORDER BY status"
         ).fetchall())
-    return DocumentCoordinates(
-        axis=axis, kind="category", kind_reason=reason, bins=Bins("categories"),
+    return AxisValues(
+        axis=axis, metadata_dtype="category", dtype_reason=reason, bins=Bins("categories"),
         analysis_axis=AnalysisAxis("category", tuple(keys), tuple(labels),
                                    f"{len(labels)} categories", "Category"),
         documents=0, usable=int(usable), excluded=excluded,

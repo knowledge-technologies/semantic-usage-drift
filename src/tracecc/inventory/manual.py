@@ -2,8 +2,8 @@
 
 Periods are on the report axis: inclusive date ranges (``start_date``,
 ``end_date``) for date axes, which select whole bins, or inclusive position
-ranges (``start_position``, ``end_position``) for position axes, which
-never pass through dates.
+ranges (``start_position``, ``end_position``) in corpus order (no axis),
+which never pass through dates.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from tracecc.report_data import ReportInputs, occurrence_vectors
 
 @dataclass(frozen=True)
 class SelectedInterval:
-    """A half-open period: dates, or positions for position axes."""
+    """A half-open period: dates, or positions in corpus order."""
 
     start: pd.Timestamp | int
     end: pd.Timestamp | int
@@ -125,10 +125,11 @@ def analyze_manual_selection(
     seed: int = 13,
 ) -> ManualSenseAnalysis:
     """Analyze manually selected baseline/current periods on the report axis."""
-    if inputs.kind == "category":
-        raise ValueError("Manual period comparison requires a date or position axis")
-    baseline = merge_intervals(baseline_periods, positions=inputs.is_position)
-    current = merge_intervals(current_periods, positions=inputs.is_position)
+    if inputs.metadata_dtype == "category":
+        raise ValueError("Manual period comparison requires a date axis or corpus order")
+    corpus_order = inputs.metadata_dtype is None
+    baseline = merge_intervals(baseline_periods, positions=corpus_order)
+    current = merge_intervals(current_periods, positions=corpus_order)
     if not baseline:
         raise ValueError("baseline selection is empty")
     if not current:
@@ -286,19 +287,17 @@ def _manual_snippets(
         ranked = np.argsort(-(1.0 - (normalized @ reference)))[:top]
         for rank, index in enumerate(ranked, start=1):
             row = rows.iloc[int(index)]
-            position = inputs.is_position
+            position = inputs.metadata_dtype is None
             records.append(
                 {
                     "side": side,
                     "rank": rank,
                     "bin_label": row["bin_label"],
-                    # The passage's own value and the group's coordinate source;
-                    # they differ when another member supplies the coordinate.
+                    # The passage's own value and the group's axis value; they
+                    # differ when another member is the group's axis source.
                     "passage_value": row["embedding_position" if position else "embedding_raw"],
-                    "coordinate_value": row[
-                        "coordinate_position" if position else "coordinate_raw"
-                    ],
-                    "coordinate_document_id": row["coordinate_document_id"],
+                    "axis_value": row["axis_position" if position else "axis_raw"],
+                    "axis_document_id": row["axis_document_id"],
                     "term": row["term"],
                     "snippet": _centered_words(
                         str(row["context_text"]),
@@ -339,6 +338,6 @@ def _concat_unique_occurrences(frames: list[pd.DataFrame]) -> pd.DataFrame:
         return pd.DataFrame()
     combined = pd.concat(present, ignore_index=True)
     combined = combined.drop_duplicates(subset=["occurrence_id"]).sort_values(
-        ["bin", "coordinate_position", "occurrence_id"]
+        ["bin", "axis_position", "occurrence_id"]
     )
     return combined.reset_index(drop=True)

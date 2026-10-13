@@ -10,7 +10,7 @@ import numpy as np
 @dataclass(frozen=True)
 class CommunityExample:
     # Where the passage sits on the report axis: its own raw value, and the
-    # group's coordinate source when another member supplies it.
+    # group's axis source when another member places the group on the axis.
     label: str
     context_text: str
     highlight_start: int | None = None
@@ -100,7 +100,7 @@ class BinnedSenseInventory:
     graph_density: float
     resolution: float
     change_score: ChangeScore
-    axis_kind: str = "position"
+    metadata_dtype: str | None = None
 
 
 @dataclass(frozen=True)

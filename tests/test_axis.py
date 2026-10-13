@@ -4,15 +4,14 @@ import duckdb
 import pytest
 
 from tracecc.axis import (
-    DOCUMENT_COORDINATES,
-    POSITION_AXIS,
+    AXIS_VALUES,
     Axis,
     ReportAxisError,
     ReportFilter,
     parse_axis,
     parse_bins,
     parse_filter,
-    resolve_document_coordinates,
+    resolve_axis_values,
 )
 from tracecc.db import ensure_schema
 
@@ -20,7 +19,6 @@ from tracecc.db import ensure_schema
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ("position", POSITION_AXIS),
         ("$.published", Axis("$.published", None)),
         ("$.published:date", Axis("$.published", "date")),
         ("$.issue:category", Axis("$.issue", "category")),
@@ -34,10 +32,15 @@ def test_axes_split_their_type_at_the_last_unquoted_colon(value, expected) -> No
     assert parse_axis(expected.spec) == expected
 
 
-@pytest.mark.parametrize("value", ["$.a:b", "published", "$.a:Date", ""])
+@pytest.mark.parametrize("value", ["$.a:b", "published", "$.a:Date", "", "$.a:position"])
 def test_invalid_axes_are_rejected(value: str) -> None:
     with pytest.raises(ValueError):
         parse_axis(value)
+
+
+def test_position_is_not_an_axis() -> None:
+    with pytest.raises(ValueError, match="omit --axis to use corpus order"):
+        parse_axis("position")
 
 
 @pytest.mark.parametrize(
@@ -79,7 +82,7 @@ def _rows(connection: duckdb.DuckDBPyConnection) -> list[tuple]:
     return connection.execute(
         f"""
         SELECT document_id, precision, status, bin_label, bin_start::DATE::TEXT
-        FROM {DOCUMENT_COORDINATES} ORDER BY position
+        FROM {AXIS_VALUES} ORDER BY position
         """
     ).fetchall()
 
@@ -100,7 +103,7 @@ def test_dates_keep_their_precision_and_are_compared_at_the_bin() -> None:
         ]
     )
 
-    month = resolve_document_coordinates(connection, parse_axis("$.v"), bins="1M")
+    month = resolve_axis_values(connection, parse_axis("$.v"), bins="1M")
 
     assert _rows(connection) == [
         ("d0", "datetime", "usable", "2020-05", "2020-05-01"),
@@ -114,8 +117,8 @@ def test_dates_keep_their_precision_and_are_compared_at_the_bin() -> None:
         ("d8", None, "missing", None, None),
         ("d9", None, "unparseable", None, None),
     ]
-    assert month.kind == "date"
-    assert month.kind_reason == "date (detected): 62% of 8 non-empty values parsed as dates"
+    assert month.metadata_dtype == "date"
+    assert month.dtype_reason == "detected: 62% of 8 non-empty values parsed as dates"
     assert (month.documents, month.usable) == (10, 3)
     assert [(item.reason, item.count, item.examples[0]) for item in month.excluded] == [
         ("missing", 2, ("d7", None)),
@@ -123,11 +126,11 @@ def test_dates_keep_their_precision_and_are_compared_at_the_bin() -> None:
         ("year only", 2, ("d3", "1923")),
     ]
 
-    resolve_document_coordinates(connection, parse_axis("$.v"), bins="3M")
+    resolve_axis_values(connection, parse_axis("$.v"), bins="3M")
     assert [row[3] for row in _rows(connection)[:5]] == [
         "2020-Q2", "2020-Q2", "2020-Q2", None, None
     ]
-    year = resolve_document_coordinates(connection, parse_axis("$.v"), bins="1Y")
+    year = resolve_axis_values(connection, parse_axis("$.v"), bins="1Y")
     assert [row[3] for row in _rows(connection)[:5]] == ["2020", "2020", "2020", "1923", "1924"]
     assert year.usable == 5
     assert [item.reason for item in year.excluded] == ["missing", "unparseable"]
@@ -136,31 +139,33 @@ def test_dates_keep_their_precision_and_are_compared_at_the_bin() -> None:
 def test_mostly_unparseable_paths_are_category_axes() -> None:
     connection = _documents(["2020-01-01", "Delo", "Večer"], **{"a:b": ["1923", "1924", "x"]})
 
-    detected = resolve_document_coordinates(connection, parse_axis("$.v"))
-    assert detected.kind_reason == "category (detected): 33% of 3 non-empty values parsed as dates"
+    detected = resolve_axis_values(connection, parse_axis("$.v"))
+    assert detected.metadata_dtype == "category"
+    assert detected.dtype_reason == "detected: 33% of 3 non-empty values parsed as dates"
     assert detected.analysis_axis.labels == ("2020-01-01", "Delo", "Večer")
-    assert resolve_document_coordinates(
+    assert resolve_axis_values(
         connection, parse_axis("$.v:category")
-    ).kind_reason.startswith("category (forced by :category)")
-    forced = resolve_document_coordinates(connection, parse_axis("$.v:date"))
-    assert forced.kind_reason == "date (forced by :date): 33% of 3 non-empty values parsed as dates"
+    ).dtype_reason.startswith("forced by :category; ")
+    forced = resolve_axis_values(connection, parse_axis("$.v:date"))
+    assert forced.metadata_dtype == "date"
+    assert forced.dtype_reason == "forced by :date; 33% of 3 non-empty values parsed as dates"
     assert forced.usable == 1
     # Year-only values detect as dates; a quoted key may contain ':'.
-    quoted = resolve_document_coordinates(
+    quoted = resolve_axis_values(
         connection, parse_axis('$."a:b"'), bins="1Y"
     )
-    assert (quoted.kind, quoted.usable) == ("date", 2)
+    assert (quoted.metadata_dtype, quoted.usable) == ("date", 2)
 
 
 def test_reports_without_usable_values_stop_clearly() -> None:
     connection = _documents(["1923", "1924"])
 
     with pytest.raises(ReportAxisError, match="No document has a value usable in 3M bins"):
-        resolve_document_coordinates(connection, parse_axis("$.v:date"))
+        resolve_axis_values(connection, parse_axis("$.v:date"))
     with pytest.raises(ReportAxisError, match=r"has a value at \$.missing"):
-        resolve_document_coordinates(connection, parse_axis("$.missing"))
+        resolve_axis_values(connection, parse_axis("$.missing"))
     with pytest.raises(ReportAxisError, match="No document passes the report filters"):
-        resolve_document_coordinates(
+        resolve_axis_values(
             connection, parse_axis("$.v"), filters=[parse_filter("$.v=1999")]
         )
 
@@ -174,7 +179,7 @@ def test_filters_are_equalities_ored_within_and_anded_across() -> None:
     )
 
     def passing(*filters: str) -> list[str]:
-        resolve_document_coordinates(
+        resolve_axis_values(
             connection, parse_axis("$.v"), filters=[parse_filter(item) for item in filters]
         )
         return [row[0] for row in _rows(connection)]
@@ -187,35 +192,36 @@ def test_filters_are_equalities_ored_within_and_anded_across() -> None:
 
 @pytest.mark.parametrize("documents", [1, 3])
 @pytest.mark.parametrize("requested", [None, "20"])
-def test_position_bin_count_is_capped_to_the_integer_span(documents, requested) -> None:
+def test_corpus_order_bin_count_is_capped_to_the_integer_span(documents, requested) -> None:
     connection = _documents([None] * documents)
 
-    coordinates = resolve_document_coordinates(connection, POSITION_AXIS, bins=requested)
+    values = resolve_axis_values(connection, None, bins=requested)
 
-    assert coordinates.bins.count == documents
-    assert coordinates.bins.spec == str(documents)
-    assert coordinates.position_edges == tuple(range(1, documents + 2))
-    assert coordinates.analysis_axis.keys == tuple(range(documents))
-    assert coordinates.analysis_axis.labels == tuple(
+    assert values.bins.count == documents
+    assert values.bins.spec == str(documents)
+    assert values.position_edges == tuple(range(1, documents + 2))
+    assert values.analysis_axis.keys == tuple(range(documents))
+    assert values.analysis_axis.labels == tuple(
         f"position {position}" for position in range(1, documents + 1)
     )
-    assert coordinates.analysis_axis.description == f"{documents} equal-width position bins"
-    assert [row[3] for row in _rows(connection)] == list(coordinates.analysis_axis.labels)
+    assert values.analysis_axis.description == f"{documents} equal-width position bins"
+    assert [row[3] for row in _rows(connection)] == list(values.analysis_axis.labels)
 
 
-def test_position_bins_span_the_documents_passing_the_filters() -> None:
+def test_corpus_order_bins_span_the_documents_passing_the_filters() -> None:
     connection = _documents([None] * 10, source=["x", "y"] * 5)
 
-    everything = resolve_document_coordinates(connection, POSITION_AXIS, bins="4")
-    assert everything.kind == "position"
+    everything = resolve_axis_values(connection, None, bins="4")
+    assert everything.metadata_dtype is None
+    assert everything.axis is None
     assert everything.position_edges == (1, 4, 6, 9, 11)
     assert [row[3] for row in _rows(connection)[:4]] == [
         "positions 1-3", "positions 1-3", "positions 1-3", "positions 4-5"
     ]
     assert everything.source_files == 1
 
-    filtered = resolve_document_coordinates(
-        connection, POSITION_AXIS, bins="2", filters=[parse_filter("$.source=y")]
+    filtered = resolve_axis_values(
+        connection, None, bins="2", filters=[parse_filter("$.source=y")]
     )
     assert filtered.position_edges == (2, 7, 11)
     assert [row[0] for row in _rows(connection)] == ["d1", "d3", "d5", "d7", "d9"]
@@ -234,18 +240,18 @@ def test_position_bins_span_the_documents_passing_the_filters() -> None:
 def test_date_bins_are_anchored_to_the_calendar(spec, keys_labels) -> None:
     connection = _documents([value for value, _label in keys_labels])
 
-    coordinates = resolve_document_coordinates(connection, parse_axis("$.v"), bins=spec)
+    values = resolve_axis_values(connection, parse_axis("$.v"), bins=spec)
 
     assert [row[3] for row in _rows(connection)] == [label for _value, label in keys_labels]
-    assert coordinates.analysis_axis.description == f"{spec} bins"
-    assert coordinates.analysis_axis.labels[0] == keys_labels[0][1]
+    assert values.analysis_axis.description == f"{spec} bins"
+    assert values.analysis_axis.labels[0] == keys_labels[0][1]
 
 
 def test_year_only_values_need_whole_year_bins() -> None:
     connection = _documents(["1923", "1924-05"])
 
-    two_years = resolve_document_coordinates(connection, parse_axis("$.v"), bins="2Y")
-    half_years = resolve_document_coordinates(connection, parse_axis("$.v"), bins="6M")
+    two_years = resolve_axis_values(connection, parse_axis("$.v"), bins="2Y")
+    half_years = resolve_axis_values(connection, parse_axis("$.v"), bins="6M")
 
     assert (two_years.usable, half_years.usable) == (2, 1)
     assert [item.reason for item in half_years.excluded] == ["year only"]
@@ -264,9 +270,9 @@ def test_bins_that_do_not_fit_the_axis_are_errors() -> None:
     connection = _documents(["2020-01-01"])
 
     with pytest.raises(ReportAxisError, match="date axes take a size"):
-        resolve_document_coordinates(connection, parse_axis("$.v"), bins="20")
-    with pytest.raises(ReportAxisError, match="position axes take a count"):
-        resolve_document_coordinates(connection, POSITION_AXIS, bins="3M")
+        resolve_axis_values(connection, parse_axis("$.v"), bins="20")
+    with pytest.raises(ReportAxisError, match=r"corpus order \(no --axis\) takes a count"):
+        resolve_axis_values(connection, None, bins="3M")
     with pytest.raises(ValueError, match="must be a count"):
         parse_bins("weekly")
 
@@ -274,31 +280,31 @@ def test_bins_that_do_not_fit_the_axis_are_errors() -> None:
 def test_category_arrays_are_distinct_memberships_and_share_display_order() -> None:
     connection = _documents([["B", "A", "B", None, ""], "A", 7, None, [], {"x": 1}])
     axis = parse_axis("$.v:category")
-    coordinates = resolve_document_coordinates(connection, axis)
-    assert coordinates.analysis_axis.labels == ("B", "A", "7")
-    assert coordinates.usable == 3
-    assert [(item.reason, item.count) for item in coordinates.excluded] == [
+    values = resolve_axis_values(connection, axis)
+    assert values.analysis_axis.labels == ("B", "A", "7")
+    assert values.usable == 3
+    assert [(item.reason, item.count) for item in values.excluded] == [
         ("invalid category", 1), ("missing", 2)
     ]
     assert connection.execute(
-        "SELECT document_id, bin_label FROM report_document_coordinates "
+        "SELECT document_id, bin_label FROM report_axis_values "
         "WHERE status = 'usable' ORDER BY position, bin"
     ).fetchall() == [("d0", "B"), ("d0", "A"), ("d1", "A"), ("d2", "7")]
-    ordered = resolve_document_coordinates(connection, axis, categories=["7", "A", "B"])
+    ordered = resolve_axis_values(connection, axis, categories=["7", "A", "B"])
     assert ordered.analysis_axis.labels == ("7", "A", "B")
     for categories in (["B", "A"], ["B", "A", "7", "X"], ["B", "B", "7"]):
         with pytest.raises(ReportAxisError, match="every category"):
-            resolve_document_coordinates(connection, axis, categories=categories)
+            resolve_axis_values(connection, axis, categories=categories)
     with pytest.raises(ReportAxisError, match="omit --bins"):
-        resolve_document_coordinates(connection, axis, bins="20")
+        resolve_axis_values(connection, axis, bins="20")
     with pytest.raises(ReportAxisError, match="requires a category axis"):
-        resolve_document_coordinates(connection, POSITION_AXIS, categories=["A"])
+        resolve_axis_values(connection, None, categories=["A"])
 
 
 def test_category_values_are_literal_strings_and_empty_axes_stop() -> None:
     connection = _documents(["['zda']", "zda", True, "  "])
-    coordinates = resolve_document_coordinates(connection, parse_axis("$.v:category"))
-    assert coordinates.analysis_axis.labels == ("['zda']", "zda", "true")
-    assert coordinates.usable == 3
+    values = resolve_axis_values(connection, parse_axis("$.v:category"))
+    assert values.analysis_axis.labels == ("['zda']", "zda", "true")
+    assert values.usable == 3
     with pytest.raises(ReportAxisError, match="usable category"):
-        resolve_document_coordinates(_documents([[], {"a": 1}]), parse_axis("$.v:category"))
+        resolve_axis_values(_documents([[], {"a": 1}]), parse_axis("$.v:category"))
