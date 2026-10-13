@@ -1,0 +1,137 @@
+# Slovene poverty target rules for sPeriodika (historical periodicals, 1797-1914).
+# Use with: tracecc index --targets data/poverty_sl_targets.txt
+# Grammar: see data/ml_kw_targets.txt and the README "Target rules" section.
+#
+# Two layers of concepts over the same occurrences:
+#   - group concepts (poverty_condition, poor_people, ...) for the main
+#     analysis: near-synonyms with the same meaning and similar grammar;
+#   - word concepts (word_ubog, word_revez, ...) for a closer look at single
+#     frequent words.
+# A word can belong to both layers. Vectors are stored per occurrence, so the
+# second layer costs report time, not extra embedding.
+#
+# Rules are surface rules with word-internal wildcards: they tolerate
+# historical spelling, inflection and OCR noise and need no lemmatizer.
+# Counts in brackets are matches in the 1M-sentence sample (sample.csv); the
+# full dataset is about 37 times larger.
+#
+# Left out because they do not occur in the sample (modern terms): materialna
+# stiska, slabi življenjski pogoji, delavska revščina, socialna služba, Zavod
+# za socialno varstvo, centri za socialno delo, socialna varnost, samske
+# matere. Nizki dohodki (2), blagor revnim (1), pomagati ubogim (7) and
+# usmiljenje do revežev (3) are covered by the word families below.
+
+-*
+
+# === Group concepts ==========================================================
+
+# --- Poverty as a condition ---------------------------------------------------
+# revščina (344) and the older spelling revšina (29)
++revščin*:concept=poverty_condition
++revšin*:concept=poverty_condition
+# siromaštvo (109)
++siromašt*:concept=poverty_condition
+# beda (about 640); bedak, bedast and bedarija ("fool", "silly") are not listed
++bed{a,e,i,o,ah,ami,am}:concept=poverty_condition
+# ubožtvo, older word for poverty (about 10)
++ubožtv*:concept=poverty_condition
+
+# --- The poor as people -------------------------------------------------------
+# revež (808)
++revež*:concept=poor_people
+# siromak (358)
++siromak*:concept=poor_people
+# ubožec, ubožica (about 130)
++ubožec:concept=poor_people
++ubožc*:concept=poor_people
++ubožic*:concept=poor_people
+# ubožček, "poor fellow" (about 20)
++ubožček*:concept=poor_people
++ubožčk*:concept=poor_people
++ubožčik*:concept=poor_people
+# berač, beračiti, beraški, beraštvo (771)
++berač*:concept=poor_people
++beraš*:concept=poor_people
+
+# --- Poor as a description ----------------------------------------------------
+# reven, revni, revnejši, revnost (1002)
++revn*:concept=poor_description
+# ubog, ubogi (about 2390); forms of ubogati "to obey" are denied
++ubog*:concept=poor_description
+-ubogat*:concept=poor_description
+-ubogal*:concept=poor_description
+-ubogaj*:concept=poor_description
+-ubogam*:concept=poor_description
+-ubogaš*:concept=poor_description
+-ubogljiv*:concept=poor_description
+# siromašen, siromašni (about 260); siromaštvo is a condition, above
++siromašen:concept=poor_description
++siromašn*:concept=poor_description
+# beden, bedni (about 170)
++beden:concept=poor_description
++bedn*:concept=poor_description
+
+# --- Relief and charity -------------------------------------------------------
+# ubožen, ubožni (zaklad, hiša), ubožnica (about 550)
++ubožen:concept=poor_relief
++ubožn*:concept=poor_relief
+# miloščina, alms (128)
++miloščin*:concept=poor_relief
+# dobrodelnost, dobrodelni (477)
++dobrodel*:concept=poor_relief
+
+# --- Economic hardship --------------------------------------------------------
+# pomanjkanje (980)
++pomanjkanj*:concept=economic_hardship
+# brezposelnost, brezposelni (142)
++brezposel*:concept=economic_hardship
+# životarjenje, životariti (95)
++životar*:concept=economic_hardship
+# gmotne razmere, gmotna stiska, gmotni položaj (107); gmoten alone is too broad
++gmotn* razmer*:concept=economic_hardship
++gmotn* stisk*:concept=economic_hardship
++gmotn* položaj*:concept=economic_hardship
+# nepreskrbljen (49)
++nepreskrb*:concept=economic_hardship
+# draginja, cost of living (509)
++draginj*:concept=economic_hardship
+# ubožati, "to become poor" (about 25)
++ubožal*:concept=economic_hardship
++ubožan*:concept=economic_hardship
++ubožat*:concept=economic_hardship
++ubožav*:concept=economic_hardship
+
+# --- The labour question ------------------------------------------------------
+# delavski razred (7), proletariat (147), stanovanjsko vprašanje (20)
++delavsk* razred*:concept=labour_question
++proletar*:concept=labour_question
++stanovanjsk* vprašanj*:concept=labour_question
+
+# --- Disability (kept apart: more about disability than poverty) -------------
+# invalid, invalidski (166)
++invalid*:concept=disability
+
+# === Word concepts ===========================================================
+
+# ubog (about 2390)
++ubog*:concept=word_ubog
+-ubogat*:concept=word_ubog
+-ubogal*:concept=word_ubog
+-ubogaj*:concept=word_ubog
+-ubogam*:concept=word_ubog
+-ubogaš*:concept=word_ubog
+-ubogljiv*:concept=word_ubog
+
+# revež (808)
++revež*:concept=word_revez
+
+# revščina (373)
++revščin*:concept=word_revscina
++revšin*:concept=word_revscina
+
+# berač (771)
++berač*:concept=word_berac
++beraš*:concept=word_berac
+
+# ubožen, ubožni, ubožnica, ubožec (about 680)
++ubož*:concept=word_ubozen
