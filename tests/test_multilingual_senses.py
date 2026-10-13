@@ -29,8 +29,8 @@ from tracecc.rules import (
     rules_from_lines,
 )
 
-CLEAN_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts/clean_ml_duckdb_fast.py"
-CLEAN_SPEC = importlib.util.spec_from_file_location("clean_ml_duckdb_fast", CLEAN_SCRIPT_PATH)
+CLEAN_SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts/prepare_kwmatch.py"
+CLEAN_SPEC = importlib.util.spec_from_file_location("prepare_kwmatch", CLEAN_SCRIPT_PATH)
 assert CLEAN_SPEC is not None
 ml_clean_script = importlib.util.module_from_spec(CLEAN_SPEC)
 assert CLEAN_SPEC.loader is not None
@@ -105,7 +105,7 @@ def _keyword_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
 
 
 def test_default_target_file_maps_representative_variants() -> None:
-    rule_set = load_target_rules(Path("data/ml_kw_targets.txt"))
+    rule_set = load_target_rules(Path("rules/kwmatch.txt"))
     rules_by_concept = {
         concept: {
             rule.normalized_target
@@ -134,7 +134,7 @@ def test_default_target_file_maps_representative_variants() -> None:
 
 
 def test_default_target_file_denies_novi_sad_as_zda_span() -> None:
-    rule_set = load_target_rules(Path("data/ml_kw_targets.txt"))
+    rule_set = load_target_rules(Path("rules/kwmatch.txt"))
 
     occurrences = resolve_text_occurrences(
         "SAD, SAD-a, SAD-u, SAD-om, SAD-i, SAD-h in SAD-e ostanejo. "
@@ -163,7 +163,7 @@ def test_default_target_file_denies_novi_sad_as_zda_span() -> None:
 
 
 def test_default_target_file_skips_short_vw_acronym() -> None:
-    rule_set = load_target_rules(Path("data/ml_kw_targets.txt"))
+    rule_set = load_target_rules(Path("rules/kwmatch.txt"))
 
     occurrences = resolve_text_occurrences("VW in VW-a ostaneta, vw in vw-a ne.", rule_set)
 
@@ -171,7 +171,7 @@ def test_default_target_file_skips_short_vw_acronym() -> None:
 
 
 def test_default_target_file_excludes_tesla_document_blacklist_variants() -> None:
-    rule_set = load_target_rules(Path("data/ml_kw_targets.txt"))
+    rule_set = load_target_rules(Path("rules/kwmatch.txt"))
 
     standalone_occurrences = resolve_text_occurrences(
         "Tesla in Tesle. Тесла и Тесле.",

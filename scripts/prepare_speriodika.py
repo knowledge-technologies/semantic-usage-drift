@@ -26,7 +26,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-DEFAULT_INPUT = Path("/home/marko/work/sPeriodika/sPeriodika.1.0/speriodika-fixed.xml")
+DEFAULT_INPUT = Path("data/speriodika-fixed.xml")
 DEFAULT_OUTPUT = Path("data/speriodika.parquet")
 BATCH_ROWS = 100_000
 

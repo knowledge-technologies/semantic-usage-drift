@@ -1,4 +1,4 @@
-"""Fast experimental multilingual keyword cleanup with DuckDB regex pushdown."""
+"""Clean the multilingual keyword-match CSV shards into one Parquet file for tracecc ingest."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import duckdb
 
-DEFAULT_OUTPUT = Path("data/ml-kw-match.cleaned.parquet")
+DEFAULT_OUTPUT = Path("data/kwmatch.parquet")
 
 FULLWIDTH_ASCII = "".join(chr(codepoint) for codepoint in range(0xFF01, 0xFF5F))
 ASCII_EQUIVALENTS = "".join(chr(codepoint) for codepoint in range(0x21, 0x7F))

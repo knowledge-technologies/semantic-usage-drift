@@ -2,9 +2,9 @@ REMOTE_SESSION ?= trace-ml-keywords
 REMOTE_LOG ?= out/trace-ml-keywords.log
 
 ML_INPUTS := $(wildcard data/ml-kw-match-*.csv)
-ML_CLEANED ?= data/ml-kw-match.cleaned.parquet
+ML_CLEANED ?= data/kwmatch.parquet
 ML_DB ?= data/ml_keyword_senses.duckdb
-ML_TARGETS ?= data/ml_kw_targets.txt
+ML_TARGETS ?= rules/kwmatch.txt
 ML_MODEL ?= model/focus-v3-pyramid-06-08-s16-nopsl
 ML_BATCH_SIZE ?= 2048
 ML_CONTEXT_RADIUS ?= 64
@@ -77,9 +77,9 @@ remote-ml-run: $(CONTAINER_SIF)
 > echo "Log: $(REMOTE_LOG)"
 .PHONY: remote-ml-run
 
-$(ML_CLEANED): $(ML_INPUTS) scripts/clean_ml_duckdb_fast.py | data
+$(ML_CLEANED): $(ML_INPUTS) scripts/prepare_kwmatch.py | data
 > test -n "$(ML_INPUTS)" || { echo "No data/ml-kw-match-*.csv inputs found"; exit 1; }
-> python scripts/clean_ml_duckdb_fast.py \
+> python scripts/prepare_kwmatch.py \
 >   --input $(ML_INPUTS) \
 >   --output $(ML_CLEANED) \
 >   --threads $(ML_CLEAN_THREADS)

@@ -1,6 +1,6 @@
 # Slovene poverty target rules for sPeriodika (historical periodicals, 1797-1914).
-# Use with: tracecc index --targets data/poverty_sl_targets.txt
-# Grammar: see data/ml_kw_targets.txt and the README "Target rules" section.
+# Use with: tracecc index --targets rules/poverty_sl.txt
+# Grammar: see rules/kwmatch.txt and the README "Target rules" section.
 #
 # Two layers of concepts over the same occurrences:
 #   - group concepts (poverty_condition, poor_people, ...) for the main

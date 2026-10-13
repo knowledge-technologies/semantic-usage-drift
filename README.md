@@ -146,7 +146,7 @@ the runner.
 ## Multilingual workflow
 
 The Make workflow expects source shards named `data/ml-kw-match-*.csv` and target
-rules in `data/ml_kw_targets.txt`.
+rules in `rules/kwmatch.txt`.
 
 ```bash
 make ml-cleaned  # combine and clean source shards
@@ -183,16 +183,16 @@ the embedded representative or its vector.
 
 Generated state defaults to:
 
-- cleaned corpus: `data/ml-kw-match.cleaned.parquet`
+- cleaned corpus: `data/kwmatch.parquet`
 - database: `data/ml_keyword_senses.duckdb`
 - report: `reports/ml_keyword_senses/sense_report.html`
 
 The Make targets run the generic commands; the stages can also be run directly:
 
 ```bash
-tracecc ingest data/ml-kw-match.cleaned.parquet --db data/ml_keyword_senses.duckdb \
+tracecc ingest data/kwmatch.parquet --db data/ml_keyword_senses.duckdb \
   --id-col uuid --title-col title --text-col body
-tracecc index --db data/ml_keyword_senses.duckdb --targets data/ml_kw_targets.txt
+tracecc index --db data/ml_keyword_senses.duckdb --targets rules/kwmatch.txt
 tracecc embed --db data/ml_keyword_senses.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
   --embedding-devices 0,1
 tracecc sense-report --db data/ml_keyword_senses.duckdb --out report.html \
@@ -231,7 +231,7 @@ with `-*` to deny everything and then opts selected forms in:
 Each rule has the form
 `<+|-><target>[:concept=<id>,match=<surface|lemma>,case=<insensitive|sensitive>,scope=<span|document>]`.
 Rules can include files; see the comments and multilingual examples in
-`data/ml_kw_targets.txt`.
+`rules/kwmatch.txt`.
 
 Ending lists in braces list several forms of a word on one line. They expand
 when the file is loaded into one literal rule per form, in place and with the

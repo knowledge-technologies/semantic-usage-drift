@@ -47,7 +47,7 @@ RSYNC_EXCLUDES := \
 	--exclude=docs/ \
 	--exclude=.github/ \
 	--include=data/ \
-	--include=data/*_targets.txt \
+	--include=rules/ \
 	--exclude=data/** \
 	--exclude=slovene-demo/
 
