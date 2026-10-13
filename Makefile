@@ -29,8 +29,7 @@ help:
 >   '  make ml-cleaned     clean multilingual shards into one Parquet file' \
 >   '  make ml-index       ingest and index existing cleaned Parquet into DuckDB' \
 >   '  make ml-embed       embed existing indexed DuckDB occurrences' \
->   '  make ml-report      generate a sense report from deduplicated embeddings' \
->   '  make ml-run         clean, ingest, deduplicate, embed, and report' \
+>   '  make ml-run         clean, ingest, index, embed, and report (skips what is current)' \
 >   '' \
 >   'Common parameters:' \
 >   '  ML_SENSE_BINS=3M ML_SENSE_MAX_SAMPLE=50000' \

@@ -152,8 +152,7 @@ rules in `data/ml_kw_targets.txt`.
 make ml-cleaned  # combine and clean source shards
 make ml-index    # ingest documents and resolve target occurrences
 make ml-embed    # produce contextual occurrence embeddings
-make ml-report   # write the HTML sense report
-make ml-run      # run all of the above
+make ml-run      # all of the above, then write the HTML sense report
 ```
 
 The cleaner drops rows whose published and created dates are more than six

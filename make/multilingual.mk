@@ -121,10 +121,7 @@ $(ML_REPORT_STAMP): $(ML_EMBED_STAMP) $(STATE_DIR)/ml-report.params $(TRACECC_SO
 > python -m tracecc.cli sense-report $(ML_SENSE_REPORT_ARGS)
 > touch $@
 
-ml-report: $(ML_REPORT_STAMP)
-.PHONY: ml-report
-
-ml-run: ml-report
+ml-run: $(ML_REPORT_STAMP)
 .PHONY: ml-run
 
 run-remote-ml: sync-remote
