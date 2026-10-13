@@ -234,3 +234,15 @@ def test_an_invalid_run_file_fails_before_any_step(project) -> None:
     assert result.exit_code == 1
     assert "unknown key typo" in result.output
     assert "[1/5]" not in result.output
+
+
+@pytest.mark.parametrize("name", ["kwmatch", "speriodika-poverty"])
+def test_the_shipped_run_files_are_valid(name, monkeypatch) -> None:
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(root)
+
+    run = load_run_file(Path(f"runs/{name}.toml"))
+
+    assert run.index.rules.is_file()
+    assert run.prepare is not None and Path(run.prepare[1]).is_file()
+    assert str(run.dataset.file) in run.prepare

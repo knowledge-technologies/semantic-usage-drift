@@ -1,0 +1,26 @@
+# Slovene poverty concepts in sPeriodika (historical periodicals, 1797-1914).
+# Run with: tracecc run runs/speriodika-poverty.toml --devices 0
+database = "data/speriodika.duckdb"
+
+[dataset]
+prepare = ["python", "scripts/prepare_speriodika.py",
+           "--input", "data/speriodika-fixed.xml", "--output", "{file}"]
+file = "data/speriodika.parquet"
+id_col = "id"
+text_col = "text"
+
+[index]
+rules = "rules/poverty_sl.txt"
+
+[embed]
+model = "model/focus-v3-pyramid-06-08-s16-nopsl"
+dtype = "bfloat16"
+context_radius = 64
+
+[report]
+out = "reports/speriodika/poverty.html"
+axis = "$.date:date"
+bins = "1Y"
+show_fields = ["$.periodical"]
+filters = []
+title = "sPeriodika poverty"

@@ -1,0 +1,29 @@
+# Multilingual keyword-match sense report.
+# Run with: tracecc run runs/kwmatch.toml --devices 0
+database = "data/kwmatch.duckdb"
+
+[dataset]
+# Cleans the data/ml-kw-match-*.csv shards into one Parquet file.
+prepare = ["python", "scripts/prepare_kwmatch.py", "--output", "{file}"]
+file = "data/kwmatch.parquet"
+id_col = "uuid"
+title_col = "title"
+text_col = "body"
+
+[index]
+rules = "rules/kwmatch.txt"
+
+[embed]
+model = "model/focus-v3-pyramid-06-08-s16-nopsl"
+dtype = "bfloat16"
+context_radius = 64
+
+[report]
+out = "reports/kwmatch/sense_report.html"
+axis = "$.canonical_date:date"
+bins = "3M"
+show_fields = ["$.media_name", "$.language"]
+max_sample = 50000
+context_words = 10
+null_permutations = 100
+title = "Multilingual Sense Report"
