@@ -2,7 +2,7 @@ REMOTE_SESSION ?= trace-ml-keywords
 REMOTE_LOG ?= out/trace-ml-keywords.log
 
 ML_INPUTS := $(wildcard data/ml-kw-match-*.csv)
-ML_CLEANED ?= data/ml-kw-match.duckdb-fast.cleaned.parquet
+ML_CLEANED ?= data/ml-kw-match.cleaned.parquet
 ML_DB ?= data/ml_keyword_senses.duckdb
 ML_TARGETS ?= data/ml_kw_targets.txt
 ML_MODEL ?= model/focus-v3-pyramid-06-08-s16-nopsl
@@ -10,7 +10,7 @@ ML_BATCH_SIZE ?= 2048
 ML_CONTEXT_RADIUS ?= 64
 ML_CLEAN_THREADS ?= 32
 ML_EMBED_THREADS ?= $(ML_CLEAN_THREADS)
-ML_INDEX_WORKERS ?= 1
+ML_INDEX_WORKERS ?= 8
 ML_EMBEDDING_DTYPE ?= bfloat16
 ML_EMBEDDING_DEVICES ?= 0
 ML_REPORT_DIR ?= reports/ml_keyword_senses
@@ -40,7 +40,6 @@ ML_INDEX_SOURCES := \
 	src/tracecc/dedup.py \
 	src/tracecc/db.py \
 	src/tracecc/pipeline_state.py \
-	src/tracecc/target_rules.py \
 	src/tracecc/rules.py \
 	src/tracecc/matcher.py \
 	src/tracecc/indexing.py \
@@ -65,6 +64,11 @@ ML_REPORT_SOURCES := \
 
 ML_RSYNC_EXCLUDES := \
 	--exclude=.git \
+	--exclude=.claude/ \
+	--exclude=.cache/ \
+	--exclude=.agents/ \
+	--exclude=.codex/ \
+	--exclude=.make/ \
 	--exclude=.venv \
 	--exclude=__pycache__/ \
 	--exclude=.pytest_cache/ \
@@ -117,6 +121,8 @@ prepare-remote-dir:
 
 sync-preprocess-to-remote: prepare-remote-dir
 > $(RSYNC) $(RSYNC_REMOTE_FLAGS) $(ML_RSYNC_EXCLUDES) ./ $(REMOTE_HOST):$(REMOTE_DIR)/
+> # Mirror the package exactly so modules deleted locally do not linger remotely.
+> $(RSYNC) $(RSYNC_REMOTE_FLAGS) --delete --exclude=__pycache__/ src/ $(REMOTE_HOST):$(REMOTE_DIR)/src/
 .PHONY: sync-preprocess-to-remote
 
 remote-preprocess: $(PREPROCESS_CONTAINER_SIF)

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import duckdb
 
-DEFAULT_OUTPUT = Path("data/ml-kw-match.duckdb-fast.cleaned.csv")
+DEFAULT_OUTPUT = Path("data/ml-kw-match.cleaned.parquet")
 
 FULLWIDTH_ASCII = "".join(chr(codepoint) for codepoint in range(0xFF01, 0xFF5F))
 ASCII_EQUIVALENTS = "".join(chr(codepoint) for codepoint in range(0x21, 0x7F))

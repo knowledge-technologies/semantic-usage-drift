@@ -184,14 +184,14 @@ the embedded representative or its vector.
 
 Generated state defaults to:
 
-- cleaned corpus: `data/ml-kw-match.duckdb-fast.cleaned.parquet`
+- cleaned corpus: `data/ml-kw-match.cleaned.parquet`
 - database: `data/ml_keyword_senses.duckdb`
 - report: `reports/ml_keyword_senses/sense_report.html`
 
 The Make targets run the generic commands; the stages can also be run directly:
 
 ```bash
-tracecc ingest data/ml-kw-match.duckdb-fast.cleaned.parquet --db data/ml_keyword_senses.duckdb \
+tracecc ingest data/ml-kw-match.cleaned.parquet --db data/ml_keyword_senses.duckdb \
   --id-col uuid --title-col title --text-col body
 tracecc index --db data/ml_keyword_senses.duckdb --targets data/ml_kw_targets.txt
 tracecc embed --db data/ml_keyword_senses.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
