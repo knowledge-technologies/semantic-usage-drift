@@ -34,7 +34,7 @@ help:
 >   'Parameters:' \
 >   '  REMOTE_HOST=$(REMOTE_HOST) REMOTE_DIR=$(REMOTE_DIR)' \
 >   '  REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) DEVICES=$(DEVICES)' \
->   "  RUN_ARGS='--batch-size 2048 --index-workers 8' (more tracecc run flags)" \
+>   "  RUN_ARGS='$(RUN_ARGS)' (server tracecc run flags)" \
 >   '' \
 >   'Put persistent local overrides in .config.mk.'
 .PHONY: help

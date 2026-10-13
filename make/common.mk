@@ -14,11 +14,12 @@ REMOTE_HOST ?= gpu-server.invalid
 REMOTE_DIR ?= $(DIR)
 REMOTE_CUDA_VISIBLE_DEVICES ?= 0
 
-# The run file, its embedding devices (tracecc run --devices) and any other
-# tracecc run flags, such as RUN_ARGS='--batch-size 2048 --index-workers 8'.
+# The run file, its embedding devices (tracecc run --devices) and further
+# tracecc run flags. These targets run on the GPU server, so RUN_ARGS defaults
+# to its throughput settings; local tracecc run keeps the CLI defaults.
 RUN ?=
 DEVICES ?= 0
-RUN_ARGS ?=
+RUN_ARGS ?= --batch-size 2048 --index-workers 8
 RUN_NAME = $(basename $(notdir $(RUN)))
 
 # Sync code, rule files and run files, never corpora, databases, models or

@@ -563,8 +563,9 @@ make remote-run RUN=runs/speriodika-poverty.toml DEVICES=0,1
 
 Variables: `REMOTE_HOST`, `REMOTE_DIR`, `REMOTE_CUDA_VISIBLE_DEVICES` (the GPUs
 visible in the container, default `0`), `DEVICES` (`--devices` after that
-remapping, default `0`) and `RUN_ARGS` (further `tracecc run` flags, for example
-`RUN_ARGS='--batch-size 2048 --index-workers 8'`). `make help` lists them.
+remapping, default `0`) and `RUN_ARGS` (further `tracecc run` flags, default
+`--batch-size 2048 --index-workers 8` for the GPU server; a local `tracecc run`
+keeps the CLI defaults). `make help` lists them.
 Persistent local overrides belong in the untracked `.config.mk` file.
 
 ## Development checks
