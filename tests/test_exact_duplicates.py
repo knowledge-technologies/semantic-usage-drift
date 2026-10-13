@@ -307,6 +307,51 @@ def test_copy_filters_use_metadata_and_keep_the_embedded_passage(tmp_path: Path)
     assert _index_and_embed(connection) == 0
 
 
+def test_corpus_order_axis_source_is_the_first_imported_member_passing_the_filters(
+    tmp_path: Path,
+) -> None:
+    from tracecc.axis import parse_filter
+    from tracecc.inventory.communities import _example_label
+    from tracecc.report_data import sampled_observations
+
+    connection = _connection()
+    _ingest(connection, tmp_path / "corpus.csv", [
+        {"document_id": "a", "text": TEXT, "newspaper": "Daily News", "publisher": "P1"},
+        {"document_id": "b", "text": TEXT, "newspaper": "Weekly Review", "publisher": "P2"},
+        {"document_id": "c", "text": TEXT, "newspaper": "Weekly Review", "publisher": "P3"},
+        {"document_id": "d", "text": OTHER, "newspaper": "Sports", "publisher": "P3"},
+    ])
+    assert _index_and_embed(connection) == 3
+    cases = [
+        ([], "a", 1, True),
+        (["$.newspaper=Weekly Review"], "b", 2, False),
+        (["$.publisher=P3"], "c", 3, False),
+        (["$.newspaper=Daily News,Weekly Review", "$.publisher=P2,P3"], "b", 2, False),
+        (["$.newspaper=Daily News,Weekly Review"], "a", 1, True),
+    ]
+    for filters, axis_source, position, passes in cases:
+        inputs = prepare_report_inputs(
+            connection, filters=[parse_filter(value) for value in filters]
+        )
+        assert inputs.axis is None and inputs.metadata_dtype is None
+        assert connection.execute(
+            "SELECT embedding_document_id, axis_document_id, axis_position, "
+            "embedding_passes_filters, metadata_dtype "
+            "FROM report_observations WHERE concept_id = 'energy'"
+        ).fetchone() == ("a", axis_source, position, passes, None)
+        label = _example_label(
+            sampled_observations(connection, inputs, concept_id="energy", sample_indices=[0])
+            .iloc[0]
+        )
+        if passes:
+            assert label == "position 1"
+        else:
+            assert label.startswith(
+                f"position 1 (group placed position {position} by {axis_source})"
+            )
+            assert "outside the report filters" in label
+
+
 def test_removing_stored_category_restriction_reuses_vectors(tmp_path: Path) -> None:
     from tracecc.pipeline_state import load_step_state, record_step_state
     from tracecc.resolution import CONCEPT_RULES_STEP, ResolutionError, load_concept_rules
