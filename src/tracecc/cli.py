@@ -726,6 +726,49 @@ def write_sense_report(
     typer.echo(f"Wrote {out}")
 
 
+@app.command()
+def run(
+    run_file: Annotated[Path, typer.Argument(help="TOML run file describing the analysis.")],
+    devices: Annotated[
+        str,
+        typer.Option(
+            "--devices",
+            help="Embedding devices, as tracecc embed --embedding-devices "
+            "(comma-separated CUDA ordinals; default: the first available device).",
+        ),
+    ] = "",
+    index_workers: Annotated[
+        int, typer.Option("--index-workers", help="Indexing workers, as tracecc index.")
+    ] = 1,
+    batch_size: Annotated[
+        int, typer.Option("--batch-size", help="Embedding batch size, as tracecc embed.")
+    ] = 16,
+    progress: Annotated[
+        bool,
+        typer.Option("--progress/--no-progress", help="Show progress bars."),
+    ] = True,
+) -> None:
+    """Prepare, ingest, index, embed and report as a run file describes.
+
+    Every step skips work that is already done, and the report is always written.
+    """
+    from tracecc.runfile import load_run_file, run_analysis
+
+    if index_workers <= 0:
+        raise typer.BadParameter("--index-workers must be positive")
+    if batch_size <= 0:
+        raise typer.BadParameter("--batch-size must be positive")
+    spec = _run_step(load_run_file, run_file)
+    _run_step(
+        run_analysis,
+        spec,
+        devices=devices,
+        index_workers=index_workers,
+        batch_size=batch_size,
+        show_progress=progress,
+    )
+
+
 def _score_bar_percent(score: float, top_score: float) -> float:
     if top_score <= 0.0:
         return 0.0

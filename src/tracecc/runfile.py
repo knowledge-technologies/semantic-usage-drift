@@ -1,0 +1,257 @@
+"""TOML run files: one file describes an analysis, and ``tracecc run`` runs it.
+
+Paths in a run file are used as written, so relative paths are relative to the
+current working directory (normally the repository root), not to the file.
+"""
+
+import dataclasses
+import shlex
+import subprocess
+import tomllib
+import types
+import typing
+from dataclasses import MISSING, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import typer
+
+from tracecc.axis import parse_axis, parse_bins, parse_filter
+from tracecc.cli import (
+    DEFAULT_MODEL,
+    EMBEDDING_DTYPES,
+    StepError,
+    embed_database,
+    index_database,
+    ingest_files,
+    write_sense_report,
+)
+
+
+class RunFileError(StepError):
+    """A run file is missing, malformed or has an invalid setting."""
+
+
+# Each section is a dataclass whose fields are exactly the allowed keys; a
+# field without a default is required.
+@dataclass(frozen=True)
+class Dataset:
+    file: Path
+    prepare: list[str] | None = None
+    id_col: str = "document_id"
+    text_col: str = "text"
+    title_col: str | None = None
+
+
+@dataclass(frozen=True)
+class Index:
+    rules: Path
+
+
+@dataclass(frozen=True)
+class Embed:
+    model: str = DEFAULT_MODEL
+    dtype: str = "float32"
+    context_radius: int = 64
+
+
+@dataclass(frozen=True)
+class Report:
+    out: Path
+    axis: str | None = None
+    bins: str | None = None
+    show_fields: list[str] = field(default_factory=list)
+    filters: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)
+    concept: str | None = None
+    max_sample: int = 50000
+    context_words: int = 10
+    null_permutations: int = 100
+    seed: int = 13
+    title: str = "Sense Report"
+
+
+@dataclass(frozen=True)
+class RunFile:
+    path: Path
+    database: Path
+    dataset: Dataset
+    index: Index
+    embed: Embed
+    report: Report
+
+    @property
+    def prepare(self) -> list[str] | None:
+        """The prepare argv with ``{file}`` replaced by ``dataset.file``."""
+        if self.dataset.prepare is None:
+            return None
+        return [part.replace("{file}", str(self.dataset.file)) for part in self.dataset.prepare]
+
+
+SECTIONS = {"dataset": Dataset, "index": Index, "embed": Embed, "report": Report}
+KIND_NAMES = {str: "a string", Path: "a string", int: "an integer", list: "a list of strings"}
+
+
+def _kind(annotation: Any) -> type:
+    """The value kind of a field: str, Path, int or list (of strings)."""
+    union = isinstance(annotation, types.UnionType)
+    for arg in typing.get_args(annotation) if union else (annotation,):
+        origin = typing.get_origin(arg) or arg
+        if origin in KIND_NAMES:
+            return origin
+    raise TypeError(annotation)
+
+
+def _valid(value: object, kind: type) -> bool:
+    if kind is list:
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+    if kind is int:
+        return isinstance(value, int) and not isinstance(value, bool)
+    return isinstance(value, str)
+
+
+def _section(path: Path, name: str, table: dict[str, Any], cls: type) -> Any:
+    fields = {item.name: item for item in dataclasses.fields(cls)}
+    values: dict[str, Any] = {}
+    for key, value in table.items():
+        if key not in fields:
+            raise RunFileError(f"{path}: unknown key {name}.{key}")
+        kind = _kind(fields[key].type)
+        if not _valid(value, kind):
+            raise RunFileError(f"{path}: {name}.{key} must be {KIND_NAMES[kind]}")
+        values[key] = Path(value) if kind is Path else value
+    for key, item in fields.items():
+        required = item.default is MISSING and item.default_factory is MISSING
+        if required and key not in values:
+            raise RunFileError(f"{path}: missing required key {name}.{key}")
+    return cls(**values)
+
+
+def load_run_file(path: Path) -> RunFile:
+    """Read and strictly validate a run file; errors name the offending key."""
+    try:
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+    except FileNotFoundError as error:
+        raise RunFileError(f"run file not found: {path}") from error
+    except tomllib.TOMLDecodeError as error:
+        raise RunFileError(f"{path}: invalid TOML: {error}") from error
+    for key, value in data.items():
+        if key != "database" and key not in SECTIONS:
+            raise RunFileError(f"{path}: unknown key {key}")
+        if key in SECTIONS and not isinstance(value, dict):
+            raise RunFileError(f"{path}: {key} must be a table ([{key}])")
+    if "database" not in data:
+        raise RunFileError(f"{path}: missing required key database")
+    if not isinstance(data["database"], str):
+        raise RunFileError(f"{path}: database must be a string")
+    sections = {
+        name: _section(path, name, data.get(name, {}), cls) for name, cls in SECTIONS.items()
+    }
+    run = RunFile(path=path, database=Path(data["database"]), **sections)
+    if run.dataset.prepare == []:
+        raise RunFileError(f"{path}: dataset.prepare must not be empty")
+    if run.embed.dtype not in EMBEDDING_DTYPES:
+        raise RunFileError(f"{path}: embed.dtype must be one of {', '.join(EMBEDDING_DTYPES)}")
+    # Check the report settings now rather than after a long embedding run.
+    report = run.report
+    for key, minimum in (("max_sample", 1), ("context_words", 0), ("null_permutations", 0)):
+        if getattr(report, key) < minimum:
+            raise RunFileError(f"{path}: report.{key} must be at least {minimum}")
+    for key, parse in (("axis", parse_axis), ("bins", parse_bins)):
+        try:
+            if getattr(report, key) is not None:
+                parse(getattr(report, key))
+        except ValueError as error:
+            raise RunFileError(f"{path}: report.{key}: {error}") from error
+    for value in report.filters:
+        try:
+            parse_filter(value)
+        except ValueError as error:
+            raise RunFileError(f"{path}: report.filters: {error}") from error
+    return run
+
+
+def _report_axis(report: Report) -> dict[str, Any]:
+    return {
+        "axis": None if report.axis is None else parse_axis(report.axis),
+        "bins": None if report.bins is None else parse_bins(report.bins),
+        "filters": [parse_filter(value) for value in report.filters],
+    }
+
+
+def run_analysis(
+    run: RunFile,
+    *,
+    devices: str = "",
+    index_workers: int = 1,
+    batch_size: int = 16,
+    show_progress: bool = True,
+) -> None:
+    """Prepare, ingest, index, embed and report; each step skips work already done."""
+    database, file = run.database, run.dataset.file
+    prepare = run.prepare
+    if prepare is None:
+        typer.echo("[1/5] prepare: skipped (no dataset.prepare)")
+    elif file.exists() or database.exists():
+        typer.echo(f"[1/5] prepare: skipped ({file if file.exists() else database} exists)")
+    else:
+        typer.echo(f"[1/5] prepare: {shlex.join(prepare)}")
+        try:
+            status = subprocess.run(prepare, check=False).returncode
+        except OSError as error:
+            raise StepError(f"prepare could not start: {error}") from error
+        if status != 0:
+            raise StepError(f"prepare exited with status {status}")
+        if not file.exists():
+            raise StepError(f"prepare finished but did not write {file}")
+
+    if file.exists():
+        typer.echo(f"[2/5] ingest: {file} -> {database}")
+        database.parent.mkdir(parents=True, exist_ok=True)
+        ingest_files(
+            [file],
+            database,
+            id_col=run.dataset.id_col,
+            text_col=run.dataset.text_col,
+            title_col=run.dataset.title_col,
+        )
+    elif database.exists():
+        typer.echo(f"[2/5] ingest: skipped ({file} is missing; using the existing {database})")
+    else:
+        raise StepError(
+            f"neither {file} nor {database} exists, and {run.path} has no dataset.prepare"
+        )
+
+    typer.echo(f"[3/5] index: {run.index.rules}")
+    index_database(
+        database, run.index.rules, index_workers=index_workers, show_progress=show_progress
+    )
+
+    typer.echo(f"[4/5] embed: {run.embed.model}")
+    embed_database(
+        database,
+        model=run.embed.model,
+        context_radius=run.embed.context_radius,
+        embedding_dtype=run.embed.dtype,
+        batch_size=batch_size,
+        embedding_devices=devices,
+        show_progress=show_progress,
+    )
+
+    report = run.report
+    typer.echo(f"[5/5] report: {report.out}")
+    write_sense_report(
+        database,
+        report.out,
+        **_report_axis(report),
+        categories=report.categories,
+        concept=report.concept,
+        max_sample=report.max_sample,
+        context_words=report.context_words,
+        null_permutations=report.null_permutations,
+        seed=report.seed,
+        title=report.title,
+        targets=run.index.rules,
+        show_fields=report.show_fields,
+    )

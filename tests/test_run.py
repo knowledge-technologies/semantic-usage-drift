@@ -1,0 +1,236 @@
+import hashlib
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+from refactor_fixture import CORPUS, TARGETS
+from typer.testing import CliRunner
+
+from tracecc.cli import app
+from tracecc.runfile import RunFileError, load_run_file
+
+RUN_TOML = """\
+database = "data/fixture.duckdb"
+
+[dataset]
+file = "data/corpus.csv"
+id_col = "document_id"
+text_col = "text"
+
+[index]
+rules = "rules/targets.txt"
+
+[embed]
+model = "fake-model"
+context_radius = 32
+
+[report]
+out = "reports/fixture.html"
+axis = "$.timestamp:date"
+bins = "3M"
+show_fields = ["$.source"]
+null_permutations = 0
+title = "Fixture run"
+"""
+
+
+class FakeTransformerSpanEmbedder:
+    """Stands in for the transformer: a vector derived from each context's text."""
+
+    instances = 0
+
+    def __init__(self, model_name: str, **kwargs: object) -> None:
+        FakeTransformerSpanEmbedder.instances += 1
+
+    def encode(self, contexts):
+        vectors = []
+        for context in contexts:
+            digest = hashlib.sha256(context.text.encode("utf-8")).digest()
+            vectors.append([byte / 255.0 + 0.01 for byte in digest])
+        return vectors, [None] * len(contexts)
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    """A working directory with a run file, a corpus, rules and a fake embedder."""
+    import tracecc.embeddings
+
+    monkeypatch.setattr(tracecc.embeddings, "TransformerSpanEmbedder", FakeTransformerSpanEmbedder)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "rules").mkdir()
+    (tmp_path / "runs").mkdir()
+    shutil.copy(CORPUS, tmp_path / "data/corpus.csv")
+    shutil.copy(TARGETS, tmp_path / "rules/targets.txt")
+    (tmp_path / "runs/fixture.toml").write_text(RUN_TOML, encoding="utf-8")
+    return tmp_path
+
+
+def _write_run(directory: Path, text: str) -> Path:
+    path = directory / "run.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _run(*args: str):
+    return CliRunner().invoke(app, ["run", "runs/fixture.toml", "--no-progress", *args])
+
+
+def test_a_valid_run_file_fills_defaults_and_keeps_relative_paths(tmp_path) -> None:
+    run = load_run_file(_write_run(tmp_path, RUN_TOML))
+
+    # Relative paths stay relative to the working directory, not the run file.
+    assert run.database == Path("data/fixture.duckdb")
+    assert run.dataset.file == Path("data/corpus.csv")
+    assert run.index.rules == Path("rules/targets.txt")
+    assert run.report.out == Path("reports/fixture.html")
+    assert run.dataset.title_col is None
+    assert run.prepare is None
+    assert run.embed.dtype == "float32"
+    assert run.embed.context_radius == 32
+    assert run.report.max_sample == 50000
+    assert run.report.show_fields == ["$.source"]
+    assert run.report.filters == []
+
+
+def test_prepare_substitutes_the_dataset_file(tmp_path) -> None:
+    text = RUN_TOML.replace(
+        'file = "data/corpus.csv"',
+        'file = "data/corpus.csv"\n'
+        'prepare = ["python", "prep.py", "--output", "{file}", "--out={file}", "{other}"]',
+    )
+
+    run = load_run_file(_write_run(tmp_path, text))
+
+    assert run.prepare == [
+        "python", "prep.py", "--output", "data/corpus.csv", "--out=data/corpus.csv", "{other}"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ('text_col = "text"', 'text_col = "text"\ntext_column = "body"',
+         "unknown key dataset.text_column"),
+        ('database = "data/fixture.duckdb"', 'database = "x.duckdb"\ndatabse = "y"',
+         "unknown key databse"),
+        ("[embed]", "[embedding]", "unknown key embedding"),
+        ("context_radius = 32", 'context_radius = "32"', "embed.context_radius must be an integer"),
+        ("null_permutations = 0", "null_permutations = true",
+         "report.null_permutations must be an integer"),
+        ('show_fields = ["$.source"]', 'show_fields = "$.source"',
+         "report.show_fields must be a list of strings"),
+        ('rules = "rules/targets.txt"', "rules = 3", "index.rules must be a string"),
+        ('rules = "rules/targets.txt"', "", "missing required key index.rules"),
+        ('model = "fake-model"', 'dtype = "int8"', "embed.dtype must be one of"),
+        ('bins = "3M"', 'bins = "3 months"', "report.bins: Bins '3 months' must be"),
+        ("null_permutations = 0", "null_permutations = -1",
+         "report.null_permutations must be at least 0"),
+    ],
+)
+def test_invalid_run_files_name_the_key(tmp_path, old, new, message) -> None:
+    assert old in RUN_TOML
+    with pytest.raises(RunFileError, match=message.replace("$", r"\$")):
+        load_run_file(_write_run(tmp_path, RUN_TOML.replace(old, new)))
+
+
+def test_run_writes_the_report_and_a_second_run_does_no_new_work(project) -> None:
+    first = _run()
+
+    assert first.exit_code == 0, first.output
+    for step in ["[1/5] prepare: skipped", "[2/5] ingest", "[3/5] index", "[4/5] embed",
+                 "[5/5] report"]:
+        assert step in first.output
+    assert "Ingested 30 documents" in first.output
+    assert "Indexed 0 new occurrences" not in first.output
+    assert "Embedded 0 occurrences" not in first.output
+    report = project / "reports/fixture.html"
+    assert "<title>Fixture run</title>" in report.read_text(encoding="utf-8")
+
+    report.unlink()
+    second = _run("--devices", "cpu", "--batch-size", "4")
+
+    assert second.exit_code == 0, second.output
+    assert "already complete" in second.output
+    assert "Indexed 0 new occurrences" in second.output
+    assert "Embedded 0 occurrences" in second.output
+    assert report.exists()
+
+
+def test_prepare_runs_only_when_neither_file_nor_database_exists(project) -> None:
+    corpus = project / "data/corpus.csv"
+    source = project / "source.csv"
+    corpus.rename(source)
+    (project / "prep.py").write_text(
+        "import shutil, sys\nprint('preparing')\nshutil.copy('source.csv', sys.argv[1])\n",
+        encoding="utf-8",
+    )
+    run_file = project / "runs/fixture.toml"
+    run_file.write_text(
+        RUN_TOML.replace(
+            'file = "data/corpus.csv"',
+            f'file = "data/corpus.csv"\nprepare = ["{Path(sys.executable).as_posix()}", '
+            '"prep.py", "{file}"]',
+        ),
+        encoding="utf-8",
+    )
+
+    prepared = _run()
+    assert prepared.exit_code == 0, prepared.output
+    assert "[1/5] prepare: " in prepared.output and "prep.py data/corpus.csv" in prepared.output
+    assert corpus.exists()
+
+    # A copied database without the raw data: no prepare, no ingest, the rest runs.
+    corpus.unlink()
+    (project / "reports/fixture.html").unlink()
+    copied = _run()
+
+    assert copied.exit_code == 0, copied.output
+    assert "[1/5] prepare: skipped (data/fixture.duckdb exists)" in copied.output
+    assert "[2/5] ingest: skipped (data/corpus.csv is missing" in copied.output
+    assert not corpus.exists()
+    assert "Indexed 0 new occurrences" in copied.output
+    assert "Embedded 0 occurrences" in copied.output
+    assert (project / "reports/fixture.html").exists()
+
+
+def test_a_failing_prepare_stops_the_run(project) -> None:
+    (project / "data/corpus.csv").unlink()
+    (project / "runs/fixture.toml").write_text(
+        RUN_TOML.replace(
+            'file = "data/corpus.csv"',
+            f'file = "data/corpus.csv"\nprepare = ["{Path(sys.executable).as_posix()}", '
+            '"-c", "pass"]',
+        ),
+        encoding="utf-8",
+    )
+
+    result = _run()
+
+    assert result.exit_code == 1
+    assert "prepare finished but did not write data/corpus.csv" in result.output
+    assert not (project / "data/fixture.duckdb").exists()
+
+
+def test_missing_file_and_database_without_prepare_is_a_clear_error(project) -> None:
+    (project / "data/corpus.csv").unlink()
+
+    result = _run()
+
+    assert result.exit_code == 1
+    assert (
+        "Error: neither data/corpus.csv nor data/fixture.duckdb exists, "
+        "and runs/fixture.toml has no dataset.prepare"
+    ) in result.output
+    assert "[3/5]" not in result.output
+
+
+def test_an_invalid_run_file_fails_before_any_step(project) -> None:
+    (project / "runs/fixture.toml").write_text("typo = 1\n" + RUN_TOML, encoding="utf-8")
+
+    result = _run()
+
+    assert result.exit_code == 1
+    assert "unknown key typo" in result.output
+    assert "[1/5]" not in result.output
