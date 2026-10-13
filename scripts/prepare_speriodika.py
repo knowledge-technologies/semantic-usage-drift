@@ -8,7 +8,8 @@ Low-quality OCR paragraphs and empty paragraphs are dropped.
 The file is read line by line: in this vertical XML every tag and every token
 sits on its own line, so no XML parser or whole-file tree is needed.
 
-Ingest the result with:
+``tracecc run runs/speriodika-poverty.toml`` runs this script when needed;
+the result can also be ingested directly:
     tracecc ingest data/speriodika.parquet --db data/speriodika.duckdb \
         --id-col id --text-col text
 """

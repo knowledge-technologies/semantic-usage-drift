@@ -357,7 +357,7 @@ Decisions:
   later maintenance command that reorders positions by a field, after which
   corpus order follows it.
 - The axis is a report setting only: ingestion stores no default. Callers that
-  want a date axis (Make, the Slovene demo) pass `--axis`. Record the effective
+  want a date axis (run files, the Slovene demo) pass an axis. Record the effective
   axis in the report summary. Never infer an axis from available metadata
   keys.
 - When a date needs extra rules (for example multilingual "published, else
@@ -404,8 +404,8 @@ Dates:
   give calendar-aligned bins (3M = quarters, 6M = half-years) and `2Y` gives
   2018-2019, 2020-2021, and so on. Bins never shift with filters or data. For
   corpus order it is a plain count (default 20). A size that does not fit the
-  axis is an error. It replaces `--ranking-bin` and `--position-bins`; Make's
-  variable becomes `ML_SENSE_BINS`. It changes results (scores, group dating,
+  axis is an error. It replaces `--ranking-bin` and `--position-bins`; run files
+  set it as `report.bins`. It changes results (scores, group dating,
   exclusions), not only the plots.
 - The finest bin is a month, and smoothing is monthly instead of the earlier
   28-day rolling window over daily counts. Values are compared at the report's
@@ -495,17 +495,18 @@ Work in the `inventory` package and `cli.py`.
 ## 5. Existing workflows and database transition
 
 - The multilingual pipeline is one user of the core (preparatory step 7): its
-  cleaner (`scripts/clean_ml_duckdb_fast.py`) prepares one Parquet file, and
-  Make runs the generic `tracecc ingest`, `index`, `embed`, and
-  `sense-report` commands on it. There is no multilingual adapter or runner.
+  preparation script (`scripts/prepare_kwmatch.py`) writes one Parquet file, and
+  the run file `runs/kwmatch.toml` drives `tracecc run`, which calls the same
+  code as `tracecc ingest`, `index`, `embed`, and `sense-report`. There is no
+  multilingual adapter, and Make has no dataset-specific rules.
 - The cleaner keeps its dataset rules: text normalization and dropping rows
   whose complete published and created dates differ by more than six calendar
   months. In the core change it also writes `canonical_date` (published, else
-  created, as today); Make passes `--axis '$.canonical_date:date'` to
+  created, as today); the run file sets `axis = "$.canonical_date:date"` for
   reports. Different rules mean
   re-running the cleaner and re-importing. The core has no date-quality rule.
-- Update Make targets, the Slovene demo, and documentation to pass report
-  settings (axis, filters, show fields) explicitly.
+- Run files, the Slovene demo, and documentation pass report settings (axis,
+  filters, show fields) explicitly.
 - No schema conversion. Existing databases are rebuilt from source with the new
   code, which re-embeds them. Porting a specific database, for example the
   global-warming one, is a one-off script for that database, outside the

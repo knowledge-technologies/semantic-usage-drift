@@ -116,13 +116,17 @@ The core package lives under `src/tracecc`:
 - `pipeline_state.py` records stable hashes of input and model configuration so a
   run can report whether an indexing or embedding stage is current.
 - `cli.py` provides the installed `tracecc` commands, the only pipeline entry
-  points: `ingest`, `index`, `embed` and `sense-report`. The core assumes only a
+  points: `ingest`, `index`, `embed`, `sense-report` and `run`. Each command
+  body is a plain function (`ingest_files`, `index_database`, `embed_database`,
+  `write_sense_report`) that `run` shares. The core assumes only a
   document ID and text, plus an optional title; every other field (dates,
-  categories, displayed metadata) is named by the caller. The multilingual Make
-  workflow is an ordinary user of these commands.
+  categories, displayed metadata) is named by the caller.
+- `runfile.py` reads and validates TOML run files and runs their steps for
+  `tracecc run`.
 
-Supporting Python programs under `scripts/` provide the high-throughput DuckDB
-cleaner, cleaning audits, and output comparisons. The
+Supporting Python programs under `scripts/` prepare datasets
+(`prepare_kwmatch.py`, the high-throughput DuckDB keyword-match cleaner, and
+`prepare_speriodika.py`) and provide cleaning audits and output comparisons. The
 `slovene-demo/trace_word_usage_report.py` program fuzzy-matches inflected forms in
 the 1997/2018 Slovene word-usage dataset, runs the same occurrence pipeline, and
 writes an HTML comparison report.
@@ -143,67 +147,129 @@ weights for the configured model under
 `model/focus-v3-pyramid-06-08-s16-nopsl/`, or pass another local model path to
 the runner.
 
-## Multilingual workflow
+## Run files
 
-The Make workflow expects source shards named `data/ml-kw-match-*.csv` and target
-rules in `rules/kwmatch.txt`.
+An analysis is described by one TOML run file under `runs/`, and one command runs
+it:
 
 ```bash
-make ml-cleaned  # combine and clean source shards
-make ml-index    # ingest documents and resolve target occurrences
-make ml-embed    # produce contextual occurrence embeddings
-make ml-run      # all of the above, then write the HTML sense report
+tracecc run runs/kwmatch.toml --devices 0
+tracecc run runs/speriodika-poverty.toml --devices 0,1
 ```
 
-The cleaner drops rows whose published and created dates are more than six
-months apart and adds `canonical_date` (published, else created). The report
-target passes `--axis '$.canonical_date:date'`.
+The repository layout separates what is tracked from what is not:
 
-Important defaults can be overridden on the command line or in `.config.mk`:
+- `rules/`: target rule files (tracked), such as `rules/kwmatch.txt` and
+  `rules/poverty_sl.txt`;
+- `runs/`: run files (tracked), one per analysis;
+- `data/`: corpora, prepared files and DuckDB databases (not synced, mostly
+  untracked);
+- `scripts/`: dataset preparation scripts, such as `scripts/prepare_kwmatch.py`
+  and `scripts/prepare_speriodika.py`.
 
-```make
-ML_MODEL = /path/to/local/model
-ML_INDEX_WORKERS = 1
-ML_EMBEDDING_DEVICES = 0,1
-ML_BATCH_SIZE = 512
-ML_SENSE_MAX_SAMPLE = 50000
-ML_SENSE_BINS = 3M
+A run file:
+
+```toml
+database = "data/speriodika.duckdb"
+
+[dataset]
+prepare  = ["python", "scripts/prepare_speriodika.py",
+            "--input", "data/speriodika-fixed.xml", "--output", "{file}"]
+file     = "data/speriodika.parquet"
+id_col   = "id"
+text_col = "text"
+
+[index]
+rules = "rules/poverty_sl.txt"
+
+[embed]
+model = "model/focus-v3-pyramid-06-08-s16-nopsl"
+dtype = "bfloat16"
+context_radius = 64
+
+[report]
+out   = "reports/speriodika/poverty.html"
+axis  = "$.date:date"
+bins  = "1Y"
+show_fields = ["$.periodical"]
+filters     = []
+title = "sPeriodika poverty"
 ```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `database` | required | DuckDB database |
+| `dataset.file` | required | the ingested file (Parquet, CSV or JSON lines) |
+| `dataset.prepare` | none | command (argv list, no shell) that writes `file`; `{file}` is replaced with `dataset.file` |
+| `dataset.id_col`, `text_col`, `title_col` | `document_id`, `text`, none | as `tracecc ingest --id-col/--text-col/--title-col` |
+| `index.rules` | required | target rule file |
+| `embed.model`, `dtype`, `context_radius` | CLI defaults | as `tracecc embed --model/--embedding-dtype/--context-radius` |
+| `report.out` | required | report HTML path |
+| `report.axis`, `bins`, `concept`, `title`, `seed` | CLI defaults | as the `tracecc sense-report` options |
+| `report.show_fields`, `filters`, `categories` | empty | lists; one `--show-field`/`--filter` per element, categories in display order |
+| `report.max_sample`, `context_words`, `null_permutations` | 50000, 10, 100 | as the `tracecc sense-report` options |
+
+The file is validated before anything runs: unknown keys (typos) and values of the
+wrong type are errors naming the key. Relative paths are relative to the current
+working directory (the repository root), not to the run file.
+
+`tracecc run` runs five steps and stops with a non-zero status at the first
+failure:
+
+1. **prepare**: only when `dataset.prepare` is given and neither `dataset.file`
+   nor `database` exists; the command must then write `dataset.file`;
+2. **ingest** `dataset.file`, a no-op when it is unchanged. When the file is
+   missing but the database exists, ingest is skipped: this is the case of a
+   database copied to the GPU server without the raw data. When both are missing
+   and there is no `prepare`, the run stops;
+3. **index** with `index.rules`, scanning only new documents or patterns;
+4. **embed**, encoding only missing vectors;
+5. **report**, always written, resolving concepts with this run's rules.
+
+Settings that do not change results are flags of `tracecc run`, not run-file keys:
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--devices` | first available | embedding devices, as `tracecc embed --embedding-devices` (e.g. `0,1`) |
+| `--index-workers` | 1 | indexing workers, as `tracecc index --index-workers` |
+| `--batch-size` | 16 | embedding batch size; GPUs want much more, e.g. 2048 |
+| `--progress/--no-progress` | on | progress bars |
 
 Indexing defaults to one worker and runs in the main process. This avoids sending
 every document body to a process pool. If indexing is still a bottleneck, compare
-two to four workers on your corpus before increasing `ML_INDEX_WORKERS` further.
+two to four workers on your corpus before increasing `--index-workers` further.
+
+The keyword-match preparation (`scripts/prepare_kwmatch.py`) reads the
+`data/ml-kw-match-*.csv` shards, drops rows whose published and created dates are
+more than six months apart and adds `canonical_date` (published, else created),
+which `runs/kwmatch.toml` uses as its axis.
 
 Concepts are detected from text rules only. Metadata such as newspaper,
-publisher, or language can be selected at report time with `--filter`, for
-example `--filter '$.media_name=Daily News,Weekly Review'`. Several values within
+publisher, or language can be selected at report time with filters, for
+example `filters = ["$.media_name=Daily News,Weekly Review"]` or
+`--filter '$.media_name=Daily News,Weekly Review'`. Several values within
 one filter are OR-ed; separate filters are AND-ed. A native JSON array matches
 when one element equals a requested value. Changing report filters never changes
 the embedded representative or its vector.
 
-Generated state defaults to:
-
-- cleaned corpus: `data/kwmatch.parquet`
-- database: `data/ml_keyword_senses.duckdb`
-- report: `reports/ml_keyword_senses/sense_report.html`
-
-The Make targets run the generic commands; the stages can also be run directly:
+`tracecc run` calls the same code as the individual commands, which can also be
+run directly:
 
 ```bash
-tracecc ingest data/kwmatch.parquet --db data/ml_keyword_senses.duckdb \
+tracecc ingest data/kwmatch.parquet --db data/kwmatch.duckdb \
   --id-col uuid --title-col title --text-col body
-tracecc index --db data/ml_keyword_senses.duckdb --targets rules/kwmatch.txt
-tracecc embed --db data/ml_keyword_senses.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
+tracecc index --db data/kwmatch.duckdb --targets rules/kwmatch.txt
+tracecc embed --db data/kwmatch.duckdb --model model/focus-v3-pyramid-06-08-s16-nopsl \
   --embedding-devices 0,1
-tracecc sense-report --db data/ml_keyword_senses.duckdb --out report.html \
-  --axis '$.canonical_date:date' \
+tracecc sense-report --db data/kwmatch.duckdb --out report.html \
+  --targets rules/kwmatch.txt --axis '$.canonical_date:date' \
   --show-field '$.media_name' --show-field '$.language'
 ```
 
 Ordinary runs preserve the database and reconcile changes. An import is
 resumable; after an interruption, rerun with the same inputs to continue, or pass
-`--restart` to discard it and import other inputs. Delete the database file only
-when you explicitly want to reconstruct it completely.
+`--restart` to `tracecc ingest` to discard it and import other inputs. Delete the
+database file only when you explicitly want to reconstruct it completely.
 Embedding runs reuse existing vectors when the model and context-window settings
 are unchanged, and encode only missing or incompatible canonical occurrences.
 Changing the GPU list or switching between one and multiple GPUs preserves cached
@@ -356,6 +422,7 @@ tracecc index --db trace.duckdb --targets targets.txt
 tracecc embed --db trace.duckdb --model /path/to/model
 tracecc sense-report --db trace.duckdb --out reports/sense_report.html \
   --axis '$.published:date'
+tracecc run runs/kwmatch.toml --devices 0
 ```
 
 `--title-col` names an optional title column, which is model input like the text.
@@ -473,11 +540,32 @@ synced code changes need no rebuild (Make rebuilds the image when
 
 ```bash
 apptainer build out/trace.sif container.def
-apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif make ml-run
+apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif tracecc run runs/kwmatch.toml --devices 0
 ```
 
-The remote targets and site-specific defaults are listed by `make help`. Persistent
-local overrides belong in the untracked `.config.mk` file.
+Make has no dataset-specific rules; it only moves run files to the GPU server and
+starts them there:
+
+```bash
+make remote-run RUN=runs/speriodika-poverty.toml DEVICES=0,1
+```
+
+- `make remote-sync` sends the code, `rules/` and `runs/` to
+  `REMOTE_HOST:REMOTE_DIR`, never `data/`, databases, corpora, models, reports or
+  local state. Copy the data, database and model to the server separately; a
+  copied database without its raw data file is enough for `tracecc run`.
+- `make remote-run RUN=runs/x.toml` (local) syncs, then runs `make tmux-run` on
+  the server over ssh.
+- `make tmux-run RUN=runs/x.toml` (server) builds the container if needed and
+  starts `tracecc run $(RUN) --devices $(DEVICES)` inside it, in a tmux session
+  named after the run file stem (`x`), logging to `out/x.log`. It refuses to
+  start when that session already exists.
+
+Variables: `REMOTE_HOST`, `REMOTE_DIR`, `REMOTE_CUDA_VISIBLE_DEVICES` (the GPUs
+visible in the container, default `0`), `DEVICES` (`--devices` after that
+remapping, default `0`) and `RUN_ARGS` (further `tracecc run` flags, for example
+`RUN_ARGS='--batch-size 2048 --index-workers 8'`). `make help` lists them.
+Persistent local overrides belong in the untracked `.config.mk` file.
 
 ## Development checks
 
