@@ -7,26 +7,24 @@ import pytest
 
 import tracecc.matcher as target_rules
 from tracecc.db import ensure_schema
+from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
 from tracecc.matcher import (
     SurfaceAllow,
     _iter_phrase_spans,
     _surface_target_regex,
     compile_matcher,
+    resolve_text_occurrences,
 )
 from tracecc.occurrences import scan_patterns
 from tracecc.resolution import resolve_concepts
 from tracecc.rules import (
     EXPANSION_LIMIT,
+    TargetRuleError,
     TargetRuleWarning,
     escape_target,
-)
-from tracecc.target_rules import (
-    TargetRuleError,
     load_target_rules,
-    resolve_text_occurrences,
     rules_from_lines,
-    run_occurrence_indexing_pipeline,
 )
 
 

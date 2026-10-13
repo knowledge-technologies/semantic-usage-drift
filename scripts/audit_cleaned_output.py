@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pandas as pd
 
+from tracecc.matcher import resolve_text_occurrences
 from tracecc.progress import progress_iter
-from tracecc.target_rules import load_target_rules, resolve_text_occurrences
+from tracecc.rules import load_target_rules
 
 DEFAULT_COLUMNS = ("title", "body")
 

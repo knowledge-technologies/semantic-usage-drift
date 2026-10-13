@@ -1313,12 +1313,6 @@ def _prepare_embedding_selection(
     warn_if_import_incomplete(connection)
     previous = load_step_state(connection, step_name="occurrence-embedding-cache")
     previous_config = dict(previous.config) if previous is not None else None
-    if previous_config is not None:
-        # Older cache states included the GPU list. Ignore it during migration
-        # too, so changing devices does not require a one-time full rebuild.
-        previous_config["pipeline_config"] = _embedding_recipe_config(
-            previous_config.get("pipeline_config", {})
-        )
     retain = not force and previous_config is not None and previous_config == dict(config)
     ensure_concept_occurrences(connection)
     connection.execute(

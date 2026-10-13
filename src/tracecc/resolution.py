@@ -278,11 +278,6 @@ def load_concept_rules(
     if stored is None:
         raise ResolutionError("no concept rules are stored; run occurrence indexing first")
     config = stored.config
-    if config.get("category_field") is not None or config.get("restrict_to_categories"):
-        raise ResolutionError(
-            "stored rules restrict concepts by metadata, which is no longer supported; "
-            "rerun tracecc index"
-        )
     return (
         TargetRuleSet.from_config(config["rules"]),
         config.get("language"),

@@ -71,10 +71,6 @@ def axis_spec(axis: Axis | None) -> str:
 def parse_axis(value: str) -> Axis:
     """Parse ``PATH[:date|:category]``; corpus order is the absence of an axis."""
     text = value.strip()
-    if text == "position":
-        raise ValueError(
-            "'position' is not an axis: omit --axis to use corpus order (ingestion position)"
-        )
     path, metadata_dtype = text, None
     split = _last_unquoted(text, ":")
     if split is not None:

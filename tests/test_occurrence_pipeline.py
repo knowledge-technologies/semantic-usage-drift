@@ -31,7 +31,7 @@ from tracecc.pipeline_state import (
 )
 from tracecc.report_data import prepare_report_inputs, sample_occurrence_contexts
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
-from tracecc.target_rules import (
+from tracecc.rules import (
     TargetRuleSet,
     rules_from_lines,
     target_rules_config,
@@ -1241,7 +1241,7 @@ def test_mwe_occurrences_can_be_filtered_with_target_rules(
 
 
 @pytest.mark.parametrize("prepared_windows", [False, True])
-def test_embedding_device_changes_reuse_vectors_including_legacy_cache(
+def test_embedding_device_changes_reuse_vectors(
     tmp_path, monkeypatch, prepared_windows,
 ):
     db_path = tmp_path / "devices.duckdb"
@@ -1262,10 +1262,6 @@ def test_embedding_device_changes_reuse_vectors_including_legacy_cache(
     state = load_step_state(connection, step_name="occurrence-embedding-cache")
     assert state is not None
     assert "embedding_devices" not in state.config["pipeline_config"]
-    # Simulate a database written before devices were excluded from the cache.
-    legacy_config = state.config
-    legacy_config["pipeline_config"]["embedding_devices"] = ["cuda:0"]
-    record_step_state(connection, step_name="occurrence-embedding-cache", config=legacy_config)
     record_step_state(connection, step_name="occurrence-embedding", config=config)
     revised = {"model": "fake", "embedding_devices": ["cuda:0", "cuda:1"]}
     assert step_state_status(

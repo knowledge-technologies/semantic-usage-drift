@@ -1,4 +1,3 @@
-import pytest
 from typer.testing import CliRunner
 
 from tracecc.cli import app
@@ -189,36 +188,6 @@ def test_embedding_device_names_normalize_cuda_ordinals() -> None:
     assert embedding_device_names("") == []
 
 
-@pytest.mark.parametrize("legacy", [
-    {"category_field": "$.categories"},
-    {"restrict_to_categories": True},
-    {"restrict_to_categories": True, "category_field": None},
-])
-def test_legacy_category_restriction_requires_reindexing(tmp_path, legacy) -> None:
-    import duckdb
-    import pytest
-
-    from tracecc.db import ensure_schema
-    from tracecc.pipeline_state import record_step_state
-    from tracecc.resolution import CONCEPT_RULES_STEP, ResolutionError, load_concept_rules
-    from tracecc.rules import rules_from_lines
-
-    connection = duckdb.connect(":memory:")
-    ensure_schema(connection)
-    record_step_state(
-        connection,
-        step_name=CONCEPT_RULES_STEP,
-        config={
-            "rules": rules_from_lines(["+a:concept=a"]).as_config(),
-            "language": None,
-            **legacy,
-        },
-    )
-
-    with pytest.raises(ResolutionError, match="rerun tracecc index"):
-        load_concept_rules(connection)
-
-
 def test_sense_report_states_its_axis_filters_and_exclusions(tmp_path) -> None:
     import duckdb
     from refactor_fixture import build_fixture_database
@@ -288,43 +257,3 @@ def test_corpus_order_sense_report_uses_position_bins_and_warns_about_files(tmp_
     assert position.exit_code == 2
     assert "omit --axis to use corpus order" in position.output
 
-
-@pytest.mark.parametrize("command", ["embed", "sense-report"])
-def test_cli_rejects_stored_metadata_restrictions_before_loading_a_model(
-    tmp_path, monkeypatch, command
-) -> None:
-    import duckdb
-
-    import tracecc.embeddings as embeddings
-    from tracecc.db import ensure_schema
-    from tracecc.indexing import run_occurrence_indexing_pipeline
-    from tracecc.pipeline_state import load_step_state, record_step_state
-    from tracecc.resolution import CONCEPT_RULES_STEP
-    from tracecc.rules import rules_from_lines
-
-    db = tmp_path / "restricted.duckdb"
-    connection = duckdb.connect(str(db))
-    ensure_schema(connection)
-    connection.execute(
-        "INSERT INTO documents(document_id, body, source_file) VALUES ('a', 'climate', 'test')"
-    )
-    run_occurrence_indexing_pipeline(
-        connection, rules_from_lines(["-*", "+climate:concept=climate"])
-    )
-    stored = load_step_state(connection, step_name=CONCEPT_RULES_STEP)
-    record_step_state(connection, step_name=CONCEPT_RULES_STEP, config={
-        **stored.config, "category_field": "$.categories",
-    })
-    connection.close()
-
-    def unexpected_model(*args, **kwargs):
-        pytest.fail("a legacy metadata restriction must be rejected before model loading")
-
-    monkeypatch.setattr(embeddings, "TransformerSpanEmbedder", unexpected_model)
-    args = [command, "--db", str(db)]
-    if command == "sense-report":
-        args += ["--out", str(tmp_path / "report.html")]
-    result = CliRunner().invoke(app, args)
-    assert result.exit_code == 1
-    assert "stored rules restrict concepts by metadata" in result.output
-    assert "rerun tracecc index" in result.output

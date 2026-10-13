@@ -340,7 +340,7 @@ def sense_report(
     out: Annotated[Path, typer.Option("--out", help="Output HTML path.")],
     concept_id: Annotated[
         str | None,
-        typer.Option("--concept", "--concept-id", help="Only render one target concept."),
+        typer.Option("--concept", help="Only render one target concept."),
     ] = None,
     max_sample: Annotated[
         int,

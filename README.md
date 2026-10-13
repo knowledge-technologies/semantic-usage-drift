@@ -368,9 +368,8 @@ Without `--axis`, reports use corpus order (ingestion position). The field's
 metadata dtype is `date` when more than half of its non-empty values parse as
 dates (date-times, dates, `1923-05` or `1923`) and `category` otherwise;
 `:date` or `:category` forces it. Category axes compare metadata values such as
-outlets or publishers. Dates are read wall-clock, ignoring offsets.
-`--axis` replaces the former `--ordering` option, and `--axis position` is gone:
-omit `--axis` for corpus order.
+outlets or publishers. Dates are read wall-clock, ignoring offsets. Omit
+`--axis` for corpus order.
 
 For a category axis, omit `--bins`: each distinct value is a bin. Scalar values
 are compared as text; JSON arrays contribute each distinct nonempty scalar

@@ -17,15 +17,15 @@ from tracecc.db import ensure_schema
 from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ImportResult, ingest_corpus
+from tracecc.matcher import resolve_text_occurrences
 from tracecc.occurrence_pipeline import DEFAULT_EMBEDDING_DIM, embed_word_occurrences
 from tracecc.report_data import (
     occurrence_context_examples,
     prepare_report_inputs,
     sample_occurrence_contexts,
 )
-from tracecc.target_rules import (
+from tracecc.rules import (
     load_target_rules,
-    resolve_text_occurrences,
     rules_from_lines,
 )
 
