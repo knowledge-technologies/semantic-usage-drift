@@ -907,7 +907,7 @@ def _feature_signature(features: Iterable[str]) -> tuple[int, ...]:
     if not values:
         return (MAX_HASH16,) * HASHES_PER_FEATURE
     base = np.fromiter(
-        (xxhash.xxh64_intdigest(value) for value in values),
+        (xxhash.xxh64_intdigest(value.encode("utf-8")) for value in values),
         dtype=np.uint64,
         count=len(values),
     )

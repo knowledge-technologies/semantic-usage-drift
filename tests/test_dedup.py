@@ -23,7 +23,7 @@ def test_derived_signatures_match_scalar_reference() -> None:
     mask = (1 << 64) - 1
 
     def reference_hash(feature: str, stream: int) -> int:
-        value = (xxhash.xxh64_intdigest(feature) +
+        value = (xxhash.xxh64_intdigest(feature.encode("utf-8")) +
                  (stream + 1) * 0x9E3779B97F4A7C15) & mask
         value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & mask
         value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & mask
