@@ -98,13 +98,11 @@ def cluster_occurrences(
         )
 
     import igraph as ig
-    import leidenalg
 
     graph = ig.Graph(n=len(frame), edges=edge_indices, directed=False)
     graph.es["weight"] = [1.0] * len(edge_indices)
     labels, selected_resolution = _consensus_leiden_membership(
         graph,
-        leidenalg_module=leidenalg,
         resolution=resolution,
         seed=seed,
     )
@@ -126,14 +124,12 @@ def cluster_occurrences(
 def _consensus_leiden_membership(
     graph: Any,
     *,
-    leidenalg_module: Any,
     resolution: float,
     seed: int,
 ) -> tuple[np.ndarray, float]:
     """Stabilize Leiden by learning edge weights from repeated partitions."""
     initial = _leiden_partitions(
         graph,
-        leidenalg_module=leidenalg_module,
         resolution=resolution,
         seeds=range(seed, seed + LEIDEN_INITIAL_RUNS),
     )
@@ -151,7 +147,6 @@ def _consensus_leiden_membership(
     consensus_resolution = resolution * mean_weight
     final = _leiden_partitions(
         consensus_graph,
-        leidenalg_module=leidenalg_module,
         resolution=consensus_resolution,
         seeds=range(
             seed + LEIDEN_INITIAL_RUNS,
@@ -164,7 +159,6 @@ def _consensus_leiden_membership(
 def _leiden_partitions(
     graph: Any,
     *,
-    leidenalg_module: Any,
     resolution: float,
     seeds: Any,
 ) -> list[np.ndarray]:
@@ -172,15 +166,14 @@ def _leiden_partitions(
     if not candidate_seeds:
         return []
 
-    # Fully converged Leiden runs are independent for a fixed graph. The C
-    # extension holds the Python GIL, so threads do not help; forkserver workers
-    # reduce report latency while retaining exactly the same seeded partitions.
+    # Fully converged Leiden runs are independent for a fixed graph. igraph holds
+    # the Python GIL, so threads do not help; forkserver workers reduce report
+    # latency while retaining exactly the same seeded partitions.
     from multiprocessing import current_process, get_all_start_methods, get_context
 
-    module_name = getattr(leidenalg_module, "__name__", "")
     can_parallelize = "forkserver" in get_all_start_methods() and not current_process().daemon
     worker_count = min(LEIDEN_MAX_WORKERS, len(candidate_seeds))
-    if module_name == "leidenalg" and can_parallelize and worker_count > 1:
+    if can_parallelize and worker_count > 1:
         try:
             context = get_context("forkserver")
             with context.Pool(
@@ -193,12 +186,7 @@ def _leiden_partitions(
             pass
 
     return [
-        _converged_leiden_partition(
-            graph,
-            leidenalg_module=leidenalg_module,
-            resolution=resolution,
-            seed=candidate_seed,
-        )
+        _converged_leiden_partition(graph, resolution=resolution, seed=candidate_seed)
         for candidate_seed in candidate_seeds
     ]
 
@@ -214,13 +202,10 @@ def _initialize_leiden_worker(graph: Any, resolution: float) -> None:
 
 
 def _converged_leiden_worker(seed: int) -> np.ndarray:
-    import leidenalg
-
     if _LEIDEN_WORKER_GRAPH is None:
         raise RuntimeError("Leiden worker graph was not initialized")
     return _converged_leiden_partition(
         _LEIDEN_WORKER_GRAPH,
-        leidenalg_module=leidenalg,
         resolution=_LEIDEN_WORKER_RESOLUTION,
         seed=seed,
     )
@@ -229,21 +214,28 @@ def _converged_leiden_worker(seed: int) -> np.ndarray:
 def _converged_leiden_partition(
     graph: Any,
     *,
-    leidenalg_module: Any,
     resolution: float,
     seed: int,
 ) -> np.ndarray:
-    return np.asarray(
-        leidenalg_module.find_partition(
-            graph,
-            leidenalg_module.CPMVertexPartition,
-            weights=graph.es["weight"],
-            resolution_parameter=resolution,
-            seed=seed,
+    """Run igraph's Leiden (CPM) to convergence with a seeded random generator.
+
+    igraph's generator is process-wide, so it is restored afterwards.
+    """
+    import random
+
+    import igraph as ig
+
+    ig.set_random_number_generator(random.Random(seed))
+    try:
+        membership = graph.community_leiden(
+            objective_function="CPM",
+            weights="weight",
+            resolution=resolution,
             n_iterations=-1,
-        ).membership,
-        dtype=int,
-    )
+        ).membership
+    finally:
+        ig.set_random_number_generator(random)
+    return np.asarray(membership, dtype=int)
 
 
 def _edge_consensus_weights(
