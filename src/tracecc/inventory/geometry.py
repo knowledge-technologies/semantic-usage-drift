@@ -7,10 +7,6 @@ category, or equal-width position bins in corpus order. Nothing here reads dates
 
 from __future__ import annotations
 
-import base64
-from io import BytesIO
-from typing import Any
-
 import numpy as np
 import pandas as pd
 
@@ -20,8 +16,11 @@ from tracecc.inventory.model import (
     GEOMETRY_MIN_BIN_OCCURRENCES,
     GEOMETRY_MIN_FRAME_BIN_OCCURRENCES,
     MAX_DISPLAY_SENSES,
+    OTHER_SENSE_COLOR,
     BinnedCommunitySummary,
     GeometryEndpointSelection,
+    GeometryProjection,
+    SenseMix,
 )
 
 
@@ -87,65 +86,18 @@ def _geometry_endpoint_selections(
     return selections
 
 
-def _draw_centroid_path(
-    axis: Any,
-    points: np.ndarray,
-    *,
-    color: Any,
-    label: str,
-) -> None:
-    """Draw points in axis order from light to dark with arrows at both ends."""
-    from matplotlib.colors import to_rgb
-
-    base = np.asarray(to_rgb(color), dtype=float)
-    light = 0.68 * np.ones(3) + 0.32 * base
-    dark = 0.72 * base
-    if len(points) == 1:
-        axis.scatter(points[0, 0], points[0, 1], color=dark, s=31,
-                     edgecolors="black", linewidths=0.7, zorder=4)
-        axis.text(points[0, 0], points[0, 1], label, color=dark, fontsize=8)
-        return
-    shades = np.stack([
-        (1.0 - fraction) * light + fraction * dark
-        for fraction in np.linspace(0.0, 1.0, len(points))
-    ])
-    for index in range(len(points) - 1):
-        shade = (shades[index] + shades[index + 1]) / 2
-        start, end = points[index], points[index + 1]
-        if index == 0 or index == len(points) - 2:
-            axis.annotate(
-                "", xy=end, xytext=start,
-                arrowprops={
-                    "arrowstyle": "-|>", "color": shade, "lw": 1.5,
-                    "mutation_scale": 10, "shrinkA": 2, "shrinkB": 2,
-                },
-            )
-        else:
-            axis.plot([start[0], end[0]], [start[1], end[1]],
-                      color=shade, linewidth=1.35, zorder=2)
-    if len(points) > 2:
-        axis.scatter(points[1:-1, 0], points[1:-1, 1],
-                     c=shades[1:-1], s=13, linewidths=0, zorder=3)
-    axis.scatter(points[[0, -1], 0], points[[0, -1], 1],
-                 c=shades[[0, -1]], s=31, edgecolors="black",
-                 linewidths=0.7, zorder=4)
-    axis.text(points[-1, 0], points[-1, 1], label, color=dark, fontsize=8)
-
-
-def _geometry_pca_plot_uri(
+def _geometry_projection(
     frame: pd.DataFrame,
     labels: np.ndarray,
     communities: list[BinnedCommunitySummary],
     axis: AnalysisAxis,
     *,
     seed: int,
-) -> tuple[str, str]:
-    """Show frame locations and per-bin paths in one fixed PCA projection."""
-    import matplotlib
+) -> tuple[GeometryProjection, str]:
+    """Frame locations and per-bin centroid paths in one fixed PCA projection.
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
+    Returns the data the report draws in the browser, and the chart caption.
+    """
     vectors = np.vstack([np.asarray(vector, dtype=np.float64) for vector in frame["vector"]])
     bins = frame["bin"].to_numpy(dtype=np.int64)
     eligible_bins = _eligible_bins(bins)
@@ -177,55 +129,40 @@ def _geometry_pca_plot_uri(
     )
 
     weights = _document_weights(bins, frame["document_id"])
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5.8), constrained_layout=True)
-    display_labels = {community.raw_label for community in communities}
-    unshown = sample[~np.isin(labels[sample], list(display_labels))]
-    if len(unshown):
-        axes[0].scatter(coordinates[unshown, 0], coordinates[unshown, 1],
-                        s=5, alpha=0.18, color="#94a3b8", label="Other")
-    for community in communities:
-        member_sample = sample[labels[sample] == community.raw_label]
-        if len(member_sample):
-            axes[0].scatter(
-                coordinates[member_sample, 0], coordinates[member_sample, 1],
-                s=5, alpha=0.28, color=community.color, label=community.label,
-            )
+    key_index = {key: index for index, key in enumerate(axis.keys)}
+    sense_index = {community.raw_label: index for index, community in enumerate(communities)}
+    senses = [(community.label, community.color) for community in communities]
+    other = len(senses)
+    sample_senses = np.array([sense_index.get(int(label), other) for label in labels[sample]])
+    if (sample_senses == other).any():
+        senses.append(("Other", OTHER_SENSE_COLOR))
+    points = tuple(
+        (round(float(x), 4), round(float(y), 4), int(sense), key_index[int(key)])
+        for (x, y), sense, key in zip(
+            coordinates[sample, :2], sample_senses, bins[sample], strict=True
+        )
+    )
+    paths = []
+    for index, community in enumerate(communities):
         path = []
-        path_keys = []
         for key in eligible_bins:
             indices = np.flatnonzero((bins == key) & (labels == community.raw_label))
             if len(indices) < GEOMETRY_MIN_FRAME_BIN_OCCURRENCES:
                 continue
-            point = np.average(coordinates[indices, :2], axis=0, weights=weights[indices])
-            path.append(point)
-            path_keys.append(key)
+            x, y = np.average(coordinates[indices, :2], axis=0, weights=weights[indices])
+            path.append((round(float(x), 4), round(float(y), 4), key_index[int(key)]))
         if path:
-            points = np.stack(path)
-            if axis.is_category:
-                axes[1].scatter(points[:, 0], points[:, 1], color=community.color,
-                                s=31, edgecolors="black", linewidths=0.7,
-                                label=community.label)
-                for key, point in zip(path_keys, points, strict=True):
-                    axes[1].annotate(axis.label(key), point, fontsize=8,
-                                     color=community.color, xytext=(4, 4),
-                                     textcoords="offset points")
-            else:
-                _draw_centroid_path(
-                    axes[1], points, color=community.color, label=community.label
-                )
+            paths.append((index, tuple(path)))
     order = _order_words(axis)
-    axes[0].set_title("Bin-balanced occurrence sample" if eligible_bins else "Occurrence sample")
-    axes[1].set_title(f"Per-bin frame centroids; {order['light']}")
-    for plot in axes:
-        plot.set_xlabel("PC1")
-        plot.set_ylabel("PC2")
-        plot.grid(alpha=0.15)
-    if communities:
-        axes[0].legend(ncol=2, fontsize=8, markerscale=3)
-    if axis.is_category and axes[1].collections:
-        axes[1].legend(fontsize=8)
-    fig.savefig(buffer := BytesIO(), format="png", dpi=140)
-    plt.close(fig)
+    projection = GeometryProjection(
+        senses=tuple(senses),
+        points=points,
+        paths=tuple(paths),
+        bin_labels=tuple(axis.labels),
+        categorical=axis.is_category,
+        left_title="Bin-balanced occurrence sample" if eligible_bins else "Occurrence sample",
+        right_title=f"Per-bin frame centroids; {order['light']}",
+    )
     caption = (
         f"First two PCs explain {explained:.1%} of variation in the PCA fit sample "
         f"({sample_note}). Points are occurrences; paths join the frame centroids of "
@@ -242,7 +179,7 @@ def _geometry_pca_plot_uri(
             "Each document contributes total weight one per category. This 2D view leaves "
             "out variation in other dimensions."
         )
-    return f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode('ascii')}", caption
+    return projection, caption
 
 
 def _order_words(axis: AnalysisAxis) -> dict[str, str]:
@@ -262,111 +199,43 @@ def _bin_counts(frame: pd.DataFrame, columns: pd.Series, axis: AnalysisAxis) -> 
     return counts.reindex(list(axis.keys), fill_value=0)
 
 
-def _draw_bin_axis(axis_plot: Any, axis: AnalysisAxis) -> None:
-    """Label the x axis with bin labels, thinned to about a dozen ticks."""
-    step = 1 if axis.is_category else max(1, len(axis.keys) // 12)
-    ticks = list(range(0, len(axis.keys), step))
-    axis_plot.set_xticks(ticks)
-    axis_plot.set_xticklabels(
-        [axis.labels[index] for index in ticks], rotation=30, ha="right", fontsize=8
-    )
-    axis_plot.set_xlabel(f"{axis.title}, {axis.description}")
-
-
-def _bin_sense_plot_uri(
+def _sense_mix(
     frame: pd.DataFrame,
     labels: np.ndarray,
     communities: list[BinnedCommunitySummary],
     axis: AnalysisAxis,
-) -> tuple[str, str]:
-    """Sampled occurrences of each displayed sense per report bin."""
-    import matplotlib
+) -> tuple[SenseMix, str]:
+    """Sampled occurrences per report bin and displayed sense, and the chart caption.
 
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
+    The report draws the sense-mix and per-sense charts from these counts in
+    the browser, as shares, so that corpus growth does not hide shifts between
+    senses; a reader can hide senses and see the shares of the rest.
+    """
     label_map = {community.raw_label: community.label for community in communities}
     senses = pd.Series([label_map.get(int(label), str(label)) for label in labels])
-    display_labels = [community.label for community in communities[:MAX_DISPLAY_SENSES]]
+    display = communities[:MAX_DISPLAY_SENSES]
     counts = (
-        _bin_counts(frame, senses, axis).reindex(columns=display_labels, fill_value=0)
+        _bin_counts(frame, senses, axis)
         if len(frame)
-        else pd.DataFrame()
+        else pd.DataFrame(index=list(axis.keys))
     )
-    smoothing_label = f"sampled occurrences per bin ({axis.description}), not smoothed further"
-
-    fig, plot = plt.subplots(figsize=(11, 3.6))
-    if counts.empty:
-        plot.text(0.5, 0.5, "No sampled occurrences", ha="center", va="center")
-    else:
-        color_by_label = {community.label: community.color for community in communities}
-        positions = np.arange(len(counts.index))
-        for index, label in enumerate(counts.columns):
-            if axis.is_category:
-                width = 0.8 / len(counts.columns)
-                plot.bar(positions - 0.4 + width * (index + 0.5), counts[label],
-                         width=width, label=label, color=color_by_label.get(str(label)))
-                continue
-            plot.plot(
-                positions,
-                counts[label].to_numpy(dtype=float),
-                linewidth=1.4,
-                marker="o" if len(positions) <= 40 else None,
-                markersize=3,
-                label=label,
-                color=color_by_label.get(str(label)),
-            )
-        plot.legend(loc="upper left", ncol=min(4, max(1, len(counts.columns))), fontsize=8)
-        _draw_bin_axis(plot, axis)
-    plot.set_ylabel("Sampled occurrences")
-    plot.set_title(f"Sense mix in {_order_words(axis)['sequence']}")
-    fig.tight_layout()
-    buffer = BytesIO()
-    fig.savefig(buffer, format="png", dpi=110)
-    plt.close(fig)
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}", smoothing_label
-
-
-def _cluster_bin_plot_uri(
-    frame: pd.DataFrame,
-    labels: np.ndarray,
-    axis: AnalysisAxis,
-    *,
-    raw_label: int,
-    label: str,
-    color: str,
-) -> str:
-    """One sense's sampled occurrences per report bin."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    fig, plot = plt.subplots(figsize=(9.5, 2.8))
-    if frame.empty:
-        plot.text(0.5, 0.5, "No sampled occurrences", ha="center", va="center")
-    else:
-        counts = _bin_counts(frame, pd.Series(labels == raw_label), axis)
-        selected = counts[True] if True in counts.columns else pd.Series(0, index=counts.index)
-        positions = np.arange(len(selected))
-        if axis.is_category:
-            plot.bar(positions, selected.to_numpy(dtype=float), color=color)
-        else:
-            plot.plot(
-                positions,
-                selected.to_numpy(dtype=float),
-                linewidth=1.5,
-                marker="o" if len(positions) <= 40 else None,
-                markersize=3,
-                color=color,
-            )
-        _draw_bin_axis(plot, axis)
-    plot.set_ylabel("Samples")
-    plot.set_title(f"{label} in {_order_words(axis)['sequence']}")
-    fig.tight_layout()
-    buffer = BytesIO()
-    fig.savefig(buffer, format="png", dpi=110)
-    plt.close(fig)
-    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{encoded}"
+    shown = counts.reindex(columns=[community.label for community in display], fill_value=0)
+    colors = [community.color for community in display]
+    other = counts.sum(axis=1) - shown.sum(axis=1)
+    if other.any():
+        shown["Other"] = other
+        colors.append(OTHER_SENSE_COLOR)
+    caption = (
+        f"each sense's share of the sampled occurrences per bin ({axis.description}), "
+        "stacked; senses hidden with the checkboxes are left out and the shares are "
+        "rescaled to the senses shown; the dashed line (right axis) is the number of "
+        "shown occurrences sampled in each bin; not smoothed further"
+    )
+    sense_mix = SenseMix(
+        bin_labels=tuple(axis.labels),
+        senses=tuple(zip([str(label) for label in shown.columns], colors, strict=True)),
+        counts=tuple(tuple(int(value) for value in row) for row in shown.to_numpy()),
+        categorical=axis.is_category,
+        x_title=f"{axis.title}, {axis.description}",
+    )
+    return sense_mix, caption

@@ -63,9 +63,44 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .inventoryStatus { margin: 10px 0 0; font-size: 12px; }
 .inventoryStatusOk { color: var(--ok); }
 .inventoryStatusWarn { color: var(--baseline); }
-.binnedSensePlot img { display: block; width: 100%; border: 1px solid var(--line);
-  border-radius: 6px; background: white; }
 .plotCaption { margin: 6px 2px 0; color: var(--muted); font-size: 12px; }
+.senseHidden { display: none !important; }
+.senseMix, .senseTrend { position: relative; }
+.senseGeometry { position: relative; display: grid; grid-template-columns: 1fr 1fr;
+  gap: 10px; }
+.geometryPanel { position: relative; border: 1px solid var(--line); border-radius: 6px;
+  background: white; overflow: hidden; }
+.geometryPanel canvas { display: block; width: 100%; aspect-ratio: 540 / 440; }
+.geometryOverlay { position: absolute; inset: 0; }
+.geometryPanelSvg { display: block; width: 100%; height: auto; font-size: 11px; }
+.geometryLabel { font-size: 11px; font-weight: 600; }
+@media (max-width: 760px) { .senseGeometry { grid-template-columns: 1fr; } }
+.chartSvg { display: block; width: 100%; height: auto; border: 1px solid var(--line);
+  border-radius: 6px; background: white; font-size: 12px; }
+.chartSvg .tick text { font-size: 11px; }
+.chartTitle { font-size: 14px; font-weight: 600; }
+.chartLabel { fill: var(--muted); font-size: 12px; }
+g.chartCount { color: #555; }
+text.chartCount, .chartCount text { fill: #555; }
+.chartCountLine { fill: none; stroke: #555; stroke-width: 1.2; stroke-dasharray: 5 3; }
+.chartRule { stroke: #111; stroke-width: 1; stroke-opacity: 0.5; }
+.chartHover { fill: transparent; }
+.chartTooltip { position: absolute; top: 34px; z-index: 3; min-width: 150px; padding: 8px 10px;
+  border: 1px solid var(--line); border-radius: 6px; background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); font-size: 12px; line-height: 1.5;
+  pointer-events: none; }
+.chartN { color: var(--muted); font-variant-numeric: tabular-nums; }
+.senseToggles { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap;
+  align-items: center; gap: 6px 14px; margin: 12px 0; padding: 8px 12px;
+  border: 1px solid var(--line); border-radius: 6px; background: white;
+  font-size: 13px; }
+.senseTogglesLabel { color: var(--muted); font-size: 11px; font-weight: 600;
+  letter-spacing: 0.05em; text-transform: uppercase; }
+.senseToggle { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.senseToggle .communityDot { margin-right: 0; }
+.senseToggleShare { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.senseToggles button { padding: 2px 8px; border: 1px solid var(--line); border-radius: 4px;
+  background: white; font: inherit; font-size: 12px; cursor: pointer; }
 .geometryExamples { margin: 14px 0 18px; }
 .geometryExamples h5 { margin: 0 0 4px; font-size: 14px; }
 .geometryExamplesGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
@@ -110,3 +145,4 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 @media (max-width: 780px) { .page { width: min(100% - 28px,1180px); }
   .overviewScoreCell { min-width: 0; } }
 """
+

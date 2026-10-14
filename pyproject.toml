@@ -8,7 +8,6 @@ dependencies = [
     "duckdb>=1.5.2",
     "igraph>=0.11",
     "lemmagen3>=3.5",
-    "matplotlib>=3.9",
     "numpy>=2.0",
     "pandas>=2.2",
     "polars>=1.0",

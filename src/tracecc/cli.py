@@ -874,10 +874,23 @@ def _sense_report_html(
             overview,
             *body,
             "</main>",
+            f"<script>{_report_asset('d3.v7.min.js')}</script>",
+            f"<script>{_report_asset('report.js')}</script>",
             "</body>",
             "</html>",
         ]
     )
+
+
+def _report_asset(name: str) -> str:
+    """A script from report_assets, inlined so a report works offline.
+
+    d3.v7.min.js is vendored d3 (ISC licence, report_assets/d3.LICENSE);
+    report.js draws the charts and handles the sense checkboxes.
+    """
+    from importlib.resources import files
+
+    return (files("tracecc") / "report_assets" / name).read_text(encoding="utf-8")
 
 
 def _settings_html(settings: Sequence[str]) -> str:

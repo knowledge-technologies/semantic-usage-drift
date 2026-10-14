@@ -18,10 +18,9 @@ from tracecc.axis import AnalysisAxis
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _community_examples, _summarize_binned_communities
 from tracecc.inventory.geometry import (
-    _bin_sense_plot_uri,
-    _cluster_bin_plot_uri,
     _geometry_endpoint_selections,
-    _geometry_pca_plot_uri,
+    _geometry_projection,
+    _sense_mix,
 )
 from tracecc.inventory.model import (
     DEFAULT_MUTUAL_K,
@@ -113,13 +112,13 @@ def _build_clustered_binned_sense_inventory(
         categorical=axis.is_category,
         display_labels=[community.raw_label for community in communities],
     )
-    plot_uri, smoothing_label = _bin_sense_plot_uri(
+    sense_mix, smoothing_label = _sense_mix(
         working,
         cluster_result.labels,
         communities,
         axis,
     )
-    geometry_plot_uri, geometry_plot_caption = _geometry_pca_plot_uri(
+    geometry, geometry_plot_caption = _geometry_projection(
         working,
         cluster_result.labels,
         communities,
@@ -145,28 +144,14 @@ def _build_clustered_binned_sense_inventory(
         )
         for selection in geometry_selections
     ]
-    communities = [
-        replace(
-            community,
-            plot_uri=_cluster_bin_plot_uri(
-                working,
-                cluster_result.labels,
-                axis,
-                raw_label=community.raw_label,
-                label=community.label,
-                color=community.color,
-            ),
-        )
-        for community in communities
-    ]
     return BinnedSenseInventory(
         concept_id=concept_id,
         sampled_nodes=working["occurrence_id"].nunique() if axis.is_category else len(working),
         available_nodes=available_nodes,
         max_sample=max_sample,
         bucket_label=smoothing_label,
-        plot_uri=plot_uri,
-        geometry_plot_uri=geometry_plot_uri,
+        sense_mix=sense_mix,
+        geometry=geometry,
         geometry_plot_caption=geometry_plot_caption,
         geometry_examples=geometry_examples,
         communities=communities,

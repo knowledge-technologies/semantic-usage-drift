@@ -82,7 +82,13 @@ The core package lives under `src/tracecc`:
   queries vectors and contexts, `clustering`, `communities`, `scoring` and
   `geometry` hold the steps below, `rendering` writes the HTML, `model` holds the
   shared data classes and constants, and `binned` assembles a concept's
-  inventory. It prepares framing vectors by removing frequent target-form
+  inventory. Leiden is igraph's CPM implementation. Each report is one
+  self-contained HTML file: a row of sense checkboxes per concept shows or hides
+  a sense in the charts, passages and sense list. The report embeds the chart
+  data and draws every chart in the browser with d3 (vendored in
+  `src/tracecc/report_assets` with `report.js`, ISC licence, inlined so reports
+  work offline); the sense-mix chart rescales the shares to the senses shown.
+  It prepares framing vectors by removing frequent target-form
   centroids and applying partial PCA whitening, constructs an unweighted
   reciprocal nearest-neighbor graph, and stabilizes Leiden with edge consensus:
   edges are reweighted by the squared fraction of initial runs that place their

@@ -11,6 +11,7 @@ from tracecc.axis import AnalysisAxis, parse_axis, parse_filter
 from tracecc.cli import app
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
+from tracecc.inventory.model import GeometryProjection
 from tracecc.inventory.scoring import _bin_change_score, _bin_null_stats
 from tracecc.report_data import (
     MissingVectorsError,
@@ -168,10 +169,6 @@ def test_category_cluster_and_geometry_use_one_vector_per_group(monkeypatch):
 
     monkeypatch.setattr(binned, "cluster_occurrences", cluster_once)
 
-    def no_path(*args, **kwargs):
-        pytest.fail("Categories must not draw temporal paths")
-
-    monkeypatch.setattr(geometry, "_draw_centroid_path", no_path)
     monkeypatch.setattr(geometry, "GEOMETRY_MIN_BIN_OCCURRENCES", 25)
     monkeypatch.setattr(geometry, "GEOMETRY_MAX_PCA_PER_BIN", 25)
     axis = AnalysisAxis("category", (0, 1), ("A", "B"), "2 categories", "Category")
@@ -184,6 +181,9 @@ def test_category_cluster_and_geometry_use_one_vector_per_group(monkeypatch):
     assert inventory.change_score.early_late_jsd == inventory.change_score.max_emergence == 0
     assert inventory.geometry_examples
     assert {example.position for example in inventory.geometry_examples} == {"Category"}
+    # Categories are marked so the chart labels centroids instead of joining them.
+    assert inventory.geometry.categorical
+    assert [len(path) for _sense, path in inventory.geometry.paths] == [2]
     binned.build_binned_sense_inventory(
         frame.iloc[::-1], concept_id="climate", available_nodes=35,
         axis=AnalysisAxis("category", (0, 1), ("B", "A"), "2 categories", "Category"),
@@ -257,8 +257,10 @@ def test_display_and_score_share_top_frames_by_unique_groups(monkeypatch):
         return _ClusterResult(labels, labels, np.vstack(unique.vector), 1, 0.1, 1.0)
 
     monkeypatch.setattr(binned, "cluster_occurrences", known_clusters)
-    monkeypatch.setattr(binned, "_cluster_bin_plot_uri", lambda *args, **kwargs: "")
-    monkeypatch.setattr(binned, "_geometry_pca_plot_uri", lambda *args, **kwargs: ("", ""))
+    empty_projection = GeometryProjection((), (), (), (), False, "", "")
+    monkeypatch.setattr(
+        binned, "_geometry_projection", lambda *args, **kwargs: (empty_projection, "")
+    )
     monkeypatch.setattr(binned, "_geometry_endpoint_selections", lambda *args, **kwargs: [])
     scored_labels = []
     original_counts = scoring._weighted_bin_cluster_counts
@@ -332,7 +334,7 @@ def test_category_plot_maps_raw_labels_to_the_selected_frames(monkeypatch):
         return result
 
     monkeypatch.setattr(geometry, "_bin_counts", counts)
-    geometry._bin_sense_plot_uri(
+    geometry._sense_mix(
         frame, labels, communities,
         AnalysisAxis("category", (0, 1, 2), ("A", "B", "C"), "3 categories", "Category"),
     )

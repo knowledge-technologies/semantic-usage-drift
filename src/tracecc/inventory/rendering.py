@@ -7,11 +7,14 @@ import re
 from tracecc.inventory.model import (
     EXAMPLE_SNIPPET_WIDTH,
     MAX_DISPLAY_SENSES,
+    OTHER_SENSE_COLOR,
     VISIBLE_EXAMPLES,
     BinnedCommunitySummary,
     BinnedSenseInventory,
     CommunityExample,
     GeometryEndpointExample,
+    GeometryProjection,
+    SenseMix,
 )
 from tracecc.inventory.scoring import score_band
 
@@ -109,21 +112,14 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             "</div>",
             status,
             "</div>",
+            _render_sense_toggles(inventory),
             '<div class="binnedSensePlot">',
-            (
-                f'<img src="{inventory.plot_uri}" '
-                f'alt="Sense mix over the axis for {html_escape(inventory.concept_id)}">'
-            ),
+            _render_sense_mix(inventory.sense_mix),
             f'<p class="plotCaption">Plotted: {html_escape(inventory.bucket_label)}.</p>',
             "</div>",
             '<div class="binnedSensePlot geometryPcaPlot">',
             "<h4>Context geometry</h4>",
-            (
-                f'<img src="{inventory.geometry_plot_uri}" '
-                f'alt="PCA of contextual occurrences and per-bin frame '
-                f'{"centroids" if inventory.metadata_dtype == "category" else "paths"} for '
-                f'{html_escape(inventory.concept_id)}">'
-            ),
+            _render_geometry(inventory.geometry),
             f'<p class="plotCaption">{html_escape(inventory.geometry_plot_caption)}</p>',
             "</div>",
             (
@@ -138,6 +134,78 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             "</section>",
         ]
     )
+
+
+def _render_sense_toggles(inventory: BinnedSenseInventory) -> str:
+    """Checkboxes that show or hide each sense in the charts and the lists below."""
+    communities = inventory.communities[:MAX_DISPLAY_SENSES]
+    if not communities:
+        return ""
+    unit = "groups" if inventory.metadata_dtype == "category" else "samples"
+    boxes = [
+        '<label class="senseToggle">'
+        '<input type="checkbox" checked autocomplete="off" data-sense-toggle '
+        f'value="{html_escape(c.label)}">'
+        f'<span class="communityDot" style="background: {html_escape(c.color)}"></span>'
+        f'{html_escape(c.label)} <span class="senseToggleShare">{c.share * 100:.1f}%</span>'
+        "</label>"
+        for c in communities
+    ]
+    charted = {label for label, _color in inventory.geometry.senses}
+    charted |= {label for label, _color in inventory.sense_mix.senses}
+    if "Other" in charted:
+        boxes.append(
+            '<label class="senseToggle">'
+            '<input type="checkbox" checked autocomplete="off" data-sense-toggle value="Other">'
+            f'<span class="communityDot" style="background: {OTHER_SENSE_COLOR}"></span>'
+            "Other</label>"
+        )
+    return "\n".join([
+        f'<div class="senseToggles" title="Shares are of sampled {unit}.">',
+        '<span class="senseTogglesLabel">Senses</span>',
+        *boxes,
+        '<button type="button" data-sense-all="1">All</button>',
+        '<button type="button" data-sense-all="0">None</button>',
+        "</div>",
+    ])
+
+
+def _render_sense_mix(mix: SenseMix) -> str:
+    """The sense-mix data; the report script draws the charts from it."""
+    return _chart_data(
+        "senseMix",
+        "data-sense-mix",
+        {
+            "bins": mix.bin_labels,
+            "senses": [{"label": label, "color": color} for label, color in mix.senses],
+            "counts": mix.counts,
+            "categorical": mix.categorical,
+            "xTitle": mix.x_title,
+        },
+    )
+
+
+def _render_geometry(geometry: GeometryProjection) -> str:
+    """The projection data; the report script draws the geometry chart from it."""
+    return _chart_data(
+        "senseGeometry",
+        "data-geometry",
+        {
+            "senses": [{"label": label, "color": color} for label, color in geometry.senses],
+            "points": geometry.points,
+            "paths": [{"sense": sense, "points": points} for sense, points in geometry.paths],
+            "bins": geometry.bin_labels,
+            "categorical": geometry.categorical,
+            "titles": [geometry.left_title, geometry.right_title],
+        },
+    )
+
+
+def _chart_data(class_name: str, attribute: str, data: object) -> str:
+    import json
+
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return f'<div class="{class_name}" {attribute}="{html_escape(encoded)}"></div>'
 
 
 def _render_geometry_endpoint_examples(
@@ -158,7 +226,7 @@ def _render_geometry_endpoint_examples(
                 '</div>'
             )
         cards.append(
-            '<div class="geometryExampleCard">'
+            f'<div class="geometryExampleCard" data-sense="{html_escape(frame_label)}">'
             f'<strong><span class="communityDot" style="background: '
             f'{html_escape(endpoints[0].color)}"></span>{html_escape(frame_label)}</strong>'
             + "".join(endpoint_rows)
@@ -214,7 +282,7 @@ def _render_binned_community_row(
         )
     return "\n".join(
         [
-            '<div class="binnedSenseCluster">',
+            f'<div class="binnedSenseCluster" data-sense="{html_escape(community.label)}">',
             '<div class="inventoryCommunityHeader">',
             (
                 '<strong class="inventoryCommunityLabel">'
@@ -231,14 +299,7 @@ def _render_binned_community_row(
                 f'<span style="width: {community.share * 100:.1f}%; '
                 f'background: {html_escape(community.color)}"></span></div>'
             ),
-            '<div class="binnedSensePlot">',
-            (
-                f'<img src="{community.plot_uri}" '
-                f'alt="{html_escape(community.label)} over the axis">'
-                if community.plot_uri
-                else ""
-            ),
-            "</div>",
+            f'<div class="senseTrend" data-sense-trend="{html_escape(community.label)}"></div>',
             f'<ul class="inventoryExamples">{visible_html}</ul>',
             more_block,
             "</div>",

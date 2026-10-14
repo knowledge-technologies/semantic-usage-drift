@@ -35,13 +35,46 @@ class CommunitySummary:
 
 
 @dataclass(frozen=True)
+class GeometryProjection:
+    """Occurrences and per-bin frame centroids in one fixed 2D PCA projection.
+
+    ``points`` are sampled occurrences as (x, y, sense index, bin index);
+    ``paths`` are (sense index, centroids as (x, y, bin index) in axis order).
+    Sense indices refer to ``senses`` (label, color), with "Other" last when
+    occurrences outside the displayed senses were sampled.
+    """
+
+    senses: tuple[tuple[str, str], ...]
+    points: tuple[tuple[float, float, int, int], ...]
+    paths: tuple[tuple[int, tuple[tuple[float, float, int], ...]], ...]
+    bin_labels: tuple[str, ...]
+    categorical: bool
+    left_title: str
+    right_title: str
+
+
+@dataclass(frozen=True)
+class SenseMix:
+    """Sampled occurrences per bin and sense, for the report's interactive chart.
+
+    ``counts[b][s]`` counts sense ``senses[s]`` in bin ``bin_labels[b]``; the
+    last sense is "Other" when senses beyond the displayed ones occur.
+    """
+
+    bin_labels: tuple[str, ...]
+    senses: tuple[tuple[str, str], ...]
+    counts: tuple[tuple[int, ...], ...]
+    categorical: bool
+    x_title: str
+
+
+@dataclass(frozen=True)
 class BinnedCommunitySummary:
     label: str
     raw_label: int
     size: int
     share: float
     color: str
-    plot_uri: str
     examples: list[CommunityExample]
 
 
@@ -91,8 +124,8 @@ class BinnedSenseInventory:
     available_nodes: int
     max_sample: int
     bucket_label: str
-    plot_uri: str
-    geometry_plot_uri: str
+    sense_mix: SenseMix
+    geometry: GeometryProjection
     geometry_plot_caption: str
     geometry_examples: list[GeometryEndpointExample]
     communities: list[BinnedCommunitySummary]
@@ -127,6 +160,7 @@ class _NullDiagnostics:
 
 MAX_DISPLAY_COMMUNITY_THRESHOLD = 5
 MAX_DISPLAY_SENSES = 10
+OTHER_SENSE_COLOR = "#94a3b8"
 VISIBLE_EXAMPLES = 5
 EXAMPLE_POOL = 15
 EXAMPLE_SNIPPET_WIDTH = 200

@@ -624,7 +624,8 @@ def test_binned_sense_inventory_uses_occurrence_embeddings() -> None:
     assert "Sense mix over the axis" in html
     assert "Context geometry" in html
     assert "First two PCs explain" in html
-    assert 'alt="PCA of contextual occurrences and per-bin frame paths for global_warming"' in html
+    assert 'class="senseGeometry" data-geometry=' in html
+    assert len(inventory.geometry.points) == inventory.sampled_nodes
     assert 'class="chipGrid"' in html
     assert "3M bins" in html
     assert "Ineligible for ranking gates" in html
@@ -719,7 +720,7 @@ def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None
     labels = np.zeros(len(frame), dtype=int)
     community = BinnedCommunitySummary(
         label="S1", raw_label=0, size=len(frame), share=1.0,
-        color="#2563eb", plot_uri="", examples=[],
+        color="#2563eb", examples=[],
     )
 
     keys = tuple(range(2007, 2025))

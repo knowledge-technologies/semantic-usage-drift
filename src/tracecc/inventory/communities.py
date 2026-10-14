@@ -139,7 +139,6 @@ def _summarize_binned_communities(
                 size=size,
                 share=size / float(total) if total else 0.0,
                 color=SENSE_PALETTE[(index - 1) % len(SENSE_PALETTE)],
-                plot_uri="",
                 examples=_community_examples(
                     members,
                     centroid,
