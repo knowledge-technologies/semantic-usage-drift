@@ -542,9 +542,11 @@ audit without loading a model.
 ## Containers and remote runs
 
 `container.def` is the single image for every step. It holds the
-dependencies; the code comes from the project directory mounted at `/work`, so
-synced code changes need no rebuild (Make rebuilds the image when
-`pyproject.toml` changes). Run any command inside it:
+dependencies at the versions pinned in `uv.lock`; the code comes from the
+project directory mounted at `/work`, so synced code changes need no rebuild
+(Make rebuilds the image when `pyproject.toml` or `uv.lock` changes). Upgrade
+dependencies deliberately with `uv lock --upgrade`, run the tests, then commit
+the lock. Run any command inside it:
 
 ```bash
 apptainer build out/trace.sif container.def

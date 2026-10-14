@@ -3,11 +3,12 @@ From: python:3.12
 
 # One image for every TRACE step (cleaning, ingest, indexing, embedding,
 # reports). The image holds the dependencies; the code comes from the project
-# directory bound at /work, so synced code changes need no rebuild. Rebuild
-# when pyproject.toml changes.
+# directory bound at /work, so synced code changes need no rebuild. Versions
+# come from uv.lock; rebuild when pyproject.toml or uv.lock changes.
 
 %files
     pyproject.toml /opt/tracecc/pyproject.toml
+    uv.lock /opt/tracecc/uv.lock
     README.md /opt/tracecc/README.md
     src /opt/tracecc/src
 
@@ -19,8 +20,9 @@ From: python:3.12
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
 
-    uv venv --seed /opt/venv
-    uv pip install --python /opt/venv --no-cache --torch-backend cu128 /opt/tracecc
+    cd /opt/tracecc
+    UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=never \
+        uv sync --frozen --no-dev --no-editable --no-cache --python /usr/local/bin/python3
 
 %environment
     export PATH="/opt/venv/bin:/root/.local/bin:/usr/local/bin:$PATH"

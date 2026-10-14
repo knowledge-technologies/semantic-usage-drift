@@ -66,7 +66,7 @@ endif
 out:
 > mkdir -p $@
 
-$(CONTAINER_SIF): $(CONTAINER_DEF) pyproject.toml README.md | out
+$(CONTAINER_SIF): $(CONTAINER_DEF) pyproject.toml uv.lock README.md | out
 > $(APPTAINER) build $(APPTAINER_BUILD_FLAGS) $(CONTAINER_SIF) $(CONTAINER_DEF)
 
 container: $(CONTAINER_SIF)
