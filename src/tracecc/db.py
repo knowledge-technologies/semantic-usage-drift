@@ -6,8 +6,13 @@ from pathlib import Path
 import duckdb
 
 
-def connect(db_path: Path | str) -> duckdb.DuckDBPyConnection:
-    """Open a DuckDB connection and ensure the phase-one schema exists."""
+def connect(db_path: Path | str, *, read_only: bool = False) -> duckdb.DuckDBPyConnection:
+    """Open a DuckDB connection and ensure the phase-one schema exists.
+
+    A read-only connection leaves the schema alone; temporary tables still work.
+    """
+    if read_only:
+        return duckdb.connect(str(db_path), read_only=True)
     connection = duckdb.connect(str(db_path))
     ensure_schema(connection)
     return connection

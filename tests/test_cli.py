@@ -24,6 +24,7 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
     import pandas as pd
 
     from tracecc.db import ensure_schema
+    from tracecc.dedup import ensure_grouped
     from tracecc.indexing import run_occurrence_indexing_pipeline
     from tracecc.resolution import store_concept_rules
     from tracecc.rules import rules_from_lines
@@ -50,6 +51,7 @@ def test_sense_report_refuses_representatives_without_vectors(tmp_path) -> None:
     )
     rules = ["-*", "+tesla:concept=tesla", "-Nikola Tesla:concept=tesla,scope=document"]
     run_occurrence_indexing_pipeline(connection, rules_from_lines(rules))
+    ensure_grouped(connection)
     # Embedding used rules without the deny, so only the earlier reprint in "a" has a vector.
     store_concept_rules(connection, rules_from_lines(rules[:2]))
     connection.execute(

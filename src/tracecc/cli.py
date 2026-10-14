@@ -573,6 +573,7 @@ def write_sense_report(
     show_fields: Sequence[str] = (),
 ) -> None:
     """Render the sense-cluster report; ``targets`` resolves concepts with those rules."""
+    from tracecc.dedup import GroupingRequiredError
     from tracecc.inventory.binned import binned_sense_inventory_for_concept
     from tracecc.inventory.rendering import render_binned_sense_inventory_html
     from tracecc.inventory.scoring import score_band
@@ -584,7 +585,7 @@ def write_sense_report(
     )
     from tracecc.resolution import ResolutionError, ensure_concept_occurrences
 
-    connection = connect(db)
+    connection = connect(db, read_only=True)
     try:
         try:
             if targets is not None:
@@ -599,7 +600,7 @@ def write_sense_report(
                 filters=filters,
                 categories=categories,
             )
-        except (ReportAxisError, ResolutionError) as error:
+        except (GroupingRequiredError, ReportAxisError, ResolutionError) as error:
             raise StepError(str(error)) from error
         except MissingVectorsError as error:
             raise StepError(
