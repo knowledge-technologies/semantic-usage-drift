@@ -33,14 +33,13 @@
 +siromašt*:concept=poverty_condition
 # beda (about 640); bedak, bedast and bedarija ("fool", "silly") are not listed
 +bed{a,e,i,o,ah,ami,am}:concept=poverty_condition
-# "bedo" is also a dialect or OCR form of "bodo" (will): "da bedo morali".
-# Deny its verb contexts, not the word, since "v bedo" is the common accusative.
--da bedo:concept=poverty_condition
--ne bedo:concept=poverty_condition
--se bedo:concept=poverty_condition
--ki bedo:concept=poverty_condition
--bedo *li:concept=poverty_condition
--bedo *le:concept=poverty_condition
+# "bedo" and "bede" are also dialect or OCR forms of "bodo" and "bode" (will):
+# "da bedo morali", "ako bede potrebno". Deny their verb contexts, not the
+# words, since "v bedo" and "lajšanje bede" are common: after a conjunction,
+# pronoun or adverb that introduces a verb, or before a participle. Phrases
+# do not match across punctuation, so "radi bede; zapustil" stays.
+-{da,ne,se,ki,ko,kjer,kakor,ako,če,jim,jih,ga,mu,nam,vam,si,vsi,oni,li,najbrže,gotovo,menda,kmalu,sedaj,zdaj,potem,tedaj} bed{o,e}:concept=poverty_condition
+-bed{o,e} *{l,li,le,la,lo}:concept=poverty_condition
 # Figurative "spiritual poverty"
 -duševn* revščin*:concept=poverty_condition
 -duševn* bed*:concept=poverty_condition
@@ -98,8 +97,8 @@
 # appetite, fodder or loyalty, and swamped this group.
 # brezposelnost, brezposelni (142)
 +brezposel*:concept=economic_hardship
-# životarjenje, životariti (95)
-+životar*:concept=economic_hardship
+# životarjenje (95) is a word concept below: it is mostly figurative
+# ("zadruge so životarile").
 # gmotne razmere, gmotna stiska, gmotni položaj (107); gmoten alone is too broad
 +gmotn* razmer*:concept=economic_hardship
 +gmotn* stisk*:concept=economic_hardship
@@ -144,8 +143,14 @@
 +revšin*:concept=word_revscina
 -duševn* revščin*:concept=word_revscina
 
-# pomanjkanje (980)
+# pomanjkanje (980); "zaradi pomanjkanja prostora" is newspaper boilerplate
+# ("for lack of space")
 +pomanjkanj*:concept=word_pomanjkanje
+-{zaradi,radi,vsled,zavoljo} pomanjkanj* prostor*:concept=word_pomanjkanje
+-pomanjkanj* časa in prostor*:concept=word_pomanjkanje
+
+# životarjenje, životariti (95)
++životar*:concept=word_zivotarjenje
 
 # berač (771)
 +berač*:concept=word_berac
