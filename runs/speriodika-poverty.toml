@@ -1,5 +1,5 @@
 # Slovene poverty concepts in sPeriodika (historical periodicals, 1797-1914).
-# Run with: tracecc run runs/speriodika-poverty.toml --devices 0
+# Run with: tracecc run runs/speriodika-poverty.toml [--machine machines/single-gpu.toml]
 database = "data/speriodika.duckdb"
 
 [dataset]

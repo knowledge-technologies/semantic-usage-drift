@@ -1,0 +1,6 @@
+# GPU server settings for tracecc run --machine: speed only, never results.
+# Device ordinals count the GPUs left visible by CUDA_VISIBLE_DEVICES.
+devices = "0"
+batch_size = 2048
+index_workers = 8
+duckdb_threads = 32

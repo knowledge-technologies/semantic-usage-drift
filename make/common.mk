@@ -14,12 +14,10 @@ REMOTE_HOST ?= gpu-server.invalid
 REMOTE_DIR ?= $(DIR)
 REMOTE_CUDA_VISIBLE_DEVICES ?= 0
 
-# The run file, its embedding devices (tracecc run --devices) and further
-# tracecc run flags. These targets run on the GPU server, so RUN_ARGS defaults
-# to its throughput settings; local tracecc run keeps the CLI defaults.
+# The run file, and the machine file with the GPU server's speed settings
+# (devices, batch size, workers, DuckDB threads).
 RUN ?=
-DEVICES ?= 0
-RUN_ARGS ?= --batch-size 2048 --index-workers 8
+MACHINE ?= machines/single-gpu.toml
 RUN_NAME = $(basename $(notdir $(RUN)))
 
 # Sync code, rule files and run files, never corpora, databases, models or
@@ -90,7 +88,7 @@ remote-sync:
 
 # Local side: sync, then start the run in tmux on the server.
 remote-run: remote-sync
-> $(SSH) $(REMOTE_HOST) "cd $(REMOTE_DIR) && make tmux-run RUN='$(RUN)' DEVICES='$(DEVICES)' RUN_ARGS='$(RUN_ARGS)' REMOTE_CUDA_VISIBLE_DEVICES='$(REMOTE_CUDA_VISIBLE_DEVICES)'"
+> $(SSH) $(REMOTE_HOST) "cd $(REMOTE_DIR) && make tmux-run RUN='$(RUN)' MACHINE='$(MACHINE)' REMOTE_CUDA_VISIBLE_DEVICES='$(REMOTE_CUDA_VISIBLE_DEVICES)'"
 .PHONY: remote-run
 
 # Server side: build the container if needed, then run in a tmux session
@@ -102,7 +100,7 @@ tmux-run: $(CONTAINER_SIF) | out
 >   echo 'Log: out/$(RUN_NAME).log'
 >   exit 1
 > fi
-> $(TMUX) new-session -d -s '$(RUN_NAME)' "cd '$(CURDIR)' && CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) --bind '$(CURDIR)':/work --pwd /work $(CONTAINER_SIF) tracecc run '$(RUN)' --devices $(DEVICES) $(RUN_ARGS) > 'out/$(RUN_NAME).log' 2>&1"
+> $(TMUX) new-session -d -s '$(RUN_NAME)' "cd '$(CURDIR)' && CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) $(APPTAINER) exec $(GPU_FLAGS) --bind '$(CURDIR)':/work --pwd /work $(CONTAINER_SIF) tracecc run '$(RUN)' --machine '$(MACHINE)' > 'out/$(RUN_NAME).log' 2>&1"
 > echo 'Started tmux session: $(RUN_NAME)'
 > echo 'Attach with: $(TMUX) attach -t $(RUN_NAME)'
 > echo 'Log: out/$(RUN_NAME).log'

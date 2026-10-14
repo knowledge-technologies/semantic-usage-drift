@@ -33,8 +33,7 @@ help:
 >   '' \
 >   'Parameters:' \
 >   '  REMOTE_HOST=$(REMOTE_HOST) REMOTE_DIR=$(REMOTE_DIR)' \
->   '  REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) DEVICES=$(DEVICES)' \
->   "  RUN_ARGS='$(RUN_ARGS)' (server tracecc run flags)" \
+>   '  REMOTE_CUDA_VISIBLE_DEVICES=$(REMOTE_CUDA_VISIBLE_DEVICES) MACHINE=$(MACHINE)' \
 >   '' \
 >   'Put persistent local overrides in .config.mk.'
 .PHONY: help

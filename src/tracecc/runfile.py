@@ -2,9 +2,14 @@
 
 Paths in a run file are used as written, so relative paths are relative to the
 current working directory (normally the repository root), not to the file.
+
+A machine file (``--machine``) holds the settings that change how fast a run
+goes on one machine, never its results: embedding devices, batch size, index
+workers and DuckDB threads.
 """
 
 import dataclasses
+import os
 import shlex
 import subprocess
 import tomllib
@@ -29,7 +34,7 @@ from tracecc.cli import (
 
 
 class RunFileError(StepError):
-    """A run file is missing, malformed or has an invalid setting."""
+    """A run or machine file is missing, malformed or has an invalid setting."""
 
 
 # Each section is a dataclass whose fields are exactly the allowed keys; a
@@ -69,6 +74,14 @@ class Report:
     null_permutations: int = 100
     seed: int = 13
     title: str = "Sense Report"
+
+
+@dataclass(frozen=True)
+class Machine:
+    devices: str = ""
+    batch_size: int = 16
+    index_workers: int = 1
+    duckdb_threads: int | None = None
 
 
 @dataclass(frozen=True)
@@ -127,15 +140,29 @@ def _section(path: Path, name: str, table: dict[str, Any], cls: type) -> Any:
     return cls(**values)
 
 
-def load_run_file(path: Path) -> RunFile:
-    """Read and strictly validate a run file; errors name the offending key."""
+def _read_toml(path: Path, what: str) -> dict[str, Any]:
     try:
         with path.open("rb") as handle:
-            data = tomllib.load(handle)
+            return tomllib.load(handle)
     except FileNotFoundError as error:
-        raise RunFileError(f"run file not found: {path}") from error
+        raise RunFileError(f"{what} not found: {path}") from error
     except tomllib.TOMLDecodeError as error:
         raise RunFileError(f"{path}: invalid TOML: {error}") from error
+
+
+def load_machine_file(path: Path) -> Machine:
+    """Read and strictly validate a machine file (top-level keys only)."""
+    machine = _section(path, "machine", _read_toml(path, "machine file"), Machine)
+    for key in ("batch_size", "index_workers", "duckdb_threads"):
+        value = getattr(machine, key)
+        if value is not None and value <= 0:
+            raise RunFileError(f"{path}: machine.{key} must be positive")
+    return machine
+
+
+def load_run_file(path: Path) -> RunFile:
+    """Read and strictly validate a run file; errors name the offending key."""
+    data = _read_toml(path, "run file")
     for key, value in data.items():
         if key != "database" and key not in SECTIONS:
             raise RunFileError(f"{path}: unknown key {key}")
@@ -182,13 +209,14 @@ def _report_axis(report: Report) -> dict[str, Any]:
 
 def run_analysis(
     run: RunFile,
+    machine: Machine | None = None,
     *,
-    devices: str = "",
-    index_workers: int = 1,
-    batch_size: int = 16,
     show_progress: bool = True,
 ) -> None:
     """Prepare, ingest, index, embed and report; each step skips work already done."""
+    machine = Machine() if machine is None else machine
+    if machine.duckdb_threads is not None:
+        os.environ["TRACECC_DUCKDB_THREADS"] = str(machine.duckdb_threads)
     database, file = run.database, run.dataset.file
     prepare = run.prepare
     if prepare is None:
@@ -225,7 +253,7 @@ def run_analysis(
 
     typer.echo(f"[3/5] index: {run.index.rules}")
     index_database(
-        database, run.index.rules, index_workers=index_workers, show_progress=show_progress
+        database, run.index.rules, index_workers=machine.index_workers, show_progress=show_progress
     )
 
     typer.echo(f"[4/5] embed: {run.embed.model}")
@@ -234,8 +262,8 @@ def run_analysis(
         model=run.embed.model,
         context_radius=run.embed.context_radius,
         embedding_dtype=run.embed.dtype,
-        batch_size=batch_size,
-        embedding_devices=devices,
+        batch_size=machine.batch_size,
+        embedding_devices=machine.devices,
         show_progress=show_progress,
     )
 

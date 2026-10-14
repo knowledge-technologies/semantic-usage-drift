@@ -1,5 +1,5 @@
 # Multilingual keyword-match sense report.
-# Run with: tracecc run runs/kwmatch.toml --devices 0
+# Run with: tracecc run runs/kwmatch.toml [--machine machines/single-gpu.toml]
 database = "data/kwmatch.duckdb"
 
 [dataset]

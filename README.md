@@ -154,7 +154,7 @@ it:
 
 ```bash
 tracecc run runs/kwmatch.toml --devices 0
-tracecc run runs/speriodika-poverty.toml --devices 0,1
+tracecc run runs/speriodika-poverty.toml --machine machines/single-gpu.toml
 ```
 
 The repository layout separates what is tracked from what is not:
@@ -162,6 +162,8 @@ The repository layout separates what is tracked from what is not:
 - `rules/`: target rule files (tracked), such as `rules/kwmatch.txt` and
   `rules/poverty_sl.txt`;
 - `runs/`: run files (tracked), one per analysis;
+- `machines/`: machine files (tracked) with per-machine speed settings, such as
+  `machines/single-gpu.toml`;
 - `data/`: corpora, prepared files and DuckDB databases (not synced, mostly
   untracked);
 - `scripts/`: dataset preparation scripts, such as `scripts/prepare_kwmatch.py`
@@ -226,14 +228,20 @@ failure:
 4. **embed**, encoding only missing vectors;
 5. **report**, always written, resolving concepts with this run's rules.
 
-Settings that do not change results are flags of `tracecc run`, not run-file keys:
+Settings that change only speed, never results, belong to the machine, not the
+run file. Put them in a machine file and pass it with `--machine`, for example
+`machines/single-gpu.toml` for the GPU server:
 
-| Flag | Default | Meaning |
-| --- | --- | --- |
-| `--devices` | first available | embedding devices, as `tracecc embed --embedding-devices` (e.g. `0,1`) |
-| `--index-workers` | 1 | indexing workers, as `tracecc index --index-workers` |
-| `--batch-size` | 16 | embedding batch size; GPUs want much more, e.g. 2048 |
-| `--progress/--no-progress` | on | progress bars |
+```toml
+devices = "0"         # embedding devices, as tracecc embed --embedding-devices
+batch_size = 2048     # embedding batch size (default 16; GPUs want much more)
+index_workers = 8     # indexing workers (default 1)
+duckdb_threads = 32   # DuckDB threads while embedding (default: DuckDB's own)
+```
+
+Unknown keys and wrong types are errors, as in run files. The flags
+`--devices`, `--index-workers` and `--batch-size` override the machine file (or
+the defaults without one), and `--progress/--no-progress` toggles progress bars.
 
 Indexing defaults to one worker and runs in the main process. This avoids sending
 every document body to a process pool. If indexing is still a bottleneck, compare
@@ -547,7 +555,7 @@ Make has no dataset-specific rules; it only moves run files to the GPU server an
 starts them there:
 
 ```bash
-make remote-run RUN=runs/speriodika-poverty.toml DEVICES=0,1
+make remote-run RUN=runs/speriodika-poverty.toml
 ```
 
 - `make remote-sync` sends the code, `rules/` and `runs/` to
@@ -557,15 +565,14 @@ make remote-run RUN=runs/speriodika-poverty.toml DEVICES=0,1
 - `make remote-run RUN=runs/x.toml` (local) syncs, then runs `make tmux-run` on
   the server over ssh.
 - `make tmux-run RUN=runs/x.toml` (server) builds the container if needed and
-  starts `tracecc run $(RUN) --devices $(DEVICES)` inside it, in a tmux session
+  starts `tracecc run $(RUN) --machine $(MACHINE)` inside it, in a tmux session
   named after the run file stem (`x`), logging to `out/x.log`. It refuses to
   start when that session already exists.
 
 Variables: `REMOTE_HOST`, `REMOTE_DIR`, `REMOTE_CUDA_VISIBLE_DEVICES` (the GPUs
-visible in the container, default `0`), `DEVICES` (`--devices` after that
-remapping, default `0`) and `RUN_ARGS` (further `tracecc run` flags, default
-`--batch-size 2048 --index-workers 8` for the GPU server; a local `tracecc run`
-keeps the CLI defaults). `make help` lists them.
+visible in the container, default `0`) and `MACHINE` (the machine file, default
+`machines/single-gpu.toml`; its `devices` count the GPUs left visible). `make help`
+lists them.
 Persistent local overrides belong in the untracked `.config.mk` file.
 
 ## Development checks

@@ -246,3 +246,80 @@ def test_the_shipped_run_files_are_valid(name, monkeypatch) -> None:
     assert run.index.rules.is_file()
     assert run.prepare is not None and Path(run.prepare[1]).is_file()
     assert str(run.dataset.file) in run.prepare
+
+
+def test_the_shipped_machine_files_are_valid() -> None:
+    from tracecc.runfile import load_machine_file
+
+    root = Path(__file__).resolve().parents[1]
+    machine = load_machine_file(root / "machines/single-gpu.toml")
+    assert machine.batch_size == 2048
+    assert machine.index_workers == 8
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("batch_sise = 8\n", "unknown key machine.batch_sise"),
+        ('batch_size = "8"\n', "machine.batch_size must be an integer"),
+        ("index_workers = 0\n", "machine.index_workers must be positive"),
+        ("devices = 0\n", "machine.devices must be a string"),
+    ],
+)
+def test_invalid_machine_files_name_the_key(tmp_path, text, message) -> None:
+    from tracecc.runfile import load_machine_file
+
+    path = tmp_path / "machine.toml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(RunFileError, match=message):
+        load_machine_file(path)
+
+
+def test_flags_override_the_machine_file_and_reach_the_steps(project, monkeypatch) -> None:
+    import tracecc.runfile
+
+    seen: dict[str, object] = {}
+
+    def fake_run_analysis(run, machine, *, show_progress=True):
+        seen["machine"] = machine
+
+    monkeypatch.setattr(tracecc.runfile, "run_analysis", fake_run_analysis)
+    Path("machine.toml").write_text(
+        'devices = "0"\nbatch_size = 2048\nindex_workers = 8\nduckdb_threads = 4\n',
+        encoding="utf-8",
+    )
+    result = CliRunner().invoke(
+        app, ["run", "runs/fixture.toml", "--machine", "machine.toml", "--batch-size", "64"]
+    )
+    assert result.exit_code == 0, result.output
+    machine = seen["machine"]
+    assert (machine.devices, machine.batch_size, machine.index_workers, machine.duckdb_threads) == (
+        "0", 64, 8, 4
+    )
+
+
+def test_machine_settings_reach_index_and_embed(project, monkeypatch) -> None:
+    import tracecc.runfile
+    from tracecc.runfile import Machine, load_run_file
+
+    calls: dict[str, dict] = {}
+    monkeypatch.setattr(
+        tracecc.runfile, "index_database", lambda *a, **kw: calls.setdefault("index", kw)
+    )
+    monkeypatch.setattr(
+        tracecc.runfile, "embed_database", lambda *a, **kw: calls.setdefault("embed", kw)
+    )
+    monkeypatch.setattr(tracecc.runfile, "write_sense_report", lambda *a, **kw: None)
+    monkeypatch.delenv("TRACECC_DUCKDB_THREADS", raising=False)
+    tracecc.runfile.run_analysis(
+        load_run_file(Path("runs/fixture.toml")),
+        Machine(devices="1", batch_size=2048, index_workers=8, duckdb_threads=4),
+        show_progress=False,
+    )
+    assert calls["index"]["index_workers"] == 8
+    assert calls["embed"]["batch_size"] == 2048
+    assert calls["embed"]["embedding_devices"] == "1"
+    import os
+
+    assert os.environ["TRACECC_DUCKDB_THREADS"] == "4"
+    monkeypatch.delenv("TRACECC_DUCKDB_THREADS")
