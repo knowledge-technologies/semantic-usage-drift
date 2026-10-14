@@ -118,7 +118,7 @@ class FakeWindowTokenizer:
     def __init__(self) -> None:
         self.token_ids: dict[str, int] = {}
 
-    def __call__(self, text: str, **kwargs: object) -> dict[str, object]:
+    def _encode(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
         ids: list[int] = []
         offsets: list[tuple[int, int]] = []
         cursor = 0
@@ -128,45 +128,30 @@ class FakeWindowTokenizer:
             cursor = end
             ids.append(self.token_ids.setdefault(word, 1000 + len(self.token_ids)))
             offsets.append((start, end))
+        return ids, offsets
+
+    def __call__(
+        self,
+        text: str,
+        text_pair: str | None = None,
+        *,
+        add_special_tokens: bool = True,
+        **kwargs: object,
+    ) -> dict[str, object]:
+        ids, offsets = self._encode(text)
+        types = [0] * len(ids)
+        if add_special_tokens:
+            ids, types = [101, *ids, 102], [0, *types, 0]
+            if text_pair is not None:
+                pair_ids, _pair_offsets = self._encode(text_pair)
+                ids += [*pair_ids, 102]
+                types += [1] * (len(pair_ids) + 1)
         result: dict[str, object] = {"input_ids": ids}
+        if kwargs.get("return_token_type_ids"):
+            result["token_type_ids"] = types
         if kwargs.get("return_offsets_mapping"):
             result["offset_mapping"] = offsets
         return result
-
-    def num_special_tokens_to_add(self, *, pair: bool) -> int:
-        return 3 if pair else 2
-
-    def build_inputs_with_special_tokens(
-        self,
-        first_ids: list[int],
-        second_ids: list[int] | None = None,
-    ) -> list[int]:
-        if second_ids is None:
-            return [101, *first_ids, 102]
-        return [101, *first_ids, 102, *second_ids, 102]
-
-    def get_special_tokens_mask(
-        self,
-        first_ids: list[int],
-        second_ids: list[int] | None = None,
-        *,
-        already_has_special_tokens: bool,
-    ) -> list[int]:
-        if already_has_special_tokens:
-            assert second_ids is None
-            return [int(token in {101, 102}) for token in first_ids]
-        if second_ids is None:
-            return [1, *([0] * len(first_ids)), 1]
-        return [1, *([0] * len(first_ids)), 1, *([0] * len(second_ids)), 1]
-
-    def create_token_type_ids_from_sequences(
-        self,
-        first_ids: list[int],
-        second_ids: list[int] | None = None,
-    ) -> list[int]:
-        if second_ids is None:
-            return [0] * (len(first_ids) + 2)
-        return [0] * (len(first_ids) + 2) + [1] * (len(second_ids) + 1)
 
 
 class CountingWindowEmbedder:
@@ -193,7 +178,7 @@ class SplitWordTokenizer(FakeWindowTokenizer):
         super().__init__()
         self.first_piece_ids: set[int] = set()
 
-    def __call__(self, text: str, **kwargs: object) -> dict[str, object]:
+    def _encode(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
         ids: list[int] = []
         offsets: list[tuple[int, int]] = []
         cursor = 0
@@ -206,16 +191,13 @@ class SplitWordTokenizer(FakeWindowTokenizer):
             ids.extend([first_id, first_id + 1])
             offsets.extend([(start, middle), (middle, end)])
             self.first_piece_ids.add(first_id)
-        result: dict[str, object] = {"input_ids": ids}
-        if kwargs.get("return_offsets_mapping"):
-            result["offset_mapping"] = offsets
-        return result
+        return ids, offsets
 
 
 class TokenlessControlTokenizer(FakeWindowTokenizer):
     """Model a fast tokenizer that discards standalone OCR/control fragments."""
 
-    def __call__(self, text: str, **kwargs: object) -> dict[str, object]:
+    def _encode(self, text: str) -> tuple[list[int], list[tuple[int, int]]]:
         ids: list[int] = []
         offsets: list[tuple[int, int]] = []
         for match in re.finditer(r"\S+", text):
@@ -223,10 +205,7 @@ class TokenlessControlTokenizer(FakeWindowTokenizer):
                 continue
             ids.append(self.token_ids.setdefault(match.group(), 1000 + len(self.token_ids)))
             offsets.append(match.span())
-        result: dict[str, object] = {"input_ids": ids}
-        if kwargs.get("return_offsets_mapping"):
-            result["offset_mapping"] = offsets
-        return result
+        return ids, offsets
 
 
 def _window_test_row(

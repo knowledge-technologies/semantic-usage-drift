@@ -545,6 +545,8 @@ def _materialize_token_window_candidates(
     next_window_id = 1
     window_count = 0
 
+    layout = SpecialTokenLayout.from_tokenizer(tokenizer)
+
     def flush_document() -> None:
         nonlocal next_window_id, window_count
         if not document_rows:
@@ -555,6 +557,7 @@ def _materialize_token_window_candidates(
             max_length=max_length,
             stride=stride,
             first_window_id=next_window_id,
+            layout=layout,
         )
         pending_rows.extend(records)
         next_window_id += used_windows
@@ -613,6 +616,93 @@ def _materialize_token_window_candidates(
     return total_occurrences, window_count
 
 
+
+class SpecialTokenLayout:
+    """Where a tokenizer puts special tokens around one or two id sequences.
+
+    Read once from the tokenizer's ordinary call on a probe pair, so it relies
+    only on the stable public API rather than on per-version helper methods.
+    A layout lists its parts in order: either a special token (id, type id) or
+    a placeholder for sequence 0 or 1 with the type id its tokens get.
+    """
+
+    PROBE = ("a", "b")
+
+    def __init__(
+        self,
+        single: list[tuple[str, int, int]],
+        pair: list[tuple[str, int, int]],
+    ) -> None:
+        self.single = single
+        self.pair = pair
+
+    @classmethod
+    def from_tokenizer(cls, tokenizer: Any) -> SpecialTokenLayout:
+        sequences = [
+            [int(value) for value in tokenizer(text, add_special_tokens=False)["input_ids"]]
+            for text in cls.PROBE
+        ]
+        single = tokenizer(cls.PROBE[0], return_token_type_ids=True)
+        pair = tokenizer(*cls.PROBE, return_token_type_ids=True)
+        return cls(
+            cls._parts(single, sequences[:1]),
+            cls._parts(pair, sequences),
+        )
+
+    @staticmethod
+    def _parts(
+        encoded: Mapping[str, Any],
+        sequences: list[list[int]],
+    ) -> list[tuple[str, int, int]]:
+        ids = [int(value) for value in encoded["input_ids"]]
+        types = [int(value) for value in encoded.get("token_type_ids") or [0] * len(ids)]
+        parts: list[tuple[str, int, int]] = []
+        position = 0
+        for index, sequence in enumerate(sequences):
+            start = next(
+                (
+                    candidate
+                    for candidate in range(position, len(ids) - len(sequence) + 1)
+                    if ids[candidate : candidate + len(sequence)] == sequence
+                ),
+                None,
+            )
+            if start is None:
+                raise ValueError("cannot locate the probe text in the tokenizer's output")
+            parts.extend(("special", ids[i], types[i]) for i in range(position, start))
+            parts.append(("sequence", index, types[start]))
+            position = start + len(sequence)
+        parts.extend(("special", ids[i], types[i]) for i in range(position, len(ids)))
+        return parts
+
+    def special_count(self, *, pair: bool) -> int:
+        parts = self.pair if pair else self.single
+        return sum(kind == "special" for kind, _value, _type in parts)
+
+    def apply(
+        self,
+        first_ids: Sequence[int],
+        second_ids: Sequence[int] | None = None,
+    ) -> tuple[list[int], list[int], list[int]]:
+        """Return input ids, a special-token mask and token type ids."""
+        sequences = [first_ids] if second_ids is None else [first_ids, second_ids]
+        parts = self.single if second_ids is None else self.pair
+        input_ids: list[int] = []
+        special_mask: list[int] = []
+        token_type_ids: list[int] = []
+        for kind, value, type_id in parts:
+            if kind == "special":
+                input_ids.append(value)
+                special_mask.append(1)
+                token_type_ids.append(type_id)
+            else:
+                sequence = [int(token) for token in sequences[value]]
+                input_ids.extend(sequence)
+                special_mask.extend([0] * len(sequence))
+                token_type_ids.extend([type_id] * len(sequence))
+        return input_ids, special_mask, token_type_ids
+
+
 def _token_window_records_for_document(
     rows: Sequence[tuple[object, ...]],
     *,
@@ -620,8 +710,11 @@ def _token_window_records_for_document(
     max_length: int,
     stride: int,
     first_window_id: int,
+    layout: SpecialTokenLayout | None = None,
 ) -> tuple[list[tuple[object, ...]], int]:
     """Build target-bearing, whitespace-aligned windows for one document."""
+    if layout is None:
+        layout = SpecialTokenLayout.from_tokenizer(tokenizer)
     document_id = str(rows[0][1])
     title = "" if rows[0][4] is None else str(rows[0][4])
     body = str(rows[0][5])
@@ -648,8 +741,8 @@ def _token_window_records_for_document(
             verbose=False,
         )["input_ids"]
     ][-TITLE_PREFIX_MAX_TOKENS:]
-    pair_specials = int(tokenizer.num_special_tokens_to_add(pair=True))
-    single_specials = int(tokenizer.num_special_tokens_to_add(pair=False))
+    pair_specials = layout.special_count(pair=True)
+    single_specials = layout.special_count(pair=False)
     regular_capacity = max_length - single_specials
     first_body_capacity = max_length - pair_specials - len(title_ids)
     if regular_capacity <= 0 or (title_ids and first_body_capacity <= 0):
@@ -789,21 +882,7 @@ def _token_window_records_for_document(
             first_ids = content_ids
             second_ids = None
             body_content_offset = 0
-        input_ids = [
-            int(value)
-            for value in tokenizer.build_inputs_with_special_tokens(first_ids, second_ids)
-        ]
-        special_mask = [
-            int(value)
-            for value in tokenizer.get_special_tokens_mask(
-                input_ids,
-                already_has_special_tokens=True,
-            )
-        ]
-        token_type_ids = [
-            int(value)
-            for value in tokenizer.create_token_type_ids_from_sequences(first_ids, second_ids)
-        ]
+        input_ids, special_mask, token_type_ids = layout.apply(first_ids, second_ids)
         content_positions = [index for index, special in enumerate(special_mask) if not special]
         body_positions = content_positions[
             body_content_offset : body_content_offset + len(content_ids)
