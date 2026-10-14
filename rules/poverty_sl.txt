@@ -33,6 +33,17 @@
 +siromašt*:concept=poverty_condition
 # beda (about 640); bedak, bedast and bedarija ("fool", "silly") are not listed
 +bed{a,e,i,o,ah,ami,am}:concept=poverty_condition
+# "bedo" is also a dialect or OCR form of "bodo" (will): "da bedo morali".
+# Deny its verb contexts, not the word, since "v bedo" is the common accusative.
+-da bedo:concept=poverty_condition
+-ne bedo:concept=poverty_condition
+-se bedo:concept=poverty_condition
+-ki bedo:concept=poverty_condition
+-bedo *li:concept=poverty_condition
+-bedo *le:concept=poverty_condition
+# Figurative "spiritual poverty"
+-duševn* revščin*:concept=poverty_condition
+-duševn* bed*:concept=poverty_condition
 # ubožtvo, older word for poverty (about 10)
 +ubožtv*:concept=poverty_condition
 
@@ -71,18 +82,20 @@
 +beden:concept=poor_description
 +bedn*:concept=poor_description
 
-# --- Relief and charity -------------------------------------------------------
+# --- Relief --------------------------------------------------------------------
 # ubožen, ubožni (zaklad, hiša), ubožnica (about 550)
 +ubožen:concept=poor_relief
 +ubožn*:concept=poor_relief
 # miloščina, alms (128)
 +miloščin*:concept=poor_relief
+
+# --- Charity (kept apart: mostly benefit concerts and charitable institutions)
 # dobrodelnost, dobrodelni (477)
-+dobrodel*:concept=poor_relief
++dobrodel*:concept=charity
 
 # --- Economic hardship --------------------------------------------------------
-# pomanjkanje (980)
-+pomanjkanj*:concept=economic_hardship
+# pomanjkanje (980) is a word concept below: it is mostly "lack of" teachers,
+# appetite, fodder or loyalty, and swamped this group.
 # brezposelnost, brezposelni (142)
 +brezposel*:concept=economic_hardship
 # životarjenje, životariti (95)
@@ -108,8 +121,9 @@
 +stanovanjsk* vprašanj*:concept=labour_question
 
 # --- Disability (kept apart: more about disability than poverty) -------------
-# invalid, invalidski (166)
+# invalid, invalidski (166); "Ruski invalid" is a Russian army newspaper
 +invalid*:concept=disability
+-ruski invalid*:concept=disability
 
 # === Word concepts ===========================================================
 
@@ -128,6 +142,10 @@
 # revščina (373)
 +revščin*:concept=word_revscina
 +revšin*:concept=word_revscina
+-duševn* revščin*:concept=word_revscina
+
+# pomanjkanje (980)
++pomanjkanj*:concept=word_pomanjkanje
 
 # berač (771)
 +berač*:concept=word_berac
