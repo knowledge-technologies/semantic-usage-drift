@@ -10,12 +10,12 @@ import pandas as pd
 
 from tracecc.inventory.model import (
     CONSENSUS_EDGE_EXPONENT,
-    DEFAULT_CPM_RESOLUTION,
     FORM_CENTERING_MIN_COUNT,
     LEIDEN_CONSENSUS_RUNS,
     LEIDEN_INITIAL_RUNS,
     LEIDEN_MAX_WORKERS,
     PARTIAL_WHITENING_POWER,
+    RELATIVE_CPM_RESOLUTION,
     WHITENING_EIGENVALUE_RELATIVE_FLOOR,
     _ClusterResult,
 )
@@ -52,8 +52,12 @@ def cluster_occurrences(
     mutual_k: int,
     tiny_fraction: float,
     seed: int,
-    resolution: float = DEFAULT_CPM_RESOLUTION,
+    relative_resolution: float = RELATIVE_CPM_RESOLUTION,
 ) -> _ClusterResult:
+    """Cluster occurrences with consensus Leiden (CPM) on a mutual-kNN graph.
+
+    The CPM resolution is ``relative_resolution`` times the graph's edge density.
+    """
     vectors = _framing_vectors(frame)
     if len(frame) <= 1:
         labels = np.zeros(len(frame), dtype=int)
@@ -63,7 +67,7 @@ def cluster_occurrences(
             vectors=vectors,
             realized_mutual_k=0,
             graph_density=0.0,
-            resolution=resolution,
+            resolution=0.0,
         )
 
     realized_k = min(mutual_k, len(frame) - 1)
@@ -75,7 +79,7 @@ def cluster_occurrences(
             vectors=vectors,
             realized_mutual_k=0,
             graph_density=0.0,
-            resolution=resolution,
+            resolution=0.0,
         )
 
     _topk_values, topk_indices = _topk_similar_vectors(vectors, k=realized_k)
@@ -94,7 +98,7 @@ def cluster_occurrences(
             vectors=vectors,
             realized_mutual_k=realized_k,
             graph_density=graph_density,
-            resolution=resolution,
+            resolution=0.0,
         )
 
     import igraph as ig
@@ -103,7 +107,7 @@ def cluster_occurrences(
     graph.es["weight"] = [1.0] * len(edge_indices)
     labels, selected_resolution = _consensus_leiden_membership(
         graph,
-        resolution=resolution,
+        resolution=relative_resolution * graph_density,
         seed=seed,
     )
     merged = _merge_leiden_communities_average_linkage(

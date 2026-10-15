@@ -272,7 +272,9 @@ SENSE_PALETTE = [
     "#14b8a6",
     "#64748b",
 ]
-DEFAULT_CPM_RESOLUTION = 0.0003
+# CPM resolution as a multiple of the kNN graph's edge density (Reichardt-Bornholdt
+# with an Erdos-Renyi null), so that it means the same for every sample size and k.
+RELATIVE_CPM_RESOLUTION = 0.25
 DEFAULT_MUTUAL_K = 26
 LEIDEN_INITIAL_RUNS = 8
 LEIDEN_CONSENSUS_RUNS = 5

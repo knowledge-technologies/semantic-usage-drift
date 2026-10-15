@@ -90,7 +90,10 @@ The core package lives under `src/tracecc`:
   work offline); the sense-mix chart rescales the shares to the senses shown.
   It prepares framing vectors by removing frequent target-form
   centroids and applying partial PCA whitening, constructs an unweighted
-  reciprocal nearest-neighbor graph, and stabilizes Leiden with edge consensus:
+  reciprocal nearest-neighbor graph, and runs Leiden with a CPM resolution of
+  0.25 times the graph's edge density, so that the resolution means the same for
+  every sample size and k (`scripts/cluster_sensitivity.py` measures how the
+  senses and change points respond to it). It stabilizes Leiden with edge consensus:
   edges are reweighted by the squared fraction of initial runs that place their
   endpoints together, followed by a multi-run medoid partition. Independent,
   fully converged Leiden seeds run in parallel worker processes. It then computes

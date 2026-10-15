@@ -15,6 +15,7 @@ from tracecc.inventory.model import (
     MAX_DISPLAY_SENSES,
     MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
+    RELATIVE_CPM_RESOLUTION,
     VISIBLE_EXAMPLES,
     BinnedCommunitySummary,
     BinnedSenseInventory,
@@ -99,7 +100,8 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
         f"{'groups' if inventory.metadata_dtype == 'category' else 'occurrences'} "
         f"from {inventory.available_nodes:,} available "
         f"(cap {inventory.max_sample:,}, mutual k={inventory.realized_mutual_k}, "
-        f"density {inventory.graph_density:.3f}, CPM resolution {inventory.resolution:g}, "
+        f"density {inventory.graph_density:.3f}, "
+        f"CPM resolution {RELATIVE_CPM_RESOLUTION:g} x density, "
         f"{change_score.bins}). "
         + ("Groups can occur in several categories; the sampling cap applies to unique groups. "
            if inventory.metadata_dtype == "category" else "")
