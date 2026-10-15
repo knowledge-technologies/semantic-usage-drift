@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 
 from tracecc.inventory.model import (
+    COMPARISON_OTHER,
     EXAMPLE_SNIPPET_WIDTH,
     MAX_DISPLAY_SENSES,
+    MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
     VISIBLE_EXAMPLES,
     BinnedCommunitySummary,
@@ -117,6 +119,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             _render_sense_mix(inventory.sense_mix),
             f'<p class="plotCaption">Plotted: {html_escape(inventory.bucket_label)}.</p>',
             "</div>",
+            _render_comparison(inventory.sense_mix),
             '<div class="binnedSensePlot geometryPcaPlot">',
             "<h4>Context geometry</h4>",
             _render_geometry(inventory.geometry),
@@ -170,6 +173,26 @@ def _render_sense_toggles(inventory: BinnedSenseInventory) -> str:
     ])
 
 
+def _render_comparison(mix: SenseMix) -> str:
+    """A place for the comparison chart, drawn from the sense-mix data."""
+    if not mix.groups:
+        return ""
+    caption = (
+        "Each sense's share of the sampled occurrences of each group, pooled over the "
+        f"bins in which every group has at least {MIN_SHARE_SAMPLES} sampled occurrences, "
+        "so that the groups are compared over the same bins. Lines are 95% Wilson "
+        "intervals; they treat occurrences as independent, so they are too narrow "
+        "where documents repeat a sense."
+    )
+    return "\n".join([
+        '<div class="binnedSensePlot">',
+        "<h4>Comparison</h4>",
+        '<div class="senseComparison"></div>',
+        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        "</div>",
+    ])
+
+
 def _render_sense_mix(mix: SenseMix) -> str:
     """The sense-mix data; the report script draws the charts from it."""
     return _chart_data(
@@ -181,6 +204,10 @@ def _render_sense_mix(mix: SenseMix) -> str:
             "counts": mix.counts,
             "categorical": mix.categorical,
             "xTitle": mix.x_title,
+            "groups": mix.groups,
+            "groupCounts": mix.group_counts,
+            "otherGroup": COMPARISON_OTHER,
+            "minShareSamples": MIN_SHARE_SAMPLES,
         },
     )
 

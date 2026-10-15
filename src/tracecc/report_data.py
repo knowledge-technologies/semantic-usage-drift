@@ -448,6 +448,7 @@ def sampled_observations(
     *,
     concept_id: str,
     sample_indices: Sequence[int],
+    comparison_path: str | None = None,
 ) -> pd.DataFrame:
     """Sample observations with vectors, returning category memberships together.
 
@@ -456,7 +457,9 @@ def sampled_observations(
     corpus-order indices select observations in axis order.
 
     ``document_id`` is the embedding occurrence's document; the ``axis_*``
-    columns describe the group's axis value and its axis source.
+    columns describe the group's axis value and its axis source. With
+    ``comparison_path``, ``comparison_raw`` holds the axis source's value at that
+    metadata path, so a group is compared where the axis places it.
     """
     connection.register(
         "_tracecc_sample_indices", pd.DataFrame({"idx": list(sample_indices)})
@@ -465,7 +468,7 @@ def sampled_observations(
         ordered_sql = f"""
             SELECT row_number() OVER (ORDER BY embedding_occurrence_id) - 1 AS idx,
                    concept_id, embedding_occurrence_id
-            FROM {inputs.observations} WHERE concept_id = ?
+            FROM {inputs.observations} WHERE concept_id = $concept_id
             GROUP BY concept_id, embedding_occurrence_id
         """
         selection = f"""
@@ -477,7 +480,7 @@ def sampled_observations(
         selection = f"""
             SELECT * FROM (
                 SELECT row_number() OVER (ORDER BY {_ORDER}) - 1 AS idx, *
-                FROM {inputs.observations} WHERE concept_id = ?
+                FROM {inputs.observations} WHERE concept_id = $concept_id
             ) JOIN _tracecc_sample_indices s USING (idx)
         """
     try:
@@ -489,13 +492,16 @@ def sampled_observations(
                 ordered.embedding_document_id AS document_id,
                 {_AXIS_COLUMNS.format(r="ordered.")},
                 e.vector,
-                o.matched_text AS term
+                o.matched_text AS term,
+                CASE WHEN $comparison_path IS NOT NULL
+                     THEN json_extract_string(a.metadata, $comparison_path) END AS comparison_raw
             FROM ordered
             JOIN occurrence_embeddings e ON e.occurrence_id = ordered.embedding_occurrence_id
             JOIN occurrence_spans o ON o.occurrence_id = ordered.embedding_occurrence_id
+            LEFT JOIN documents a ON a.document_id = ordered.axis_document_id
             ORDER BY ordered.bin, ordered.idx
             """,
-            [concept_id],
+            {"concept_id": concept_id, "comparison_path": comparison_path},
         ).fetchdf()
     finally:
         connection.unregister("_tracecc_sample_indices")

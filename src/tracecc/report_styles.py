@@ -65,7 +65,8 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .inventoryStatusWarn { color: var(--baseline); }
 .plotCaption { margin: 6px 2px 0; color: var(--muted); font-size: 12px; }
 .senseHidden { display: none !important; }
-.senseMix, .senseTrend { position: relative; }
+.senseMix, .senseTrend, .senseComparison { position: relative; }
+.comparisonGrid line { stroke: var(--line); }
 .senseGeometry { position: relative; display: grid; grid-template-columns: 1fr 1fr;
   gap: 10px; }
 .geometryPanel { position: relative; border: 1px solid var(--line); border-radius: 6px;
@@ -80,6 +81,8 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .chartSvg .tick text { font-size: 11px; }
 .chartTitle { font-size: 14px; font-weight: 600; }
 .chartLabel { fill: var(--muted); font-size: 12px; }
+.chartLegend { font-size: 12px; font-weight: 600; }
+.chartGroup { display: block; margin: 0 0 4px; font-size: 13px; color: var(--muted); }
 g.chartCount { color: #555; }
 text.chartCount, .chartCount text { fill: #555; }
 .chartCountLine { fill: none; stroke: #555; stroke-width: 1.2; stroke-dasharray: 5 3; }

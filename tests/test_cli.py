@@ -259,3 +259,49 @@ def test_corpus_order_sense_report_uses_position_bins_and_warns_about_files(tmp_
     assert position.exit_code == 2
     assert "omit --axis to use corpus order" in position.output
 
+
+
+def test_sense_report_compares_groups_on_the_same_clusters(tmp_path) -> None:
+    import html as html_lib
+    import json
+    import re
+
+    import duckdb
+    from refactor_fixture import build_fixture_database
+
+    db = tmp_path / "fixture.duckdb"
+    connection = duckdb.connect(str(db))
+    build_fixture_database(connection)
+    connection.close()
+    out = tmp_path / "report.html"
+    base = ["sense-report", "--db", str(db), "--out", str(out), "--null-permutations", "0"]
+
+    result = CliRunner().invoke(
+        app,
+        [*base, "--axis", "$.timestamp:date", "--bins", "3M",
+         "--comparison", "$.source=Morning Post,Daily Echo"],
+    )
+    category = CliRunner().invoke(
+        app, [*base, "--axis", "$.source:category", "--comparison", "$.source=Morning Post"]
+    )
+
+    assert result.exit_code == 0, result.output
+    page = out.read_text(encoding="utf-8")
+    assert "Comparison: $.source=Morning Post,Daily Echo" in page
+    assert page.count('<div class="senseComparison"></div>') == page.count("data-sense-mix=")
+    mixes = [
+        json.loads(html_lib.unescape(value))
+        for value in re.findall(r'data-sense-mix="([^"]*)"', page)
+    ]
+    assert mixes
+    for mix in mixes:
+        assert mix["groups"][:2] == ["Morning Post", "Daily Echo"]
+        assert set(mix["groups"][2:]) <= {"All others"}
+        # Every sampled occurrence falls in exactly one group.
+        summed = [
+            [sum(group[b][s] for group in mix["groupCounts"]) for s in range(len(mix["senses"]))]
+            for b in range(len(mix["bins"]))
+        ]
+        assert summed == mix["counts"]
+    assert category.exit_code == 1
+    assert "A comparison needs a date axis or corpus order" in category.output

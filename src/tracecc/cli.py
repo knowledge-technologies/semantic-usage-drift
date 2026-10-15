@@ -511,6 +511,14 @@ def sense_report(
             "repeated filters AND-ed. A group counts if any qualifying member passes.",
         ),
     ] = None,
+    comparison: Annotated[
+        str | None,
+        typer.Option(
+            "--comparison",
+            help="Compare sense shares between metadata values 'PATH=V1,V2' and all other "
+            "documents, on the same clusters. Date axes and corpus order only.",
+        ),
+    ] = None,
 ) -> None:
     """Render a sense-cluster report over the report axis from occurrence embeddings."""
     from tracecc.axis import parse_axis, parse_bins, parse_filter
@@ -523,6 +531,7 @@ def sense_report(
         )
         report_axis = None if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
+        report_comparison = None if comparison is None else parse_filter(comparison)
         report_bins = None if bins is None else parse_bins(bins)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
@@ -533,6 +542,7 @@ def sense_report(
         axis=report_axis,
         bins=report_bins,
         filters=report_filters,
+        comparison=report_comparison,
         categories=[] if categories is None else [v.strip() for v in categories.split(",")],
         concept=concept_id,
         max_sample=max_sample,
@@ -562,6 +572,7 @@ def write_sense_report(
     axis: "Axis | None" = None,
     bins: "Bins | None" = None,
     filters: "Sequence[ReportFilter]" = (),
+    comparison: "ReportFilter | None" = None,
     categories: Sequence[str] = (),
     concept: str | None = None,
     max_sample: int = 50000,
@@ -575,6 +586,7 @@ def write_sense_report(
     """Render the sense-cluster report; ``targets`` resolves concepts with those rules."""
     from tracecc.dedup import GroupingRequiredError
     from tracecc.inventory.binned import binned_sense_inventory_for_concept
+    from tracecc.inventory.model import COMPARISON_OTHER
     from tracecc.inventory.rendering import render_binned_sense_inventory_html
     from tracecc.inventory.scoring import score_band
     from tracecc.report_data import (
@@ -608,7 +620,18 @@ def write_sense_report(
                 + ("these --targets" if targets is not None else "the stored rules")
                 + " before rendering the report."
             ) from error
+        if comparison is not None and inputs.metadata_dtype == "category":
+            raise StepError(
+                "A comparison needs a date axis or corpus order; on a category axis, "
+                "make the compared field the axis instead"
+            )
         summary = inputs.summary_lines()
+        if comparison is not None:
+            summary.append(
+                f"Comparison: {comparison.spec}; each group of near-duplicates belongs to "
+                f"the value of its axis source, and any other value counts as "
+                f"\"{COMPARISON_OTHER}\". The clusters are the same for every group."
+            )
         for line in summary:
             typer.echo(line)
         concepts = observed_concepts(connection, inputs)
@@ -624,6 +647,7 @@ def write_sense_report(
                 null_permutations=null_permutations,
                 seed=seed,
                 show_fields=list(show_fields),
+                comparison=comparison,
             )
             if inventory is None:
                 continue

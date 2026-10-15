@@ -58,7 +58,9 @@ class SenseMix:
     """Sampled occurrences per bin and sense, for the report's interactive chart.
 
     ``counts[b][s]`` counts sense ``senses[s]`` in bin ``bin_labels[b]``; the
-    last sense is "Other" when senses beyond the displayed ones occur.
+    last sense is "Other" when senses beyond the displayed ones occur. With a
+    report comparison, ``group_counts[g]`` holds the same counts for the
+    occurrences of group ``groups[g]``.
     """
 
     bin_labels: tuple[str, ...]
@@ -66,6 +68,8 @@ class SenseMix:
     counts: tuple[tuple[int, ...], ...]
     categorical: bool
     x_title: str
+    groups: tuple[str, ...] = ()
+    group_counts: tuple[tuple[tuple[int, ...], ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -161,6 +165,11 @@ class _NullDiagnostics:
 MAX_DISPLAY_COMMUNITY_THRESHOLD = 5
 MAX_DISPLAY_SENSES = 10
 OTHER_SENSE_COLOR = "#94a3b8"
+# The comparison group of documents matching none of the compared values.
+COMPARISON_OTHER = "All others"
+# Fewest sampled occurrences in a bin from which a per-sense chart draws a
+# share; fewer give shares of mostly 0% or 100%.
+MIN_SHARE_SAMPLES = 10
 VISIBLE_EXAMPLES = 5
 EXAMPLE_POOL = 15
 EXAMPLE_SNIPPET_WIDTH = 200

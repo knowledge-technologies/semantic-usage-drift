@@ -198,9 +198,10 @@ context_radius = 64
 [report]
 out   = "reports/speriodika/poverty.html"
 axis  = "$.date:date"
-bins  = "1Y"
+bins  = "5Y"
 show_fields = ["$.periodical"]
 filters     = []
+comparison  = "$.periodical=Slovenec (1873),Slovenski narod"
 title = "sPeriodika poverty"
 ```
 
@@ -213,7 +214,7 @@ title = "sPeriodika poverty"
 | `index.rules` | required | target rule file |
 | `embed.model`, `dtype`, `context_radius` | CLI defaults | as `tracecc embed --model/--embedding-dtype/--context-radius` |
 | `report.out` | required | report HTML path |
-| `report.axis`, `bins`, `concept`, `title`, `seed` | CLI defaults | as the `tracecc sense-report` options |
+| `report.axis`, `bins`, `comparison`, `concept`, `title`, `seed` | CLI defaults | as the `tracecc sense-report` options |
 | `report.show_fields`, `filters`, `categories` | empty | lists; one `--show-field`/`--filter` per element, categories in display order |
 | `report.max_sample`, `context_words`, `null_permutations` | 50000, 10, 100 | as the `tracecc sense-report` options |
 
@@ -265,6 +266,16 @@ example `filters = ["$.media_name=Daily News,Weekly Review"]` or
 one filter are OR-ed; separate filters are AND-ed. A native JSON array matches
 when one element equals a requested value. Changing report filters never changes
 the embedded representative or its vector.
+
+A comparison sets metadata values against each other on the same clusters, for
+example `comparison = "$.periodical=Slovenec (1873),Slovenski narod"` or
+`--comparison '$.periodical=Slovenec (1873),Slovenski narod'`. Each sense chart
+then draws the sense's share within each listed value and within all other
+documents ("All others"), and the sense mix can show one group at a time. A
+near-duplicate group belongs to the value of its axis source. Unlike a filtered
+report, which clusters only the filtered documents, a comparison keeps the
+clusters, and so the sense labels, of the full report. Comparisons need a date
+axis or corpus order; on a category axis, the categories already compare.
 
 `tracecc run` calls the same code as the individual commands, which can also be
 run directly:

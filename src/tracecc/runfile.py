@@ -67,6 +67,7 @@ class Report:
     bins: str | None = None
     show_fields: list[str] = field(default_factory=list)
     filters: list[str] = field(default_factory=list)
+    comparison: str | None = None
     categories: list[str] = field(default_factory=list)
     concept: str | None = None
     max_sample: int = 50000
@@ -196,6 +197,11 @@ def load_run_file(path: Path) -> RunFile:
             parse_filter(value)
         except ValueError as error:
             raise RunFileError(f"{path}: report.filters: {error}") from error
+    if report.comparison is not None:
+        try:
+            parse_filter(report.comparison)
+        except ValueError as error:
+            raise RunFileError(f"{path}: report.comparison: {error}") from error
     return run
 
 
@@ -204,6 +210,7 @@ def _report_axis(report: Report) -> dict[str, Any]:
         "axis": None if report.axis is None else parse_axis(report.axis),
         "bins": None if report.bins is None else parse_bins(report.bins),
         "filters": [parse_filter(value) for value in report.filters],
+        "comparison": None if report.comparison is None else parse_filter(report.comparison),
     }
 
 

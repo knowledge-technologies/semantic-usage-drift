@@ -14,7 +14,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from tracecc.axis import AnalysisAxis
+from tracecc.axis import AnalysisAxis, ReportFilter
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _community_examples, _summarize_binned_communities
 from tracecc.inventory.geometry import (
@@ -23,6 +23,7 @@ from tracecc.inventory.geometry import (
     _sense_mix,
 )
 from tracecc.inventory.model import (
+    COMPARISON_OTHER,
     DEFAULT_MUTUAL_K,
     BinnedSenseInventory,
     GeometryEndpointExample,
@@ -94,6 +95,7 @@ def _build_clustered_binned_sense_inventory(
     context_examples: dict[str, dict[str, object]] | None = None,
     geometry_selections: list[GeometryEndpointSelection] | None = None,
     display_labels: Sequence[int] | None = None,
+    comparison_groups: Sequence[str] = (),
 ) -> BinnedSenseInventory:
     communities = _summarize_binned_communities(
         working,
@@ -117,6 +119,7 @@ def _build_clustered_binned_sense_inventory(
         cluster_result.labels,
         communities,
         axis,
+        comparison_groups,
     )
     geometry, geometry_plot_caption = _geometry_projection(
         working,
@@ -173,11 +176,14 @@ def binned_sense_inventory_for_concept(
     null_permutations: int = 100,
     seed: int = 13,
     show_fields: Sequence[str] = (),
+    comparison: ReportFilter | None = None,
 ) -> BinnedSenseInventory | None:
     """Load sampled observations for one concept and build its inventory over the bins.
 
     The bins are the report's (``inputs.analysis_axis``), shared by every concept.
     ``show_fields`` are metadata JSON paths whose values label each example.
+    ``comparison`` names metadata values whose sense shares the report sets against
+    each other and against everything else ("Other"), on the same clusters.
     """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
@@ -188,11 +194,21 @@ def binned_sense_inventory_for_concept(
         seed=seed,
     )
     frame = sampled_observations(
-        connection, inputs, concept_id=concept_id, sample_indices=sample_indices
+        connection, inputs, concept_id=concept_id, sample_indices=sample_indices,
+        comparison_path=None if comparison is None else comparison.path,
     )
     if frame.empty:
         return None
     working = frame.copy()
+    comparison_groups: list[str] = []
+    if comparison is not None:
+        working["comparison_group"] = [
+            value if value in comparison.values else COMPARISON_OTHER
+            for value in working["comparison_raw"]
+        ]
+        comparison_groups = [*comparison.values]
+        if (working["comparison_group"] == COMPARISON_OTHER).any():
+            comparison_groups.append(COMPARISON_OTHER)
     cluster_result = _cluster_report_observations(
         working, inputs.analysis_axis,
         mutual_k=DEFAULT_MUTUAL_K,
@@ -241,6 +257,7 @@ def binned_sense_inventory_for_concept(
         context_examples=examples,
         geometry_selections=geometry_selections,
         display_labels=[community.raw_label for community in preliminary_communities],
+        comparison_groups=comparison_groups,
     )
 
 

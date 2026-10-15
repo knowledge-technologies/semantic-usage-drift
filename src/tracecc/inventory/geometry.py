@@ -7,6 +7,8 @@ category, or equal-width position bins in corpus order. Nothing here reads dates
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
 import pandas as pd
 
@@ -16,6 +18,7 @@ from tracecc.inventory.model import (
     GEOMETRY_MIN_BIN_OCCURRENCES,
     GEOMETRY_MIN_FRAME_BIN_OCCURRENCES,
     MAX_DISPLAY_SENSES,
+    MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
     BinnedCommunitySummary,
     GeometryEndpointSelection,
@@ -204,6 +207,7 @@ def _sense_mix(
     labels: np.ndarray,
     communities: list[BinnedCommunitySummary],
     axis: AnalysisAxis,
+    groups: Sequence[str] = (),
 ) -> tuple[SenseMix, str]:
     """Sampled occurrences per report bin and displayed sense, and the chart caption.
 
@@ -231,11 +235,38 @@ def _sense_mix(
         "rescaled to the senses shown; the dashed line (right axis) is the number of "
         "shown occurrences sampled in each bin; not smoothed further"
     )
+    group_counts = []
+    if groups:
+        for group in groups:
+            mask = (frame["comparison_group"] == group).to_numpy()
+            subset = _bin_counts(frame[mask], senses[mask], axis).reindex(
+                columns=[community.label for community in display], fill_value=0
+            )
+            if "Other" in shown:
+                subset["Other"] = _bin_totals(frame[mask], axis) - subset.sum(axis=1)
+            group_counts.append(_count_rows(subset))
+        caption += f"; the selector shows the mix within one of {', '.join(groups)}"
+    if not axis.is_category:
+        caption += (
+            f"; in the per-sense charts, shares from fewer than {MIN_SHARE_SAMPLES} "
+            "sampled occurrences in a bin are hollow dots off the line"
+        )
     sense_mix = SenseMix(
         bin_labels=tuple(axis.labels),
         senses=tuple(zip([str(label) for label in shown.columns], colors, strict=True)),
-        counts=tuple(tuple(int(value) for value in row) for row in shown.to_numpy()),
+        counts=_count_rows(shown),
         categorical=axis.is_category,
         x_title=f"{axis.title}, {axis.description}",
+        groups=tuple(groups),
+        group_counts=tuple(group_counts),
     )
     return sense_mix, caption
+
+
+def _bin_totals(frame: pd.DataFrame, axis: AnalysisAxis) -> pd.Series:
+    """Occurrences per report bin."""
+    return frame["bin"].value_counts().reindex(list(axis.keys), fill_value=0)
+
+
+def _count_rows(counts: pd.DataFrame) -> tuple[tuple[int, ...], ...]:
+    return tuple(tuple(int(value) for value in row) for row in counts.to_numpy())

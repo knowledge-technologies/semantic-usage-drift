@@ -127,6 +127,8 @@ def test_prepare_substitutes_the_dataset_file(tmp_path) -> None:
         ('bins = "3M"', 'bins = "3 months"', "report.bins: Bins '3 months' must be"),
         ("null_permutations = 0", "null_permutations = -1",
          "report.null_permutations must be at least 0"),
+        ('bins = "3M"', 'bins = "3M"\ncomparison = "source=Morning Post"',
+         "report.comparison: Filter 'source=Morning Post' must start with a JSON path"),
     ],
 )
 def test_invalid_run_files_name_the_key(tmp_path, old, new, message) -> None:

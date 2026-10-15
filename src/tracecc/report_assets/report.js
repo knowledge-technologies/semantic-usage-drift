@@ -7,9 +7,17 @@
 // redraw the charts: hidden senses leave the stack, and the remaining shares
 // are rescaled to the senses shown. Charts are built when a section first
 // comes near the viewport, so a long report opens quickly.
+//
+// With a report comparison, the data also holds the same counts per compared
+// group: the sense mix can show one group, and a comparison chart sets the
+// groups' sense shares side by side.
 (() => {
   const percent = d3.format(".1%");
   const width = 1100;
+  // Compared groups: listed values first, "All others" grey.
+  const groupColors = ["#111827", "#c2410c", "#2563eb", "#7c3aed", "#0f766e"];
+  const groupColor = (data, g) => data.groups[g] === data.otherGroup
+    ? "#6b7280" : groupColors[g % groupColors.length];
 
   const visibleSenses = (section) => new Set(
     [...section.querySelectorAll("input[data-sense-toggle]")]
@@ -102,24 +110,48 @@
       "chartLabel chartCount");
     const countLine = svg.append("path").attr("class", "chartCountLine");
 
+    // With a comparison, a selector shows the mix of all documents or one group.
+    let source = data.counts;
+    let sourceName = "";
+    let last = null;
+    if (data.groups.length) {
+      const label = document.createElement("label");
+      label.className = "chartGroup";
+      label.textContent = "Documents: ";
+      const select = document.createElement("select");
+      select.setAttribute("autocomplete", "off");
+      select.append(new Option("all", "-1"),
+        ...data.groups.map((group, g) => new Option(group, String(g))));
+      select.addEventListener("change", () => {
+        const g = Number(select.value);
+        source = g < 0 ? data.counts : data.groupCounts[g];
+        sourceName = g < 0 ? "" : data.groups[g];
+        if (last) draw(last);
+      });
+      label.append(select);
+      container.append(label);
+    }
+
     let current = {series: [], totals: []};
     hover(svg, container, scale, height, margin, (i) => {
       const rows = current.series.map((s) => ({
-        sense: data.senses[s.key], share: s[i][1] - s[i][0], n: data.counts[i][s.key],
+        sense: data.senses[s.key], share: s[i][1] - s[i][0], n: source[i][s.key],
       })).reverse();
-      return `<strong>${data.bins[i]}</strong> · ${current.totals[i]} sampled`
+      return `<strong>${data.bins[i]}</strong>${sourceName ? ` · ${sourceName}` : ""} · ${
+        current.totals[i]} sampled`
         + rows.map((row) => `<div>${dot(row.sense.color)}${row.sense.label} ${
           current.totals[i] ? percent(row.share) : "-"} <span class="chartN">(${
           row.n})</span></div>`).join("");
     });
     container.append(svg.node());
 
-    return (visible) => {
+    const draw = (visible) => {
+      last = visible;
       const keys = data.senses.map((_sense, index) => index)
         .filter((index) => visible.has(data.senses[index].label));
       const series = d3.stack().keys(keys).value((row, key) => row[key])
-        .offset(d3.stackOffsetExpand)(data.counts);
-      const totals = data.counts.map((row) => keys.reduce((sum, key) => sum + row[key], 0));
+        .offset(d3.stackOffsetExpand)(source);
+      const totals = source.map((row) => keys.reduce((sum, key) => sum + row[key], 0));
       current = {series, totals};
       const transition = svg.transition().duration(300);
       if (data.categorical) {
@@ -144,10 +176,14 @@
       yLabel.text(keys.length < data.senses.length
         ? "Share of shown senses" : "Share of sampled occurrences");
     };
+    return draw;
   };
 
   // One sense on its own: its share of every bin's sampled occurrences (all
   // senses, so hiding others does not change it) and its count per bin.
+  // Shares from fewer than data.minShareSamples occurrences are hollow dots
+  // off the line, the others filled dots on it; the share axis fits the
+  // filled dots, and a sparse share above it is a triangle at the top.
   const senseTrendChart = (container, data, key) => {
     const height = 230;
     const margin = {top: 26, right: 70, bottom: 62, left: 62};
@@ -156,7 +192,11 @@
     const totals = data.counts.map((row) => d3.sum(row));
     const counts = data.counts.map((row) => row[key]);
     const shares = counts.map((n, i) => totals[i] ? n / totals[i] : 0);
-    const y = d3.scaleLinear([0, d3.max(shares) || 1], [height - margin.bottom, margin.top]).nice();
+    const reliable = (i) => data.categorical || totals[i] >= data.minShareSamples;
+    const solid = shares.map((share, i) => reliable(i) ? share : null);
+    const sparse = scale.bins.filter((i) => totals[i] && !reliable(i));
+    const top = d3.max(solid) ?? d3.max(shares);
+    const y = d3.scaleLinear([0, top || 1], [height - margin.bottom, margin.top]).nice();
     const count = d3.scaleLinear([0, d3.max(counts) || 1], [height - margin.bottom, margin.top])
       .nice();
     const svg = d3.create("svg").attr("viewBox", [0, 0, width, height])
@@ -168,9 +208,21 @@
         .attr("x", (_share, i) => scale.x(i)).attr("width", scale.x.bandwidth())
         .attr("y", (share) => y(share)).attr("height", (share) => y(0) - y(share));
     } else {
-      svg.append("path").datum(shares).attr("fill", sense.color).attr("fill-opacity", 0.35)
+      svg.append("path").datum(solid).attr("fill", sense.color).attr("fill-opacity", 0.35)
         .attr("stroke", sense.color).attr("stroke-width", 1.5)
-        .attr("d", d3.area().x((_share, i) => scale.center(i)).y0(y(0)).y1((share) => y(share)));
+        .attr("d", d3.area().defined((share) => share !== null)
+          .x((_share, i) => scale.center(i)).y0(y(0)).y1((share) => y(share)));
+      svg.append("g").attr("fill", sense.color).selectAll("circle")
+        .data(scale.bins.filter((i) => totals[i] && reliable(i))).join("circle")
+        .attr("cx", (i) => scale.center(i)).attr("cy", (i) => y(shares[i])).attr("r", 2.4);
+      const ceiling = y.domain()[1];
+      const marks = svg.append("g").attr("fill", "white").attr("stroke", sense.color)
+        .attr("stroke-width", 1.3);
+      marks.selectAll("circle").data(sparse.filter((i) => shares[i] <= ceiling)).join("circle")
+        .attr("cx", (i) => scale.center(i)).attr("cy", (i) => y(shares[i])).attr("r", 3);
+      marks.selectAll("path").data(sparse.filter((i) => shares[i] > ceiling)).join("path")
+        .attr("d", d3.symbol(d3.symbolTriangle, 36))
+        .attr("transform", (i) => `translate(${scale.center(i)},${margin.top + 4})`);
     }
     svg.append("path").datum(counts).attr("class", "chartCountLine")
       .attr("d", d3.line().x((_n, i) => scale.center(i)).y((n) => count(n)));
@@ -184,8 +236,108 @@
     sideLabel(svg, "Samples", width - 14, height, margin, 90, "chartLabel chartCount");
     hover(svg, container, scale, height, margin, (i) =>
       `<strong>${data.bins[i]}</strong><div>${dot(sense.color)}${sense.label}: ${counts[i]} of ${
-        totals[i]} sampled${totals[i] ? ` (${percent(shares[i])})` : ""}</div>`);
+        totals[i]} sampled${totals[i] ? ` (${percent(shares[i])})` : ""}</div>${
+        totals[i] && !reliable(i) ? `<div class="chartN">fewer than ${
+          data.minShareSamples} sampled</div>` : ""}`);
     container.append(svg.node());
+  };
+
+  // 95% Wilson interval of k successes in n.
+  const wilson = (k, n) => {
+    const z = 1.96;
+    const p = k / n;
+    const scale = 1 + z * z / n;
+    const center = (p + z * z / (2 * n)) / scale;
+    const half = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / scale;
+    return [Math.max(0, center - half), Math.min(1, center + half)];
+  };
+
+  // Each sense's share within each compared group, pooled over the bins where
+  // every group has enough samples, so that groups are compared over the
+  // same years; one row per shown sense, one dot and interval per group.
+  const comparisonChart = (container, data) => {
+    const margin = {top: 54, right: 30, bottom: 40, left: 120};
+    const row = 34;
+    const common = d3.range(data.bins.length).filter((i) => data.groupCounts.every(
+      (rows) => d3.sum(rows[i]) >= data.minShareSamples));
+    const pooled = data.groupCounts.map((rows) => data.senses.map((_sense, s) =>
+      d3.sum(common, (i) => rows[i][s])));
+    const totals = pooled.map((row) => d3.sum(row));
+    const offset = (g) => (g - (data.groups.length - 1) / 2) * Math.min(9, 24 / data.groups.length);
+    if (!common.length) {
+      container.textContent = "No bin has enough samples in every compared group.";
+      return () => {};
+    }
+    const period = common.length === 1 ? data.bins[common[0]]
+      : `${data.bins[common[0]]} to ${data.bins[common[common.length - 1]]}`;
+    const tooltip = document.createElement("div");
+    tooltip.className = "chartTooltip";
+    tooltip.hidden = true;
+    let svgNode = null;
+    container.append(tooltip);
+    return (visible) => {
+      const senses = data.senses.map((sense, s) => ({...sense, s}))
+        .filter((sense) => visible.has(sense.label));
+      const height = margin.top + margin.bottom + row * Math.max(1, senses.length);
+      const rows = senses.map((sense) => ({sense, groups: data.groups.map((name, g) => {
+        const k = pooled[g][sense.s];
+        const n = totals[g];
+        return {name, g, k, n, share: n ? k / n : 0, interval: n ? wilson(k, n) : [0, 0]};
+      })}));
+      const x = d3.scaleLinear([0, d3.max(rows, (r) => d3.max(r.groups, (d) => d.interval[1]))
+        || 1], [margin.left, width - margin.right]).nice();
+      const y = d3.scaleBand(senses.map((sense) => sense.s),
+        [margin.top, height - margin.bottom]).padding(0.1);
+      const svg = d3.create("svg").attr("viewBox", [0, 0, width, height])
+        .attr("class", "chartSvg").attr("role", "img");
+      svg.append("text").attr("x", width / 2).attr("y", 16).attr("text-anchor", "middle")
+        .attr("class", "chartTitle").text(`Sense shares by group, ${period}`);
+      svg.append("g").selectAll("text").data(data.groups).join("text")
+        .attr("class", "chartLegend").attr("y", 38)
+        .attr("x", (_name, g) => margin.left + g * 200)
+        .attr("fill", (_name, g) => groupColor(data, g))
+        .text((name, g) => `\u25CF ${name} (${totals[g]})`);
+      svg.append("g").attr("transform", `translate(0,${height - margin.bottom})`)
+        .call(d3.axisBottom(x).ticks(6, "%"));
+      svg.append("g").attr("class", "comparisonGrid").selectAll("line").data(senses).join("line")
+        .attr("x1", margin.left).attr("x2", width - margin.right)
+        .attr("y1", (sense) => y(sense.s) + y.bandwidth() / 2)
+        .attr("y2", (sense) => y(sense.s) + y.bandwidth() / 2);
+      svg.append("g").selectAll("text").data(senses).join("text")
+        .attr("class", "chartLabel").attr("text-anchor", "end").attr("dy", "0.35em")
+        .attr("x", margin.left - 26).attr("y", (sense) => y(sense.s) + y.bandwidth() / 2)
+        .text((sense) => sense.label);
+      svg.append("g").selectAll("circle").data(senses).join("circle")
+        .attr("cx", margin.left - 14).attr("cy", (sense) => y(sense.s) + y.bandwidth() / 2)
+        .attr("r", 5).attr("fill", (sense) => sense.color);
+      const marks = svg.append("g").selectAll("g").data(rows).join("g")
+        .attr("transform", (r) => `translate(0,${y(r.sense.s) + y.bandwidth() / 2})`);
+      const group = marks.selectAll("g").data((r) => r.groups).join("g")
+        .attr("transform", (d) => `translate(0,${offset(d.g)})`)
+        .attr("stroke", (d) => groupColor(data, d.g)).attr("fill", (d) => groupColor(data, d.g));
+      group.append("line").attr("stroke-width", 1.5)
+        .attr("x1", (d) => x(d.interval[0])).attr("x2", (d) => x(d.interval[1]));
+      group.append("circle").attr("r", 4).attr("cx", (d) => x(d.share));
+      svg.append("g").selectAll("rect").data(rows).join("rect").attr("class", "chartHover")
+        .attr("x", margin.left).attr("width", width - margin.left - margin.right)
+        .attr("y", (r) => y(r.sense.s)).attr("height", y.bandwidth())
+        .on("pointerleave", () => { tooltip.hidden = true; })
+        .on("pointermove", (event, r) => {
+          const box = container.getBoundingClientRect();
+          const [px, py] = d3.pointer(event, container);
+          tooltip.innerHTML = `<strong>${dot(r.sense.color)}${r.sense.label}</strong>`
+            + r.groups.map((d) => `<div>${dot(groupColor(data, d.g))}${d.name}: ${
+              percent(d.share)} <span class="chartN">(${d.k} of ${d.n}; ${
+              percent(d.interval[0])} to ${percent(d.interval[1])})</span></div>`).join("");
+          tooltip.hidden = false;
+          tooltip.style.left = `${px + 12}px`;
+          tooltip.style.top = `${py + 12}px`;
+          tooltip.style.transform = px > box.width * 0.7 ? "translateX(calc(-100% - 24px))" : "";
+        });
+      svgNode?.remove();
+      svgNode = svg.node();
+      container.prepend(svgNode);
+    };
   };
 
   // Two panels in one fixed PCA projection: sampled occurrences (canvas, as
@@ -379,6 +531,9 @@
     const data = JSON.parse(mix.dataset.senseMix);
     const keyOf = new Map(data.senses.map((sense, index) => [sense.label, index]));
     const redrawMix = senseMixChart(mix, data);
+    const comparison = section.querySelector(".senseComparison");
+    const redrawComparison = comparison && data.groups.length
+      ? comparisonChart(comparison, data) : () => {};
     section.querySelectorAll(".senseTrend").forEach((trend) => {
       const key = keyOf.get(trend.dataset.senseTrend);
       if (key !== undefined) senseTrendChart(trend, data, key);
@@ -386,7 +541,11 @@
     const geometry = section.querySelector(".senseGeometry");
     const redrawGeometry = geometry
       ? geometryChart(geometry, JSON.parse(geometry.dataset.geometry)) : () => {};
-    const redraw = (visible) => { redrawMix(visible); redrawGeometry(visible); };
+    const redraw = (visible) => {
+      redrawMix(visible);
+      redrawComparison(visible);
+      redrawGeometry(visible);
+    };
     sections.set(section, redraw);
     section.querySelectorAll("input[data-sense-toggle]")
       .forEach((box) => apply(section, box.value, box.checked));
