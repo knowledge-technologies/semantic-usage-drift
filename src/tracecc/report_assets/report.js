@@ -363,7 +363,7 @@
   };
 
   // Two panels in one fixed PCA projection: sampled occurrences (canvas, as
-  // there are thousands) and per-bin frame centroids. Centroid paths run from
+  // there are thousands) and per-period frame centroids. Centroid paths run from
   // light to dark in axis order, with outlined first and last points and
   // arrows on the first and last steps; categories label centroids instead.
   const geometryChart = (container, data) => {
@@ -427,7 +427,7 @@
     const points = data.points.map(([x, y, sense, bin]) => ({x, y, sense, bin}));
     const occurrence = scales(points.map((p) => p.x), points.map((p) => p.y));
     const centroids = data.paths.flatMap((path) =>
-      path.points.map(([x, y, bin], step) => ({x, y, bin, sense: path.sense, step,
+      path.points.map(([x, y, period], step) => ({x, y, period, sense: path.sense, step,
         last: path.points.length - 1})));
     const centroid = scales(centroids.map((p) => p.x), centroids.map((p) => p.y));
 
@@ -508,7 +508,7 @@
             .attr("stroke", "black").attr("stroke-width", 0.7);
           group.selectAll("text").data(path.points).join("text").attr("class", "geometryLabel")
             .attr("x", (_d, i) => xy[i][0] + 6).attr("y", (_d, i) => xy[i][1] - 6)
-            .attr("fill", color).text(([, , bin]) => data.bins[bin]);
+            .attr("fill", color).text(([, , period]) => data.periods[period]);
           return;
         }
         for (let step = 0; step < xy.length - 1; step += 1) {
@@ -533,7 +533,7 @@
       rightReady?.remove();
       rightReady = nearest(rightSvg, right, centroids.filter((p) => shown(p.sense)),
         (p) => centroid.x(p.x), (p) => centroid.y(p.y), (p) =>
-          `${dot(data.senses[p.sense].color)}${data.senses[p.sense].label} · ${data.bins[p.bin]}`
+          `${dot(data.senses[p.sense].color)}${data.senses[p.sense].label} · ${data.periods[p.period]}`
           + (data.categorical ? "" : `<div class="chartN">${p.step === 0 ? "first" :
             p.step === p.last ? "last" : `step ${p.step + 1} of ${p.last + 1}`} centroid</div>`)
       );

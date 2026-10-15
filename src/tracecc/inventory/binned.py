@@ -27,9 +27,12 @@ from tracecc.inventory.model import (
     COMPARISON_OTHER,
     DEFAULT_MUTUAL_K,
     MAX_DISPLAY_SENSES,
+    BinnedCommunitySummary,
     BinnedSenseInventory,
+    ChangePoints,
     GeometryEndpointExample,
     GeometryEndpointSelection,
+    SenseMix,
     _ClusterResult,
 )
 from tracecc.inventory.scoring import _bin_change_score
@@ -99,6 +102,7 @@ def _build_clustered_binned_sense_inventory(
     geometry_selections: list[GeometryEndpointSelection] | None = None,
     display_labels: Sequence[int] | None = None,
     comparison_groups: Sequence[str] = (),
+    sense_changes: tuple[SenseMix, str, ChangePoints | None] | None = None,
 ) -> BinnedSenseInventory:
     communities = _summarize_binned_communities(
         working,
@@ -117,36 +121,22 @@ def _build_clustered_binned_sense_inventory(
         categorical=axis.is_category,
         display_labels=[community.raw_label for community in communities],
     )
-    units = observation_units(working)
-    weights = bootstrap_weights(units, seed=seed)
-    sense_mix, smoothing_label = _sense_mix(
-        working,
-        cluster_result.labels,
-        communities,
-        axis,
-        comparison_groups,
-        weights=weights,
-    )
-    change_points = _change_points(
-        working,
-        cluster_result.labels,
-        sense_mix,
-        {community.raw_label: community.label for community in communities[:MAX_DISPLAY_SENSES]},
-        axis,
-        units=units,
-        weights=weights,
-        seed=seed,
-    )
+    if sense_changes is None:
+        sense_changes = _sense_changes(
+            working, cluster_result.labels, communities, axis, comparison_groups, seed=seed
+        )
+    sense_mix, smoothing_label, change_points = sense_changes
     geometry, geometry_plot_caption = _geometry_projection(
         working,
         cluster_result.labels,
         communities,
         axis,
+        change_points,
         seed=seed,
     )
     if geometry_selections is None:
         geometry_selections = _geometry_endpoint_selections(
-            working, cluster_result.labels, communities, axis
+            working, cluster_result.labels, communities, axis, change_points
         )
     geometry_examples = [
         GeometryEndpointExample(
@@ -181,6 +171,34 @@ def _build_clustered_binned_sense_inventory(
         change_points=change_points,
         metadata_dtype=axis.metadata_dtype,
     )
+
+
+def _sense_changes(
+    working: pd.DataFrame,
+    labels: np.ndarray,
+    communities: list[BinnedCommunitySummary],
+    axis: AnalysisAxis,
+    comparison_groups: Sequence[str],
+    *,
+    seed: int,
+) -> tuple[SenseMix, str, ChangePoints | None]:
+    """The sense mix with its intervals and caption, and the change points."""
+    units = observation_units(working)
+    weights = bootstrap_weights(units, seed=seed)
+    sense_mix, smoothing_label = _sense_mix(
+        working, labels, communities, axis, comparison_groups, weights=weights
+    )
+    change_points = _change_points(
+        working,
+        labels,
+        sense_mix,
+        {community.raw_label: community.label for community in communities[:MAX_DISPLAY_SENSES]},
+        axis,
+        units=units,
+        weights=weights,
+        seed=seed,
+    )
+    return sense_mix, smoothing_label, change_points
 
 
 def binned_sense_inventory_for_concept(
@@ -243,8 +261,15 @@ def binned_sense_inventory_for_concept(
         fallback_term=concept_id,
         categorical=inputs.analysis_axis.is_category,
     )
+    # The displayed senses are fixed here, so the sense mix and change points
+    # need no examples; the passages at the path endpoints need the periods.
+    sense_changes = _sense_changes(
+        working, cluster_result.labels, preliminary_communities, inputs.analysis_axis,
+        comparison_groups, seed=seed,
+    )
     geometry_selections = _geometry_endpoint_selections(
-        working, cluster_result.labels, preliminary_communities, inputs.analysis_axis
+        working, cluster_result.labels, preliminary_communities, inputs.analysis_axis,
+        sense_changes[2],
     )
     representative_occurrence_ids = sorted(
         {
@@ -279,6 +304,7 @@ def binned_sense_inventory_for_concept(
         geometry_selections=geometry_selections,
         display_labels=[community.raw_label for community in preliminary_communities],
         comparison_groups=comparison_groups,
+        sense_changes=sense_changes,
     )
 
 

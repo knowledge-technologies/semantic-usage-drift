@@ -133,3 +133,22 @@ def test_change_score_null_permutes_units() -> None:
     assert by_unit.null_mean > 5 * by_document.null_mean
     assert by_unit.null_z < by_document.null_z
     assert by_unit.effective_docs == 64 and by_document.effective_docs == len(frame)
+
+
+def test_geometry_periods_follow_breakpoints_or_equal_counts() -> None:
+    from tracecc.inventory.geometry import _geometry_periods
+    from tracecc.inventory.model import GEOMETRY_PERIODS, Breakpoint, ChangePoints
+
+    keys = tuple(range(2000, 2010))
+    axis = AnalysisAxis("date", keys, tuple(map(str, keys)), "1Y bins", "Date")
+    bins = np.repeat(keys, 20)
+    point = Breakpoint(4, 0.3, 0.2, (), 1.0, 4, 4)
+    found = ChangePoints(((0, 3), (4, 9)), (point,), (), 0.0)
+
+    assert _geometry_periods(bins, axis, found) == [
+        ("2000 to 2003", keys[:4]), ("2004 to 2009", keys[4:])
+    ]
+    # Without a breakpoint: spans of about equal counts, in axis order.
+    spans = _geometry_periods(bins, axis, ChangePoints(((0, 9),), (), (), 0.0))
+    assert len(spans) == GEOMETRY_PERIODS
+    assert [key for _label, members in spans for key in members] == list(keys)

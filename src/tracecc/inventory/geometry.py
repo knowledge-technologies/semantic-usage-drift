@@ -14,14 +14,16 @@ import pandas as pd
 
 from tracecc.axis import AnalysisAxis
 from tracecc.inventory.model import (
-    GEOMETRY_MAX_PCA_PER_BIN,
-    GEOMETRY_MIN_BIN_OCCURRENCES,
-    GEOMETRY_MIN_FRAME_BIN_OCCURRENCES,
+    GEOMETRY_MIN_CATEGORY_OCCURRENCES,
+    GEOMETRY_MIN_FRAME_OCCURRENCES,
+    GEOMETRY_PCA_SAMPLE,
+    GEOMETRY_PERIODS,
     INTERVAL_LEVEL,
     MAX_DISPLAY_SENSES,
     MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
     BinnedCommunitySummary,
+    ChangePoints,
     GeometryEndpointSelection,
     GeometryProjection,
     GroupComparison,
@@ -31,17 +33,61 @@ from tracecc.inventory.uncertainty import share_intervals, weighted_tables
 
 
 def _eligible_bins(bins: np.ndarray) -> list[int]:
-    """Bins with enough occurrences to place a geometry point, in axis order."""
+    """Categories with enough occurrences to place a geometry point, in axis order."""
     counts = pd.Series(bins).value_counts()
     return sorted(
-        int(key) for key, count in counts.items() if count >= GEOMETRY_MIN_BIN_OCCURRENCES
+        int(key) for key, count in counts.items()
+        if count >= GEOMETRY_MIN_CATEGORY_OCCURRENCES
     )
 
 
-def _document_weights(bins: np.ndarray, document_ids: pd.Series) -> np.ndarray:
-    """Weights giving each document total weight one per bin."""
-    multiplicity = pd.DataFrame({"bin": bins, "document_id": document_ids.to_numpy()}).groupby(
-        ["bin", "document_id"]
+def _geometry_periods(
+    bins: np.ndarray, axis: AnalysisAxis, change_points: ChangePoints | None
+) -> list[tuple[str, tuple[int, ...]]]:
+    """The labelled spans of bins that centroid paths step through, in axis order.
+
+    A category axis keeps each category with enough occurrences. Other axes use
+    the change-point periods, so that the paths show the same periods as the
+    change-point table; without a breakpoint, ``GEOMETRY_PERIODS`` spans of
+    about equal occurrence counts.
+    """
+    if axis.is_category:
+        return [(axis.label(key), (key,)) for key in _eligible_bins(bins)]
+    if change_points is not None and change_points.breakpoints:
+        spans = list(change_points.periods)
+    else:
+        counts = pd.Series(bins).value_counts().reindex(list(axis.keys), fill_value=0)
+        before = counts.cumsum().to_numpy() - counts.to_numpy()
+        chunks = np.minimum(
+            (before * GEOMETRY_PERIODS) // max(int(counts.sum()), 1), GEOMETRY_PERIODS - 1
+        )
+        occupied = np.flatnonzero(counts.to_numpy() > 0)
+        spans = [
+            (int(members[0]), int(members[-1]))
+            for chunk in np.unique(chunks[occupied])
+            for members in [occupied[chunks[occupied] == chunk]]
+        ]
+    return [
+        (
+            axis.labels[first] if first == last else f"{axis.labels[first]} to {axis.labels[last]}",
+            tuple(axis.keys[first:last + 1]),
+        )
+        for first, last in spans
+    ]
+
+
+def _period_index(bins: np.ndarray, periods: list[tuple[str, tuple[int, ...]]]) -> np.ndarray:
+    """Each occurrence's period in ``periods``, or -1 outside them."""
+    index = np.full(len(bins), -1, dtype=np.int64)
+    for position, (_label, keys) in enumerate(periods):
+        index[np.isin(bins, keys)] = position
+    return index
+
+
+def _document_weights(groups: np.ndarray, document_ids: pd.Series) -> np.ndarray:
+    """Weights giving each document total weight one per group (period or category)."""
+    multiplicity = pd.DataFrame({"group": groups, "document_id": document_ids.to_numpy()}).groupby(
+        ["group", "document_id"]
     )["document_id"].transform("size").to_numpy(dtype=float)
     return 1.0 / multiplicity
 
@@ -51,42 +97,42 @@ def _geometry_endpoint_selections(
     labels: np.ndarray,
     communities: list[BinnedCommunitySummary],
     axis: AnalysisAxis,
+    change_points: ChangePoints | None = None,
 ) -> list[GeometryEndpointSelection]:
     """Find the real occurrence nearest each plotted path endpoint in full vector space."""
     if frame.empty:
         return []
-    bins = frame["bin"].to_numpy(dtype=np.int64)
-    eligible_bins = _eligible_bins(bins)
-    if not eligible_bins:
+    periods = _geometry_periods(frame["bin"].to_numpy(dtype=np.int64), axis, change_points)
+    if not periods:
         return []
+    period = _period_index(frame["bin"].to_numpy(dtype=np.int64), periods)
     vectors = np.vstack([np.asarray(vector, dtype=np.float64) for vector in frame["vector"]])
-    weights = _document_weights(bins, frame["document_id"])
+    weights = _document_weights(period, frame["document_id"])
     selections: list[GeometryEndpointSelection] = []
     for community in communities:
-        supported_bins = [
-            key for key in eligible_bins
-            if np.count_nonzero((bins == key) & (labels == community.raw_label))
-            >= GEOMETRY_MIN_FRAME_BIN_OCCURRENCES
+        supported = [
+            position for position in range(len(periods))
+            if np.count_nonzero((period == position) & (labels == community.raw_label))
+            >= GEOMETRY_MIN_FRAME_OCCURRENCES
         ]
-        if not supported_bins:
+        if not supported:
             continue
-        endpoint_bins = [("Category", key) for key in supported_bins] if axis.is_category else [
-            ("First", supported_bins[0])
+        endpoints = [("Category", position) for position in supported] if axis.is_category else [
+            ("First", supported[0])
         ]
-        if not axis.is_category and len(supported_bins) > 1:
-            endpoint_bins.append(("Last", supported_bins[-1]))
-        for position, key in endpoint_bins:
-            indices = np.flatnonzero((bins == key) & (labels == community.raw_label))
+        if not axis.is_category and len(supported) > 1:
+            endpoints.append(("Last", supported[-1]))
+        for name, position in endpoints:
+            indices = np.flatnonzero((period == position) & (labels == community.raw_label))
             centroid = np.average(vectors[indices], axis=0, weights=weights[indices])
             distances = np.sum(np.square(vectors[indices] - centroid), axis=1)
-            selected_index = int(indices[int(np.argmin(distances))])
             selections.append(
                 GeometryEndpointSelection(
                     frame_label=community.label,
                     color=community.color,
-                    position=position,
-                    bin_label=axis.label(key),
-                    row_index=selected_index,
+                    position=name,
+                    bin_label=periods[position][0],
+                    row_index=int(indices[int(np.argmin(distances))]),
                 )
             )
     return selections
@@ -97,30 +143,33 @@ def _geometry_projection(
     labels: np.ndarray,
     communities: list[BinnedCommunitySummary],
     axis: AnalysisAxis,
+    change_points: ChangePoints | None = None,
     *,
     seed: int,
 ) -> tuple[GeometryProjection, str]:
-    """Frame locations and per-bin centroid paths in one fixed PCA projection.
+    """Frame locations and per-period centroid paths in one fixed PCA projection.
 
     Returns the data the report draws in the browser, and the chart caption.
     """
     vectors = np.vstack([np.asarray(vector, dtype=np.float64) for vector in frame["vector"]])
     bins = frame["bin"].to_numpy(dtype=np.int64)
-    eligible_bins = _eligible_bins(bins)
+    periods = _geometry_periods(bins, axis, change_points)
+    period = _period_index(bins, periods)
     rng = np.random.default_rng(seed)
-    if eligible_bins:
-        per_bin = min(GEOMETRY_MAX_PCA_PER_BIN, max(1, 6000 // len(eligible_bins)))
+    if periods:
+        per_period = max(1, GEOMETRY_PCA_SAMPLE // len(periods))
         sample = np.sort(np.concatenate([
-            rng.choice(np.flatnonzero(bins == key), size=per_bin, replace=False)
-            for key in eligible_bins
+            rng.choice(members, size=min(per_period, len(members)), replace=False)
+            for position in range(len(periods))
+            for members in [np.flatnonzero(period == position)]
         ]))
-        sample_note = (
-            f"{per_bin} occurrences per bin with at least "
-            f"{GEOMETRY_MIN_BIN_OCCURRENCES}, seed {seed}"
-        )
+        unit = "category" if axis.is_category else "period"
+        sample_note = f"up to {per_period:,} occurrences per {unit}, seed {seed}"
     else:
-        sample = np.sort(rng.choice(len(frame), size=min(len(frame), 6000), replace=False))
-        sample_note = f"up to 6,000 occurrences, seed {seed}"
+        sample = np.sort(rng.choice(
+            len(frame), size=min(len(frame), GEOMETRY_PCA_SAMPLE), replace=False
+        ))
+        sample_note = f"up to {GEOMETRY_PCA_SAMPLE:,} occurrences, seed {seed}"
 
     fit = vectors[sample]
     center = fit.mean(axis=0)
@@ -134,7 +183,7 @@ def _geometry_projection(
         else 0.0
     )
 
-    weights = _document_weights(bins, frame["document_id"])
+    weights = _document_weights(period, frame["document_id"])
     key_index = {key: index for index, key in enumerate(axis.keys)}
     sense_index = {community.raw_label: index for index, community in enumerate(communities)}
     senses = [(community.label, community.color) for community in communities]
@@ -151,30 +200,43 @@ def _geometry_projection(
     paths = []
     for index, community in enumerate(communities):
         path = []
-        for key in eligible_bins:
-            indices = np.flatnonzero((bins == key) & (labels == community.raw_label))
-            if len(indices) < GEOMETRY_MIN_FRAME_BIN_OCCURRENCES:
+        for position in range(len(periods)):
+            indices = np.flatnonzero((period == position) & (labels == community.raw_label))
+            if len(indices) < GEOMETRY_MIN_FRAME_OCCURRENCES:
                 continue
             x, y = np.average(coordinates[indices, :2], axis=0, weights=weights[indices])
-            path.append((round(float(x), 4), round(float(y), 4), key_index[int(key)]))
+            path.append((round(float(x), 4), round(float(y), 4), position))
         if path:
             paths.append((index, tuple(path)))
     order = _order_words(axis)
+    by_breakpoints = change_points is not None and bool(change_points.breakpoints)
     projection = GeometryProjection(
         senses=tuple(senses),
         points=points,
         paths=tuple(paths),
         bin_labels=tuple(axis.labels),
+        period_labels=tuple(label for label, _keys in periods),
         categorical=axis.is_category,
-        left_title="Bin-balanced occurrence sample" if eligible_bins else "Occurrence sample",
-        right_title=f"Per-bin frame centroids; {order['light']}",
+        left_title=(
+            "Category-balanced occurrence sample" if axis.is_category
+            else "Period-balanced occurrence sample" if periods else "Occurrence sample"
+        ),
+        right_title=(
+            f"Per-category frame centroids; {order['light']}" if axis.is_category
+            else f"Per-period frame centroids; {order['light']}"
+        ),
+    )
+    spans = (
+        "the change-point periods" if by_breakpoints
+        else f"{GEOMETRY_PERIODS} spans of about equal occurrence counts (no breakpoint passed)"
     )
     caption = (
         f"First two PCs explain {explained:.1%} of variation in the PCA fit sample "
-        f"({sample_note}). Points are occurrences; paths join the frame centroids of "
-        f"{axis.description} in {order['sequence']}. Black outlines mark the first and "
+        f"({sample_note}). Points are occurrences; paths join each frame's centroids over "
+        f"{spans}, in {order['sequence']}, where the frame has at least "
+        f"{GEOMETRY_MIN_FRAME_OCCURRENCES} occurrences. Black outlines mark the first and "
         "last points; arrows show the first and last steps. Each document contributes "
-        "total weight one per bin to the centroids. This 2D view leaves out variation "
+        "total weight one per period to the centroids. This 2D view leaves out variation "
         "in other dimensions."
     )
     if axis.is_category:

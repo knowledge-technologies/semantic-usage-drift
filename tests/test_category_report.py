@@ -169,8 +169,7 @@ def test_category_cluster_and_geometry_use_one_vector_per_group(monkeypatch):
 
     monkeypatch.setattr(binned, "cluster_occurrences", cluster_once)
 
-    monkeypatch.setattr(geometry, "GEOMETRY_MIN_BIN_OCCURRENCES", 25)
-    monkeypatch.setattr(geometry, "GEOMETRY_MAX_PCA_PER_BIN", 25)
+    monkeypatch.setattr(geometry, "GEOMETRY_MIN_CATEGORY_OCCURRENCES", 25)
     axis = AnalysisAxis("category", (0, 1), ("A", "B"), "2 categories", "Category")
     inventory = binned.build_binned_sense_inventory(
         frame, concept_id="climate", available_nodes=35, axis=axis, null_permutations=3,
@@ -257,7 +256,7 @@ def test_display_and_score_share_top_frames_by_unique_groups(monkeypatch):
         return _ClusterResult(labels, labels, np.vstack(unique.vector), 1, 0.1, 1.0)
 
     monkeypatch.setattr(binned, "cluster_occurrences", known_clusters)
-    empty_projection = GeometryProjection((), (), (), (), False, "", "")
+    empty_projection = GeometryProjection((), (), (), (), (), False, "", "")
     monkeypatch.setattr(
         binned, "_geometry_projection", lambda *args, **kwargs: (empty_projection, "")
     )

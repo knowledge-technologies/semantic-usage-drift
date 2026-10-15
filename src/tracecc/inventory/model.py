@@ -36,10 +36,12 @@ class CommunitySummary:
 
 @dataclass(frozen=True)
 class GeometryProjection:
-    """Occurrences and per-bin frame centroids in one fixed 2D PCA projection.
+    """Occurrences and per-period frame centroids in one fixed 2D PCA projection.
 
     ``points`` are sampled occurrences as (x, y, sense index, bin index);
-    ``paths`` are (sense index, centroids as (x, y, bin index) in axis order).
+    ``paths`` are (sense index, centroids as (x, y, period index) in axis order),
+    where periods (``period_labels``) are change-point periods, equal-count spans
+    or, on a category axis, categories.
     Sense indices refer to ``senses`` (label, color), with "Other" last when
     occurrences outside the displayed senses were sampled.
     """
@@ -48,6 +50,7 @@ class GeometryProjection:
     points: tuple[tuple[float, float, int, int], ...]
     paths: tuple[tuple[int, tuple[tuple[float, float, int], ...]], ...]
     bin_labels: tuple[str, ...]
+    period_labels: tuple[str, ...]
     categorical: bool
     left_title: str
     right_title: str
@@ -257,9 +260,11 @@ INTERVAL_LEVEL = 0.95
 VISIBLE_EXAMPLES = 5
 EXAMPLE_POOL = 15
 EXAMPLE_SNIPPET_WIDTH = 200
-GEOMETRY_MIN_BIN_OCCURRENCES = 300
-GEOMETRY_MIN_FRAME_BIN_OCCURRENCES = 25
-GEOMETRY_MAX_PCA_PER_BIN = 300
+GEOMETRY_MIN_CATEGORY_OCCURRENCES = 300
+GEOMETRY_MIN_FRAME_OCCURRENCES = 25
+GEOMETRY_PCA_SAMPLE = 6000
+# Equal-count spans for the centroid paths of a concept without a breakpoint.
+GEOMETRY_PERIODS = 5
 SENSE_PALETTE = [
     "#2563eb",
     "#f97316",

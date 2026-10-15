@@ -313,6 +313,7 @@ def _render_geometry(geometry: GeometryProjection) -> str:
             "points": geometry.points,
             "paths": [{"sense": sense, "points": points} for sense, points in geometry.paths],
             "bins": geometry.bin_labels,
+            "periods": geometry.period_labels,
             "categorical": geometry.categorical,
             "titles": [geometry.left_title, geometry.right_title],
         },
