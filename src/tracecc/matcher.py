@@ -12,6 +12,7 @@ from tracecc.lexical import slovene_lemma
 from tracecc.rules import (
     MatchMode,
     TargetRule,
+    TargetRuleError,
     TargetRuleSet,
     target_words,
     unescape_target,
@@ -395,6 +396,9 @@ class CompiledMatcher:
 
 
 def compile_matcher(rule_set: TargetRuleSet, *, language: str | None = None) -> CompiledMatcher:
+    if any(rule.context for rule in rule_set.rules):
+        # Context words are resolved from the index only (tracecc.resolution).
+        raise TargetRuleError("the document matcher does not support context= rules")
     instructions: list[SurfaceAllow | TargetRule] = []
     denies: dict[int, re.Pattern[str]] = {}
     pending: list[TargetRule] = []

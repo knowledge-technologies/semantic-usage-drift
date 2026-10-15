@@ -1163,3 +1163,24 @@ def test_bare_wildcard_rule_matches_whole_words_like_literal_rules() -> None:
     # `*` never crosses a hyphen, so hyphen-joined parts are not separate words.
     assert _matched(["-*", "+*:concept=any"], "a b-c") == [("any", "a")]
     assert _matched(["-*", "+b:concept=any"], "a b-c") == []
+
+
+def test_context_options_parse_and_validate() -> None:
+    from tracecc.rules import DEFAULT_CONTEXT_WINDOW
+
+    rule, = rules_from_lines(["+socialn*:concept=money,context=Denar*|pomoč*"]).rules
+    assert rule.context == ("Denar*", "pomoč*") and rule.window == DEFAULT_CONTEXT_WINDOW
+    assert rule.context_targets == ("denar*", "pomoč*")
+    assert rule.as_config()["window"] == DEFAULT_CONTEXT_WINDOW
+    # Rules without context keep their config, so their hashes do not change.
+    assert "context" not in rules_from_lines(["+socialn*:concept=money"]).rules[0].as_config()
+
+    for line, message in [
+        ("+socialn*:context=denar*", "requires concept"),
+        ("+socialn*:concept=money,window=3", "requires context"),
+        ("+socialn*:concept=money,context=denarna pomoč", "single words"),
+        ("+socialn*:concept=money,context=denar*,window=0", "positive integer"),
+        ("-socialn*:concept=money,context=denar*,scope=document", "scope=document"),
+    ]:
+        with pytest.raises(TargetRuleError, match=message):
+            rules_from_lines([line])

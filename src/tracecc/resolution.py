@@ -2,9 +2,12 @@
 
 Word-form rules (single words, wildcards, multi-word allows and concept-less
 denies) are evaluated top to bottom, last matching rule winning, once per
-distinct matched form. Context rules (concept-scoped multi-word and document
-denies) always exclude, wherever they appear in the file. Each concept is then
-represented in every near-duplicate group by its earliest included member.
+distinct matched form. A word-form rule with ``context=`` applies only to
+occurrences with one of its context words within ``window`` words, in the same
+sentence, so forms it matches are evaluated per occurrence. Context rules
+(concept-scoped multi-word and document denies) always exclude, wherever they
+appear in the file. Each concept is then represented in every near-duplicate
+group by its earliest included member.
 """
 
 from __future__ import annotations
@@ -24,16 +27,20 @@ from tracecc.occurrences import (
     INDEX_VERSION,
     _lemma,
     context_pattern,
+    context_word_patterns,
     is_context_rule,
     scan_patterns,
 )
 from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.rules import TargetRule, TargetRuleSet, target_words
-from tracecc.text import normalize_for_match_with_offsets
+from tracecc.text import has_sentence_break, normalize_for_match_with_offsets
 
 CONCEPT_OCCURRENCES = "concept_occurrences"
 CONCEPT_MEMBERS = "concept_members"
 CONCEPT_RULES_STEP = "concept-rules"
+# Characters per word allowed between an occurrence and a context word before
+# the words are counted; it only bounds the work.
+_CONTEXT_CHARS_PER_WORD = 100
 
 
 class ResolutionError(ValueError):
@@ -56,7 +63,12 @@ def _word_like(target: str) -> bool:
 
 
 class FormEvaluator:
-    """Map one matched form to the concepts its word-form rules select."""
+    """Map one matched form to the concepts its word-form rules select.
+
+    Rules with ``context=`` apply only where their context holds: ``active``
+    lists the indexes (into ``rules``) of those whose context holds for one
+    occurrence, and ``conditional`` lists the ones that match a form at all.
+    """
 
     def __init__(self, rules: Sequence[TargetRule], *, language: str | None = None) -> None:
         self.language = language
@@ -72,33 +84,62 @@ class FormEvaluator:
             if not is_context_rule(rule)
         )
 
-    def concepts(self, text: str, lemma: str | None, hyphen_joined: bool) -> set[str]:
+    def _emitted(
+        self, item: _FormRule, text: str, normalized: str, lemma: str | None,
+        is_token: bool, hyphen_joined: bool,
+    ) -> str | None:
+        """The concept a rule emits for a form, or None when it does not match."""
+        rule = item.rule
+        if rule.match_mode == "lemma":
+            # Lemma rules apply to every single-word span, whichever pattern
+            # found it; only lemma patterns store the lemma while indexing.
+            if not lemma or not _matches(rule.normalized_target, lemma):
+                return None
+            return rule.concept_id or lemma
+        if item.regex is None:
+            # Concept-less wildcard: an open vocabulary over single tokens.
+            value = text if rule.case_sensitive else normalized
+            if not is_token or not value or not _matches(rule.match_target, value):
+                return None
+            return normalized
+        if item.word_like and hyphen_joined:
+            return None
+        value = text if rule.case_sensitive else normalized
+        if item.regex.fullmatch(value) is None:
+            return None
+        return rule.concept_id or rule.literal_target
+
+    def _form(self, text: str, lemma: str | None) -> tuple[str, str | None, bool]:
         normalized = normalize_for_match_with_offsets(text)[0].strip()
         is_token = WORD_TOKEN_PATTERN.fullmatch(text) is not None
+        if lemma is None and is_token and any(
+            item.rule.match_mode == "lemma" for item in self.rules
+        ):
+            lemma = _lemma(text, self.language)
+        return normalized, lemma, is_token
+
+    def conditional(self, text: str, lemma: str | None, hyphen_joined: bool) -> tuple[int, ...]:
+        """Indexes of the ``context=`` rules that match this form."""
+        normalized, lemma, is_token = self._form(text, lemma)
+        return tuple(
+            index for index, item in enumerate(self.rules)
+            if item.rule.context
+            and self._emitted(item, text, normalized, lemma, is_token, hyphen_joined) is not None
+        )
+
+    def concepts(
+        self, text: str, lemma: str | None, hyphen_joined: bool,
+        active: Collection[int] = (),
+    ) -> set[str]:
+        normalized, lemma, is_token = self._form(text, lemma)
         selected: set[str] = set()
-        for item in self.rules:
+        for index, item in enumerate(self.rules):
             rule = item.rule
-            if rule.match_mode == "lemma":
-                # Lemma rules apply to every single-word span, whichever pattern
-                # found it; only lemma patterns store the lemma while indexing.
-                if lemma is None and is_token:
-                    lemma = _lemma(text, self.language)
-                if not lemma or not _matches(rule.normalized_target, lemma):
-                    continue
-                emitted = rule.concept_id or lemma
-            elif item.regex is None:
-                # Concept-less wildcard: an open vocabulary over single tokens.
-                value = text if rule.case_sensitive else normalized
-                if not is_token or not value or not _matches(rule.match_target, value):
-                    continue
-                emitted = normalized
-            else:
-                if item.word_like and hyphen_joined:
-                    continue
-                value = text if rule.case_sensitive else normalized
-                if item.regex.fullmatch(value) is None:
-                    continue
-                emitted = rule.concept_id or rule.literal_target
+            if rule.context and index not in active:
+                continue
+            emitted = self._emitted(item, text, normalized, lemma, is_token, hyphen_joined)
+            if emitted is None:
+                continue
             if rule.action == "allow":
                 selected.add(emitted)
             elif rule.concept_id is not None:
@@ -108,6 +149,113 @@ class FormEvaluator:
             else:
                 selected.clear()
         return selected
+
+
+def _within_window(stretch: str, earlier: int, window: int) -> bool:
+    """Whether the later of two spans is within ``window`` words of the earlier, in one sentence.
+
+    ``stretch`` runs from the start of the earlier span to the first character
+    of the later one, so that a sentence end before the later span is seen;
+    ``earlier`` is the earlier span's length.
+    """
+    gap = stretch[earlier:-1]
+    return len(WORD_TOKEN_PATTERN.findall(gap)) < window and not has_sentence_break(stretch)
+
+
+def _conditional_concepts(
+    connection: duckdb.DuckDBPyConnection,
+    evaluator: FormEvaluator,
+    forms: dict[tuple[str, str | None, bool], tuple[int, ...]],
+    *,
+    language: str | None,
+    wanted: set[str] | None,
+) -> pd.DataFrame:
+    """(occurrence_id, concept_id) rows for forms that ``context=`` rules match."""
+    columns = ["occurrence_id", "concept_id"]
+    if not forms:
+        return pd.DataFrame(columns=columns).astype(object)
+    keys = list(forms)
+    form_frame = pd.DataFrame.from_records(
+        [
+            {"form_id": index, "matched_text": text, "lemma": lemma, "hyphen_joined": hyphen}
+            for index, (text, lemma, hyphen) in enumerate(keys)
+        ],
+        columns=["form_id", "matched_text", "lemma", "hyphen_joined"],
+    ).astype({"matched_text": object, "lemma": object})
+    checks = pd.DataFrame.from_records(
+        [
+            {
+                "form_id": form_id,
+                "rule_index": index,
+                "pattern": pattern.key,
+                "max_chars": evaluator.rules[index].rule.window * _CONTEXT_CHARS_PER_WORD,
+            }
+            for form_id, key in enumerate(keys)
+            for index in forms[key]
+            for pattern in context_word_patterns(evaluator.rules[index].rule, language=language)
+        ],
+        columns=["form_id", "rule_index", "pattern", "max_chars"],
+    ).astype({"pattern": object})
+    connection.register("_tracecc_conditional_forms", form_frame)
+    connection.register("_tracecc_context_checks", checks)
+    try:
+        occurrences = connection.execute(
+            """
+            SELECT o.occurrence_id, f.form_id
+            FROM occurrence_spans o
+            JOIN _tracecc_conditional_forms f
+              ON f.matched_text = o.matched_text
+             AND f.lemma IS NOT DISTINCT FROM o.lemma
+             AND f.hyphen_joined = o.hyphen_joined
+            """
+        ).fetchall()
+        # From the earlier to the start of the later of each occurrence and each
+        # nearby context word outside it.
+        gaps = connection.execute(
+            """
+            SELECT o.occurrence_id, c.rule_index,
+                   substring(d.body, least(o.char_start, m.char_start) + 1,
+                             greatest(o.char_start, m.char_start)
+                             - least(o.char_start, m.char_start) + 1) AS stretch,
+                   least(o.char_end, m.char_end) - least(o.char_start, m.char_start)
+                       AS earlier
+            FROM occurrence_spans o
+            JOIN _tracecc_conditional_forms f
+              ON f.matched_text = o.matched_text
+             AND f.lemma IS NOT DISTINCT FROM o.lemma
+             AND f.hyphen_joined = o.hyphen_joined
+            JOIN _tracecc_context_checks c ON c.form_id = f.form_id
+            JOIN context_matches m
+              ON m.pattern = c.pattern AND m.document_id = o.document_id
+            JOIN documents d ON d.document_id = o.document_id
+            WHERE (m.char_end <= o.char_start OR o.char_end <= m.char_start)
+              AND greatest(o.char_start, m.char_start) - least(o.char_end, m.char_end)
+                  <= c.max_chars
+            """
+        ).fetchall()
+    finally:
+        connection.unregister("_tracecc_conditional_forms")
+        connection.unregister("_tracecc_context_checks")
+
+    active: dict[str, set[int]] = {}
+    for occurrence_id, rule_index, stretch, earlier in gaps:
+        window = evaluator.rules[int(rule_index)].rule.window
+        if _within_window(str(stretch), int(earlier), window):
+            active.setdefault(str(occurrence_id), set()).add(int(rule_index))
+    cache: dict[tuple[int, frozenset[int]], set[str]] = {}
+    rows = []
+    for occurrence_id, form_id in occurrences:
+        holding = frozenset(active.get(str(occurrence_id), ()))
+        key = (int(form_id), holding)
+        if key not in cache:
+            text, lemma, hyphen = keys[int(form_id)]
+            cache[key] = evaluator.concepts(text, lemma, hyphen, holding)
+        rows += [
+            {"occurrence_id": occurrence_id, "concept_id": concept}
+            for concept in cache[key]
+            if wanted is None or concept in wanted
+        ]
+    return pd.DataFrame.from_records(rows, columns=columns).astype(object)
 
 
 def indexed_pattern_keys(
@@ -154,9 +302,14 @@ def resolve_concepts(
     evaluator = FormEvaluator(rule_set.rules, language=language)
     wanted = None if concepts is None else set(concepts)
     mapping: list[dict[str, object]] = []
+    conditional: dict[tuple[str, str | None, bool], tuple[int, ...]] = {}
     for text, lemma, hyphen_joined in connection.execute(
         "SELECT DISTINCT matched_text, lemma, hyphen_joined FROM occurrence_spans"
     ).fetchall():
+        pending = evaluator.conditional(str(text), lemma, bool(hyphen_joined))
+        if pending:
+            conditional[(text, lemma, bool(hyphen_joined))] = pending
+            continue
         for concept in evaluator.concepts(str(text), lemma, bool(hyphen_joined)):
             if wanted is None or concept in wanted:
                 mapping.append({
@@ -168,6 +321,9 @@ def resolve_concepts(
     forms = pd.DataFrame.from_records(
         mapping, columns=["matched_text", "lemma", "hyphen_joined", "concept_id"]
     ).astype({"matched_text": object, "lemma": object, "concept_id": object})
+    occurrence_concepts = _conditional_concepts(
+        connection, evaluator, conditional, language=language, wanted=wanted
+    )
     context_rules = pd.DataFrame.from_records(
         [
             {
@@ -182,33 +338,45 @@ def resolve_concepts(
     ).astype({"pattern": object, "concept_id": object})
 
     connection.register("_tracecc_form_concepts", forms)
+    connection.register("_tracecc_occurrence_concepts", occurrence_concepts)
     connection.register("_tracecc_context_rules", context_rules)
     try:
         connection.execute(
             """
             CREATE OR REPLACE TEMP TABLE _tracecc_candidates AS
-            SELECT f.concept_id, o.occurrence_id, o.document_id, d.position,
-                   o.char_start, o.char_end,
-                   coalesce(o.near_duplicate_id, o.occurrence_id) AS near_duplicate_id
-            FROM occurrence_spans o
+            WITH selected AS (
+                SELECT f.concept_id, o.occurrence_id, o.document_id, o.char_start,
+                       o.char_end, o.near_duplicate_id
+                FROM occurrence_spans o
+                JOIN _tracecc_form_concepts f
+                  ON f.matched_text = o.matched_text
+                 AND f.lemma IS NOT DISTINCT FROM o.lemma
+                 AND f.hyphen_joined = o.hyphen_joined
+                UNION ALL
+                SELECT c.concept_id, o.occurrence_id, o.document_id, o.char_start,
+                       o.char_end, o.near_duplicate_id
+                FROM occurrence_spans o
+                JOIN _tracecc_occurrence_concepts c USING (occurrence_id)
+            )
+            SELECT s.concept_id, s.occurrence_id, s.document_id, d.position,
+                   s.char_start, s.char_end,
+                   coalesce(s.near_duplicate_id, s.occurrence_id) AS near_duplicate_id
+            FROM selected s
             JOIN documents d USING (document_id)
-            JOIN _tracecc_form_concepts f
-              ON f.matched_text = o.matched_text
-             AND f.lemma IS NOT DISTINCT FROM o.lemma
-             AND f.hyphen_joined = o.hyphen_joined
             WHERE NOT EXISTS (
                 SELECT 1
                 FROM _tracecc_context_rules r
                 JOIN context_matches m ON m.pattern = r.pattern
-                WHERE r.concept_id = f.concept_id
-                  AND m.document_id = o.document_id
+                WHERE r.concept_id = s.concept_id
+                  AND m.document_id = s.document_id
                   AND (r.whole_document
-                       OR (m.char_start <= o.char_start AND o.char_end <= m.char_end))
+                       OR (m.char_start <= s.char_start AND s.char_end <= m.char_end))
             )
             """
         )
     finally:
         connection.unregister("_tracecc_form_concepts")
+        connection.unregister("_tracecc_occurrence_concepts")
         connection.unregister("_tracecc_context_rules")
 
     # A shorter variant inside a longer match of the same concept counts once.

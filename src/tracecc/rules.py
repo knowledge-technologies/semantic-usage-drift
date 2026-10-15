@@ -17,6 +17,8 @@ RuleAction = Literal["allow", "deny"]
 MatchMode = Literal["surface", "lemma"]
 DenyScope = Literal["span", "document"]
 
+# Words on either side within which a rule's context= word must occur.
+DEFAULT_CONTEXT_WINDOW = 5
 # One line expanding past these sizes is probably an unintended cartesian product.
 EXPANSION_WARNING_THRESHOLD = 100
 EXPANSION_LIMIT = 10_000
@@ -47,10 +49,21 @@ class TargetRule:
     order: int
     source: str
     line_number: int
+    # Alternative single-word targets, one of which must occur within ``window``
+    # words of the match (see ``tracecc.resolution``); empty for most rules.
+    context: tuple[str, ...] = ()
+    window: int = 0
 
     @property
     def match_target(self) -> str:
         return self.raw_target if self.case_sensitive else self.normalized_target
+
+    @property
+    def context_targets(self) -> tuple[str, ...]:
+        """The context alternatives as matched: raw when case-sensitive, else normalized."""
+        if self.case_sensitive:
+            return self.context
+        return tuple(normalize_for_match(target).strip() for target in self.context)
 
     @property
     def is_glob(self) -> bool:
@@ -91,6 +104,9 @@ class TargetRule:
         # so only other wildcard rules are re-indexed after this change.
         if self.is_glob and self.match_target != "*":
             config["wildcards"] = "word-regex-v1"
+        if self.context:
+            config["context"] = list(self.context)
+            config["window"] = self.window
         return config
 
 
@@ -123,6 +139,8 @@ class TargetRuleSet:
                     order=int(cast(int, item["order"])),
                     source="<stored>",
                     line_number=0,
+                    context=tuple(cast(Sequence[str], item.get("context", ()))),
+                    window=int(cast(int, item.get("window", 0))),
                 )
             )
         return cls(tuple(rules), {})
@@ -160,6 +178,8 @@ def parse_rule_line(
     concept_id: str | None = None
     case_sensitive = False
     deny_scope: DenyScope = "span"
+    context: tuple[str, ...] = ()
+    window: int | None = None
     for key, value in _parse_rule_options(
         options_text,
         source=source,
@@ -182,6 +202,18 @@ def parse_rule_line(
                 raise TargetRuleError(f"{source}:{line_number}: scope must be span or document")
             deny_scope = cast(DenyScope, value)
             continue
+        if key == "context":
+            context = tuple(part.strip() for part in value.split("|"))
+            if any(not part or len(part.split()) != 1 for part in context):
+                raise TargetRuleError(
+                    f"{source}:{line_number}: context must be single words separated by '|'"
+                )
+            continue
+        if key == "window":
+            if not value.isdigit() or int(value) < 1:
+                raise TargetRuleError(f"{source}:{line_number}: window must be a positive integer")
+            window = int(value)
+            continue
         if key == "concept":
             if not value:
                 raise TargetRuleError(f"{source}:{line_number}: concept must not be empty")
@@ -198,6 +230,14 @@ def parse_rule_line(
         )
     if deny_scope == "document" and concept_id is None:
         raise TargetRuleError(f"{source}:{line_number}: scope=document requires concept=<id>")
+    if window is not None and not context:
+        raise TargetRuleError(f"{source}:{line_number}: window requires context=<word>")
+    if context and concept_id is None:
+        raise TargetRuleError(f"{source}:{line_number}: context requires concept=<id>")
+    if context and deny_scope == "document":
+        raise TargetRuleError(
+            f"{source}:{line_number}: context is not supported with scope=document"
+        )
 
     normalized = normalize_for_match(raw_target).strip()
     if not normalized:
@@ -227,6 +267,8 @@ def parse_rule_line(
         order=order,
         source=str(source),
         line_number=line_number,
+        context=context,
+        window=(window or DEFAULT_CONTEXT_WINDOW) if context else 0,
     )
 
 

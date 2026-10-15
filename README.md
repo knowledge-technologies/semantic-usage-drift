@@ -386,6 +386,25 @@ matched as literal text. Prefix `\` to match `\ { } , ? [ ] *` literally, for
 example `+what\?`. In open-vocabulary rules such as `+*:match=lemma`, and in
 concept-less denies, wildcards are matched against whole tokens.
 
+A rule can require a nearby word with `context=`: it then applies only to
+matches with one of its context words within `window` words (default 5) on
+either side, outside the match itself and in the same sentence:
+
+```text
++socialn*:concept=social_assistance,context=denar*|pomoč*,window=3
+-bed{o,e}:concept=poverty_condition,context=da|ko|če,window=1
+```
+
+Alternatives are separated by `|`; each is a single word with the same
+wildcards, case and match mode as the rule. Allows and denies both take a
+context, and the rule keeps its place in the last-matching-rule-wins order:
+where its context is absent, the earlier rules decide. A context needs
+`concept=` and is not supported with `scope=document`. The window stops at a
+line break or a clear sentence end: `.`, `!` or `?` followed by whitespace and
+an uppercase letter, except a dot after a digit or a lowercase word of at most
+three letters ("5. maja", "dr. Novak"). Commas, semicolons and colons do not
+stop it.
+
 Nested variants of the same concept count as one occurrence: `United States of
 America` takes precedence over `United States` inside that phrase. Standalone
 shorter variants and overlapping matches for different concepts are retained.
@@ -403,6 +422,9 @@ matched by context denies. Concepts are resolved later, from the rules:
   `-NOVI SAD:concept=zda` and document denies such as
   `-Nikola Tesla:concept=tesla,scope=document`. They always exclude, wherever they
   appear in the file.
+- Word-form rules with `context=` are evaluated in order with the others, but per
+  occurrence: only for the forms they match, and only where their context word
+  is near. Indexing stores the context words' matches like those of context rules.
 
 Each concept counts a group of near-duplicate occurrences once. Its
 representative is the earliest member the concept includes, so a concept whose
@@ -414,6 +436,7 @@ What a change costs:
 | Change | Rescanning | Embedding |
 |---|---|---|
 | Rename, merge or re-layer concepts, edit denies | none | new representatives only, usually none |
+| Change a rule's `window` | none | new representatives only |
 | Add a target or context pattern | that pattern only | new representatives only |
 | New or changed documents | those documents | their representatives |
 | Edit comments or reorder unrelated lines | none | none |

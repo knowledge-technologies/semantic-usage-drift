@@ -2,8 +2,9 @@
 
 Rules are split into scan patterns. Every span matched by an allow pattern is
 stored once as an occurrence, whatever concept or deny rule may later apply to
-it. Spans matched by context denies (multi-word or document-scope denies) are
-stored separately so that reports can exclude occurrences without rescanning.
+it. Spans matched by context denies (multi-word or document-scope denies) and by
+the context words of ``context=`` rules are stored separately, so that reports
+can exclude or require occurrences by their surroundings without rescanning.
 Concepts are resolved from rules at report time; see ``tracecc.resolution``.
 """
 
@@ -80,9 +81,10 @@ def is_context_rule(rule: TargetRule) -> bool:
 
     They are concept-scoped denies that cover a whole document or a multi-word
     phrase containing other matches (``-NOVI SAD:concept=zda``). All other rules
-    describe word forms and are evaluated top to bottom per matched form.
+    describe word forms and are evaluated top to bottom per matched form,
+    including rules with ``context=``, which apply only near their context word.
     """
-    if rule.action != "deny" or rule.concept_id is None:
+    if rule.action != "deny" or rule.concept_id is None or rule.context:
         return False
     if rule.deny_scope == "document":
         return True
@@ -94,6 +96,20 @@ def context_pattern(rule: TargetRule, *, language: str | None = None) -> ScanPat
     if rule.match_mode == "lemma":
         return ScanPattern("context", "token_lemma", False, rule.normalized_target, language)
     return ScanPattern("context", "regex", rule.case_sensitive, rule.match_target)
+
+
+def context_word_patterns(rule: TargetRule, *, language: str | None = None) -> list[ScanPattern]:
+    """The patterns whose matches show where a ``context=`` rule applies."""
+    if rule.match_mode == "lemma":
+        return [
+            ScanPattern("context", "token_lemma", False, normalize_for_match(target).strip(),
+                        language)
+            for target in rule.context
+        ]
+    return [
+        ScanPattern("context", "regex", rule.case_sensitive, target)
+        for target in rule.context_targets
+    ]
 
 
 def scan_patterns(rule_set: TargetRuleSet, *, language: str | None = None) -> list[ScanPattern]:
@@ -119,6 +135,8 @@ def scan_patterns(rule_set: TargetRuleSet, *, language: str | None = None) -> li
             pattern = context_pattern(rule, language=language)
         if pattern is not None:
             patterns.setdefault(pattern.key, pattern)
+        for context in context_word_patterns(rule, language=language):
+            patterns.setdefault(context.key, context)
     return list(patterns.values())
 
 

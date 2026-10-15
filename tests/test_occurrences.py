@@ -323,3 +323,77 @@ def test_ocr_variants_of_a_reprint_share_a_group() -> None:
     assert connection.execute(
         "SELECT document_id FROM concept_occurrences WHERE representative"
     ).fetchall() == [("a",)]
+
+
+CONTEXT_DOCUMENTS = [
+    ("c1", "2020-01-01", "Prejema denarno socialno pomoč. Socialna država je drugo.", None),
+    ("c2", "2020-01-02", "Socialna služba in socialni delavci; denar ni bil glavna tema.", None),
+    ("c3", "2020-01-03", "Socialni transferji, denarni in drugi, rastejo. 5. Maja socialno.", None),
+]
+
+
+def _forms(connection, rules) -> set[tuple[str, str]]:
+    resolve_concepts(connection, rules)
+    return set(connection.execute(
+        """
+        SELECT c.concept_id, d.document_id || ':' || substring(d.body, c.char_start + 1,
+               c.char_end - c.char_start)
+        FROM concept_occurrences c JOIN documents d USING (document_id)
+        """
+    ).fetchall())
+
+
+def test_context_rules_apply_only_near_their_context_word_in_one_sentence() -> None:
+    connection = _connection(CONTEXT_DOCUMENTS)
+    rules = rules_from_lines(["-*", "+socialn*:concept=money,context=denar*,window=3"])
+    index_occurrences(connection, rules)
+
+    # c1: "socialno" follows "denarno"; "Socialna" is past a sentence end.
+    # c2: "socialni" is two words before "denar"; "Socialna" is five.
+    # c3: commas do not end a sentence; "5. Maja" is an ordinal, not a sentence end,
+    # but "socialno" is more than three words from "denarni".
+    assert _forms(connection, rules) == {
+        ("money", "c1:socialno"), ("money", "c2:socialni"), ("money", "c3:Socialni"),
+    }
+
+
+def test_context_rules_keep_last_match_wins_and_other_rules_per_form() -> None:
+    connection = _connection(CONTEXT_DOCUMENTS)
+    rules = rules_from_lines([
+        "-*",
+        "+socialn*:concept=social",
+        "-socialn*:concept=social,context=denar*|transfer*,window=2",
+        "+služb*:concept=social",
+    ])
+    index_occurrences(connection, rules)
+
+    # Near "denar*" or "transfer*" the deny wins over the earlier allow; elsewhere
+    # the allow stands, and "služba" has no context rule at all.
+    assert _forms(connection, rules) == {
+        ("social", "c1:Socialna"), ("social", "c2:Socialna"), ("social", "c2:služba"),
+        ("social", "c3:socialno"),
+    }
+
+
+def test_changing_a_context_window_needs_no_reindexing() -> None:
+    connection = _connection(CONTEXT_DOCUMENTS)
+    index_occurrences(connection, rules_from_lines(
+        ["-*", "+socialn*:concept=money,context=denar*,window=1"]
+    ))
+    wider = rules_from_lines(["-*", "+socialn*:concept=money,context=denar*,window=5"])
+
+    assert ("money", "c1:socialno") in _forms(connection, wider)
+    with pytest.raises(ResolutionError, match="not indexed"):
+        _forms(connection, rules_from_lines(
+            ["-*", "+socialn*:concept=money,context=transfer*"]
+        ))
+
+
+def test_lemma_context_rules_match_context_words_by_lemma() -> None:
+    # Only s2 has a form of "nesti" ("nese") near forms of "val".
+    rules = rules_from_lines(["-*", "+val:match=lemma,concept=val,context=nesti"])
+    connection = _connection(SLOVENE_DOCUMENTS)
+    index_occurrences(connection, rules, language="sl")
+
+    found = _resolved(connection, rules, language="sl")
+    assert {doc for _, doc, _, _ in found} == {"s2"}

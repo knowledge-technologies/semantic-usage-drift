@@ -498,3 +498,28 @@ def context_slice(text: str, span: TextSpan, *, token_radius: int = 64) -> Conte
         text=text[start:end],
         target_span=TextSpan(span.start - start, span.end - start),
     )
+
+
+_SENTENCE_END = re.compile(r"(\w*)([.!?])[\"'»«”“)\]]*\s+[\"'»«„“(\[]*(\w)")
+_LINE_BREAKS = ("\n", "\r", "\u2028", "\u2029")
+
+
+def has_sentence_break(text: str) -> bool:
+    """Whether ``text`` crosses a line break or a clear sentence end.
+
+    A sentence end is ``.``, ``!`` or ``?`` followed by whitespace and an
+    uppercase letter, except a dot after a digit or after a lowercase word of
+    at most three letters, which is more likely an ordinal or an abbreviation
+    ("5. maja", "dr. Novak", "itd. Tudi"). Commas, semicolons and colons never
+    end a sentence here.
+    """
+    if any(mark in text for mark in _LINE_BREAKS):
+        return True
+    for match in _SENTENCE_END.finditer(text):
+        word, mark, following = match.groups()
+        if not following.isupper():
+            continue
+        if mark == "." and (word[-1:].isdigit() or (word.islower() and len(word) <= 3)):
+            continue
+        return True
+    return False
