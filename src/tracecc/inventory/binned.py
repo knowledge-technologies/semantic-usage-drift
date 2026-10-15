@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from tracecc.axis import AnalysisAxis, ReportFilter
+from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _community_examples, _summarize_binned_communities
 from tracecc.inventory.geometry import (
@@ -25,12 +26,14 @@ from tracecc.inventory.geometry import (
 from tracecc.inventory.model import (
     COMPARISON_OTHER,
     DEFAULT_MUTUAL_K,
+    MAX_DISPLAY_SENSES,
     BinnedSenseInventory,
     GeometryEndpointExample,
     GeometryEndpointSelection,
     _ClusterResult,
 )
 from tracecc.inventory.scoring import _bin_change_score
+from tracecc.inventory.uncertainty import bootstrap_weights, observation_units
 from tracecc.report_data import (
     ReportInputs,
     observation_count,
@@ -114,12 +117,25 @@ def _build_clustered_binned_sense_inventory(
         categorical=axis.is_category,
         display_labels=[community.raw_label for community in communities],
     )
+    units = observation_units(working)
+    weights = bootstrap_weights(units, seed=seed)
     sense_mix, smoothing_label = _sense_mix(
         working,
         cluster_result.labels,
         communities,
         axis,
         comparison_groups,
+        weights=weights,
+    )
+    change_points = _change_points(
+        working,
+        cluster_result.labels,
+        sense_mix,
+        {community.raw_label: community.label for community in communities[:MAX_DISPLAY_SENSES]},
+        axis,
+        units=units,
+        weights=weights,
+        seed=seed,
     )
     geometry, geometry_plot_caption = _geometry_projection(
         working,
@@ -162,6 +178,7 @@ def _build_clustered_binned_sense_inventory(
         graph_density=cluster_result.graph_density,
         resolution=cluster_result.resolution,
         change_score=change_score,
+        change_points=change_points,
         metadata_dtype=axis.metadata_dtype,
     )
 
@@ -177,6 +194,7 @@ def binned_sense_inventory_for_concept(
     seed: int = 13,
     show_fields: Sequence[str] = (),
     comparison: ReportFilter | None = None,
+    resample_by: str | None = None,
 ) -> BinnedSenseInventory | None:
     """Load sampled observations for one concept and build its inventory over the bins.
 
@@ -184,6 +202,8 @@ def binned_sense_inventory_for_concept(
     ``show_fields`` are metadata JSON paths whose values label each example.
     ``comparison`` names metadata values whose sense shares the report sets against
     each other and against everything else ("Other"), on the same clusters.
+    ``resample_by`` is the metadata path of the unit that tests and intervals
+    resample (default: the document).
     """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
@@ -196,6 +216,7 @@ def binned_sense_inventory_for_concept(
     frame = sampled_observations(
         connection, inputs, concept_id=concept_id, sample_indices=sample_indices,
         comparison_path=None if comparison is None else comparison.path,
+        unit_path=resample_by,
     )
     if frame.empty:
         return None

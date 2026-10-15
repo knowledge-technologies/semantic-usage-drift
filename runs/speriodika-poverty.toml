@@ -20,8 +20,9 @@ context_radius = 64
 [report]
 out = "reports/speriodika/poverty.html"
 axis = "$.date:date"
-bins = "3Y"
+bins = "1Y"
 show_fields = ["$.periodical"]
 filters = []
 comparison = "$.periodical=Slovenec (1873),Slovenski narod"
+resample_by = "$.issue_id"
 title = "sPeriodika poverty"

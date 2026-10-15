@@ -67,6 +67,14 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .senseHidden { display: none !important; }
 .senseMix, .senseTrend, .senseComparison { position: relative; }
 .comparisonGrid line { stroke: var(--line); }
+.changePoints { margin: 14px 0; }
+.changePoints p, .changePoints ul { margin: 6px 0; font-size: 14px; }
+.changeTable { width: 100%; border-collapse: collapse; font-size: 14px; }
+.changeTable th, .changeTable td { padding: 4px 8px; border-bottom: 1px solid var(--line);
+  text-align: left; vertical-align: top; }
+.chartBreak { stroke: #111827; stroke-width: 1.2; stroke-dasharray: 4 3; }
+.chartEvent { fill: #111827; }
+.chartBand { fill-opacity: 0.18; }
 .senseGeometry { position: relative; display: grid; grid-template-columns: 1fr 1fr;
   gap: 10px; }
 .geometryPanel { position: relative; border: 1px solid var(--line); border-radius: 6px;

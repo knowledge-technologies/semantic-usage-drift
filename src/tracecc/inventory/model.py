@@ -70,6 +70,25 @@ class SenseMix:
     x_title: str
     groups: tuple[str, ...] = ()
     group_counts: tuple[tuple[tuple[int, ...], ...], ...] = ()
+    low: tuple[tuple[float, ...], ...] = ()
+    high: tuple[tuple[float, ...], ...] = ()
+    comparison: GroupComparison | None = None
+
+
+@dataclass(frozen=True)
+class GroupComparison:
+    """Each sense's share within each compared group, pooled over shared bins.
+
+    ``bins`` are the indices of the bins in which every group has at least
+    ``MIN_SHARE_SAMPLES`` sampled occurrences; ``shares``, ``low`` and
+    ``high`` are groups x senses.
+    """
+
+    bins: tuple[int, ...]
+    totals: tuple[int, ...]
+    shares: tuple[tuple[float, ...], ...]
+    low: tuple[tuple[float, ...], ...]
+    high: tuple[tuple[float, ...], ...]
 
 
 @dataclass(frozen=True)
@@ -122,6 +141,59 @@ class ChangeScore:
 
 
 @dataclass(frozen=True)
+class SenseShift:
+    """One sense's share before and after a change, or in a period and one bin."""
+
+    sense: str
+    before: float
+    after: float
+
+
+@dataclass(frozen=True)
+class Breakpoint:
+    """The first bin of a new period, and how often resampled documents find it.
+
+    ``support`` is the share of bootstrap resamples with a breakpoint within
+    ``CHANGE_MIN_PERIOD_BINS`` bins, and ``low``/``high`` the range of those
+    breakpoints (bin indices). ``shift_low`` is the lower ``CHANGE_LEVEL``
+    bootstrap bound of ``shift``.
+    """
+
+    bin_index: int
+    shift: float
+    shift_low: float
+    senses: tuple[SenseShift, ...]
+    support: float
+    low: int
+    high: int
+
+
+@dataclass(frozen=True)
+class EventBin:
+    """A bin whose sense mix stands out from its neighbouring bins."""
+
+    bin_index: int
+    shift: float
+    shift_low: float
+    senses: tuple[SenseShift, ...]
+    samples: int
+
+
+@dataclass(frozen=True)
+class ChangePoints:
+    """Periods of a stable sense mix over the axis, their breakpoints and event bins.
+
+    ``periods`` are (first, last) bin indices; ``penalty`` is the permutation
+    threshold a breakpoint's gain in log-likelihood had to reach.
+    """
+
+    periods: tuple[tuple[int, int], ...]
+    breakpoints: tuple[Breakpoint, ...]
+    events: tuple[EventBin, ...]
+    penalty: float
+
+
+@dataclass(frozen=True)
 class BinnedSenseInventory:
     concept_id: str
     sampled_nodes: int
@@ -137,6 +209,7 @@ class BinnedSenseInventory:
     graph_density: float
     resolution: float
     change_score: ChangeScore
+    change_points: ChangePoints | None = None
     metadata_dtype: str | None = None
 
 
@@ -170,6 +243,17 @@ COMPARISON_OTHER = "All others"
 # Fewest sampled occurrences in a bin from which a per-sense chart draws a
 # share; fewer give shares of mostly 0% or 100%.
 MIN_SHARE_SAMPLES = 10
+# Change points: a breakpoint must pass a document permutation test at this
+# level and shift at least this share of the usage; periods span at least
+# this many bins.
+CHANGE_LEVEL = 0.05
+CHANGE_MIN_SHIFT = 0.15
+CHANGE_MIN_PERIOD_BINS = 3
+CHANGE_PERMUTATIONS = 200
+# Bootstrap resamples of units (see tracecc.inventory.uncertainty), and the
+# level of every interval drawn from them.
+BOOTSTRAP_RESAMPLES = 100
+INTERVAL_LEVEL = 0.95
 VISIBLE_EXAMPLES = 5
 EXAMPLE_POOL = 15
 EXAMPLE_SNIPPET_WIDTH = 200

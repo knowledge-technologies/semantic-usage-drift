@@ -1,0 +1,135 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from tracecc.axis import AnalysisAxis
+from tracecc.inventory.changepoints import _change_points
+from tracecc.inventory.model import SenseMix
+from tracecc.inventory.uncertainty import bootstrap_weights, observation_units
+
+
+def _series(shares_by_bin: list[float], *, per_bin: int = 300, seed: int = 0):
+    """Occurrences of senses 0 and 1, one document each, sense 1 at the given share."""
+    rng = np.random.default_rng(seed)
+    bins, labels = [], []
+    for key, share in enumerate(shares_by_bin):
+        bins += [key] * per_bin
+        labels += list((rng.random(per_bin) < share).astype(int))
+    frame = pd.DataFrame({"bin": bins, "document_id": [f"d{i}" for i in range(len(bins))]})
+    mix = SenseMix(tuple(map(str, range(len(shares_by_bin)))), (("A", "#000"), ("B", "#111")),
+                   (), False, "Bin")
+    return frame, np.asarray(labels), mix
+
+
+def _run(frame, labels, mix, axis):
+    units = observation_units(frame)
+    return _change_points(
+        frame, labels, mix, {0: "A", 1: "B"}, axis,
+        units=units, weights=bootstrap_weights(units, seed=13), seed=13,
+    )
+
+
+def _detect(shares: list[float], **kwargs):
+    frame, labels, mix = _series(shares, **kwargs)
+    return _run(frame, labels, mix,
+                AnalysisAxis.numbered(list(range(len(shares))), metadata_dtype="date"))
+
+
+def test_a_lasting_shift_is_one_breakpoint_with_full_support() -> None:
+    found = _detect([0.2] * 8 + [0.6] * 8)
+
+    assert [point.bin_index for point in found.breakpoints] == [8]
+    point = found.breakpoints[0]
+    assert point.support >= 0.9 and point.low <= 8 <= point.high
+    assert abs(point.shift - 0.4) < 0.08
+    assert point.senses[0].sense in {"A", "B"}
+    assert found.periods == ((0, 7), (8, 15))
+
+
+def test_noise_and_small_shifts_give_no_breakpoint() -> None:
+    assert _detect([0.3] * 16).breakpoints == ()
+    # Significant with this many samples, but only 5% of the usage shifts.
+    assert _detect([0.3] * 8 + [0.35] * 8, per_bin=3000).breakpoints == ()
+
+
+@pytest.mark.parametrize("spike", [7, 15])
+def test_a_one_bin_spike_is_an_event_not_a_period(spike: int) -> None:
+    shares = [0.2] * 16
+    shares[spike] = 0.8
+    found = _detect(shares)
+
+    assert found.breakpoints == ()
+    assert found.periods == ((0, 15),)
+    assert [event.bin_index for event in found.events] == [spike]
+    assert {shift.sense for shift in found.events[0].senses} == {"A", "B"}
+    assert abs(found.events[0].shift - 0.6) < 0.1
+
+
+def test_category_axes_have_no_change_points() -> None:
+    frame, labels, mix = _series([0.2, 0.6])
+    axis = AnalysisAxis.numbered([0, 1], metadata_dtype="category")
+
+    assert _run(frame, labels, mix, axis) is None
+
+
+def test_clustered_units_are_not_independent_evidence() -> None:
+    # A constant 50% share, but every unit's 75 occurrences share one sense,
+    # so each bin's share jumps between 0% and 100% in steps of 25%.
+    rng = np.random.default_rng(1)
+    bins, units, labels = [], [], []
+    for key in range(16):
+        for unit in range(4):
+            bins += [key] * 75
+            units += [f"u{key}-{unit}"] * 75
+            labels += [int(rng.random() < 0.5)] * 75
+    frame = pd.DataFrame({"bin": bins, "document_id": [f"d{i}" for i in range(len(bins))]})
+    mix = SenseMix(tuple(map(str, range(16))), (("A", "#000"), ("B", "#111")), (), False, "Bin")
+    axis = AnalysisAxis.numbered(list(range(16)), metadata_dtype="date")
+
+    by_document = _run(frame, np.asarray(labels), mix, axis)
+    by_unit = _run(frame.assign(unit=units), np.asarray(labels), mix, axis)
+
+    assert by_document.breakpoints or by_document.events
+    assert by_unit.breakpoints == () and by_unit.events == ()
+
+
+def test_share_intervals_are_never_narrower_than_binomial() -> None:
+    from tracecc.inventory.uncertainty import share_intervals, weighted_tables, wilson
+
+    counts = np.array([[30.0, 10.0], [5.0, 5.0]])
+    rows = np.repeat([0, 0, 1, 1], [30, 10, 5, 5])
+    columns = np.repeat([0, 1, 0, 1], [30, 10, 5, 5])
+    # One unit per bin: the bootstrap has no spread within a bin.
+    units = rows
+    tables = weighted_tables(rows, columns, bootstrap_weights(units, seed=3), (2, 2))
+    low, high = share_intervals(counts, tables)
+    binomial_low, binomial_high = wilson(counts, counts.sum(axis=1, keepdims=True).repeat(2, 1))
+
+    assert (low <= binomial_low + 1e-12).all() and (high >= binomial_high - 1e-12).all()
+    assert (low <= counts / counts.sum(axis=1, keepdims=True)).all()
+
+
+def test_change_score_null_permutes_units() -> None:
+    from tracecc.inventory.scoring import _bin_change_score
+
+    # Senses cluster within units, as in the clustered test above.
+    rng = np.random.default_rng(1)
+    bins, units, labels = [], [], []
+    for key in range(16):
+        for unit in range(4):
+            bins += [key] * 75
+            units += [f"u{key}-{unit}"] * 75
+            labels += [int(rng.random() < 0.5)] * 75
+    frame = pd.DataFrame({"bin": bins, "document_id": [f"d{i}" for i in range(len(bins))],
+                          "occurrence_id": [f"o{i}" for i in range(len(bins))]})
+    labels = np.asarray(labels)
+
+    def score(data: pd.DataFrame):
+        return _bin_change_score(data, labels, bins="16 bins", null_permutations=50, seed=13)
+
+    by_document, by_unit = score(frame), score(frame.assign(unit=units))
+
+    # Clustered units raise the null: the same table is far less surprising.
+    assert by_unit.null_mean > 5 * by_document.null_mean
+    assert by_unit.null_z < by_document.null_z
+    assert by_unit.effective_docs == 64 and by_document.effective_docs == len(frame)

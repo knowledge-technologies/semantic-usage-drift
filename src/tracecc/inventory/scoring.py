@@ -28,6 +28,7 @@ from tracecc.inventory.model import (
     _NullDiagnostics,
 )
 from tracecc.inventory.selection import displayed_frame_labels
+from tracecc.inventory.uncertainty import observation_units
 
 
 def _bin_change_score(
@@ -83,6 +84,7 @@ def _bin_change_score(
     early_late_jsd = 0.0 if categorical else _early_late_jsd(counts)
     max_emergence = 0.0 if categorical else _max_emergence(counts)
     max_concentration = _max_cluster_concentration(counts)
+    units = None if categorical else observation_units(frame)
     null = _bin_null_stats(
         bin_keys=binned,
         cluster_labels=score_labels,
@@ -90,11 +92,17 @@ def _bin_change_score(
         null_permutations=null_permutations,
         seed=seed,
         group_ids=frame["occurrence_id"].to_numpy() if categorical else None,
+        unit_ids=units,
     )
     null_mean = null.nmi_mean
     null_z = (nmi - null_mean) / null.nmi_std if null.nmi_std > 0.0 else 0.0
     active_bins = int((counts.sum(axis=1) > 0).sum())
-    effective_docs = _effective_sample_size(weights[unique])
+    # Independent evidence: resampling units on a date axis or in corpus
+    # order, occurrences (weighted) on a category axis.
+    effective_docs = (
+        _effective_sample_size(weights[unique]) if units is None
+        else float(len(np.unique(units)))
+    )
     sense_entropy, non_dominant_mass, supported_clusters = _cluster_support_metrics(
         cluster_labels=score_labels[unique],
         weights=weights[unique],
@@ -206,7 +214,14 @@ def _bin_null_stats(
     null_permutations: int,
     seed: int,
     group_ids: np.ndarray | None = None,
+    unit_ids: np.ndarray | None = None,
 ) -> _NullDiagnostics:
+    """Null statistics of the bin/sense table.
+
+    Category axes shuffle senses between occurrence groups (``group_ids``).
+    With ``unit_ids``, the bins are permuted between units, which keep their
+    occurrences together; otherwise senses are shuffled between observations.
+    """
     if null_permutations <= 0 or len(cluster_labels) <= 1:
         return _NullDiagnostics(
             nmi_mean=0.0,
@@ -226,14 +241,20 @@ def _bin_null_stats(
     if group_ids is not None:
         _, first, inverse = np.unique(group_ids, return_index=True, return_inverse=True)
         group_labels = cluster_labels[first]
+    if unit_ids is not None:
+        _, unit_first, unit_inverse = np.unique(unit_ids, return_index=True, return_inverse=True)
+        unit_bins = np.asarray(bin_keys)[unit_first]
     for index in range(null_permutations):
         shuffled = np.asarray(cluster_labels).copy()
-        if group_ids is None:
+        null_bins = bin_keys
+        if unit_ids is not None:
+            null_bins = rng.permutation(unit_bins)[unit_inverse]
+        elif group_ids is None:
             rng.shuffle(shuffled)
         else:
             shuffled = rng.permutation(group_labels)[inverse]
         null_counts = _weighted_bin_cluster_counts(
-            bin_keys=bin_keys,
+            bin_keys=null_bins,
             cluster_labels=shuffled,
             weights=weights,
         )

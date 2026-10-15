@@ -519,6 +519,14 @@ def sense_report(
             "documents, on the same clusters. Date axes and corpus order only.",
         ),
     ] = None,
+    resample_by: Annotated[
+        str | None,
+        typer.Option(
+            "--resample-by",
+            help="Metadata JSON path of the independent unit, such as '$.issue_id', that "
+            "permutation tests and bootstrap intervals resample. Default: the document.",
+        ),
+    ] = None,
 ) -> None:
     """Render a sense-cluster report over the report axis from occurrence embeddings."""
     from tracecc.axis import parse_axis, parse_bins, parse_filter
@@ -532,6 +540,8 @@ def sense_report(
         report_axis = None if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
         report_comparison = None if comparison is None else parse_filter(comparison)
+        if resample_by is not None and not resample_by.startswith("$"):
+            raise ValueError("--resample-by must be a JSON path such as '$.issue_id'")
         report_bins = None if bins is None else parse_bins(bins)
     except ValueError as error:
         raise typer.BadParameter(str(error)) from error
@@ -552,6 +562,7 @@ def sense_report(
         title=title,
         targets=targets,
         show_fields=show_fields or [],
+        resample_by=resample_by,
     )
 
 
@@ -582,6 +593,7 @@ def write_sense_report(
     title: str = "Sense Report",
     targets: Path | None = None,
     show_fields: Sequence[str] = (),
+    resample_by: str | None = None,
 ) -> None:
     """Render the sense-cluster report; ``targets`` resolves concepts with those rules."""
     from tracecc.dedup import GroupingRequiredError
@@ -626,6 +638,11 @@ def write_sense_report(
                 "make the compared field the axis instead"
             )
         summary = inputs.summary_lines()
+        summary.append(
+            f"Resampling unit: {resample_by or 'the document'}; permutation tests, bootstrap "
+            "intervals and change-point support resample these units, so that occurrences "
+            "of one unit are not counted as independent evidence."
+        )
         if comparison is not None:
             summary.append(
                 f"Comparison: {comparison.spec}; each group of near-duplicates belongs to "
@@ -648,6 +665,7 @@ def write_sense_report(
                 seed=seed,
                 show_fields=list(show_fields),
                 comparison=comparison,
+                resample_by=resample_by,
             )
             if inventory is None:
                 continue

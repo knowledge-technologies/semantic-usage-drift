@@ -198,10 +198,11 @@ context_radius = 64
 [report]
 out   = "reports/speriodika/poverty.html"
 axis  = "$.date:date"
-bins  = "3Y"
+bins  = "1Y"
 show_fields = ["$.periodical"]
 filters     = []
 comparison  = "$.periodical=Slovenec (1873),Slovenski narod"
+resample_by = "$.issue_id"
 title = "sPeriodika poverty"
 ```
 
@@ -214,7 +215,7 @@ title = "sPeriodika poverty"
 | `index.rules` | required | target rule file |
 | `embed.model`, `dtype`, `context_radius` | CLI defaults | as `tracecc embed --model/--embedding-dtype/--context-radius` |
 | `report.out` | required | report HTML path |
-| `report.axis`, `bins`, `comparison`, `concept`, `title`, `seed` | CLI defaults | as the `tracecc sense-report` options |
+| `report.axis`, `bins`, `comparison`, `resample_by`, `concept`, `title`, `seed` | CLI defaults | as the `tracecc sense-report` options |
 | `report.show_fields`, `filters`, `categories` | empty | lists; one `--show-field`/`--filter` per element, categories in display order |
 | `report.max_sample`, `context_words`, `null_permutations` | 50000, 10, 100 | as the `tracecc sense-report` options |
 
@@ -266,6 +267,26 @@ example `filters = ["$.media_name=Daily News,Weekly Review"]` or
 one filter are OR-ed; separate filters are AND-ed. A native JSON array matches
 when one element equals a requested value. Changing report filters never changes
 the embedded representative or its vector.
+
+Occurrences of one document often share a sense, and in a corpus of paragraphs
+so do the paragraphs of one issue. `resample_by` (`--resample-by`) names the
+metadata field of the independent unit, for example `"$.issue_id"`; every
+permutation test and bootstrap interval resamples whole units, so that
+repeated evidence from one issue is not counted as independent. Without it the
+unit is the document. Share intervals are the wider of the bootstrap interval
+and a binomial (Wilson) interval, so that a bin with a single unit does not
+look certain.
+
+On a date axis or in corpus order, each concept also gets change points:
+periods within which its sense mix is stable, the breakpoints that start them
+and event bins that stand out from the two bins on each side. A
+breakpoint must pass a permutation test of the bins between units and shift
+at least 15% of the usage at its lower bootstrap bound, since the observed
+shift between small samples is inflated by noise; periods span at least three
+bins; bootstrap resamples of units give each breakpoint its support and range. The
+breakpoints are drawn as dashed lines and the event bins as markers. Change
+points work best on fine bins (`1Y` for sPeriodika), since they choose the
+periods themselves.
 
 A comparison sets metadata values against each other on the same clusters, for
 example `comparison = "$.periodical=Slovenec (1873),Slovenski narod"` or

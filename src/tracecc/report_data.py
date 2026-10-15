@@ -449,6 +449,7 @@ def sampled_observations(
     concept_id: str,
     sample_indices: Sequence[int],
     comparison_path: str | None = None,
+    unit_path: str | None = None,
 ) -> pd.DataFrame:
     """Sample observations with vectors, returning category memberships together.
 
@@ -461,7 +462,9 @@ def sampled_observations(
     ``document_id`` is the embedding occurrence's document; the ``axis_*``
     columns describe the group's axis value and its axis source. With
     ``comparison_path``, ``comparison_raw`` holds the axis source's value at that
-    metadata path, so a group is compared where the axis places it.
+    metadata path, so a group is compared where the axis places it. With
+    ``unit_path``, ``unit`` holds the embedding document's value at that path
+    (the unit that permutation tests and bootstraps resample), else its ID.
     """
     connection.register(
         "_tracecc_sample_indices", pd.DataFrame({"idx": list(sample_indices)})
@@ -496,14 +499,21 @@ def sampled_observations(
                 e.vector,
                 o.matched_text AS term,
                 CASE WHEN $comparison_path IS NOT NULL
-                     THEN json_extract_string(a.metadata, $comparison_path) END AS comparison_raw
+                     THEN json_extract_string(a.metadata, $comparison_path) END AS comparison_raw,
+                coalesce(
+                    CASE WHEN $unit_path IS NOT NULL
+                         THEN json_extract_string(u.metadata, $unit_path) END,
+                    ordered.embedding_document_id
+                ) AS unit
             FROM ordered
             JOIN occurrence_embeddings e ON e.occurrence_id = ordered.embedding_occurrence_id
             JOIN occurrence_spans o ON o.occurrence_id = ordered.embedding_occurrence_id
             LEFT JOIN documents a ON a.document_id = ordered.axis_document_id
+            LEFT JOIN documents u ON u.document_id = ordered.embedding_document_id
             ORDER BY ordered.idx, ordered.bin
             """,
-            {"concept_id": concept_id, "comparison_path": comparison_path},
+            {"concept_id": concept_id, "comparison_path": comparison_path,
+             "unit_path": unit_path},
         ).fetchdf()
     finally:
         connection.unregister("_tracecc_sample_indices")

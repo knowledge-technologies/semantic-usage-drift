@@ -279,7 +279,7 @@ def test_sense_report_compares_groups_on_the_same_clusters(tmp_path) -> None:
     result = CliRunner().invoke(
         app,
         [*base, "--axis", "$.timestamp:date", "--bins", "3M",
-         "--comparison", "$.source=Morning Post,Daily Echo"],
+         "--comparison", "$.source=Morning Post,Daily Echo", "--resample-by", "$.source"],
     )
     category = CliRunner().invoke(
         app, [*base, "--axis", "$.source:category", "--comparison", "$.source=Morning Post"]
@@ -288,12 +288,16 @@ def test_sense_report_compares_groups_on_the_same_clusters(tmp_path) -> None:
     assert result.exit_code == 0, result.output
     page = out.read_text(encoding="utf-8")
     assert "Comparison: $.source=Morning Post,Daily Echo" in page
+    assert "Resampling unit: $.source;" in page
     assert page.count('<div class="senseComparison"></div>') == page.count("data-sense-mix=")
     mixes = [
         json.loads(html_lib.unescape(value))
         for value in re.findall(r'data-sense-mix="([^"]*)"', page)
     ]
     assert mixes
+    assert page.count('<div class="changePoints">') == len(mixes)
+    assert all(mix["breakpoints"] == [] or max(mix["breakpoints"]) < len(mix["bins"])
+               for mix in mixes)
     for mix in mixes:
         assert mix["groups"][:2] == ["Morning Post", "Daily Echo"]
         assert set(mix["groups"][2:]) <= {"All others"}

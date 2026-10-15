@@ -82,6 +82,22 @@
       });
   };
 
+  // Change points: a dashed line where a new period starts, and a marker
+  // over each event bin. The hover readout names both.
+  const drawChanges = (svg, data, scale, height, margin) => {
+    if (data.categorical) return;
+    const layer = svg.append("g").attr("pointer-events", "none");
+    layer.selectAll("line").data(data.breakpoints).join("line").attr("class", "chartBreak")
+      .attr("x1", (i) => scale.x(i - 0.5)).attr("x2", (i) => scale.x(i - 0.5))
+      .attr("y1", margin.top).attr("y2", height - margin.bottom);
+    layer.selectAll("path").data(data.events).join("path").attr("class", "chartEvent")
+      .attr("d", d3.symbol(d3.symbolTriangle, 30))
+      .attr("transform", (i) => `translate(${scale.center(i)},${margin.top - 5}) rotate(180)`);
+  };
+  const changeNote = (data, i) =>
+    (data.breakpoints.includes(i) ? '<div class="chartN">new period starts</div>' : "")
+    + (data.events.includes(i) ? '<div class="chartN">event bin</div>' : "");
+
   const dot = (color) => `<span class="communityDot" style="background:${color}"></span>`;
 
   // Shares of the shown senses per bin, stacked to 100%, with the number of
@@ -97,6 +113,7 @@
     svg.append("text").attr("x", width / 2).attr("y", 18).attr("text-anchor", "middle")
       .attr("class", "chartTitle").text(`Sense mix ${sequence(data)}`);
     const layer = svg.append("g");
+    drawChanges(svg, data, scale, height, margin);
     drawBinAxis(svg, data, scale, height, margin);
     svg.append("g").attr("transform", `translate(${margin.left},0)`)
       .call(d3.axisLeft(y).ticks(5, "%"));
@@ -141,7 +158,7 @@
         current.totals[i]} sampled`
         + rows.map((row) => `<div>${dot(row.sense.color)}${row.sense.label} ${
           current.totals[i] ? percent(row.share) : "-"} <span class="chartN">(${
-          row.n})</span></div>`).join("");
+          row.n})</span></div>`).join("") + changeNote(data, i);
     });
     container.append(svg.node());
 
@@ -195,7 +212,10 @@
     const reliable = (i) => data.categorical || totals[i] >= data.minShareSamples;
     const solid = shares.map((share, i) => reliable(i) ? share : null);
     const sparse = scale.bins.filter((i) => totals[i] && !reliable(i));
-    const top = d3.max(solid) ?? d3.max(shares);
+    const band = data.low.length && !data.categorical;
+    const top = d3.max([...solid, ...(band
+      ? scale.bins.filter((i) => solid[i] !== null).map((i) => data.high[i][key]) : [])])
+      ?? d3.max(shares);
     const y = d3.scaleLinear([0, top || 1], [height - margin.bottom, margin.top]).nice();
     const count = d3.scaleLinear([0, d3.max(counts) || 1], [height - margin.bottom, margin.top])
       .nice();
@@ -208,7 +228,18 @@
         .attr("x", (_share, i) => scale.x(i)).attr("width", scale.x.bandwidth())
         .attr("y", (share) => y(share)).attr("height", (share) => y(0) - y(share));
     } else {
-      svg.append("path").datum(solid).attr("fill", sense.color).attr("fill-opacity", 0.35)
+      if (band) {
+        // The interval band, clipped to the plot: sparse bins reach far.
+        const clip = `clip-${Math.random().toString(36).slice(2)}`;
+        svg.append("clipPath").attr("id", clip).append("rect").attr("x", margin.left)
+          .attr("y", margin.top).attr("width", width - margin.left - margin.right)
+          .attr("height", height - margin.top - margin.bottom);
+        svg.append("path").attr("clip-path", `url(#${clip})`).attr("class", "chartBand")
+          .datum(scale.bins.map((i) => totals[i] ? i : null)).attr("fill", sense.color)
+          .attr("d", d3.area().defined((i) => i !== null).x((i) => scale.center(i))
+            .y0((i) => y(data.low[i][key])).y1((i) => y(data.high[i][key])));
+      }
+      svg.append("path").datum(solid).attr("fill", sense.color).attr("fill-opacity", 0.2)
         .attr("stroke", sense.color).attr("stroke-width", 1.5)
         .attr("d", d3.area().defined((share) => share !== null)
           .x((_share, i) => scale.center(i)).y0(y(0)).y1((share) => y(share)));
@@ -226,6 +257,7 @@
     }
     svg.append("path").datum(counts).attr("class", "chartCountLine")
       .attr("d", d3.line().x((_n, i) => scale.center(i)).y((n) => count(n)));
+    drawChanges(svg, data, scale, height, margin);
     drawBinAxis(svg, data, scale, height, margin);
     svg.append("g").attr("transform", `translate(${margin.left},0)`)
       .call(d3.axisLeft(y).ticks(4, "%"));
@@ -237,37 +269,28 @@
     hover(svg, container, scale, height, margin, (i) =>
       `<strong>${data.bins[i]}</strong><div>${dot(sense.color)}${sense.label}: ${counts[i]} of ${
         totals[i]} sampled${totals[i] ? ` (${percent(shares[i])})` : ""}</div>${
+        band && totals[i] ? `<div class="chartN">interval ${percent(data.low[i][key])} to ${
+          percent(data.high[i][key])}</div>` : ""}${
         totals[i] && !reliable(i) ? `<div class="chartN">fewer than ${
-          data.minShareSamples} sampled</div>` : ""}`);
+          data.minShareSamples} sampled</div>` : ""}${changeNote(data, i)}`);
     container.append(svg.node());
-  };
-
-  // 95% Wilson interval of k successes in n.
-  const wilson = (k, n) => {
-    const z = 1.96;
-    const p = k / n;
-    const scale = 1 + z * z / n;
-    const center = (p + z * z / (2 * n)) / scale;
-    const half = z * Math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / scale;
-    return [Math.max(0, center - half), Math.min(1, center + half)];
   };
 
   // Each sense's share within each compared group, pooled over the bins where
   // every group has enough samples, so that groups are compared over the
-  // same years; one row per shown sense, one dot and interval per group.
+  // same years; one row per shown sense, one dot and interval per group. The
+  // shares and intervals come with the data.
   const comparisonChart = (container, data) => {
     const margin = {top: 54, right: 30, bottom: 40, left: 120};
     const row = 34;
-    const common = d3.range(data.bins.length).filter((i) => data.groupCounts.every(
-      (rows) => d3.sum(rows[i]) >= data.minShareSamples));
-    const pooled = data.groupCounts.map((rows) => data.senses.map((_sense, s) =>
-      d3.sum(common, (i) => rows[i][s])));
-    const totals = pooled.map((row) => d3.sum(row));
-    const offset = (g) => (g - (data.groups.length - 1) / 2) * Math.min(9, 24 / data.groups.length);
-    if (!common.length) {
+    const summary = data.comparison;
+    if (!summary) {
       container.textContent = "No bin has enough samples in every compared group.";
       return () => {};
     }
+    const common = summary.bins;
+    const totals = summary.totals;
+    const offset = (g) => (g - (data.groups.length - 1) / 2) * Math.min(9, 24 / data.groups.length);
     const period = common.length === 1 ? data.bins[common[0]]
       : `${data.bins[common[0]]} to ${data.bins[common[common.length - 1]]}`;
     const tooltip = document.createElement("div");
@@ -279,11 +302,10 @@
       const senses = data.senses.map((sense, s) => ({...sense, s}))
         .filter((sense) => visible.has(sense.label));
       const height = margin.top + margin.bottom + row * Math.max(1, senses.length);
-      const rows = senses.map((sense) => ({sense, groups: data.groups.map((name, g) => {
-        const k = pooled[g][sense.s];
-        const n = totals[g];
-        return {name, g, k, n, share: n ? k / n : 0, interval: n ? wilson(k, n) : [0, 0]};
-      })}));
+      const rows = senses.map((sense) => ({sense, groups: data.groups.map((name, g) => ({
+        name, g, n: totals[g], share: summary.shares[g][sense.s],
+        interval: [summary.low[g][sense.s], summary.high[g][sense.s]],
+      }))}));
       const x = d3.scaleLinear([0, d3.max(rows, (r) => d3.max(r.groups, (d) => d.interval[1]))
         || 1], [margin.left, width - margin.right]).nice();
       const y = d3.scaleBand(senses.map((sense) => sense.s),
@@ -327,7 +349,7 @@
           const [px, py] = d3.pointer(event, container);
           tooltip.innerHTML = `<strong>${dot(r.sense.color)}${r.sense.label}</strong>`
             + r.groups.map((d) => `<div>${dot(groupColor(data, d.g))}${d.name}: ${
-              percent(d.share)} <span class="chartN">(${d.k} of ${d.n}; ${
+              percent(d.share)} <span class="chartN">(of ${d.n}; ${
               percent(d.interval[0])} to ${percent(d.interval[1])})</span></div>`).join("");
           tooltip.hidden = false;
           tooltip.style.left = `${px + 12}px`;

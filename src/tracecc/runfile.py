@@ -68,6 +68,7 @@ class Report:
     show_fields: list[str] = field(default_factory=list)
     filters: list[str] = field(default_factory=list)
     comparison: str | None = None
+    resample_by: str | None = None
     categories: list[str] = field(default_factory=list)
     concept: str | None = None
     max_sample: int = 50000
@@ -197,6 +198,10 @@ def load_run_file(path: Path) -> RunFile:
             parse_filter(value)
         except ValueError as error:
             raise RunFileError(f"{path}: report.filters: {error}") from error
+    if report.resample_by is not None and not report.resample_by.startswith("$"):
+        raise RunFileError(
+            f"{path}: report.resample_by must be a JSON path such as '$.issue_id'"
+        )
     if report.comparison is not None:
         try:
             parse_filter(report.comparison)
@@ -289,4 +294,5 @@ def run_analysis(
         title=report.title,
         targets=run.index.rules,
         show_fields=report.show_fields,
+        resample_by=report.resample_by,
     )

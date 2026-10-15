@@ -5,18 +5,25 @@ from __future__ import annotations
 import re
 
 from tracecc.inventory.model import (
+    BOOTSTRAP_RESAMPLES,
+    CHANGE_LEVEL,
+    CHANGE_MIN_PERIOD_BINS,
+    CHANGE_MIN_SHIFT,
     COMPARISON_OTHER,
     EXAMPLE_SNIPPET_WIDTH,
+    INTERVAL_LEVEL,
     MAX_DISPLAY_SENSES,
     MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
     VISIBLE_EXAMPLES,
     BinnedCommunitySummary,
     BinnedSenseInventory,
+    ChangePoints,
     CommunityExample,
     GeometryEndpointExample,
     GeometryProjection,
     SenseMix,
+    SenseShift,
 )
 from tracecc.inventory.scoring import score_band
 
@@ -116,9 +123,10 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             "</div>",
             _render_sense_toggles(inventory),
             '<div class="binnedSensePlot">',
-            _render_sense_mix(inventory.sense_mix),
+            _render_sense_mix(inventory.sense_mix, inventory.change_points),
             f'<p class="plotCaption">Plotted: {html_escape(inventory.bucket_label)}.</p>',
             "</div>",
+            _render_change_points(inventory),
             _render_comparison(inventory.sense_mix),
             '<div class="binnedSensePlot geometryPcaPlot">',
             "<h4>Context geometry</h4>",
@@ -180,9 +188,9 @@ def _render_comparison(mix: SenseMix) -> str:
     caption = (
         "Each sense's share of the sampled occurrences of each group, pooled over the "
         f"bins in which every group has at least {MIN_SHARE_SAMPLES} sampled occurrences, "
-        "so that the groups are compared over the same bins. Lines are 95% Wilson "
-        "intervals; they treat occurrences as independent, so they are too narrow "
-        "where documents repeat a sense."
+        "so that the groups are compared over the same bins. Lines are "
+        f"{INTERVAL_LEVEL:.0%} intervals, the wider of a bootstrap over resampling units "
+        "and a binomial interval."
     )
     return "\n".join([
         '<div class="binnedSensePlot">',
@@ -193,7 +201,75 @@ def _render_comparison(mix: SenseMix) -> str:
     ])
 
 
-def _render_sense_mix(mix: SenseMix) -> str:
+def _render_change_points(inventory: BinnedSenseInventory) -> str:
+    """Periods, breakpoints and event bins as a table under the sense mix."""
+    found = inventory.change_points
+    if found is None:
+        return ""
+    bins = inventory.sense_mix.bin_labels
+    colors = dict(inventory.sense_mix.senses)
+
+    def span(first: int, last: int) -> str:
+        return bins[first] if first == last else f"{bins[first]} to {bins[last]}"
+
+    def changes(shifts: tuple[SenseShift, ...]) -> str:
+        return "; ".join(
+            f'<span class="communityDot" style="background: '
+            f'{html_escape(colors.get(shift.sense, OTHER_SENSE_COLOR))}"></span>'
+            f"{html_escape(shift.sense)} {shift.before:.0%} → {shift.after:.0%}"
+            for shift in shifts
+        )
+
+    periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
+    rows = [
+        "<tr>"
+        f"<td>{html_escape(bins[point.bin_index])}</td>"
+        f"<td>{html_escape(span(point.low, point.high))}, {point.support:.0%}</td>"
+        f"<td>{point.shift:.0%} (at least {point.shift_low:.0%})</td>"
+        f"<td>{changes(point.senses)}</td>"
+        "</tr>"
+        for point in found.breakpoints
+    ]
+    events = [
+        f"{html_escape(bins[event.bin_index])} ({event.shift:.0%} shifted, at least "
+        f"{event.shift_low:.0%}, "
+        f"{event.samples:,} sampled): {changes(event.senses)}"
+        for event in found.events
+    ]
+    caption = (
+        "A period is a run of bins with one sense mix; a breakpoint starts a new period. "
+        "The segmentation is exact (dynamic programming over a multinomial likelihood) "
+        f"with periods of at least {CHANGE_MIN_PERIOD_BINS} bins. A breakpoint must pass "
+        f"a permutation test of the bins between resampling units at {CHANGE_LEVEL:.0%} and "
+        f"shift at least {CHANGE_MIN_SHIFT:.0%} of the usage (the share of occurrences whose "
+        "sense would have to change between the two periods) at its lower "
+        f"{CHANGE_LEVEL:.0%} bootstrap bound, given in brackets. Event bins stand out from "
+        "the two bins on each side by the same two tests and are left out of the "
+        "segmentation, so that a one-bin spike is not a period. "
+        f"Range and support: breakpoints within {CHANGE_MIN_PERIOD_BINS} bins "
+        f"in {BOOTSTRAP_RESAMPLES} bootstrap resamples of units."
+    )
+    return "\n".join([
+        '<div class="changePoints">',
+        "<h4>Change points</h4>",
+        f"<p><strong>Periods:</strong> {periods}</p>",
+        (
+            '<table class="changeTable"><thead><tr><th>Breakpoint</th>'
+            "<th>Range, support</th><th>Usage shifted</th><th>Largest changes</th>"
+            f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+            if rows else "<p>No breakpoint passes both tests.</p>"
+        ),
+        (
+            "<p><strong>Event bins:</strong></p><ul>"
+            + "".join(f"<li>{event}</li>" for event in events) + "</ul>"
+            if events else ""
+        ),
+        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        "</div>",
+    ])
+
+
+def _render_sense_mix(mix: SenseMix, change_points: ChangePoints | None = None) -> str:
     """The sense-mix data; the report script draws the charts from it."""
     return _chart_data(
         "senseMix",
@@ -208,6 +284,19 @@ def _render_sense_mix(mix: SenseMix) -> str:
             "groupCounts": mix.group_counts,
             "otherGroup": COMPARISON_OTHER,
             "minShareSamples": MIN_SHARE_SAMPLES,
+            "low": mix.low,
+            "high": mix.high,
+            "comparison": None if mix.comparison is None else {
+                "bins": mix.comparison.bins,
+                "totals": mix.comparison.totals,
+                "shares": mix.comparison.shares,
+                "low": mix.comparison.low,
+                "high": mix.comparison.high,
+            },
+            "breakpoints": [] if change_points is None
+            else [point.bin_index for point in change_points.breakpoints],
+            "events": [] if change_points is None
+            else [event.bin_index for event in change_points.events],
         },
     )
 
