@@ -452,9 +452,11 @@ def sampled_observations(
 ) -> pd.DataFrame:
     """Sample observations with vectors, returning category memberships together.
 
-    For categories, indices select unique representatives in occurrence-ID order;
-    every category membership of the selected group is returned. Date and
-    corpus-order indices select observations in axis order.
+    Indices select observations in embedding-occurrence-ID order, and rows
+    come back in that order, so that neither the sample nor the clustering
+    depends on the axis or its bins. For categories, indices select unique
+    representatives, and every category membership of the selected group is
+    returned.
 
     ``document_id`` is the embedding occurrence's document; the ``axis_*``
     columns describe the group's axis value and its axis source. With
@@ -479,7 +481,7 @@ def sampled_observations(
     else:
         selection = f"""
             SELECT * FROM (
-                SELECT row_number() OVER (ORDER BY {_ORDER}) - 1 AS idx, *
+                SELECT row_number() OVER (ORDER BY embedding_occurrence_id) - 1 AS idx, *
                 FROM {inputs.observations} WHERE concept_id = $concept_id
             ) JOIN _tracecc_sample_indices s USING (idx)
         """
@@ -499,7 +501,7 @@ def sampled_observations(
             JOIN occurrence_embeddings e ON e.occurrence_id = ordered.embedding_occurrence_id
             JOIN occurrence_spans o ON o.occurrence_id = ordered.embedding_occurrence_id
             LEFT JOIN documents a ON a.document_id = ordered.axis_document_id
-            ORDER BY ordered.bin, ordered.idx
+            ORDER BY ordered.idx, ordered.bin
             """,
             {"concept_id": concept_id, "comparison_path": comparison_path},
         ).fetchdf()

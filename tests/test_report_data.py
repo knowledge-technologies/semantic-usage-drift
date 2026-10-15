@@ -181,6 +181,47 @@ def test_fixture_reports_count_each_group_once() -> None:
     connection.close()
 
 
+def test_samples_and_their_order_do_not_depend_on_the_bins(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus.csv"
+    texts = [
+        "The climate of the northern valley is cold and wet in winter.",
+        "Farmers worry that the climate is changing faster than expected.",
+        "A new report on the climate was presented to the city council.",
+        "Tourists come for the mild climate of the southern coast.",
+    ]
+    # Ingested out of date order, so that axis order differs between bin sizes.
+    pd.DataFrame(
+        {
+            "document_id": ["d1", "d2", "d3", "d4"],
+            "text": texts,
+            "timestamp": ["2020-03-01", "2020-01-05", "2020-02-01", "2020-01-20"],
+        }
+    ).to_csv(corpus, index=False)
+    connection = duckdb.connect(":memory:")
+    ensure_schema(connection)
+    ingest_corpus(connection, corpus, id_col="document_id", text_col="text")
+    run_occurrence_indexing_pipeline(connection, rules_from_lines(["-*", "+climate:concept=c"]))
+    connection.execute(
+        """
+        INSERT INTO occurrence_embeddings (occurrence_id, model_name, dimension, vector)
+        SELECT occurrence_id, 'fake', 2, [1.0, 0.0] FROM occurrence_spans
+        """
+    )
+
+    def sample(bins: str | None, indices: list[int], axis=TIMESTAMP) -> list[str]:
+        inputs = prepare_report_inputs(connection, axis=axis, bins=bins)
+        return sampled_observations(
+            connection, inputs, concept_id="c", sample_indices=indices
+        )["occurrence_id"].tolist()
+
+    for indices in ([0, 1, 2, 3], [0, 2]):
+        monthly = sample("1M", indices)
+        assert monthly == sorted(monthly)
+        assert sample("1Y", indices) == monthly
+        assert sample("2", indices, axis=None) == monthly
+    connection.close()
+
+
 def test_examples_show_only_requested_metadata_fields(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
     occurrence = str(
