@@ -1,0 +1,29 @@
+# Slovene poverty concepts in social services news (EMMA print media, 2010-2023).
+# The articles were selected by a social services query, so they are not a
+# random sample of the news. The rules extend the sPeriodika rules with modern
+# concepts; the model is the same as in runs/speriodika-poverty.toml.
+# Run with: tracecc run runs/social-services-poverty.toml [--machine machines/single-gpu.toml]
+database = "data/social-services.duckdb"
+
+[dataset]
+prepare = ["python", "scripts/prepare_social_services.py", "--output", "{file}"]
+file = "data/social-services.parquet"
+id_col = "uuid"
+title_col = "title"
+text_col = "body"
+
+[index]
+rules = "rules/poverty_emma.txt"
+
+[embed]
+model = "model/focus-v3-pyramid-06-08-s16-nopsl"
+dtype = "bfloat16"
+context_radius = 64
+
+[report]
+out = "reports/social-services/poverty.html"
+axis = "$.date:date"
+bins = "1Y"
+show_fields = ["$.media", "$.page"]
+filters = []
+title = "Social services poverty"

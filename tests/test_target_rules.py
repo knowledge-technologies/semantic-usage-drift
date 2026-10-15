@@ -915,6 +915,28 @@ def test_ending_lists_expand_every_combination_and_drop_duplicates() -> None:
     assert [rule.raw_target for rule in rule_set.rules] == ["ax", "ay", "bx", "by", "ta", "te"]
 
 
+def test_rules_files_include_whole_rules_files_in_place(tmp_path: Path) -> None:
+    (tmp_path / "core.txt").write_text("-*\n+revščin*:concept=poverty\n", encoding="utf-8")
+    extended = tmp_path / "extended.txt"
+    extended.write_text(
+        "@core.txt\n+tveganj* revščin*:concept=poverty_risk\n-revščin*:concept=poverty\n",
+        encoding="utf-8",
+    )
+    rules = load_target_rules(extended)
+
+    assert [(rule.raw_target, rule.action) for rule in rules.rules] == [
+        ("*", "deny"), ("revščin*", "allow"), ("tveganj* revščin*", "allow"), ("revščin*", "deny"),
+    ]
+    assert set(rules.file_hashes) == {str(tmp_path / "core.txt"), str(extended)}
+
+    (tmp_path / "loop.txt").write_text("@loop.txt\n", encoding="utf-8")
+    with pytest.raises(TargetRuleError, match="cycle"):
+        load_target_rules(tmp_path / "loop.txt")
+    (tmp_path / "options.txt").write_text("@core.txt:concept=x\n", encoding="utf-8")
+    with pytest.raises(TargetRuleError, match="no options"):
+        load_target_rules(tmp_path / "options.txt")
+
+
 def test_ending_lists_expand_in_included_files(tmp_path: Path) -> None:
     (tmp_path / "forms.txt").write_text("tesl{a,e}\nikea\n", encoding="utf-8")
     targets = tmp_path / "targets.txt"

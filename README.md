@@ -345,8 +345,10 @@ with `-*` to deny everything and then opts selected forms in:
 
 Each rule has the form
 `<+|-><target>[:concept=<id>,match=<surface|lemma>,case=<insensitive|sensitive>,scope=<span|document>]`.
-Rules can include files; see the comments and multilingual examples in
-`rules/kwmatch.txt`.
+Rules can include files of plain targets, as in `+@stopwords.txt:match=lemma`;
+see the comments and multilingual examples in `rules/kwmatch.txt`. A line
+`@other_rules.txt` includes a whole rules file in place, so a file can extend
+another: `rules/poverty_emma.txt` adds modern concepts to `rules/poverty_sl.txt`.
 
 Ending lists in braces list several forms of a word on one line. They expand
 when the file is loaded into one literal rule per form, in place and with the

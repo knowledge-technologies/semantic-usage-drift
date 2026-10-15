@@ -472,6 +472,16 @@ class _RuleBuilder:
                 stripped = _strip_rule_comment(raw_line)
                 if not stripped:
                     continue
+                if stripped.startswith("@"):
+                    # A whole rules file, in place: its rules keep their order
+                    # among this file's, so later rules here override them.
+                    included = stripped[1:].strip()
+                    if ":" in included:
+                        raise TargetRuleError(
+                            f"{path}:{line_number}: a rules-file include takes no options"
+                        )
+                    self.load((path.parent / included).resolve())
+                    continue
                 if (
                     len(stripped) >= 2
                     and stripped[0] in {"+", "-"}
