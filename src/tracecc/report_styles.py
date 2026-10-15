@@ -74,7 +74,7 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
   text-align: left; vertical-align: top; }
 .chartBreak { stroke: #111827; stroke-width: 1.2; stroke-dasharray: 4 3; }
 .chartEvent { fill: #111827; }
-.chartBand { fill-opacity: 0.18; }
+.chartBand { fill-opacity: 0.08; }
 .senseGeometry { position: relative; display: grid; grid-template-columns: 1fr 1fr;
   gap: 10px; }
 .geometryPanel { position: relative; border: 1px solid var(--line); border-radius: 6px;
