@@ -289,7 +289,12 @@ shift between small samples is inflated by noise; periods span at least three
 bins; bootstrap resamples of units give each breakpoint its support and range. The
 breakpoints are drawn as dashed lines and the event bins as markers. Change
 points work best on fine bins (`1Y` for sPeriodika), since they choose the
-periods themselves.
+periods themselves. Each sense also gets its own change points, by the same
+method on its share against the rest of the concept, so that a change in a small
+sense is found even when little of the mix shifts: a sense's breakpoint must
+change its share by Cohen's h of at least 0.2 at its lower bootstrap bound, and
+all senses of a concept share one permutation threshold. Each sense's chart marks
+its own change points.
 
 A comparison sets metadata values against each other on the same clusters, for
 example `comparison = "$.periodical=Slovenec (1873),Slovenski narod"` or

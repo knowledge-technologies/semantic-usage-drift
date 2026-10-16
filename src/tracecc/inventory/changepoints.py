@@ -22,12 +22,19 @@ Event bins stand out from their neighbouring bins (``CHANGE_EVENT_NEIGHBOURS``
 on each side) by the same tests. They are left out of the segmentation, so
 that a one-bin spike is an event rather than a short period. Bootstrap
 resamples of units give each breakpoint its support and range.
+
+Each displayed sense also gets its own change points, by the same method on
+two columns (the sense and the rest of the concept), so that a change in a
+small sense, too small to shift much of the mix, is found too. Its effect is
+Cohen's h between the sense's shares, at least ``SENSE_MIN_EFFECT``, and its
+penalty is the quantile of the largest gain over all senses in each
+permutation, so that more senses do not mean more chance breakpoints.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import pairwise
 
 import numpy as np
@@ -41,9 +48,11 @@ from tracecc.inventory.model import (
     CHANGE_MIN_SHIFT,
     CHANGE_PERMUTATIONS,
     MIN_SHARE_SAMPLES,
+    SENSE_MIN_EFFECT,
     Breakpoint,
     ChangePoints,
     EventBin,
+    SenseChangePoints,
     SenseMix,
     SenseShift,
 )
@@ -56,6 +65,16 @@ CHANGE_EVENT_NEIGHBOURS = 2
 
 # The lower bound of the shift between two groups of rows, from their row masks.
 ShiftBound = Callable[[np.ndarray, np.ndarray], float]
+# The senses a breakpoint or event bin lists, from the mixes before and after.
+Describe = Callable[[np.ndarray, np.ndarray], tuple[SenseShift, ...]]
+
+
+@dataclass(frozen=True)
+class _Measure:
+    """How large a change between two mixes is, and the least that counts."""
+
+    effect: Callable[[np.ndarray, np.ndarray], float]
+    threshold: float
 
 
 def _change_points(
@@ -90,36 +109,74 @@ def _change_points(
     shape = (len(occupied), len(names))
     observed = weighted_tables(rows, senses, np.ones((1, len(rows))), shape)[0]
     resampled = weighted_tables(rows, senses, weights, shape)
+    columns = [position for position, name in enumerate(names) if name != "Other"]
+    if len(columns) < 2:
+        columns = []  # One sense: its share against "Other" is the whole mix.
 
     # Permute bins between units: each unit keeps its occurrences.
     unit_rows = np.zeros(int(units.max()) + 1, dtype=np.int64)
     unit_rows[units] = rows
     rng = np.random.default_rng(seed)
-    gains = []
+    gains, sense_gains = [], []
     for _ in range(CHANGE_PERMUTATIONS):
-        permuted = rng.permutation(unit_rows)[units]
-        gains.append(_best_single_split_gain(
-            weighted_tables(permuted, senses, np.ones((1, len(rows))), shape)[0]
+        permuted = weighted_tables(
+            rng.permutation(unit_rows)[units], senses, np.ones((1, len(rows))), shape
+        )[0]
+        gains.append(_best_single_split_gain(permuted))
+        sense_gains.append(max(
+            (_best_single_split_gain(_sense_table(permuted, column)) for column in columns),
+            default=0.0,
         ))
     penalty = float(np.quantile(gains, 1.0 - CHANGE_LEVEL))
+    sense_penalty = float(np.quantile(sense_gains, 1.0 - CHANGE_LEVEL))
+
+    periods, breakpoints, events = _segment(
+        observed, resampled, occupied, penalty, _MIX_SHIFT,
+        lambda before, after: _shifts(names, before, after),
+    )
+    by_sense = []
+    for column in columns:
+        def describe(before: np.ndarray, after: np.ndarray, name: str = names[column]):
+            return (SenseShift(name, float(before[0]), float(after[0])),)
+
+        by_sense.append(SenseChangePoints(names[column], *_segment(
+            _sense_table(observed, column), _sense_table(resampled, column), occupied,
+            sense_penalty, _SENSE_EFFECT, describe,
+        )))
+    return ChangePoints(
+        periods, breakpoints, events, penalty, tuple(by_sense), sense_penalty
+    )
+
+
+def _segment(
+    observed: np.ndarray,
+    resampled: np.ndarray,
+    occupied: np.ndarray,
+    penalty: float,
+    measure: _Measure,
+    describe: Describe,
+) -> tuple[tuple[tuple[int, int], ...], tuple[Breakpoint, ...], tuple[EventBin, ...]]:
+    """Periods, breakpoints and event bins of one table of occupied rows."""
 
     def bound(first: np.ndarray, second: np.ndarray) -> float:
-        shifts = [
-            _shift(_mix(table[first]), _mix(table[second]))
+        effects = [
+            measure.effect(_mix(table[first]), _mix(table[second]))
             for table in resampled
             if table[first].sum() and table[second].sum()
         ]
-        return float(np.quantile(shifts, CHANGE_LEVEL)) if shifts else 0.0
+        return float(np.quantile(effects, CHANGE_LEVEL)) if effects else 0.0
 
     # Event bins are left out of the segmentation, so that a one-bin spike
     # does not become a short period.
-    events = _event_bins(observed, penalty, bound, names)
+    events = _event_bins(observed, penalty, bound, measure, describe)
     keep = np.ones(len(occupied), dtype=bool)
     keep[[row for row, _event in events]] = False
-    bounds = _bounds(_detect(observed, keep, penalty, bound), keep)
+    bounds = _bounds(_detect(observed, keep, penalty, measure, bound), keep)
     # Support: breakpoints of each resample, with the observed shift alone,
     # since a bootstrap within each resample would cost a hundredfold.
-    found = [_bounds(_detect(table, keep, penalty, None), keep)[1:-1] for table in resampled]
+    found = [
+        _bounds(_detect(table, keep, penalty, measure, None), keep)[1:-1] for table in resampled
+    ]
 
     breakpoints = []
     for start, cut, end in zip(bounds, bounds[1:], bounds[2:], strict=False):
@@ -135,9 +192,9 @@ def _change_points(
         ]
         breakpoints.append(Breakpoint(
             bin_index=int(occupied[cut]),
-            shift=_shift(before, after),
+            shift=measure.effect(before, after),
             shift_low=bound(first, second),
-            senses=_shifts(names, before, after),
+            senses=describe(before, after),
             support=len(near) / BOOTSTRAP_RESAMPLES,
             low=int(occupied[min(near)]) if near else int(occupied[cut]),
             high=int(occupied[max(near)]) if near else int(occupied[cut]),
@@ -146,8 +203,16 @@ def _change_points(
         (int(occupied[start]), int(occupied[end - 1]))
         for start, end in pairwise(bounds)
     )
-    events = [replace(event, bin_index=int(occupied[row])) for row, event in events]
-    return ChangePoints(periods, tuple(breakpoints), tuple(events), penalty)
+    return (
+        periods,
+        tuple(breakpoints),
+        tuple(replace(event, bin_index=int(occupied[row])) for row, event in events),
+    )
+
+
+def _sense_table(table: np.ndarray, column: int) -> np.ndarray:
+    """One sense against the rest of the concept: the last axis becomes two columns."""
+    return np.stack([table[..., column], table.sum(axis=-1) - table[..., column]], axis=-1)
 
 
 def _rows(start: int, end: int, keep: np.ndarray) -> np.ndarray:
@@ -167,7 +232,8 @@ def _bounds(cuts: list[int], keep: np.ndarray) -> list[int]:
 
 
 def _event_bins(
-    observed: np.ndarray, penalty: float, bound: ShiftBound, names: list[str]
+    observed: np.ndarray, penalty: float, bound: ShiftBound, measure: _Measure,
+    describe: Describe,
 ) -> list[tuple[int, EventBin]]:
     """Rows that stand out from their neighbours, with the row index.
 
@@ -185,32 +251,34 @@ def _event_bins(
         neighbours = np.zeros(len(observed), dtype=bool)
         neighbours[max(0, row - CHANGE_EVENT_NEIGHBOURS):row + CHANGE_EVENT_NEIGHBOURS + 1] = True
         neighbours[row] = False
-        if not _stands_out(observed, alone, neighbours, penalty, bound):
+        if not _stands_out(observed, alone, neighbours, penalty, measure, bound):
             continue
         before, after = _mix(observed[neighbours]), _mix(observed[row])
         events.append((row, EventBin(
             bin_index=row,
-            shift=_shift(before, after),
+            shift=measure.effect(before, after),
             shift_low=bound(neighbours, alone),
-            senses=_shifts(names, before, after),
+            senses=describe(before, after),
             samples=int(samples),
         )))
     return events
 
 
 def _stands_out(
-    observed: np.ndarray, row: np.ndarray, other: np.ndarray, penalty: float, bound: ShiftBound
+    observed: np.ndarray, row: np.ndarray, other: np.ndarray, penalty: float,
+    measure: _Measure, bound: ShiftBound,
 ) -> bool:
     """Whether some rows' mix differs from other rows' by both tests."""
     first, second = observed[row].sum(axis=0), observed[other].sum(axis=0)
     if second.sum() == 0:
         return False
     gain = _cost(first + second) - _cost(first) - _cost(second)
-    return gain >= penalty and bound(other, row) >= CHANGE_MIN_SHIFT
+    return gain >= penalty and bound(other, row) >= measure.threshold
 
 
 def _detect(
-    table: np.ndarray, keep: np.ndarray, penalty: float, bound: ShiftBound | None
+    table: np.ndarray, keep: np.ndarray, penalty: float, measure: _Measure,
+    bound: ShiftBound | None,
 ) -> list[int]:
     """Breakpoints over the kept rows that pass both tests.
 
@@ -223,7 +291,7 @@ def _detect(
 
     def shift(start: int, cut: int, end: int) -> float:
         if bound is None:
-            return _shift(_mix(used[start:cut]), _mix(used[cut:end]))
+            return measure.effect(_mix(used[start:cut]), _mix(used[cut:end]))
         first = np.zeros(len(table), dtype=bool)
         first[kept[start:cut]] = True
         second = np.zeros(len(table), dtype=bool)
@@ -237,11 +305,11 @@ def _detect(
             zip(bounds, bounds[1:], bounds[2:], strict=False)
         ):
             gain = costs[start, end] - costs[start, cut] - costs[cut, end]
-            size = _shift(_mix(used[start:cut]), _mix(used[cut:end]))
+            size = measure.effect(_mix(used[start:cut]), _mix(used[cut:end]))
             if (
                 gain < penalty
-                or size < CHANGE_MIN_SHIFT
-                or shift(start, cut, end) < CHANGE_MIN_SHIFT
+                or size < measure.threshold
+                or shift(start, cut, end) < measure.threshold
             ):
                 weak.append((size, position))
         if not weak:
@@ -303,6 +371,15 @@ def _mix(table: np.ndarray) -> np.ndarray:
 def _shift(before: np.ndarray, after: np.ndarray) -> float:
     """The share of usage that changes sense: total variation distance."""
     return float(0.5 * np.abs(after - before).sum())
+
+
+def _cohens_h(before: np.ndarray, after: np.ndarray) -> float:
+    """Cohen's h between the first column's shares of two mixes."""
+    return float(abs(2 * np.arcsin(np.sqrt(after[0])) - 2 * np.arcsin(np.sqrt(before[0]))))
+
+
+_MIX_SHIFT = _Measure(_shift, CHANGE_MIN_SHIFT)
+_SENSE_EFFECT = _Measure(_cohens_h, SENSE_MIN_EFFECT)
 
 
 def _shifts(names: list[str], before: np.ndarray, after: np.ndarray) -> tuple[SenseShift, ...]:

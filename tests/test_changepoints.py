@@ -47,7 +47,9 @@ def test_a_lasting_shift_is_one_breakpoint_with_full_support() -> None:
 
 
 def test_noise_and_small_shifts_give_no_breakpoint() -> None:
-    assert _detect([0.3] * 16).breakpoints == ()
+    found = _detect([0.3] * 16)
+    assert found.breakpoints == ()
+    assert all(sense.breakpoints == () and sense.events == () for sense in found.senses)
     # Significant with this many samples, but only 5% of the usage shifts.
     assert _detect([0.3] * 8 + [0.35] * 8, per_bin=3000).breakpoints == ()
 
@@ -152,3 +154,32 @@ def test_geometry_periods_follow_breakpoints_or_equal_counts() -> None:
     spans = _geometry_periods(bins, axis, ChangePoints(((0, 9),), (), (), 0.0))
     assert len(spans) == GEOMETRY_PERIODS
     assert [key for _label, members in spans for key in members] == list(keys)
+
+
+def test_a_change_in_a_small_sense_is_a_sense_breakpoint() -> None:
+    # C grows from 5% to 15% at bin 8, at the expense of A; B stays at 35%.
+    # Only 10% of the usage shifts, too little for a breakpoint of the mix,
+    # but C's own share changes by Cohen's h of about 0.34.
+    rng = np.random.default_rng(2)
+    bins, labels = [], []
+    for key in range(16):
+        shares = [0.6, 0.35, 0.05] if key < 8 else [0.5, 0.35, 0.15]
+        bins += [key] * 300
+        labels += list(rng.choice(3, size=300, p=shares))
+    frame = pd.DataFrame({"bin": bins, "document_id": [f"d{i}" for i in range(len(bins))]})
+    mix = SenseMix(tuple(map(str, range(16))), (("A", "#000"), ("B", "#111"), ("C", "#222")),
+                   (), False, "Bin")
+    units = observation_units(frame)
+    found = _change_points(
+        frame, np.asarray(labels), mix, {0: "A", 1: "B", 2: "C"},
+        AnalysisAxis.numbered(list(range(16)), metadata_dtype="date"),
+        units=units, weights=bootstrap_weights(units, seed=13), seed=13,
+    )
+
+    assert found.breakpoints == ()
+    by_sense = {sense.sense: sense for sense in found.senses}
+    assert [point.bin_index for point in by_sense["C"].breakpoints] == [8]
+    point = by_sense["C"].breakpoints[0]
+    assert point.senses[0].sense == "C" and point.senses[0].after > point.senses[0].before
+    assert abs(point.shift - 0.34) < 0.08 and point.support >= 0.9
+    assert by_sense["B"].breakpoints == () and by_sense["B"].periods == ((0, 15),)

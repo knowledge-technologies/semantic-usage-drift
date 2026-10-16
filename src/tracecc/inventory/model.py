@@ -183,17 +183,35 @@ class EventBin:
 
 
 @dataclass(frozen=True)
+class SenseChangePoints:
+    """Periods of one sense's share, by the same method as the sense mix.
+
+    ``shift`` and ``shift_low`` of its breakpoints and event bins are Cohen's h
+    between the sense's shares, and ``senses`` lists the sense alone.
+    """
+
+    sense: str
+    periods: tuple[tuple[int, int], ...]
+    breakpoints: tuple[Breakpoint, ...]
+    events: tuple[EventBin, ...]
+
+
+@dataclass(frozen=True)
 class ChangePoints:
     """Periods of a stable sense mix over the axis, their breakpoints and event bins.
 
     ``periods`` are (first, last) bin indices; ``penalty`` is the permutation
-    threshold a breakpoint's gain in log-likelihood had to reach.
+    threshold a breakpoint's gain in log-likelihood had to reach. ``senses``
+    holds each displayed sense's own change points, with ``sense_penalty`` the
+    threshold shared by all of them.
     """
 
     periods: tuple[tuple[int, int], ...]
     breakpoints: tuple[Breakpoint, ...]
     events: tuple[EventBin, ...]
     penalty: float
+    senses: tuple[SenseChangePoints, ...] = ()
+    sense_penalty: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -253,6 +271,10 @@ CHANGE_LEVEL = 0.05
 CHANGE_MIN_SHIFT = 0.15
 CHANGE_MIN_PERIOD_BINS = 3
 CHANGE_PERMUTATIONS = 200
+# A single sense's change point must change its share by at least this
+# Cohen's h (|2 asin sqrt p1 - 2 asin sqrt p2|; 0.2 is "small"), which weighs a
+# change in a rare sense more than the same change in a common one.
+SENSE_MIN_EFFECT = 0.2
 # Bootstrap resamples of units (see tracecc.inventory.uncertainty), and the
 # level of every interval drawn from them.
 BOOTSTRAP_RESAMPLES = 100

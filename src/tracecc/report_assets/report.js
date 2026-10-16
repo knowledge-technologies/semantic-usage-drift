@@ -213,6 +213,9 @@
     const solid = shares.map((share, i) => reliable(i) ? share : null);
     const sparse = scale.bins.filter((i) => totals[i] && !reliable(i));
     const band = data.low.length && !data.categorical;
+    // The sense's own change points, not the mix's.
+    const changes = {categorical: data.categorical,
+      ...(data.senseChanges[sense.label] || {breakpoints: [], events: []})};
     const top = d3.max([...solid, ...(band
       ? scale.bins.filter((i) => solid[i] !== null).map((i) => data.high[i][key]) : [])])
       ?? d3.max(shares);
@@ -257,7 +260,7 @@
     }
     svg.append("path").datum(counts).attr("class", "chartCountLine")
       .attr("d", d3.line().x((_n, i) => scale.center(i)).y((n) => count(n)));
-    drawChanges(svg, data, scale, height, margin);
+    drawChanges(svg, changes, scale, height, margin);
     drawBinAxis(svg, data, scale, height, margin);
     svg.append("g").attr("transform", `translate(${margin.left},0)`)
       .call(d3.axisLeft(y).ticks(4, "%"));
@@ -272,7 +275,7 @@
         band && totals[i] ? `<div class="chartN">interval ${percent(data.low[i][key])} to ${
           percent(data.high[i][key])}</div>` : ""}${
         totals[i] && !reliable(i) ? `<div class="chartN">fewer than ${
-          data.minShareSamples} sampled</div>` : ""}${changeNote(data, i)}`);
+          data.minShareSamples} sampled</div>` : ""}${changeNote(changes, i)}`);
     container.append(svg.node());
   };
 

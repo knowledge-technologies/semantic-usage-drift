@@ -16,6 +16,7 @@ from tracecc.inventory.model import (
     MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
     RELATIVE_CPM_RESOLUTION,
+    SENSE_MIN_EFFECT,
     VISIBLE_EXAMPLES,
     BinnedCommunitySummary,
     BinnedSenseInventory,
@@ -238,6 +239,30 @@ def _render_change_points(inventory: BinnedSenseInventory) -> str:
         f"{event.samples:,} sampled): {changes(event.senses)}"
         for event in found.events
     ]
+    sense_rows = [
+        "<tr>"
+        f"<td>{changes(point.senses)}</td>"
+        f"<td>{html_escape(bins[point.bin_index])}</td>"
+        f"<td>{html_escape(span(point.low, point.high))}, {point.support:.0%}</td>"
+        f"<td>{point.shift:.2f} (at least {point.shift_low:.2f})</td>"
+        "</tr>"
+        for sense in found.senses
+        for point in sense.breakpoints
+    ]
+    sense_events = [
+        f"{html_escape(bins[event.bin_index])} ({changes(event.senses)}, h {event.shift:.2f}, "
+        f"at least {event.shift_low:.2f}, {event.samples:,} sampled)"
+        for sense in found.senses
+        for event in sense.events
+    ]
+    sense_caption = (
+        "Each sense's own change points, by the same method on its share against the rest "
+        f"of the concept: a breakpoint must change the share by Cohen's h of at least "
+        f"{SENSE_MIN_EFFECT:g} (h = |2 asin √p₁ - 2 asin √p₂|; 0.2 is a small effect, and a "
+        "change in a rare sense counts more than the same change in a common one), and "
+        "pass one permutation threshold for all senses together. The shares change in "
+        "step, so one change can appear in several senses. The per-sense charts mark them."
+    )
     caption = (
         "A period is a run of bins with one sense mix; a breakpoint starts a new period. "
         "The segmentation is exact (dynamic programming over a multinomial likelihood) "
@@ -267,6 +292,19 @@ def _render_change_points(inventory: BinnedSenseInventory) -> str:
             if events else ""
         ),
         f'<p class="plotCaption">{html_escape(caption)}</p>',
+        "<h4>Change points by sense</h4>",
+        (
+            '<table class="changeTable"><thead><tr><th>Sense</th><th>Breakpoint</th>'
+            "<th>Range, support</th><th>Effect (h)</th>"
+            f"</tr></thead><tbody>{''.join(sense_rows)}</tbody></table>"
+            if sense_rows else "<p>No sense has a breakpoint that passes both tests.</p>"
+        ),
+        (
+            "<p><strong>Event bins by sense:</strong></p><ul>"
+            + "".join(f"<li>{event}</li>" for event in sense_events) + "</ul>"
+            if sense_events else ""
+        ),
+        f'<p class="plotCaption">{html_escape(sense_caption)}</p>',
         "</div>",
     ])
 
@@ -299,6 +337,13 @@ def _render_sense_mix(mix: SenseMix, change_points: ChangePoints | None = None) 
             else [point.bin_index for point in change_points.breakpoints],
             "events": [] if change_points is None
             else [event.bin_index for event in change_points.events],
+            "senseChanges": {} if change_points is None else {
+                sense.sense: {
+                    "breakpoints": [point.bin_index for point in sense.breakpoints],
+                    "events": [event.bin_index for event in sense.events],
+                }
+                for sense in change_points.senses
+            },
         },
     )
 
