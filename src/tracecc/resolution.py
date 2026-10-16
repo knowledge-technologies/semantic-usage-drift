@@ -156,10 +156,16 @@ def _within_window(stretch: str, earlier: int, window: int) -> bool:
 
     ``stretch`` runs from the start of the earlier span to the first character
     of the later one, so that a sentence end before the later span is seen;
-    ``earlier`` is the earlier span's length.
+    ``earlier`` is the earlier span's length. Only punctuation between the
+    spans can end a sentence.
     """
     gap = stretch[earlier:-1]
-    return len(WORD_TOKEN_PATTERN.findall(gap)) < window and not has_sentence_break(stretch)
+    # Punctuation inside either span is part of a matched word ("Rus."), not a
+    # sentence end; the spans still show the word before a dot and the letter after.
+    return (
+        len(WORD_TOKEN_PATTERN.findall(gap)) < window
+        and not has_sentence_break(stretch, earlier, len(stretch) - 1)
+    )
 
 
 def _conditional_concepts(

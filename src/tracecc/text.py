@@ -504,8 +504,12 @@ _SENTENCE_END = re.compile(r"(\w*)([.!?])[\"'»«”“)\]]*\s+[\"'»«„“(\[
 _LINE_BREAKS = ("\n", "\r", "\u2028", "\u2029")
 
 
-def has_sentence_break(text: str) -> bool:
+def has_sentence_break(text: str, start: int = 0, end: int | None = None) -> bool:
     """Whether ``text`` crosses a line break or a clear sentence end.
+
+    Only line breaks and sentence-ending marks from ``start`` to ``end`` count,
+    so that text around them can show the word before a dot and the letter
+    after it while a dot inside a matched word ("Rus.") is not a sentence end.
 
     A sentence end is ``.``, ``!`` or ``?`` followed by whitespace and an
     uppercase letter, except a dot after a digit or after a lowercase word of
@@ -513,11 +517,12 @@ def has_sentence_break(text: str) -> bool:
     ("5. maja", "dr. Novak", "itd. Tudi"). Commas, semicolons and colons never
     end a sentence here.
     """
-    if any(mark in text for mark in _LINE_BREAKS):
+    end = len(text) if end is None else end
+    if any(mark in text[start:end] for mark in _LINE_BREAKS):
         return True
     for match in _SENTENCE_END.finditer(text):
         word, mark, following = match.groups()
-        if not following.isupper():
+        if not start <= match.start(2) < end or not following.isupper():
             continue
         if mark == "." and (word[-1:].isdigit() or (word.islower() and len(word) <= 3)):
             continue

@@ -397,3 +397,21 @@ def test_lemma_context_rules_match_context_words_by_lemma() -> None:
 
     found = _resolved(connection, rules, language="sl")
     assert {doc for _, doc, _, _ in found} == {"s2"}
+
+
+def test_a_dot_in_a_context_word_does_not_end_the_sentence() -> None:
+    connection = _connection([
+        ("a1", "2020-01-01", "Poroča „Rus. Invalid\" o vojni. Mi. Invalid je bil doma.", None),
+    ])
+    rules = rules_from_lines([
+        "-*", "+invalid*:concept=disability",
+        "-Invalid*:concept=disability,case=sensitive,context=Rus.,window=1",
+    ])
+    index_occurrences(connection, rules)
+
+    # "Rus." is the context word, so its dot is no sentence end; "Mi." is not
+    # matched, so the dot after it still ends the sentence before "Invalid".
+    assert _forms(connection, rules) == {("disability", "a1:Invalid")}
+    body = connection.execute("SELECT body FROM documents").fetchone()[0]
+    kept = connection.execute("SELECT char_start FROM concept_occurrences").fetchall()
+    assert kept == [(body.rindex("Invalid"),)]

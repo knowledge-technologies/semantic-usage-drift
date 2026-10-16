@@ -120,9 +120,19 @@
 +stanovanjsk* vprašanj*:concept=labour_question
 
 # --- Disability (kept apart: more about disability than poverty) -------------
-# invalid, invalidski (166); "Ruski invalid" is a Russian army newspaper
+# invalid, invalidski (166). Not names: the Russian army newspaper "Russkij
+# Invalid" (Ruskij, Ruskega, Ruskemu Invalidu, and "Buski" in OCR), which follows
+# Russian war news (1887, 1904-1905, 1914) and so made a sense of its own; the
+# German "Invalidendank" lottery; and the Paris "Hôtel des Invalides".
+# The title is capitalized, often quoted („Invalid"), and follows a Russian
+# adjective, its abbreviation (Rus., Russ., R.; their dot is no sentence end) or a
+# word for newspaper; lowercase "ruski invalidi" are soldiers.
 +invalid*:concept=disability
--ruski invalid*:concept=disability
+-Invalid*:concept=disability,case=sensitive,context=Rus*|rus*|Russ*|Rus.|Russ.|Rusk.|rusk.|R.|Buski|Euski|časnik*|Časnik*|časopis*|Časopis*|list|organ,window=2
+# A lowercase title ("Ruskega invalida") follows a capitalized Russian adjective.
+-invalid*:concept=disability,case=sensitive,context=Rus*|Russ*|Rus.|Russ.|Rusk.,window=1
+-invalidendank*:concept=disability
+-des invalid*:concept=disability
 
 # === Word concepts ===========================================================
 
