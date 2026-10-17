@@ -123,7 +123,6 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             '<section class="senseInventory binnedSenseInventory">',
             _render_frequency(inventory.frequency),
             _render_word_mix(inventory.words),
-            _render_drift(inventory.drift),
             "<h4>Sense mix over the axis</h4>",
             '<div class="senseInventoryIntro">',
             f'<p class="inventorySampling">{html_escape(sampling_note)}</p>',
@@ -139,7 +138,8 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             "</div>",
             _render_change_points(inventory.change_points, inventory.sense_mix),
             _render_comparison(inventory.sense_mix),
-            _render_drift_paths(inventory.drift),
+            # Below the sense toggles, which also filter its sense paths.
+            _render_drift(inventory.drift),
             '<div class="binnedSenseClusters">',
             community_rows or '<p class="inventoryEmpty">No communities were detected.</p>',
             "</div>",
@@ -444,6 +444,7 @@ def _render_drift(drift: Drift | None) -> str:
         '<div class="binnedSensePlot driftPlot">',
         "<h4>Context drift over the axis</h4>",
         f'<p class="plotCaption"><strong>Spans:</strong> {spans}</p>',
+        _render_drift_paths(drift),
     ]
     if not drift.axes:
         parts.append("<p>No direction of change passes the permutation test.</p>")
@@ -480,11 +481,12 @@ def _render_drift(drift: Drift | None) -> str:
             _chart_data("driftTrend", "data-drift", data),
             f"<p><strong>Breakpoints:</strong> {breaks}</p>",
             '<div class="geometryExamplesGrid">',
+            # The earlier (-) end first, so the cards read in axis order.
             *(
                 _render_drift_end(label, color, words, examples)
                 for label, color, words, examples in zip(
-                    ("+ end", "- end"), ("#c2410c", "#2563eb"), axis.words, axis.examples,
-                    strict=True,
+                    ("- end", "+ end"), ("#2563eb", "#c2410c"),
+                    axis.words[::-1], axis.examples[::-1], strict=True,
                 )
             ),
             "</div>",
@@ -493,9 +495,9 @@ def _render_drift(drift: Drift | None) -> str:
     return "\n".join(parts)
 
 
-def _render_drift_paths(drift: Drift | None) -> str:
+def _render_drift_paths(drift: Drift) -> str:
     """Each sense's span averages on the drift axes; the report script draws the chart."""
-    if drift is None or not drift.paths:
+    if not drift.paths:
         return ""
     two = len(drift.axes) > 1
     data = {
@@ -514,17 +516,15 @@ def _render_drift_paths(drift: Drift | None) -> str:
     )
     caption = (
         f"The span averages of all occurrences (grey) and of each sense on the context-drift "
-        f"axes above, in standard deviations of the occurrences: {layout}. A sense skips "
+        f"axes below, in standard deviations of the occurrences: {layout}. A sense skips "
         f"spans with fewer than {DRIFT_MIN_SENSE_OCCURRENCES} of its occurrences. Paths that "
         "move together mean the whole concept drifts; a path that moves alone is a change "
         "within that sense."
     )
     return "\n".join([
-        '<div class="binnedSensePlot">',
-        "<h4>Senses on the drift axes</h4>",
+        "<h5>Senses on the drift axes</h5>",
         _chart_data("driftPaths", "data-drift-paths", data),
         f'<p class="plotCaption">{html_escape(caption)}</p>',
-        "</div>",
     ])
 
 

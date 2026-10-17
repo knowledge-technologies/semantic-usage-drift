@@ -439,11 +439,26 @@
       return [low - pad, high + pad];
     };
     const all = paths.flatMap((path) => path.xy);
-    const x = data.twoAxes
-      ? d3.scaleLinear(padded(all.map((p) => p[0])), [margin.left, width - margin.right])
-      : d3.scalePoint(d3.range(data.spans.length), [margin.left, width - margin.right])
-        .padding(0.3);
-    const y = d3.scaleLinear(padded(all.map((p) => p[1])), [height - margin.bottom, margin.top]);
+    const across = [margin.left, width - margin.right];
+    const up = [height - margin.bottom, margin.top];
+    // Both axes are in SD, so with two they get the same pixels per SD: the
+    // tighter range sets the scale and the other widens around its centre.
+    const equal = (xs, ys) => {
+      const [x0, x1] = padded(xs);
+      const [y0, y1] = padded(ys);
+      const unit = Math.min((across[1] - across[0]) / (x1 - x0), (up[0] - up[1]) / (y1 - y0));
+      const half = (range) => (range[1] - range[0]) / unit / 2;
+      const xMid = (x0 + x1) / 2;
+      const yMid = (y0 + y1) / 2;
+      return [
+        d3.scaleLinear([xMid - half(across), xMid + half(across)], across),
+        d3.scaleLinear([yMid - (up[0] - up[1]) / unit / 2, yMid + (up[0] - up[1]) / unit / 2], up),
+      ];
+    };
+    const [x, y] = data.twoAxes ? equal(all.map((p) => p[0]), all.map((p) => p[1])) : [
+      d3.scalePoint(d3.range(data.spans.length), across).padding(0.3),
+      d3.scaleLinear(padded(all.map((p) => p[1])), up),
+    ];
     const svg = d3.create("svg").attr("viewBox", [0, 0, width, height])
       .attr("class", "chartSvg").attr("role", "img");
     svg.append("text").attr("x", width / 2).attr("y", 16).attr("text-anchor", "middle")
