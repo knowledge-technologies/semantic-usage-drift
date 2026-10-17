@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 
 from tracecc.axis import AnalysisAxis
-from tracecc.inventory.changepoints import _change_points
+from tracecc.inventory.changepoints import _change_points, _frequency_change_points
 from tracecc.inventory.model import SenseMix
 from tracecc.inventory.uncertainty import bootstrap_weights, observation_units
 
@@ -183,3 +183,35 @@ def test_a_change_in_a_small_sense_is_a_sense_breakpoint() -> None:
     assert point.senses[0].sense == "C" and point.senses[0].after > point.senses[0].before
     assert abs(point.shift - 0.34) < 0.08 and point.support >= 0.9
     assert by_sense["B"].breakpoints == () and by_sense["B"].periods == ((0, 15),)
+
+
+def _frequency_series(rates: list[float], *, words: int = 1_000_000, seed: int = 0):
+    """Occurrences at a rate per million words in each bin, one document each."""
+    rng = np.random.default_rng(seed)
+    counts = rng.poisson(np.asarray(rates) * words / 1e6)
+    bins = np.repeat(np.arange(len(rates)), counts)
+    units = np.arange(len(bins))
+    found = _frequency_change_points(
+        bins, np.full(len(rates), float(words)),
+        units=units, weights=bootstrap_weights(units, seed=13), seed=13,
+    )
+    return found
+
+
+def test_a_lasting_rise_in_frequency_is_a_breakpoint() -> None:
+    found = _frequency_series([100.0] * 8 + [250.0] * 8)
+
+    assert [point.bin_index for point in found.breakpoints] == [8]
+    assert found.periods == ((0, 7), (8, 15))
+    point = found.breakpoints[0]
+    assert abs(np.exp(point.shift) - 2.5) < 0.3
+    assert np.exp(point.shift_low) >= 1.5
+    assert point.senses[0].before == pytest.approx(100.0, rel=0.1)
+    assert point.senses[0].after == pytest.approx(250.0, rel=0.1)
+
+
+def test_a_steady_or_slightly_changing_frequency_has_no_breakpoint() -> None:
+    steady = _frequency_series([100.0] * 16)
+    assert steady.breakpoints == () and steady.events == ()
+    # Significant with this many words, but a rise by only a fifth.
+    assert _frequency_series([100.0] * 8 + [120.0] * 8, words=5_000_000).breakpoints == ()

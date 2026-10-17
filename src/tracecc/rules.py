@@ -6,7 +6,7 @@ import hashlib
 import math
 import warnings
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from pathlib import Path
 from typing import Literal, cast
@@ -53,10 +53,21 @@ class TargetRule:
     # words of the match (see ``tracecc.resolution``); empty for most rules.
     context: tuple[str, ...] = ()
     window: int = 0
+    # The target as written, before ending lists expand it, and the ``word=``
+    # option; reports label words with them (see ``word_label``). Neither is
+    # stored with the rules, so changing them needs no reindexing, and stored
+    # rules label with raw_target.
+    written: str = ""
+    word: str = ""
 
     @property
     def match_target(self) -> str:
         return self.raw_target if self.case_sensitive else self.normalized_target
+
+    @property
+    def word_label(self) -> str:
+        """The word a report's word mix counts this rule's occurrences under."""
+        return self.word or self.written or self.raw_target
 
     @property
     def context_targets(self) -> tuple[str, ...]:
@@ -180,6 +191,7 @@ def parse_rule_line(
     deny_scope: DenyScope = "span"
     context: tuple[str, ...] = ()
     window: int | None = None
+    word = ""
     for key, value in _parse_rule_options(
         options_text,
         source=source,
@@ -214,6 +226,11 @@ def parse_rule_line(
                 raise TargetRuleError(f"{source}:{line_number}: window must be a positive integer")
             window = int(value)
             continue
+        if key == "word":
+            if not value:
+                raise TargetRuleError(f"{source}:{line_number}: word must not be empty")
+            word = value
+            continue
         if key == "concept":
             if not value:
                 raise TargetRuleError(f"{source}:{line_number}: concept must not be empty")
@@ -234,6 +251,8 @@ def parse_rule_line(
         raise TargetRuleError(f"{source}:{line_number}: window requires context=<word>")
     if context and concept_id is None:
         raise TargetRuleError(f"{source}:{line_number}: context requires concept=<id>")
+    if word and sign == "-":
+        raise TargetRuleError(f"{source}:{line_number}: word is only supported for allow rules")
     if context and deny_scope == "document":
         raise TargetRuleError(
             f"{source}:{line_number}: context is not supported with scope=document"
@@ -269,6 +288,7 @@ def parse_rule_line(
         line_number=line_number,
         context=context,
         window=(window or DEFAULT_CONTEXT_WINDOW) if context else 0,
+        word=word,
     )
 
 
@@ -491,15 +511,18 @@ class _RuleBuilder:
         self._loading: set[Path] = set()
 
     def add_line(self, line: str, *, source: Path, line_number: int) -> None:
+        stripped = _strip_rule_comment(line)
+        written = _split_rule_options(stripped[1:].strip())[0] if stripped else ""
         for expanded in expand_rule_line(line, source=source, line_number=line_number):
-            self.rules.append(
+            self.rules.append(replace(
                 parse_rule_line(
                     expanded,
                     order=len(self.rules),
                     source=source,
                     line_number=line_number,
-                )
-            )
+                ),
+                written=written,
+            ))
 
     def load(self, path: Path) -> None:
         if path in self._loading:

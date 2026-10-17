@@ -1184,3 +1184,25 @@ def test_context_options_parse_and_validate() -> None:
     ]:
         with pytest.raises(TargetRuleError, match=message):
             rules_from_lines([line])
+
+
+def test_word_labels_group_rules_without_changing_their_config() -> None:
+    plain, listed, named = rules_from_lines([
+        "+revščin*:concept=poverty",
+        "+siromašt{vo}:concept=poverty",
+        "+revšin*:concept=poverty,word=revščina",
+    ]).rules
+    assert plain.word_label == "revščin*"
+    assert listed.word_label == "siromašt{vo}"
+    assert named.word_label == "revščina"
+    # A word label is for reports only, so it never changes the stored rules.
+    assert named.as_config() == rules_from_lines(
+        ["+revščin*:concept=poverty", "+x:concept=poverty", "+revšin*:concept=poverty"]
+    ).rules[2].as_config()
+
+    for line, message in [
+        ("-revšin*:concept=poverty,word=revščina", "only supported for allow rules"),
+        ("+revšin*:concept=poverty,word=", "key=value"),
+    ]:
+        with pytest.raises(TargetRuleError, match=message):
+            rules_from_lines([line])

@@ -296,6 +296,20 @@ change its share by Cohen's h of at least 0.2 at its lower bootstrap bound, and
 all senses of a concept share one permutation threshold. Each sense's chart marks
 its own change points.
 
+Senses describe what a fixed set of words means; two more charts above them show
+what changes around it. The frequency chart gives the concept's observations per
+million words of the documents in each bin, estimated from the sample, with a
+bootstrap and Poisson interval. Its change points use the same method on
+occurrences against the rest of the bin's words: a breakpoint must change the
+rate by a factor of at least 1.5 at its lower bootstrap bound. Words are counted
+in the scanned text, once per exact-duplicate document; near-duplicate documents
+count separately, while a concept counts each near-duplicate group once, so
+heavily reprinted text lowers the rate. The word mix labels each occurrence with
+the allow rule that admits its form (`bed{a,e,i,o,ah,ami,am}`, `revščin*`) and
+charts the rules like senses, with change points for the mix and each word, so
+that one word replacing another within a concept shows even where the senses
+stay put. A concept admitted by one rule has no word mix.
+
 A comparison sets metadata values against each other on the same clusters, for
 example `comparison = "$.periodical=Slovenec (1873),Slovenski narod"` or
 `--comparison '$.periodical=Slovenec (1873),Slovenski narod'`. Each sense chart
@@ -410,6 +424,19 @@ an uppercase letter, except a dot after a digit or a lowercase word of at most
 three letters ("5. maja", "dr. Novak"). Commas, semicolons and colons do not
 stop it.
 
+`word=` names the word an allow rule counts as in the report's word mix; by
+default each rule counts as its own target as written. Rules with the same
+`word=` count together, so spelling variants do not look like one word replacing
+another:
+
+```text
++revščin*:concept=poverty_condition,word=revščina
++revšin*:concept=poverty_condition,word=revščina
+```
+
+It changes only the report's labels: the matches and the stored rules stay the
+same, so changing it needs no reindexing.
+
 Nested variants of the same concept count as one occurrence: `United States of
 America` takes precedence over `United States` inside that phrase. Standalone
 shorter variants and overlapping matches for different concepts are retained.
@@ -442,6 +469,7 @@ What a change costs:
 |---|---|---|
 | Rename, merge or re-layer concepts, edit denies | none | new representatives only, usually none |
 | Change a rule's `window` | none | new representatives only |
+| Add or change a rule's `word` | none | none |
 | Add a target or context pattern | that pattern only | new representatives only |
 | New or changed documents | those documents | their representatives |
 | Edit comments or reorder unrelated lines | none | none |

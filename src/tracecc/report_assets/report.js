@@ -1,6 +1,9 @@
 // TRACE sense report: draws each concept's charts with d3 (inlined before this
 // script) from the data embedded in the page, and shows or hides senses.
 //
+// A section can also hold the concept's frequency (.frequencyChart) and its
+// word mix (.wordMix), which the sense checkboxes do not affect.
+//
 // Every concept section (.senseInventory) holds its sense-mix data in
 // .senseMix[data-sense-mix]: bin labels, senses (label, color) and counts per
 // bin and sense. The sense checkboxes hide elements tagged data-sense and
@@ -101,8 +104,9 @@
   const dot = (color) => `<span class="communityDot" style="background:${color}"></span>`;
 
   // Shares of the shown senses per bin, stacked to 100%, with the number of
-  // shown occurrences sampled per bin as a dashed line on the right axis.
-  const senseMixChart = (container, data) => {
+  // shown occurrences sampled per bin as a dashed line on the right axis. The
+  // word mix draws the same chart over words, all always shown.
+  const senseMixChart = (container, data, title = "Sense mix") => {
     const height = 380;
     const margin = {top: 30, right: 70, bottom: 70, left: 62};
     const scale = binScale(data, margin);
@@ -111,7 +115,7 @@
     const svg = d3.create("svg").attr("viewBox", [0, 0, width, height])
       .attr("class", "chartSvg").attr("role", "img");
     svg.append("text").attr("x", width / 2).attr("y", 18).attr("text-anchor", "middle")
-      .attr("class", "chartTitle").text(`Sense mix ${sequence(data)}`);
+      .attr("class", "chartTitle").text(`${title} ${sequence(data)}`);
     const layer = svg.append("g");
     drawChanges(svg, data, scale, height, margin);
     drawBinAxis(svg, data, scale, height, margin);
@@ -194,6 +198,60 @@
         ? "Share of shown senses" : "Share of sampled occurrences");
     };
     return draw;
+  };
+
+  // Occurrences per million words in each bin, with its interval band and its
+  // own change points; bars on a category axis. Bins without words have no rate.
+  const frequencyChart = (container, data) => {
+    const height = 260;
+    const margin = {top: 26, right: 30, bottom: 62, left: 62};
+    const scale = binScale(data, margin);
+    const color = "#111827";
+    const shown = scale.bins.filter((i) => data.rates[i] !== null);
+    const top = d3.max(shown, (i) => data.categorical ? data.rates[i]
+      : Math.min(data.high[i], 3 * (d3.max(shown, (j) => data.rates[j]) || 1)));
+    const y = d3.scaleLinear([0, top || 1], [height - margin.bottom, margin.top]).nice();
+    const svg = d3.create("svg").attr("viewBox", [0, 0, width, height])
+      .attr("class", "chartSvg").attr("role", "img");
+    svg.append("text").attr("x", width / 2).attr("y", 16).attr("text-anchor", "middle")
+      .attr("class", "chartTitle").text(`Frequency ${sequence(data)}`);
+    if (data.categorical) {
+      svg.append("g").attr("fill", color).attr("fill-opacity", 0.7).selectAll("rect")
+        .data(shown).join("rect").attr("x", (i) => scale.x(i)).attr("width", scale.x.bandwidth())
+        .attr("y", (i) => y(data.rates[i])).attr("height", (i) => y(0) - y(data.rates[i]));
+    } else {
+      const clip = `clip-${Math.random().toString(36).slice(2)}`;
+      svg.append("clipPath").attr("id", clip).append("rect").attr("x", margin.left)
+        .attr("y", margin.top).attr("width", width - margin.left - margin.right)
+        .attr("height", height - margin.top - margin.bottom);
+      const points = scale.bins.map((i) => data.rates[i] === null ? null : i);
+      svg.append("path").attr("clip-path", `url(#${clip})`).attr("class", "chartBand")
+        .datum(points).attr("fill", color)
+        .attr("d", d3.area().defined((i) => i !== null).x((i) => scale.center(i))
+          .y0((i) => y(data.low[i])).y1((i) => y(data.high[i])));
+      svg.append("path").datum(points).attr("fill", "none").attr("stroke", color)
+        .attr("stroke-width", 1.5)
+        .attr("d", d3.line().defined((i) => i !== null).x((i) => scale.center(i))
+          .y((i) => y(data.rates[i])));
+      svg.append("g").attr("fill", color).selectAll("circle").data(shown).join("circle")
+        .attr("cx", (i) => scale.center(i)).attr("cy", (i) => y(data.rates[i])).attr("r", 2.4);
+    }
+    drawChanges(svg, data, scale, height, margin);
+    drawBinAxis(svg, data, scale, height, margin);
+    svg.append("g").attr("transform", `translate(${margin.left},0)`)
+      .call(d3.axisLeft(y).ticks(5));
+    svg.append("text").attr("x", (margin.left + width - margin.right) / 2)
+      .attr("y", height - 8).attr("text-anchor", "middle").attr("class", "chartLabel")
+      .text(data.xTitle);
+    sideLabel(svg, "Per million words", 16, height, margin, -90);
+    const number = d3.format(",");
+    const rate = d3.format(".2f");
+    hover(svg, container, scale, height, margin, (i) => `<strong>${data.bins[i]}</strong>${
+      data.rates[i] === null ? "<div>no words</div>" : `<div>${rate(data.rates[i])} per million words</div>${
+        data.categorical ? "" : `<div class="chartN">interval ${rate(data.low[i])} to ${
+          rate(data.high[i])}</div>`}<div class="chartN">about ${number(data.occurrences[i])} of ${
+        number(data.words[i])} words</div>`}${changeNote(data, i)}`);
+    container.append(svg.node());
   };
 
   // One sense on its own: its share of every bin's sampled occurrences (all
@@ -554,6 +612,14 @@
     const mix = section.querySelector(".senseMix");
     if (!mix) return;
     const data = JSON.parse(mix.dataset.senseMix);
+    const frequency = section.querySelector(".frequencyChart");
+    if (frequency) frequencyChart(frequency, JSON.parse(frequency.dataset.frequency));
+    const words = section.querySelector(".wordMix");
+    if (words) {
+      const wordData = JSON.parse(words.dataset.wordMix);
+      senseMixChart(words, wordData, "Word mix")(
+        new Set(wordData.senses.map((word) => word.label)));
+    }
     const keyOf = new Map(data.senses.map((sense, index) => [sense.label, index]));
     const redrawMix = senseMixChart(mix, data);
     const comparison = section.querySelector(".senseComparison");

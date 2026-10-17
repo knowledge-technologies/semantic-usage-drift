@@ -296,6 +296,17 @@ def test_sense_report_compares_groups_on_the_same_clusters(tmp_path) -> None:
     ]
     assert mixes
     assert page.count('<div class="changePoints">') == len(mixes)
+    frequencies = [
+        json.loads(html_lib.unescape(value))
+        for value in re.findall(r'data-frequency="([^"]*)"', page)
+    ]
+    assert len(frequencies) == len(mixes)
+    for frequency, mix in zip(frequencies, mixes, strict=True):
+        assert frequency["bins"] == mix["bins"]
+        # Every sampled occurrence is in the frequency, over positive word counts.
+        assert sum(frequency["occurrences"]) >= sum(map(sum, mix["counts"]))
+        assert all(rate is None or words > 0
+                   for rate, words in zip(frequency["rates"], frequency["words"], strict=True))
     assert all(mix["breakpoints"] == [] or max(mix["breakpoints"]) < len(mix["bins"])
                for mix in mixes)
     for mix in mixes:

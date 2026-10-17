@@ -9,7 +9,7 @@ from tracecc.db import ensure_schema
 from tracecc.ingest import ingest_corpus
 from tracecc.matcher import compile_matcher
 from tracecc.occurrences import index_occurrences, is_context_rule
-from tracecc.resolution import ResolutionError, resolve_concepts
+from tracecc.resolution import FormEvaluator, ResolutionError, resolve_concepts
 from tracecc.rules import rules_from_lines
 
 
@@ -415,3 +415,29 @@ def test_a_dot_in_a_context_word_does_not_end_the_sentence() -> None:
     body = connection.execute("SELECT body FROM documents").fetchone()[0]
     kept = connection.execute("SELECT char_start FROM concept_occurrences").fetchall()
     assert kept == [(body.rindex("Invalid"),)]
+
+
+def test_the_admitting_rule_is_the_last_allow_rule_for_the_concept() -> None:
+    rules = rules_from_lines([
+        "-*",
+        "+revšč*:concept=poverty",
+        "+revščin*:concept=poverty",
+        "+revščin*:concept=word",
+        "-duševn* revščin*:concept=poverty",
+        "+bed*:concept=poverty,context=v,window=1",
+        "+siromašt{vo,va}:concept=poverty",
+    ])
+    evaluator = FormEvaluator(rules.rules)
+
+    def target(text: str, concept: str) -> str | None:
+        rule = evaluator.admitting_rule(text, None, False, concept)
+        return None if rule is None else rule.written
+
+    assert target("revščino", "poverty") == "revščin*"
+    assert target("revščak", "poverty") == "revšč*"
+    assert target("revščino", "word") == "revščin*"
+    # A context rule labels only forms that no other allow rule admits.
+    assert target("bedo", "poverty") == "bed*"
+    assert target("bedo", "word") is None
+    # An ending list is one word, as written.
+    assert target("siromaštva", "poverty") == "siromašt{vo,va}"

@@ -2,6 +2,9 @@
 # Use with: tracecc index --targets rules/poverty_sl.txt
 # Grammar: see rules/kwmatch.txt and the README "Target rules" section.
 #
+# word= names the word a rule counts as in the report's word mix, so that spelling
+# and inflection variants (revščina, revšina) count as one word.
+#
 # Two layers of concepts over the same occurrences:
 #   - group concepts (poverty_condition, poor_people, ...) for the main
 #     analysis: near-synonyms with the same meaning and similar grammar;
@@ -27,12 +30,12 @@
 
 # --- Poverty as a condition ---------------------------------------------------
 # revščina (344) and the older spelling revšina (29)
-+revščin*:concept=poverty_condition
-+revšin*:concept=poverty_condition
++revščin*:concept=poverty_condition,word=revščina
++revšin*:concept=poverty_condition,word=revščina
 # siromaštvo (109)
-+siromašt*:concept=poverty_condition
++siromašt*:concept=poverty_condition,word=siromaštvo
 # beda (about 640); bedak, bedast and bedarija ("fool", "silly") are not listed
-+bed{a,e,i,o,ah,ami,am}:concept=poverty_condition
++bed{a,e,i,o,ah,ami,am}:concept=poverty_condition,word=beda
 # "bedo" and "bede" are also dialect or OCR forms of "bodo" and "bode" (will):
 # "da bedo morali", "ako bede potrebno". Deny their verb contexts, not the
 # words, since "v bedo" and "lajšanje bede" are common: after a conjunction,
@@ -44,7 +47,7 @@
 -duševn* revščin*:concept=poverty_condition
 -duševn* bed*:concept=poverty_condition
 # ubožtvo, older word for poverty (about 10)
-+ubožtv*:concept=poverty_condition
++ubožtv*:concept=poverty_condition,word=ubožtvo
 
 # --- The poor as people -------------------------------------------------------
 # revež (808)
@@ -52,13 +55,13 @@
 # siromak (358)
 +siromak*:concept=poor_people
 # ubožec, ubožica (about 130)
-+ubožec:concept=poor_people
-+ubožc*:concept=poor_people
++ubožec:concept=poor_people,word=ubožec
++ubožc*:concept=poor_people,word=ubožec
 +ubožic*:concept=poor_people
 # ubožček, "poor fellow" (about 20)
-+ubožček*:concept=poor_people
-+ubožčk*:concept=poor_people
-+ubožčik*:concept=poor_people
++ubožček*:concept=poor_people,word=ubožček
++ubožčk*:concept=poor_people,word=ubožček
++ubožčik*:concept=poor_people,word=ubožček
 # berač, beračiti, beraški, beraštvo (771)
 +berač*:concept=poor_people
 +beraš*:concept=poor_people
@@ -75,16 +78,16 @@
 -ubogaš*:concept=poor_description
 -ubogljiv*:concept=poor_description
 # siromašen, siromašni (about 260); siromaštvo is a condition, above
-+siromašen:concept=poor_description
-+siromašn*:concept=poor_description
++siromašen:concept=poor_description,word=siromašen
++siromašn*:concept=poor_description,word=siromašen
 # beden, bedni (about 170)
-+beden:concept=poor_description
-+bedn*:concept=poor_description
++beden:concept=poor_description,word=beden
++bedn*:concept=poor_description,word=beden
 
 # --- Relief --------------------------------------------------------------------
 # ubožen, ubožni (zaklad, hiša), ubožnica (about 550)
-+ubožen:concept=poor_relief
-+ubožn*:concept=poor_relief
++ubožen:concept=poor_relief,word=ubožen
++ubožn*:concept=poor_relief,word=ubožen
 # miloščina, alms (128)
 +miloščin*:concept=poor_relief
 
@@ -108,10 +111,10 @@
 # draginja, cost of living (509)
 +draginj*:concept=economic_hardship
 # ubožati, "to become poor" (about 25)
-+ubožal*:concept=economic_hardship
-+ubožan*:concept=economic_hardship
-+ubožat*:concept=economic_hardship
-+ubožav*:concept=economic_hardship
++ubožal*:concept=economic_hardship,word=ubožati
++ubožan*:concept=economic_hardship,word=ubožati
++ubožat*:concept=economic_hardship,word=ubožati
++ubožav*:concept=economic_hardship,word=ubožati
 
 # --- The labour question ------------------------------------------------------
 # delavski razred (7), proletariat (147), stanovanjsko vprašanje (20)
@@ -149,8 +152,8 @@
 +revež*:concept=word_revez
 
 # revščina (373)
-+revščin*:concept=word_revscina
-+revšin*:concept=word_revscina
++revščin*:concept=word_revscina,word=revščina
++revšin*:concept=word_revscina,word=revščina
 -duševn* revščin*:concept=word_revscina
 
 # pomanjkanje (980); "zaradi pomanjkanja prostora" is newspaper boilerplate

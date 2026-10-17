@@ -7,7 +7,7 @@ category axes and corpus order alike.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 
 import duckdb
@@ -18,6 +18,7 @@ from tracecc.axis import AnalysisAxis, ReportFilter
 from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _community_examples, _summarize_binned_communities
+from tracecc.inventory.frequency import _frequency, _word_mix
 from tracecc.inventory.geometry import (
     _geometry_endpoint_selections,
     _geometry_projection,
@@ -44,6 +45,7 @@ from tracecc.report_data import (
     occurrence_context_examples,
     sampled_observations,
 )
+from tracecc.resolution import FormEvaluator
 
 
 def build_binned_sense_inventory(
@@ -213,6 +215,8 @@ def binned_sense_inventory_for_concept(
     show_fields: Sequence[str] = (),
     comparison: ReportFilter | None = None,
     resample_by: str | None = None,
+    evaluator: FormEvaluator | None = None,
+    words: Mapping[int, int] | None = None,
 ) -> BinnedSenseInventory | None:
     """Load sampled observations for one concept and build its inventory over the bins.
 
@@ -221,7 +225,9 @@ def binned_sense_inventory_for_concept(
     ``comparison`` names metadata values whose sense shares the report sets against
     each other and against everything else ("Other"), on the same clusters.
     ``resample_by`` is the metadata path of the unit that tests and intervals
-    resample (default: the document).
+    resample (default: the document). ``evaluator`` (the report's rules) labels
+    each occurrence with the rule that admits it, for the word mix, and
+    ``words`` (words per bin) gives the frequency; either is skipped without.
     """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
@@ -290,7 +296,17 @@ def binned_sense_inventory_for_concept(
         context_words=context_words,
         show_fields=show_fields,
     )
-    return _build_clustered_binned_sense_inventory(
+    units = observation_units(working)
+    weights = bootstrap_weights(units, seed=seed)
+    word_mix = None if evaluator is None else _word_mix(
+        working, evaluator, concept_id, inputs.analysis_axis, comparison_groups,
+        units=units, weights=weights, seed=seed,
+    )
+    frequency = None if words is None else _frequency(
+        working, inputs.analysis_axis, words, available_nodes,
+        units=units, weights=weights, seed=seed,
+    )
+    inventory = _build_clustered_binned_sense_inventory(
         working,
         cluster_result=cluster_result,
         concept_id=concept_id,
@@ -306,6 +322,7 @@ def binned_sense_inventory_for_concept(
         comparison_groups=comparison_groups,
         sense_changes=sense_changes,
     )
+    return replace(inventory, words=word_mix, frequency=frequency)
 
 
 def _cluster_report_observations(

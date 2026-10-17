@@ -65,7 +65,7 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .inventoryStatusWarn { color: var(--baseline); }
 .plotCaption { margin: 6px 2px 0; color: var(--muted); font-size: 12px; }
 .senseHidden { display: none !important; }
-.senseMix, .senseTrend, .senseComparison { position: relative; }
+.senseMix, .senseTrend, .senseComparison, .wordMix, .frequencyChart { position: relative; }
 .comparisonGrid line { stroke: var(--line); }
 .changePoints { margin: 14px 0; }
 .changePoints p, .changePoints ul { margin: 6px 0; font-size: 14px; }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from tracecc.inventory.model import (
@@ -11,6 +12,7 @@ from tracecc.inventory.model import (
     CHANGE_MIN_SHIFT,
     COMPARISON_OTHER,
     EXAMPLE_SNIPPET_WIDTH,
+    FREQUENCY_MIN_RATIO,
     INTERVAL_LEVEL,
     MAX_DISPLAY_SENSES,
     MIN_SHARE_SAMPLES,
@@ -22,10 +24,12 @@ from tracecc.inventory.model import (
     BinnedSenseInventory,
     ChangePoints,
     CommunityExample,
+    Frequency,
     GeometryEndpointExample,
     GeometryProjection,
     SenseMix,
     SenseShift,
+    WordMix,
 )
 from tracecc.inventory.scoring import score_band
 
@@ -116,6 +120,8 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
     return "\n".join(
         [
             '<section class="senseInventory binnedSenseInventory">',
+            _render_frequency(inventory.frequency),
+            _render_word_mix(inventory.words),
             "<h4>Sense mix over the axis</h4>",
             '<div class="senseInventoryIntro">',
             f'<p class="inventorySampling">{html_escape(sampling_note)}</p>',
@@ -129,7 +135,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             _render_sense_mix(inventory.sense_mix, inventory.change_points),
             f'<p class="plotCaption">Plotted: {html_escape(inventory.bucket_label)}.</p>',
             "</div>",
-            _render_change_points(inventory),
+            _render_change_points(inventory.change_points, inventory.sense_mix),
             _render_comparison(inventory.sense_mix),
             '<div class="binnedSensePlot geometryPcaPlot">',
             "<h4>Context geometry</h4>",
@@ -204,13 +210,15 @@ def _render_comparison(mix: SenseMix) -> str:
     ])
 
 
-def _render_change_points(inventory: BinnedSenseInventory) -> str:
-    """Periods, breakpoints and event bins as a table under the sense mix."""
-    found = inventory.change_points
+def _render_change_points(
+    found: ChangePoints | None, mix: SenseMix, item: str = "sense"
+) -> str:
+    """Periods, breakpoints and event bins as a table under a mix of senses or words."""
     if found is None:
         return ""
-    bins = inventory.sense_mix.bin_labels
-    colors = dict(inventory.sense_mix.senses)
+    bins = mix.bin_labels
+    colors = dict(mix.senses)
+    title = item.capitalize()
 
     def span(first: int, last: int) -> str:
         return bins[first] if first == last else f"{bins[first]} to {bins[last]}"
@@ -256,20 +264,21 @@ def _render_change_points(inventory: BinnedSenseInventory) -> str:
         for event in sense.events
     ]
     sense_caption = (
-        "Each sense's own change points, by the same method on its share against the rest "
-        f"of the concept: a breakpoint must change the share by Cohen's h of at least "
+        f"Each {item}'s own change points, by the same method on its share against the "
+        f"rest of the concept: a breakpoint must change the share by Cohen's h of at least "
         f"{SENSE_MIN_EFFECT:g} (h = |2 asin √p₁ - 2 asin √p₂|; 0.2 is a small effect, and a "
-        "change in a rare sense counts more than the same change in a common one), and "
-        "pass one permutation threshold for all senses together. The shares change in "
-        "step, so one change can appear in several senses. The per-sense charts mark them."
+        f"change in a rare {item} counts more than the same change in a common one), and "
+        f"pass one permutation threshold for all {item}s together. The shares change in "
+        f"step, so one change can appear in several {item}s."
+        + (" The per-sense charts mark them." if item == "sense" else "")
     )
     caption = (
-        "A period is a run of bins with one sense mix; a breakpoint starts a new period. "
+        f"A period is a run of bins with one {item} mix; a breakpoint starts a new period. "
         "The segmentation is exact (dynamic programming over a multinomial likelihood) "
         f"with periods of at least {CHANGE_MIN_PERIOD_BINS} bins. A breakpoint must pass "
         f"a permutation test of the bins between resampling units at {CHANGE_LEVEL:.0%} and "
         f"shift at least {CHANGE_MIN_SHIFT:.0%} of the usage (the share of occurrences whose "
-        "sense would have to change between the two periods) at its lower "
+        f"{item} would have to change between the two periods) at its lower "
         f"{CHANGE_LEVEL:.0%} bootstrap bound, given in brackets. Event bins stand out from "
         "the two bins on each side by the same two tests and are left out of the "
         "segmentation, so that a one-bin spike is not a period. "
@@ -277,12 +286,13 @@ def _render_change_points(inventory: BinnedSenseInventory) -> str:
         f"in {BOOTSTRAP_RESAMPLES} bootstrap resamples of units."
     )
     return "\n".join([
-        '<div class="changePoints">',
-        "<h4>Change points</h4>",
+        '<div class="changePoints">' if item == "sense"
+        else f'<div class="changePoints {item}Changes">',
+        "<h4>Change points</h4>" if item == "sense" else f"<h5>{title} change points</h5>",
         f"<p><strong>Periods:</strong> {periods}</p>",
         (
             '<table class="changeTable"><thead><tr><th>Breakpoint</th>'
-            "<th>Range, support</th><th>Usage shifted</th><th>Largest changes</th>"
+            f"<th>Range, support</th><th>Usage shifted</th><th>Largest changes</th>"
             f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
             if rows else "<p>No breakpoint passes both tests.</p>"
         ),
@@ -292,15 +302,15 @@ def _render_change_points(inventory: BinnedSenseInventory) -> str:
             if events else ""
         ),
         f'<p class="plotCaption">{html_escape(caption)}</p>',
-        "<h4>Change points by sense</h4>",
+        f"<h5>Change points by {item}</h5>",
         (
-            '<table class="changeTable"><thead><tr><th>Sense</th><th>Breakpoint</th>'
+            f'<table class="changeTable"><thead><tr><th>{title}</th><th>Breakpoint</th>'
             "<th>Range, support</th><th>Effect (h)</th>"
             f"</tr></thead><tbody>{''.join(sense_rows)}</tbody></table>"
-            if sense_rows else "<p>No sense has a breakpoint that passes both tests.</p>"
+            if sense_rows else f"<p>No {item} has a breakpoint that passes both tests.</p>"
         ),
         (
-            "<p><strong>Event bins by sense:</strong></p><ul>"
+            f"<p><strong>Event bins by {item}:</strong></p><ul>"
             + "".join(f"<li>{event}</li>" for event in sense_events) + "</ul>"
             if sense_events else ""
         ),
@@ -309,43 +319,152 @@ def _render_change_points(inventory: BinnedSenseInventory) -> str:
     ])
 
 
+def _render_word_mix(words: WordMix | None) -> str:
+    """The word-mix chart and its change points; nothing for a one-word concept."""
+    if words is None:
+        return ""
+    caption = (
+        "Each word's share of the sampled occurrences per bin, stacked. A word is the "
+        "allow rule that admits an occurrence's form, as written in the rules file or "
+        "named by its word= option, so that rules with one word= count together; a "
+        "rule with context= counts only for forms no other allow rule admits. Up to "
+        f"{MAX_DISPLAY_SENSES} words, the rest as Other; the dashed line (right axis) is "
+        "the number of sampled occurrences per bin."
+    )
+    return "\n".join([
+        '<div class="binnedSensePlot">',
+        "<h4>Word mix over the axis</h4>",
+        _chart_data("wordMix", "data-word-mix", _mix_data(words.mix, words.change_points)),
+        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        "</div>",
+        _render_change_points(words.change_points, words.mix, "word"),
+    ])
+
+
+def _render_frequency(frequency: Frequency | None) -> str:
+    """The frequency chart and its change points."""
+    if frequency is None:
+        return ""
+    found = frequency.change_points
+    bins = frequency.bin_labels
+
+    def span(first: int, last: int) -> str:
+        return bins[first] if first == last else f"{bins[first]} to {bins[last]}"
+
+    def rates(shifts: tuple[SenseShift, ...]) -> str:
+        return "; ".join(f"{shift.before:.2f} → {shift.after:.2f}" for shift in shifts)
+
+    caption = (
+        "Observations per million words of the documents in each bin, estimated from "
+        "the sample (sampled observations over the bin's words times the sampled share). "
+        "Words are runs of letters and digits in the scanned text; each exact-duplicate "
+        "document counts once, but near-duplicate documents count separately while the "
+        "concept counts each near-duplicate group once, so heavily reprinted text lowers "
+        f"the rate. The band is a {INTERVAL_LEVEL:.0%} interval, the wider of a bootstrap "
+        "over resampling units and the exact Poisson interval on the sampled count."
+    )
+    parts = [
+        '<div class="binnedSensePlot">',
+        "<h4>Frequency over the axis</h4>",
+        _chart_data("frequencyChart", "data-frequency", {
+            "bins": bins,
+            "rates": frequency.rates,
+            "low": frequency.low,
+            "high": frequency.high,
+            "occurrences": frequency.occurrences,
+            "words": frequency.words,
+            "categorical": frequency.categorical,
+            "xTitle": frequency.x_title,
+            "breakpoints": [] if found is None else [p.bin_index for p in found.breakpoints],
+            "events": [] if found is None else [e.bin_index for e in found.events],
+        }),
+        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        "</div>",
+    ]
+    if found is not None:
+        rows = [
+            "<tr>"
+            f"<td>{html_escape(bins[point.bin_index])}</td>"
+            f"<td>{html_escape(span(point.low, point.high))}, {point.support:.0%}</td>"
+            f"<td>x{math.exp(point.shift):.2f} (at least x{math.exp(point.shift_low):.2f})</td>"
+            f"<td>{rates(point.senses)}</td>"
+            "</tr>"
+            for point in found.breakpoints
+        ]
+        events = [
+            f"{html_escape(bins[event.bin_index])} (x{math.exp(event.shift):.2f}, at least "
+            f"x{math.exp(event.shift_low):.2f}): {rates(event.senses)} per million words"
+            for event in found.events
+        ]
+        periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
+        test = (
+            "Periods of a stable rate, by the same method as the sense mix on two columns "
+            "per bin (sampled occurrences and the rest of the bin's words). A breakpoint "
+            f"must change the rate by a factor of at least {FREQUENCY_MIN_RATIO:g} at its "
+            f"lower {CHANGE_LEVEL:.0%} bootstrap bound, given in brackets, and pass a "
+            f"permutation test at {CHANGE_LEVEL:.0%} that places each resampling unit's "
+            "occurrences in a random bin in proportion to the bins' words. The bootstrap "
+            "keeps the words fixed."
+        )
+        parts += [
+            '<div class="changePoints frequencyChanges">',
+            "<h5>Frequency change points</h5>",
+            f"<p><strong>Periods:</strong> {periods}</p>",
+            (
+                '<table class="changeTable"><thead><tr><th>Breakpoint</th>'
+                "<th>Range, support</th><th>Rate ratio</th><th>Per million words</th>"
+                f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
+                if rows else "<p>No breakpoint passes both tests.</p>"
+            ),
+            (
+                "<p><strong>Event bins:</strong></p><ul>"
+                + "".join(f"<li>{event}</li>" for event in events) + "</ul>"
+                if events else ""
+            ),
+            f'<p class="plotCaption">{html_escape(test)}</p>',
+            "</div>",
+        ]
+    return "\n".join(parts)
+
+
 def _render_sense_mix(mix: SenseMix, change_points: ChangePoints | None = None) -> str:
     """The sense-mix data; the report script draws the charts from it."""
-    return _chart_data(
-        "senseMix",
-        "data-sense-mix",
-        {
-            "bins": mix.bin_labels,
-            "senses": [{"label": label, "color": color} for label, color in mix.senses],
-            "counts": mix.counts,
-            "categorical": mix.categorical,
-            "xTitle": mix.x_title,
-            "groups": mix.groups,
-            "groupCounts": mix.group_counts,
-            "otherGroup": COMPARISON_OTHER,
-            "minShareSamples": MIN_SHARE_SAMPLES,
-            "low": mix.low,
-            "high": mix.high,
-            "comparison": None if mix.comparison is None else {
-                "bins": mix.comparison.bins,
-                "totals": mix.comparison.totals,
-                "shares": mix.comparison.shares,
-                "low": mix.comparison.low,
-                "high": mix.comparison.high,
-            },
-            "breakpoints": [] if change_points is None
-            else [point.bin_index for point in change_points.breakpoints],
-            "events": [] if change_points is None
-            else [event.bin_index for event in change_points.events],
-            "senseChanges": {} if change_points is None else {
-                sense.sense: {
-                    "breakpoints": [point.bin_index for point in sense.breakpoints],
-                    "events": [event.bin_index for event in sense.events],
-                }
-                for sense in change_points.senses
-            },
+    return _chart_data("senseMix", "data-sense-mix", _mix_data(mix, change_points))
+
+
+def _mix_data(mix: SenseMix, change_points: ChangePoints | None) -> dict[str, object]:
+    """A mix's chart data: counts, intervals, comparison and change points."""
+    return {
+        "bins": mix.bin_labels,
+        "senses": [{"label": label, "color": color} for label, color in mix.senses],
+        "counts": mix.counts,
+        "categorical": mix.categorical,
+        "xTitle": mix.x_title,
+        "groups": mix.groups,
+        "groupCounts": mix.group_counts,
+        "otherGroup": COMPARISON_OTHER,
+        "minShareSamples": MIN_SHARE_SAMPLES,
+        "low": mix.low,
+        "high": mix.high,
+        "comparison": None if mix.comparison is None else {
+            "bins": mix.comparison.bins,
+            "totals": mix.comparison.totals,
+            "shares": mix.comparison.shares,
+            "low": mix.comparison.low,
+            "high": mix.comparison.high,
         },
-    )
+        "breakpoints": [] if change_points is None
+        else [point.bin_index for point in change_points.breakpoints],
+        "events": [] if change_points is None
+        else [event.bin_index for event in change_points.events],
+        "senseChanges": {} if change_points is None else {
+            sense.sense: {
+                "breakpoints": [point.bin_index for point in sense.breakpoints],
+                "events": [event.bin_index for event in sense.events],
+            }
+            for sense in change_points.senses
+        },
+    }
 
 
 def _render_geometry(geometry: GeometryProjection) -> str:

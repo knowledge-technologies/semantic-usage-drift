@@ -215,6 +215,40 @@ class ChangePoints:
 
 
 @dataclass(frozen=True)
+class Frequency:
+    """A concept's occurrences per million words in each bin, and its change points.
+
+    ``rates``, ``low`` and ``high`` are per million words; ``occurrences``
+    estimates each bin's observations from the sample, and ``words`` is the
+    bin's exposure; a bin without words has no rate. In ``change_points``, a
+    breakpoint's ``shift`` and ``shift_low`` are absolute log rate ratios, and
+    its one ``SenseShift`` holds the rates before and after.
+    """
+
+    bin_labels: tuple[str, ...]
+    rates: tuple[float | None, ...]
+    low: tuple[float | None, ...]
+    high: tuple[float | None, ...]
+    occurrences: tuple[int, ...]
+    words: tuple[int, ...]
+    categorical: bool
+    x_title: str
+    change_points: ChangePoints | None = None
+
+
+@dataclass(frozen=True)
+class WordMix:
+    """Which rules' words carry a concept, per bin: the sense-mix charts over words.
+
+    A word is the ``word_label`` of the allow rule that admits an occurrence's
+    form; ``mix`` and ``change_points`` treat each as a sense.
+    """
+
+    mix: SenseMix
+    change_points: ChangePoints | None
+
+
+@dataclass(frozen=True)
 class BinnedSenseInventory:
     concept_id: str
     sampled_nodes: int
@@ -232,6 +266,8 @@ class BinnedSenseInventory:
     change_score: ChangeScore
     change_points: ChangePoints | None = None
     metadata_dtype: str | None = None
+    words: WordMix | None = None
+    frequency: Frequency | None = None
 
 
 @dataclass(frozen=True)
@@ -275,6 +311,8 @@ CHANGE_PERMUTATIONS = 200
 # Cohen's h (|2 asin sqrt p1 - 2 asin sqrt p2|; 0.2 is "small"), which weighs a
 # change in a rare sense more than the same change in a common one.
 SENSE_MIN_EFFECT = 0.2
+# A frequency change point must change the rate by at least this factor.
+FREQUENCY_MIN_RATIO = 1.5
 # Bootstrap resamples of units (see tracecc.inventory.uncertainty), and the
 # level of every interval drawn from them.
 BOOTSTRAP_RESAMPLES = 100

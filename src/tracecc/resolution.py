@@ -150,6 +150,28 @@ class FormEvaluator:
                 selected.clear()
         return selected
 
+    def admitting_rule(
+        self, text: str, lemma: str | None, hyphen_joined: bool, concept: str,
+    ) -> TargetRule | None:
+        """The last allow rule that puts this form in ``concept``.
+
+        Rules with ``context=`` count only when no other allow rule matches,
+        since whether their context held is known per occurrence.
+        """
+        normalized, lemma, is_token = self._form(text, lemma)
+        plain = conditional = None
+        for item in self.rules:
+            if item.rule.action != "allow":
+                continue
+            emitted = self._emitted(item, text, normalized, lemma, is_token, hyphen_joined)
+            if emitted != concept:
+                continue
+            if item.rule.context:
+                conditional = item.rule
+            else:
+                plain = item.rule
+        return plain or conditional
+
 
 def _within_window(stretch: str, earlier: int, window: int) -> bool:
     """Whether the later of two spans is within ``window`` words of the earlier, in one sentence.

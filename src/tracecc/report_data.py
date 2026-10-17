@@ -497,7 +497,7 @@ def sampled_observations(
                 ordered.embedding_document_id AS document_id,
                 {_AXIS_COLUMNS.format(r="ordered.")},
                 e.vector,
-                o.matched_text AS term,
+                o.matched_text AS term, o.lemma, o.hyphen_joined,
                 CASE WHEN $comparison_path IS NOT NULL
                      THEN json_extract_string(a.metadata, $comparison_path) END AS comparison_raw,
                 coalesce(
@@ -518,6 +518,35 @@ def sampled_observations(
     finally:
         connection.unregister("_tracecc_sample_indices")
     return frame
+
+
+def bin_word_counts(connection: duckdb.DuckDBPyConnection, inputs: ReportInputs) -> dict[int, int]:
+    """Words per report bin, the exposure that concept frequencies are relative to.
+
+    A word is a run of letters, digits or underscores in the body (the scanned
+    text). Each exact-duplicate group counts once, at its earliest usable member
+    passing the filters, as a concept group does; on a category axis, once per
+    category. Near-duplicate documents count separately, though a concept counts
+    each near-duplicate group once, so rates in heavily reprinted text are low.
+    """
+    category_partition = ", k.bin" if inputs.metadata_dtype == "category" else ""
+    rows = connection.execute(
+        f"""
+        WITH counted AS (
+            SELECT k.document_id, k.bin FROM {inputs.axis_values.table} k
+            JOIN documents d USING (document_id)
+            WHERE k.status = 'usable'
+            QUALIFY row_number() OVER (
+                PARTITION BY d.exact_duplicate_id{category_partition}
+                ORDER BY k.bin, k.position
+            ) = 1
+        )
+        SELECT c.bin, sum(len(regexp_extract_all(d.body, '[\\pL\\pN_]+')))
+        FROM counted c JOIN documents d USING (document_id)
+        GROUP BY c.bin
+        """
+    ).fetchall()
+    return {int(key): int(words) for key, words in rows}
 
 
 def occurrence_vectors(

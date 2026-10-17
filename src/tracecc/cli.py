@@ -604,18 +604,26 @@ def write_sense_report(
     from tracecc.report_data import (
         MissingVectorsError,
         ReportAxisError,
+        bin_word_counts,
         observed_concepts,
         prepare_report_inputs,
     )
-    from tracecc.resolution import ResolutionError, ensure_concept_occurrences
+    from tracecc.resolution import (
+        FormEvaluator,
+        ResolutionError,
+        ensure_concept_occurrences,
+        load_concept_rules,
+    )
 
     connection = connect(db, read_only=True)
     try:
         try:
+            rule_set, language = load_concept_rules(connection)
             if targets is not None:
                 from tracecc.rules import load_target_rules
 
-                ensure_concept_occurrences(connection, rule_set=load_target_rules(targets))
+                rule_set = load_target_rules(targets)
+                ensure_concept_occurrences(connection, rule_set=rule_set)
             inputs = prepare_report_inputs(
                 connection,
                 axis=axis,
@@ -652,6 +660,9 @@ def write_sense_report(
         for line in summary:
             typer.echo(line)
         concepts = observed_concepts(connection, inputs)
+        evaluator = FormEvaluator(rule_set.rules, language=language)
+        typer.echo("Counting words per bin...")
+        words = bin_word_counts(connection, inputs)
         inventories = []
         for index, concept in enumerate(concepts, start=1):
             typer.echo(f"Building sense inventory {index} for {concept}...")
@@ -666,6 +677,8 @@ def write_sense_report(
                 show_fields=list(show_fields),
                 comparison=comparison,
                 resample_by=resample_by,
+                evaluator=evaluator,
+                words=words,
             )
             if inventory is None:
                 continue

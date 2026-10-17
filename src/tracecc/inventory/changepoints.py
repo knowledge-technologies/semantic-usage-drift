@@ -29,6 +29,14 @@ small sense, too small to shift much of the mix, is found too. Its effect is
 Cohen's h between the sense's shares, at least ``SENSE_MIN_EFFECT``, and its
 penalty is the quantile of the largest gain over all senses in each
 permutation, so that more senses do not mean more chance breakpoints.
+
+A concept's frequency gets change points by the same method on two columns
+per bin: its sampled occurrences and the rest of the bin's words, scaled to
+the sample. With rare words this binomial is a Poisson rate. The effect is
+the rate ratio, at least ``FREQUENCY_MIN_RATIO``. Its permutation places each
+unit's occurrences in a random bin, in proportion to the bins' words, since
+units without an occurrence are not in the sample; its bootstrap resamples
+the occurrences and keeps the words fixed.
 """
 
 from __future__ import annotations
@@ -47,6 +55,7 @@ from tracecc.inventory.model import (
     CHANGE_MIN_PERIOD_BINS,
     CHANGE_MIN_SHIFT,
     CHANGE_PERMUTATIONS,
+    FREQUENCY_MIN_RATIO,
     MIN_SHARE_SAMPLES,
     SENSE_MIN_EFFECT,
     Breakpoint,
@@ -146,6 +155,53 @@ def _change_points(
     return ChangePoints(
         periods, breakpoints, events, penalty, tuple(by_sense), sense_penalty
     )
+
+
+def _frequency_change_points(
+    bins: np.ndarray,
+    exposure: np.ndarray,
+    *,
+    units: np.ndarray,
+    weights: np.ndarray,
+    seed: int,
+) -> ChangePoints:
+    """Periods of a stable rate: occurrences per word over the bins.
+
+    ``bins`` holds each sampled observation's bin index, ``exposure`` each
+    bin's words times the sampled share of the concept's observations, and
+    ``units`` and ``weights`` are as for ``_change_points``.
+    """
+    occupied = np.flatnonzero(exposure > 0)
+    if len(occupied) < 2 * CHANGE_MIN_PERIOD_BINS:
+        return ChangePoints(((int(occupied[0]), int(occupied[-1])),), (), (), 0.0)
+    position = np.full(len(exposure), -1, dtype=np.int64)
+    position[occupied] = np.arange(len(occupied))
+    rows = position[bins]
+    words = exposure[occupied]
+
+    def table(counts: np.ndarray) -> np.ndarray:
+        return np.stack([counts, np.maximum(words - counts, 0.0)], axis=-1)
+
+    observed = table(np.bincount(rows, minlength=len(occupied)).astype(float))
+    resampled = table(np.stack([
+        np.bincount(rows, weights=weight, minlength=len(occupied)) for weight in weights
+    ]))
+    unit_counts = np.bincount(units)
+    rng = np.random.default_rng(seed)
+    gains = [
+        _best_single_split_gain(table(np.bincount(
+            rng.choice(len(occupied), size=len(unit_counts), p=words / words.sum()),
+            weights=unit_counts, minlength=len(occupied),
+        )))
+        for _ in range(CHANGE_PERMUTATIONS)
+    ]
+    penalty = float(np.quantile(gains, 1.0 - CHANGE_LEVEL))
+
+    def describe(before: np.ndarray, after: np.ndarray) -> tuple[SenseShift, ...]:
+        return (SenseShift("per million words", float(before[0]) * 1e6, float(after[0]) * 1e6),)
+
+    return ChangePoints(*_segment(observed, resampled, occupied, penalty, _RATE_RATIO, describe),
+                        penalty)
 
 
 def _segment(
@@ -378,7 +434,13 @@ def _cohens_h(before: np.ndarray, after: np.ndarray) -> float:
     return float(abs(2 * np.arcsin(np.sqrt(after[0])) - 2 * np.arcsin(np.sqrt(before[0]))))
 
 
+def _rate_ratio(before: np.ndarray, after: np.ndarray) -> float:
+    """The absolute log ratio of the first column's shares; a zero share counts as tiny."""
+    return float(abs(np.log(max(after[0], 1e-12) / max(before[0], 1e-12))))
+
+
 _MIX_SHIFT = _Measure(_shift, CHANGE_MIN_SHIFT)
+_RATE_RATIO = _Measure(_rate_ratio, float(np.log(FREQUENCY_MIN_RATIO)))
 _SENSE_EFFECT = _Measure(_cohens_h, SENSE_MIN_EFFECT)
 
 
