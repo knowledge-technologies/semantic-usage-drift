@@ -24,6 +24,7 @@ from tracecc.inventory.model import (
     VISIBLE_EXAMPLES,
     BinnedCommunitySummary,
     BinnedSenseInventory,
+    Breakpoint,
     ChangePoints,
     CommunityExample,
     Drift,
@@ -204,108 +205,121 @@ def _render_comparison(mix: SenseMix) -> str:
 def _render_change_points(
     found: ChangePoints | None, mix: SenseMix, item: str = "sense"
 ) -> str:
-    """Periods, breakpoints and event bins as a table under a mix of senses or words."""
+    """The mix's and each sense's (or word's) change points as one table of moments.
+
+    Breakpoints within ``CHANGE_MIN_PERIOD_BINS`` bins of each other, of the mix
+    or of single senses, are one moment: a row with each sense's own change and
+    whether the whole mix has a breakpoint there. Event bins are listed below.
+    """
     if found is None:
         return ""
     bins = mix.bin_labels
     colors = dict(mix.senses)
-    title = item.capitalize()
 
     def span(first: int, last: int) -> str:
         return bins[first] if first == last else f"{bins[first]} to {bins[last]}"
 
-    def changes(shifts: tuple[SenseShift, ...]) -> str:
-        return "; ".join(
-            f'<span class="communityDot" style="background: '
-            f'{html_escape(colors.get(shift.sense, OTHER_SENSE_COLOR))}"></span>'
-            f"{html_escape(shift.sense)} {shift.before:.0%} → {shift.after:.0%}"
-            for shift in shifts
+    def dot(sense: str) -> str:
+        return (
+            '<span class="communityDot" style="background: '
+            f'{html_escape(colors.get(sense, OTHER_SENSE_COLOR))}"></span>'
         )
 
-    periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
-    rows = [
-        "<tr>"
-        f"<td>{html_escape(bins[point.bin_index])}</td>"
-        f"<td>{html_escape(span(point.low, point.high))}, {point.support:.0%}</td>"
-        f"<td>{point.shift:.0%} (at least {point.shift_low:.0%})</td>"
-        f"<td>{changes(point.senses)}</td>"
-        "</tr>"
-        for point in found.breakpoints
-    ]
-    events = [
-        f"{html_escape(bins[event.bin_index])} ({event.shift:.0%} shifted, at least "
-        f"{event.shift_low:.0%}, "
-        f"{event.samples:,} sampled): {changes(event.senses)}"
-        for event in found.events
-    ]
-    sense_rows = [
-        "<tr>"
-        f"<td>{changes(point.senses)}</td>"
-        f"<td>{html_escape(bins[point.bin_index])}</td>"
-        f"<td>{html_escape(span(point.low, point.high))}, {point.support:.0%}</td>"
-        f"<td>{point.shift:.2f} (at least {point.shift_low:.2f})</td>"
-        "</tr>"
-        for sense in found.senses
-        for point in sense.breakpoints
-    ]
-    sense_events = [
-        f"{html_escape(bins[event.bin_index])} ({changes(event.senses)}, h {event.shift:.2f}, "
-        f"at least {event.shift_low:.2f}, {event.samples:,} sampled)"
-        for sense in found.senses
-        for event in sense.events
-    ]
-    sense_caption = (
-        f"Each {item}'s own change points, by the same method on its share against the "
-        f"rest of the concept: a breakpoint must change the share by Cohen's h of at least "
-        f"{SENSE_MIN_EFFECT:g} (h = |2 asin √p₁ - 2 asin √p₂|; 0.2 is a small effect, and a "
-        f"change in a rare {item} counts more than the same change in a common one), and "
-        f"pass one permutation threshold for all {item}s together. The shares change in "
-        f"step, so one change can appear in several {item}s."
-        + (" The per-sense charts mark them." if item == "sense" else "")
+    def change(shift: SenseShift, note: str = "") -> str:
+        arrow = "↑" if shift.after > shift.before else "↓"
+        title = f' title="{html_escape(note)}"' if note else ""
+        return (
+            f"<span{title}>{dot(shift.sense)}{html_escape(shift.sense)} {arrow} "
+            f"({shift.before:.0%} → {shift.after:.0%})</span>"
+        )
+
+    # (bin, mix breakpoint or None, sense breakpoint or None), in axis order.
+    items = sorted(
+        [(point.bin_index, point, None) for point in found.breakpoints]
+        + [(point.bin_index, None, point) for sense in found.senses for point in sense.breakpoints],
+        key=lambda entry: (entry[0], entry[1] is None),
     )
-    caption = (
-        f"A period is a run of bins with one {item} mix; a breakpoint starts a new period. "
-        "The segmentation is exact (dynamic programming over a multinomial likelihood) "
-        f"with periods of at least {CHANGE_MIN_PERIOD_BINS} bins. A breakpoint must pass "
-        f"a permutation test of the bins between resampling units at {CHANGE_LEVEL:.0%} and "
-        f"shift at least {CHANGE_MIN_SHIFT:.0%} of the usage (the share of occurrences whose "
-        f"{item} would have to change between the two periods) at its lower "
-        f"{CHANGE_LEVEL:.0%} bootstrap bound, given in brackets. Event bins stand out from "
-        "the two bins on each side by the same two tests and are left out of the "
-        "segmentation, so that a one-bin spike is not a period. "
-        f"Range and support: breakpoints within {CHANGE_MIN_PERIOD_BINS} bins "
-        f"in {BOOTSTRAP_RESAMPLES} bootstrap resamples of units."
+    moments: list[list[tuple[int, Breakpoint | None, Breakpoint | None]]] = []
+    for entry in items:
+        if moments and entry[0] - moments[-1][-1][0] <= CHANGE_MIN_PERIOD_BINS:
+            moments[-1].append(entry)
+        else:
+            moments.append([entry])
+
+    rows = []
+    for moment in moments:
+        years = sorted({bin_index for bin_index, _mix, _sense in moment})
+        whole = [point for _bin, point, _sense in moment if point is not None]
+        own = [point for _bin, _mix, point in moment if point is not None]
+        changed = [
+            change(shift, f"{bins[point.bin_index]}; h {point.shift:.2f} (at least "
+                          f"{point.shift_low:.2f}); range {span(point.low, point.high)}, "
+                          f"support {point.support:.0%}")
+            for point in own for shift in point.senses
+        ] or [change(shift) for point in whole for shift in point.senses]
+        mixed = "; ".join(
+            f'<span title="range {html_escape(span(point.low, point.high))}, support '
+            f'{point.support:.0%}">{html_escape(bins[point.bin_index])}: shifts '
+            f"{point.shift:.0%} (at least {point.shift_low:.0%})</span>"
+            for point in whole
+        ) or "no breakpoint"
+        rows.append(
+            "<tr>"
+            f"<td>{html_escape(span(years[0], years[-1]))}</td>"
+            f"<td>{', '.join(changed)}</td>"
+            f"<td>{mixed}</td>"
+            "</tr>"
+        )
+    events = sorted(
+        [(event.bin_index, event.senses, f"whole mix {event.shift:.0%}")
+         for event in found.events]
+        + [(event.bin_index, event.senses, f"h {event.shift:.2f}")
+           for sense in found.senses for event in sense.events],
+        key=lambda entry: entry[0],
+    )
+    listed = [
+        f"{html_escape(bins[bin_index])}: {', '.join(change(shift, note) for shift in shifts)}"
+        for bin_index, shifts, note in events
+    ]
+    periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
+    method = (
+        f"A row is a moment: breakpoints of the whole {item} mix or of single {item}s "
+        f"within {CHANGE_MIN_PERIOD_BINS} bins of each other. Each {item}'s change is its "
+        f"own breakpoint (its share against the rest of the concept), or, where no {item} "
+        f"has one, the largest changes at the mix's breakpoint; hover for its effect, range "
+        f"and support. The whole mix is segmented into periods of at least "
+        f"{CHANGE_MIN_PERIOD_BINS} bins with one {item} mix, exactly (dynamic programming "
+        "over a multinomial likelihood). A mix breakpoint must pass a permutation test of "
+        f"the bins between resampling units at {CHANGE_LEVEL:.0%} and shift at least "
+        f"{CHANGE_MIN_SHIFT:.0%} of the usage (the share of occurrences whose {item} would "
+        f"have to change) at its lower {CHANGE_LEVEL:.0%} bootstrap bound. A single "
+        f"{item}'s breakpoint, by the same method on its share, must change the share by "
+        f"Cohen's h of at least {SENSE_MIN_EFFECT:g} (h = |2 asin √p₁ - 2 asin √p₂|; 0.2 is "
+        f"a small effect, and a change in a rare {item} counts more than the same change in "
+        f"a common one) and pass one permutation threshold for all {item}s together. Event "
+        "bins stand out from the two bins on each side by the same tests and are left out "
+        "of the segmentation, so that a one-bin spike is not a period. Range and support: "
+        f"breakpoints within {CHANGE_MIN_PERIOD_BINS} bins in {BOOTSTRAP_RESAMPLES} "
+        "bootstrap resamples of units."
     )
     return "\n".join([
         '<div class="changePoints">' if item == "sense"
         else f'<div class="changePoints {item}Changes">',
-        "<h4>Change points</h4>" if item == "sense" else f"<h5>{title} change points</h5>",
-        f"<p><strong>Periods:</strong> {periods}</p>",
+        "<h4>Change points</h4>" if item == "sense"
+        else f"<h5>{item.capitalize()} change points</h5>",
         (
-            '<table class="changeTable"><thead><tr><th>Breakpoint</th>'
-            f"<th>Range, support</th><th>Usage shifted</th><th>Largest changes</th>"
+            '<table class="changeTable"><thead><tr><th>When</th>'
+            f"<th>What changed</th><th>Whole {item} mix</th>"
             f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
-            if rows else "<p>No breakpoint passes both tests.</p>"
+            if rows else "<p>No breakpoint passes the tests.</p>"
         ),
         (
-            "<p><strong>Event bins:</strong></p><ul>"
-            + "".join(f"<li>{event}</li>" for event in events) + "</ul>"
-            if events else ""
+            "<p><strong>One-bin events:</strong> " + "; ".join(listed) + "</p>"
+            if listed else ""
         ),
-        f'<p class="plotCaption">{html_escape(caption)}</p>',
-        f"<h5>Change points by {item}</h5>",
-        (
-            f'<table class="changeTable"><thead><tr><th>{title}</th><th>Breakpoint</th>'
-            "<th>Range, support</th><th>Effect (h)</th>"
-            f"</tr></thead><tbody>{''.join(sense_rows)}</tbody></table>"
-            if sense_rows else f"<p>No {item} has a breakpoint that passes both tests.</p>"
-        ),
-        (
-            f"<p><strong>Event bins by {item}:</strong></p><ul>"
-            + "".join(f"<li>{event}</li>" for event in sense_events) + "</ul>"
-            if sense_events else ""
-        ),
-        f'<p class="plotCaption">{html_escape(sense_caption)}</p>',
+        f'<p class="plotCaption"><strong>Mix periods:</strong> {periods}</p>',
+        '<details class="plotCaption"><summary>How change points are found</summary>'
+        f"<p>{html_escape(method)}</p></details>",
         "</div>",
     ])
 
@@ -400,7 +414,6 @@ def _render_frequency(frequency: Frequency | None) -> str:
         parts += [
             '<div class="changePoints frequencyChanges">',
             "<h5>Frequency change points</h5>",
-            f"<p><strong>Periods:</strong> {periods}</p>",
             (
                 '<table class="changeTable"><thead><tr><th>Breakpoint</th>'
                 "<th>Range, support</th><th>Rate ratio</th><th>Per million words</th>"
@@ -408,11 +421,12 @@ def _render_frequency(frequency: Frequency | None) -> str:
                 if rows else "<p>No breakpoint passes both tests.</p>"
             ),
             (
-                "<p><strong>Event bins:</strong></p><ul>"
-                + "".join(f"<li>{event}</li>" for event in events) + "</ul>"
+                "<p><strong>One-bin events:</strong> " + "; ".join(events) + "</p>"
                 if events else ""
             ),
-            f'<p class="plotCaption">{html_escape(test)}</p>',
+            f'<p class="plotCaption"><strong>Periods:</strong> {periods}</p>',
+            '<details class="plotCaption"><summary>How change points are found</summary>'
+            f"<p>{html_escape(test)}</p></details>",
             "</div>",
         ]
     return "\n".join(parts)

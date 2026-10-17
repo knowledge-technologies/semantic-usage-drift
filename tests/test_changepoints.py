@@ -207,3 +207,38 @@ def test_a_steady_or_slightly_changing_frequency_has_no_breakpoint() -> None:
     assert steady.breakpoints == () and steady.events == ()
     # Significant with this many words, but a rise by only a fifth.
     assert _frequency_series([100.0] * 8 + [120.0] * 8, words=5_000_000).breakpoints == ()
+
+
+def test_change_points_within_a_few_bins_are_one_moment() -> None:
+    from tracecc.inventory.model import (
+        Breakpoint,
+        ChangePoints,
+        SenseChangePoints,
+        SenseMix,
+        SenseShift,
+    )
+    from tracecc.inventory.rendering import _render_change_points
+
+    labels = tuple(str(year) for year in range(1860, 1900))
+    mix = SenseMix(labels, (("beda", "#111"), ("revščina", "#222")), (), False, "Date")
+
+    def point(index: int, sense: str, before: float, after: float) -> Breakpoint:
+        return Breakpoint(index, 0.3, 0.25, (SenseShift(sense, before, after),), 0.9,
+                          index - 1, index + 1)
+
+    found = ChangePoints(
+        ((0, 14), (15, 39)), (point(15, "beda", 0.06, 0.33),), (), 0.0,
+        senses=(
+            SenseChangePoints("beda", (), (point(14, "beda", 0.05, 0.24),), ()),
+            SenseChangePoints("revščina", (), (
+                point(12, "revščina", 0.76, 0.53), point(30, "revščina", 0.53, 0.36),
+            ), ()),
+        ),
+    )
+    html = _render_change_points(found, mix, "word")
+
+    assert html.count("<tr>") == 2 + 1  # header and two moments
+    assert "1872 to 1875" in html and "1875: shifts 30%" in html
+    # A word's own breakpoint replaces the mix's largest changes.
+    assert "beda ↑ (5% → 24%)" in html and "6% → 33%" not in html
+    assert "1890" in html and "no breakpoint" in html
