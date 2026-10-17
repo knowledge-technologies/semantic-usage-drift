@@ -12,6 +12,7 @@ from tracecc.inventory.model import (
     CHANGE_MIN_SHIFT,
     COMPARISON_OTHER,
     DRIFT_MAX_AXES,
+    DRIFT_MIN_SENSE_OCCURRENCES,
     EXAMPLE_SNIPPET_WIDTH,
     FREQUENCY_MIN_RATIO,
     INTERVAL_LEVEL,
@@ -27,8 +28,6 @@ from tracecc.inventory.model import (
     CommunityExample,
     Drift,
     Frequency,
-    GeometryEndpointExample,
-    GeometryProjection,
     SenseMix,
     SenseShift,
     WordMix,
@@ -140,17 +139,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             "</div>",
             _render_change_points(inventory.change_points, inventory.sense_mix),
             _render_comparison(inventory.sense_mix),
-            '<div class="binnedSensePlot geometryPcaPlot">',
-            "<h4>Context geometry</h4>",
-            _render_geometry(inventory.geometry),
-            f'<p class="plotCaption">{html_escape(inventory.geometry_plot_caption)}</p>',
-            "</div>",
-            (
-                _render_geometry_endpoint_examples(
-                    inventory.geometry_examples, categorical=inventory.metadata_dtype == "category"
-                )
-                if inventory.geometry_examples else ""
-            ),
+            _render_drift_paths(inventory.drift),
             '<div class="binnedSenseClusters">',
             community_rows or '<p class="inventoryEmpty">No communities were detected.</p>',
             "</div>",
@@ -174,8 +163,7 @@ def _render_sense_toggles(inventory: BinnedSenseInventory) -> str:
         "</label>"
         for c in communities
     ]
-    charted = {label for label, _color in inventory.geometry.senses}
-    charted |= {label for label, _color in inventory.sense_mix.senses}
+    charted = {label for label, _color in inventory.sense_mix.senses}
     if "Other" in charted:
         boxes.append(
             '<label class="senseToggle">'
@@ -505,6 +493,41 @@ def _render_drift(drift: Drift | None) -> str:
     return "\n".join(parts)
 
 
+def _render_drift_paths(drift: Drift | None) -> str:
+    """Each sense's span averages on the drift axes; the report script draws the chart."""
+    if drift is None or not drift.paths:
+        return ""
+    two = len(drift.axes) > 1
+    data = {
+        "spans": drift.spans,
+        "paths": [
+            {"label": path.label, "color": path.color, "points": path.points}
+            for path in drift.paths
+        ],
+        "twoAxes": two,
+        "all": drift.paths[0].label,
+    }
+    layout = (
+        "Axis 1 across, Axis 2 up; each path runs from its first span (light, outlined) "
+        "to its last (dark, outlined)"
+        if two else "the spans across, Axis 1 up"
+    )
+    caption = (
+        f"The span averages of all occurrences (grey) and of each sense on the context-drift "
+        f"axes above, in standard deviations of the occurrences: {layout}. A sense skips "
+        f"spans with fewer than {DRIFT_MIN_SENSE_OCCURRENCES} of its occurrences. Paths that "
+        "move together mean the whole concept drifts; a path that moves alone is a change "
+        "within that sense."
+    )
+    return "\n".join([
+        '<div class="binnedSensePlot">',
+        "<h4>Senses on the drift axes</h4>",
+        _chart_data("driftPaths", "data-drift-paths", data),
+        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        "</div>",
+    ])
+
+
 def _end_share(shifts: tuple[SenseShift, ...]) -> str:
     """The share past the median before and after a breakpoint."""
     for shift in shifts:
@@ -573,65 +596,11 @@ def _mix_data(mix: SenseMix, change_points: ChangePoints | None) -> dict[str, ob
     }
 
 
-def _render_geometry(geometry: GeometryProjection) -> str:
-    """The projection data; the report script draws the geometry chart from it."""
-    return _chart_data(
-        "senseGeometry",
-        "data-geometry",
-        {
-            "senses": [{"label": label, "color": color} for label, color in geometry.senses],
-            "points": geometry.points,
-            "paths": [{"sense": sense, "points": points} for sense, points in geometry.paths],
-            "bins": geometry.bin_labels,
-            "periods": geometry.period_labels,
-            "categorical": geometry.categorical,
-            "titles": [geometry.left_title, geometry.right_title],
-        },
-    )
-
-
 def _chart_data(class_name: str, attribute: str, data: object) -> str:
     import json
 
     encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     return f'<div class="{class_name}" {attribute}="{html_escape(encoded)}"></div>'
-
-
-def _render_geometry_endpoint_examples(
-    examples: list[GeometryEndpointExample], *, categorical: bool = False,
-) -> str:
-    by_frame: dict[str, list[GeometryEndpointExample]] = {}
-    for item in examples:
-        by_frame.setdefault(item.frame_label, []).append(item)
-    cards = []
-    for frame_label, endpoints in by_frame.items():
-        endpoint_rows = []
-        for item in endpoints:
-            endpoint_rows.append(
-                '<div class="geometryEndpoint">'
-                f'<span class="geometryEndpointTitle">{html_escape(item.position)} '
-                f'· {html_escape(item.bin_label)}</span>'
-                f'<p>{_render_example(item.example)}</p>'
-                '</div>'
-            )
-        cards.append(
-            f'<div class="geometryExampleCard" data-sense="{html_escape(frame_label)}">'
-            f'<strong><span class="communityDot" style="background: '
-            f'{html_escape(endpoints[0].color)}"></span>{html_escape(frame_label)}</strong>'
-            + "".join(endpoint_rows)
-            + '</div>'
-        )
-    return "\n".join([
-        '<div class="geometryExamples">',
-        "<h5>Passages near category centroids</h5>" if categorical else
-        "<h5>Passages at the path endpoints</h5>",
-        '<p class="plotCaption">Each passage is a real occurrence nearest its '
-        'frame average in its bin, in the full frame-processed embedding space.</p>',
-        '<div class="geometryExamplesGrid">',
-        *cards,
-        '</div>',
-        '</div>',
-    ])
 
 
 def _metric_chip(label: str, value: str, tooltip: str) -> str:

@@ -11,7 +11,6 @@ from tracecc.axis import AnalysisAxis, parse_axis, parse_filter
 from tracecc.cli import app
 from tracecc.db import ensure_schema
 from tracecc.indexing import run_occurrence_indexing_pipeline
-from tracecc.inventory.model import GeometryProjection
 from tracecc.inventory.scoring import _bin_change_score, _bin_null_stats
 from tracecc.report_data import (
     MissingVectorsError,
@@ -139,17 +138,15 @@ def test_category_cli_builds_html_without_temporal_labels(tmp_path):
     assert "Association score" in html
     assert "early-late" not in html
     assert "sense emergence" not in html
-    assert "categories have no temporal order" in html
     assert "group category" in html
     assert "Timezone:" not in result.output
     connection = duckdb.connect(str(path))
     assert _state(connection) == state
 
 
-def test_category_cluster_and_geometry_use_one_vector_per_group(monkeypatch):
-    from tracecc.inventory import binned, geometry
+def test_category_clusters_use_one_vector_per_group(monkeypatch):
+    from tracecc.inventory import binned
 
-    # Enough unique groups in each category to draw centroids and representative passages.
     rng = np.random.default_rng(42)
     vectors = rng.normal(size=(35, 4))
     frame = pd.DataFrame([
@@ -169,7 +166,6 @@ def test_category_cluster_and_geometry_use_one_vector_per_group(monkeypatch):
 
     monkeypatch.setattr(binned, "cluster_occurrences", cluster_once)
 
-    monkeypatch.setattr(geometry, "GEOMETRY_MIN_CATEGORY_OCCURRENCES", 25)
     axis = AnalysisAxis("category", (0, 1), ("A", "B"), "2 categories", "Category")
     inventory = binned.build_binned_sense_inventory(
         frame, concept_id="climate", available_nodes=35, axis=axis, null_permutations=3,
@@ -178,11 +174,6 @@ def test_category_cluster_and_geometry_use_one_vector_per_group(monkeypatch):
     assert inventory.sampled_nodes == 35
     assert inventory.change_score.effective_docs == 35
     assert inventory.change_score.early_late_jsd == inventory.change_score.max_emergence == 0
-    assert inventory.geometry_examples
-    assert {example.position for example in inventory.geometry_examples} == {"Category"}
-    # Categories are marked so the chart labels centroids instead of joining them.
-    assert inventory.geometry.categorical
-    assert [len(path) for _sense, path in inventory.geometry.paths] == [2]
     binned.build_binned_sense_inventory(
         frame.iloc[::-1], concept_id="climate", available_nodes=35,
         axis=AnalysisAxis("category", (0, 1), ("B", "A"), "2 categories", "Category"),
@@ -231,7 +222,7 @@ def test_two_category_comparison_can_be_ranked_and_is_order_independent():
 
 
 def test_display_and_score_share_top_frames_by_unique_groups(monkeypatch):
-    from tracecc.inventory import binned, geometry, scoring
+    from tracecc.inventory import binned, mix, scoring
     from tracecc.inventory.model import _ClusterResult
 
     # Ten frames have 20 distinct usages each. An eleventh has only two,
@@ -256,11 +247,6 @@ def test_display_and_score_share_top_frames_by_unique_groups(monkeypatch):
         return _ClusterResult(labels, labels, np.vstack(unique.vector), 1, 0.1, 1.0)
 
     monkeypatch.setattr(binned, "cluster_occurrences", known_clusters)
-    empty_projection = GeometryProjection((), (), (), (), (), False, "", "")
-    monkeypatch.setattr(
-        binned, "_geometry_projection", lambda *args, **kwargs: (empty_projection, "")
-    )
-    monkeypatch.setattr(binned, "_geometry_endpoint_selections", lambda *args, **kwargs: [])
     scored_labels = []
     original_counts = scoring._weighted_bin_cluster_counts
 
@@ -270,14 +256,14 @@ def test_display_and_score_share_top_frames_by_unique_groups(monkeypatch):
 
     monkeypatch.setattr(scoring, "_weighted_bin_cluster_counts", score_counts)
     plotted_counts = []
-    original_bin_counts = geometry._bin_counts
+    original_bin_counts = mix._bin_counts
 
     def plot_counts(frame, columns, axis):
         counts = original_bin_counts(frame, columns, axis)
         plotted_counts.append(counts)
         return counts
 
-    monkeypatch.setattr(geometry, "_bin_counts", plot_counts)
+    monkeypatch.setattr(mix, "_bin_counts", plot_counts)
     inventory = binned.build_binned_sense_inventory(
         frame, concept_id="poverty", available_nodes=202, axis=axis, null_permutations=0,
     )
@@ -311,7 +297,7 @@ def test_frame_examples_and_support_count_unique_groups():
 
 
 def test_category_plot_maps_raw_labels_to_the_selected_frames(monkeypatch):
-    from tracecc.inventory import geometry
+    from tracecc.inventory import mix
     from tracecc.inventory.communities import _summarize_binned_communities
 
     # Label 1 leads by distinct usages; label 0 leads by memberships.
@@ -325,15 +311,15 @@ def test_category_plot_maps_raw_labels_to_the_selected_frames(monkeypatch):
     communities = _summarize_binned_communities(frame, labels, categorical=True)
     assert [community.raw_label for community in communities] == [1, 0]
     seen = []
-    original_counts = geometry._bin_counts
+    original_counts = mix._bin_counts
 
     def counts(frame, columns, axis):
         result = original_counts(frame, columns, axis)
         seen.append(result)
         return result
 
-    monkeypatch.setattr(geometry, "_bin_counts", counts)
-    geometry._sense_mix(
+    monkeypatch.setattr(mix, "_bin_counts", counts)
+    mix._sense_mix(
         frame, labels, communities,
         AnalysisAxis("category", (0, 1, 2), ("A", "B", "C"), "3 categories", "Category"),
     )

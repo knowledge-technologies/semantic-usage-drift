@@ -17,14 +17,10 @@ import pandas as pd
 from tracecc.axis import AnalysisAxis, ReportFilter
 from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.clustering import cluster_occurrences
-from tracecc.inventory.communities import _community_examples, _summarize_binned_communities
+from tracecc.inventory.communities import _summarize_binned_communities
 from tracecc.inventory.drift import _context_drift
 from tracecc.inventory.frequency import _frequency, _word_mix
-from tracecc.inventory.geometry import (
-    _geometry_endpoint_selections,
-    _geometry_projection,
-    _sense_mix,
-)
+from tracecc.inventory.mix import _sense_mix
 from tracecc.inventory.model import (
     COMPARISON_OTHER,
     DEFAULT_MUTUAL_K,
@@ -32,8 +28,6 @@ from tracecc.inventory.model import (
     BinnedCommunitySummary,
     BinnedSenseInventory,
     ChangePoints,
-    GeometryEndpointExample,
-    GeometryEndpointSelection,
     SenseMix,
     _ClusterResult,
 )
@@ -102,7 +96,6 @@ def _build_clustered_binned_sense_inventory(
     seed: int,
     fallback_term: str = "",
     context_examples: dict[str, dict[str, object]] | None = None,
-    geometry_selections: list[GeometryEndpointSelection] | None = None,
     display_labels: Sequence[int] | None = None,
     comparison_groups: Sequence[str] = (),
     sense_changes: tuple[SenseMix, str, ChangePoints | None] | None = None,
@@ -129,33 +122,6 @@ def _build_clustered_binned_sense_inventory(
             working, cluster_result.labels, communities, axis, comparison_groups, seed=seed
         )
     sense_mix, smoothing_label, change_points = sense_changes
-    geometry, geometry_plot_caption = _geometry_projection(
-        working,
-        cluster_result.labels,
-        communities,
-        axis,
-        change_points,
-        seed=seed,
-    )
-    if geometry_selections is None:
-        geometry_selections = _geometry_endpoint_selections(
-            working, cluster_result.labels, communities, axis, change_points
-        )
-    geometry_examples = [
-        GeometryEndpointExample(
-            frame_label=selection.frame_label,
-            color=selection.color,
-            position=selection.position,
-            bin_label=selection.bin_label,
-            example=_community_examples(
-                working.iloc[[selection.row_index]],
-                np.asarray(working.iloc[selection.row_index]["vector"], dtype=float),
-                context_examples=context_examples,
-                fallback_term=fallback_term,
-            )[0],
-        )
-        for selection in geometry_selections
-    ]
     return BinnedSenseInventory(
         concept_id=concept_id,
         sampled_nodes=working["occurrence_id"].nunique() if axis.is_category else len(working),
@@ -163,9 +129,6 @@ def _build_clustered_binned_sense_inventory(
         max_sample=max_sample,
         bucket_label=smoothing_label,
         sense_mix=sense_mix,
-        geometry=geometry,
-        geometry_plot_caption=geometry_plot_caption,
-        geometry_examples=geometry_examples,
         communities=communities,
         realized_mutual_k=cluster_result.realized_mutual_k,
         graph_density=cluster_result.graph_density,
@@ -269,26 +232,16 @@ def binned_sense_inventory_for_concept(
         categorical=inputs.analysis_axis.is_category,
     )
     # The displayed senses are fixed here, so the sense mix and change points
-    # need no examples; the passages at the path endpoints need the periods.
+    # need no examples.
     sense_changes = _sense_changes(
         working, cluster_result.labels, preliminary_communities, inputs.analysis_axis,
         comparison_groups, seed=seed,
     )
-    geometry_selections = _geometry_endpoint_selections(
-        working, cluster_result.labels, preliminary_communities, inputs.analysis_axis,
-        sense_changes[2],
-    )
     representative_occurrence_ids = sorted(
-        {
-            example.occurrence_id
-            for community in preliminary_communities
-            for example in community.examples
-            if example.occurrence_id
-        }
-        | {
-            str(working.iloc[selection.row_index]["occurrence_id"])
-            for selection in geometry_selections
-        }
+        example.occurrence_id
+        for community in preliminary_communities
+        for example in community.examples
+        if example.occurrence_id
     )
     examples = occurrence_context_examples(
         connection,
@@ -309,7 +262,9 @@ def binned_sense_inventory_for_concept(
     )
     drift = _context_drift(
         connection, working, inputs.analysis_axis, units=units, weights=weights,
-        concept_id=concept_id, context_words=context_words, show_fields=show_fields, seed=seed,
+        concept_id=concept_id, context_words=context_words,
+        labels=cluster_result.labels, communities=preliminary_communities[:MAX_DISPLAY_SENSES],
+        show_fields=show_fields, seed=seed,
     )
     inventory = _build_clustered_binned_sense_inventory(
         working,
@@ -322,7 +277,6 @@ def binned_sense_inventory_for_concept(
         seed=seed,
         fallback_term=concept_id,
         context_examples=examples,
-        geometry_selections=geometry_selections,
         display_labels=[community.raw_label for community in preliminary_communities],
         comparison_groups=comparison_groups,
         sense_changes=sense_changes,

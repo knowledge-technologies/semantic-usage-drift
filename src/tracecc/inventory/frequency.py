@@ -18,7 +18,7 @@ from scipy.stats import chi2
 
 from tracecc.axis import AnalysisAxis
 from tracecc.inventory.changepoints import _change_points, _frequency_change_points
-from tracecc.inventory.geometry import _sense_mix
+from tracecc.inventory.mix import _sense_mix
 from tracecc.inventory.model import (
     INTERVAL_LEVEL,
     MAX_DISPLAY_SENSES,

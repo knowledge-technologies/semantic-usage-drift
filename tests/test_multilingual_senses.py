@@ -622,10 +622,6 @@ def test_binned_sense_inventory_uses_occurrence_embeddings() -> None:
     assert inventory.change_score.bins == "3M bins"
     assert not inventory.change_score.eligible
     assert "Sense mix over the axis" in html
-    assert "Context geometry" in html
-    assert "First two PCs explain" in html
-    assert 'class="senseGeometry" data-geometry=' in html
-    assert len(inventory.geometry.points) == inventory.sampled_nodes
     assert 'class="chipGrid"' in html
     assert "3M bins" in html
     assert "Ineligible for ranking gates" in html
@@ -694,61 +690,6 @@ def test_binned_sense_inventory_fetches_only_representative_contexts(
     assert len(requested_occurrence_ids) <= 15
     assert len(requested_occurrence_ids) < result.sampled_nodes
     assert "context for" in html
-
-
-def test_geometry_endpoint_passages_match_first_and_last_plotted_years() -> None:
-    from tracecc.axis import AnalysisAxis, date_bin_label
-    from tracecc.inventory.communities import _community_examples
-    from tracecc.inventory.geometry import _geometry_endpoint_selections
-    from tracecc.inventory.model import BinnedCommunitySummary, GeometryEndpointExample
-    from tracecc.inventory.rendering import _render_geometry_endpoint_examples
-
-    rows = []
-    for year, vector in [(2007, [1.0, 0.0, 0.0]), (2024, [0.0, 1.0, 0.0])]:
-        for index in range(300):
-            rows.append({
-                "occurrence_id": str(len(rows) + 1),
-                "document_id": f"{year}-{index}",
-                "bin": year,
-                "bin_label": str(year),
-                "vector": vector,
-                "term": "target",
-                "context_text": f"{year} discusses target in context",
-                "fields": ("sl",) if year == 2007 else ("sr",),
-            })
-    frame = pd.DataFrame(rows)
-    labels = np.zeros(len(frame), dtype=int)
-    community = BinnedCommunitySummary(
-        label="S1", raw_label=0, size=len(frame), share=1.0,
-        color="#2563eb", examples=[],
-    )
-
-    keys = tuple(range(2007, 2025))
-    axis = AnalysisAxis(
-        "date", keys, tuple(date_bin_label(key, 12) for key in keys), "1Y bins", "Date"
-    )
-    selections = _geometry_endpoint_selections(frame, labels, [community], axis)
-    endpoint_examples = [
-        GeometryEndpointExample(
-            frame_label=selection.frame_label,
-            color=selection.color,
-            position=selection.position,
-            bin_label=selection.bin_label,
-            example=_community_examples(
-                frame.iloc[[selection.row_index]],
-                np.asarray(frame.iloc[selection.row_index]["vector"]),
-            )[0],
-        )
-        for selection in selections
-    ]
-    html = _render_geometry_endpoint_examples(endpoint_examples)
-
-    assert [(item.position, item.bin_label) for item in selections] == [
-        ("First", "2007"), ("Last", "2024")
-    ]
-    assert "First · 2007" in html and "2007 · sl" in html
-    assert "Last · 2024" in html and "2024 · sr" in html
-    assert "2007 discusses" in html and "2024 discusses" in html
 
 
 def test_unweighted_mutual_graph_keeps_only_reciprocal_neighbors() -> None:

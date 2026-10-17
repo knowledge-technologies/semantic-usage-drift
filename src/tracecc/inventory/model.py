@@ -35,28 +35,6 @@ class CommunitySummary:
 
 
 @dataclass(frozen=True)
-class GeometryProjection:
-    """Occurrences and per-period frame centroids in one fixed 2D PCA projection.
-
-    ``points`` are sampled occurrences as (x, y, sense index, bin index);
-    ``paths`` are (sense index, centroids as (x, y, period index) in axis order),
-    where periods (``period_labels``) are change-point periods, equal-count spans
-    or, on a category axis, categories.
-    Sense indices refer to ``senses`` (label, color), with "Other" last when
-    occurrences outside the displayed senses were sampled.
-    """
-
-    senses: tuple[tuple[str, str], ...]
-    points: tuple[tuple[float, float, int, int], ...]
-    paths: tuple[tuple[int, tuple[tuple[float, float, int], ...]], ...]
-    bin_labels: tuple[str, ...]
-    period_labels: tuple[str, ...]
-    categorical: bool
-    left_title: str
-    right_title: str
-
-
-@dataclass(frozen=True)
 class SenseMix:
     """Sampled occurrences per bin and sense, for the report's interactive chart.
 
@@ -102,24 +80,6 @@ class BinnedCommunitySummary:
     share: float
     color: str
     examples: list[CommunityExample]
-
-
-@dataclass(frozen=True)
-class GeometryEndpointSelection:
-    frame_label: str
-    color: str
-    position: str
-    bin_label: str
-    row_index: int
-
-
-@dataclass(frozen=True)
-class GeometryEndpointExample:
-    frame_label: str
-    color: str
-    position: str
-    bin_label: str
-    example: CommunityExample
 
 
 @dataclass(frozen=True)
@@ -277,11 +237,27 @@ class Drift:
     """How a concept's contexts change over the axis, beyond which words carry it.
 
     ``spans`` label the equal-count spans the axes are fit on; ``axes`` lists
-    those that pass the permutation test, at most ``DRIFT_MAX_AXES``.
+    those that pass the permutation test, at most ``DRIFT_MAX_AXES``; ``paths``
+    follow all occurrences and each displayed sense over the spans on them.
     """
 
     spans: tuple[str, ...]
     axes: tuple[DriftAxis, ...]
+    paths: tuple[DriftPath, ...] = ()
+
+
+@dataclass(frozen=True)
+class DriftPath:
+    """The span averages of all occurrences or of one sense, on the drift axes.
+
+    ``points`` are (span index, Axis 1 position, Axis 2 position or None), in
+    standard deviations of the occurrences' positions; a sense skips spans with
+    fewer than ``DRIFT_MIN_SENSE_OCCURRENCES`` of its occurrences.
+    """
+
+    label: str
+    color: str
+    points: tuple[tuple[int, float, float | None], ...]
 
 
 @dataclass(frozen=True)
@@ -292,9 +268,6 @@ class BinnedSenseInventory:
     max_sample: int
     bucket_label: str
     sense_mix: SenseMix
-    geometry: GeometryProjection
-    geometry_plot_caption: str
-    geometry_examples: list[GeometryEndpointExample]
     communities: list[BinnedCommunitySummary]
     realized_mutual_k: int
     graph_density: float
@@ -358,6 +331,8 @@ DRIFT_POLE_SHARE = 0.1
 DRIFT_POLE_MAX = 1500
 DRIFT_WORDS = 15
 DRIFT_EXAMPLES = 3
+# A sense's drift path skips spans with fewer of its occurrences than this.
+DRIFT_MIN_SENSE_OCCURRENCES = 25
 # A frequency change point must change the rate by at least this factor.
 FREQUENCY_MIN_RATIO = 1.5
 # Bootstrap resamples of units (see tracecc.inventory.uncertainty), and the
@@ -367,11 +342,6 @@ INTERVAL_LEVEL = 0.95
 VISIBLE_EXAMPLES = 5
 EXAMPLE_POOL = 15
 EXAMPLE_SNIPPET_WIDTH = 200
-GEOMETRY_MIN_CATEGORY_OCCURRENCES = 300
-GEOMETRY_MIN_FRAME_OCCURRENCES = 25
-GEOMETRY_PCA_SAMPLE = 6000
-# Equal-count spans for the centroid paths of a concept without a breakpoint.
-GEOMETRY_PERIODS = 5
 SENSE_PALETTE = [
     "#2563eb",
     "#f97316",

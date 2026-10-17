@@ -424,181 +424,120 @@
     };
   };
 
-  // Two panels in one fixed PCA projection: sampled occurrences (canvas, as
-  // there are thousands) and per-period frame centroids. Centroid paths run from
-  // light to dark in axis order, with outlined first and last points and
-  // arrows on the first and last steps; categories label centroids instead.
-  const geometryChart = (container, data) => {
-    const panel = {width: 540, height: 440};
-    const margin = {top: 28, right: 16, bottom: 44, left: 54};
+  // Span averages of all occurrences (grey, always shown) and of each sense on
+  // the drift axes: Axis 1 across and Axis 2 up, or the spans across and Axis
+  // 1 up with one axis. Paths run from light to dark in axis order, with
+  // outlined first and last points and an arrow on the last step.
+  const driftPathChart = (container, data) => {
+    const height = 420;
+    const margin = {top: 26, right: 120, bottom: 48, left: 58};
+    const paths = data.paths.map((path) => ({...path, xy: path.points.map(([span, a, b]) =>
+      data.twoAxes ? [a, b, span] : [span, a, span])}));
     const padded = (values) => {
       const [low, high] = d3.extent(values);
-      const pad = ((high - low) || 1) * 0.05;
+      const pad = ((high - low) || 1) * 0.06;
       return [low - pad, high + pad];
     };
-    const scales = (xs, ys) => ({
-      x: d3.scaleLinear(padded(xs), [margin.left, panel.width - margin.right]),
-      y: d3.scaleLinear(padded(ys), [panel.height - margin.bottom, margin.top]),
-    });
-    const frame = (svg, scale, title) => {
-      svg.append("text").attr("x", (margin.left + panel.width - margin.right) / 2).attr("y", 16)
-        .attr("text-anchor", "middle").attr("class", "chartTitle").text(title);
-      svg.append("g").attr("transform", `translate(0,${panel.height - margin.bottom})`)
-        .call(d3.axisBottom(scale.x).ticks(6));
-      svg.append("g").attr("transform", `translate(${margin.left},0)`)
-        .call(d3.axisLeft(scale.y).ticks(6));
-      svg.append("text").attr("class", "chartLabel").attr("text-anchor", "middle")
-        .attr("x", (margin.left + panel.width - margin.right) / 2).attr("y", panel.height - 6)
-        .text("PC1");
-      svg.append("text").attr("class", "chartLabel").attr("text-anchor", "middle")
-        .attr("transform", `translate(14,${(margin.top + panel.height - margin.bottom) / 2})`
-          + " rotate(-90)").text("PC2");
-    };
-    const panelSvg = () => d3.create("svg").attr("viewBox", [0, 0, panel.width, panel.height])
-      .attr("class", "geometryPanelSvg");
-    const tooltip = document.createElement("div");
-    tooltip.className = "chartTooltip";
-    tooltip.hidden = true;
-    const showTip = (cell, x, y, html) => {
-      const box = cell.getBoundingClientRect();
-      const host = container.getBoundingClientRect();
-      tooltip.innerHTML = html;
-      tooltip.hidden = false;
-      const left = box.left - host.left + x / panel.width * box.width;
-      tooltip.style.left = `${left + 12}px`;
-      tooltip.style.top = `${box.top - host.top + y / panel.height * box.height + 12}px`;
-      tooltip.style.transform = left > host.width * 0.75 ? "translateX(calc(-100% - 24px))" : "";
-    };
-    // Hover finds the nearest shown point within a few pixels.
-    const nearest = (svg, cell, items, px, py, describe) => {
-      const delaunay = d3.Delaunay.from(items, px, py);
-      return svg.append("rect").attr("class", "chartHover").attr("width", panel.width)
-        .attr("height", panel.height)
-        .on("pointerleave", () => { tooltip.hidden = true; })
-        .on("pointermove", (event) => {
-          const [mx, my] = d3.pointer(event, svg.node());
-          const i = items.length ? delaunay.find(mx, my) : -1;
-          if (i < 0 || Math.hypot(px(items[i]) - mx, py(items[i]) - my) > 10) {
-            tooltip.hidden = true;
-            return;
-          }
-          showTip(cell, px(items[i]), py(items[i]), describe(items[i]));
-        });
-    };
-
-    const points = data.points.map(([x, y, sense, bin]) => ({x, y, sense, bin}));
-    const occurrence = scales(points.map((p) => p.x), points.map((p) => p.y));
-    const centroids = data.paths.flatMap((path) =>
-      path.points.map(([x, y, period], step) => ({x, y, period, sense: path.sense, step,
-        last: path.points.length - 1})));
-    const centroid = scales(centroids.map((p) => p.x), centroids.map((p) => p.y));
-
-    const left = document.createElement("div");
-    left.className = "geometryPanel";
-    const canvas = document.createElement("canvas");
-    left.append(canvas);
-    const leftHover = document.createElement("div");
-    leftHover.className = "geometryOverlay";
-    left.append(leftHover);
-    const right = document.createElement("div");
-    right.className = "geometryPanel";
-    container.append(left, right, tooltip);
-
-    const leftSvg = panelSvg();
-    frame(leftSvg, occurrence, data.titles[0]);
-    leftHover.append(leftSvg.node());
-    const rightSvg = panelSvg();
-    frame(rightSvg, centroid, data.titles[1]);
-    const pathLayer = rightSvg.append("g");
-    right.append(rightSvg.node());
-
+    const all = paths.flatMap((path) => path.xy);
+    const x = data.twoAxes
+      ? d3.scaleLinear(padded(all.map((p) => p[0])), [margin.left, width - margin.right])
+      : d3.scalePoint(d3.range(data.spans.length), [margin.left, width - margin.right])
+        .padding(0.3);
+    const y = d3.scaleLinear(padded(all.map((p) => p[1])), [height - margin.bottom, margin.top]);
+    const svg = d3.create("svg").attr("viewBox", [0, 0, width, height])
+      .attr("class", "chartSvg").attr("role", "img");
+    svg.append("text").attr("x", width / 2).attr("y", 16).attr("text-anchor", "middle")
+      .attr("class", "chartTitle").text("Span averages on the drift axes (SD)");
+    const xAxis = data.twoAxes ? d3.axisBottom(x).ticks(6)
+      : d3.axisBottom(x).tickFormat((i) => data.spans[i]);
+    const ticks = svg.append("g").attr("transform", `translate(0,${height - margin.bottom})`)
+      .call(xAxis);
+    if (!data.twoAxes) ticks.selectAll("text").style("font-size", "9px");
+    svg.append("g").attr("transform", `translate(${margin.left},0)`).call(d3.axisLeft(y).ticks(6));
+    for (const [value, scale, vertical] of [[0, x, true], [0, y, false]]) {
+      if (!data.twoAxes && vertical) continue;
+      const at = scale(value);
+      svg.append("line").attr("stroke", "#d1d5db").attr("stroke-dasharray", "3,3")
+        .attr("x1", vertical ? at : margin.left).attr("x2", vertical ? at : width - margin.right)
+        .attr("y1", vertical ? margin.top : at).attr("y2", vertical ? height - margin.bottom : at);
+    }
+    svg.append("text").attr("x", (margin.left + width - margin.right) / 2)
+      .attr("y", height - 8).attr("text-anchor", "middle").attr("class", "chartLabel")
+      .text(data.twoAxes ? "Axis 1 (+ = later)" : "Span");
+    sideLabel(svg, data.twoAxes ? "Axis 2" : "Axis 1 (+ = later)", 16, height, margin, -90);
+    const marker = svg.append("defs").append("marker").attr("id",
+      `arrow-${Math.random().toString(36).slice(2)}`).attr("viewBox", "0 0 10 10")
+      .attr("refX", 9).attr("refY", 5).attr("markerWidth", 7).attr("markerHeight", 7)
+      .attr("orient", "auto-start-reverse");
+    marker.append("path").attr("d", "M0,0L10,5L0,10z").attr("fill", "context-stroke");
     const shades = (color) => {
       const base = d3.rgb(color);
       const mix = (white, weight) => d3.rgb(
         white * 255 + weight * base.r, white * 255 + weight * base.g, white * 255 + weight * base.b);
       return {light: mix(0.68, 0.32), dark: mix(0, 0.72)};
     };
-    const marker = rightSvg.append("defs").append("marker").attr("id",
-      `arrow-${Math.random().toString(36).slice(2)}`).attr("viewBox", "0 0 10 10")
-      .attr("refX", 9).attr("refY", 5).attr("markerWidth", 7).attr("markerHeight", 7)
-      .attr("orient", "auto-start-reverse");
-    marker.append("path").attr("d", "M0,0L10,5L0,10z").attr("fill", "context-stroke");
-
-    let shownPoints = [];
-    let leftReady = null;
-    let rightReady = null;
+    const layer = svg.append("g");
+    const tooltip = document.createElement("div");
+    tooltip.className = "chartTooltip";
+    tooltip.hidden = true;
+    container.append(svg.node(), tooltip);
+    let hoverRect = null;
     return (visible) => {
-      const shown = (sense) => visible.has(data.senses[sense].label);
-      // Occurrences: "Other" underneath, then the senses in order.
-      const cssWidth = canvas.getBoundingClientRect().width || panel.width;
-      const ratio = window.devicePixelRatio || 1;
-      canvas.width = Math.round(cssWidth * ratio);
-      canvas.height = Math.round(cssWidth * ratio * panel.height / panel.width);
-      const context = canvas.getContext("2d");
-      context.setTransform(canvas.width / panel.width, 0, 0, canvas.height / panel.height, 0, 0);
-      context.clearRect(0, 0, panel.width, panel.height);
-      const otherIndex = data.senses.findIndex((sense) => sense.label === "Other");
-      const rank = (p) => p.sense === otherIndex ? -1 : p.sense;
-      shownPoints = points.filter((p) => shown(p.sense)).sort((a, b) => rank(a) - rank(b));
-      for (const p of shownPoints) {
-        context.globalAlpha = p.sense === otherIndex ? 0.18 : 0.28;
-        context.fillStyle = data.senses[p.sense].color;
-        context.beginPath();
-        context.arc(occurrence.x(p.x), occurrence.y(p.y), 1.6, 0, 2 * Math.PI);
-        context.fill();
-      }
-      context.globalAlpha = 1;
-      leftReady?.remove();
-      leftReady = nearest(leftSvg, left, shownPoints, (p) => occurrence.x(p.x),
-        (p) => occurrence.y(p.y), (p) =>
-          `${dot(data.senses[p.sense].color)}${data.senses[p.sense].label} · ${data.bins[p.bin]}`
-      );
-
-      // Centroids.
-      const paths = data.paths.filter((path) => shown(path.sense));
-      pathLayer.selectAll("g").data(paths, (path) => path.sense).join("g").each(function (path) {
-        const group = d3.select(this);
-        group.selectAll("*").remove();
-        const color = data.senses[path.sense].color;
-        const {light, dark} = shades(color);
-        const at = (step) => d3.interpolateRgb(light, dark)(
-          path.points.length > 1 ? step / (path.points.length - 1) : 1);
-        const xy = path.points.map(([x, y]) => [centroid.x(x), centroid.y(y)]);
-        if (data.categorical) {
-          group.selectAll("circle").data(xy).join("circle").attr("cx", (d) => d[0])
-            .attr("cy", (d) => d[1]).attr("r", 4.5).attr("fill", color)
-            .attr("stroke", "black").attr("stroke-width", 0.7);
-          group.selectAll("text").data(path.points).join("text").attr("class", "geometryLabel")
-            .attr("x", (_d, i) => xy[i][0] + 6).attr("y", (_d, i) => xy[i][1] - 6)
-            .attr("fill", color).text(([, , period]) => data.periods[period]);
-          return;
-        }
-        for (let step = 0; step < xy.length - 1; step += 1) {
+      const shown = paths.filter((path) => path.label === data.all || visible.has(path.label));
+      // The grey path of all occurrences on top, so senses do not hide it.
+      const ordered = [...shown.filter((p) => p.label !== data.all),
+        ...shown.filter((p) => p.label === data.all)];
+      layer.selectAll("*").remove();
+      for (const path of ordered) {
+        const group = layer.append("g");
+        const {light, dark} = shades(path.color);
+        const last = path.xy.length - 1;
+        const at = (step) => d3.interpolateRgb(light, dark)(last ? step / last : 1);
+        const xy = path.xy.map(([a, b]) => [x(a), y(b)]);
+        const wide = path.label === data.all ? 2.6 : 1.3;
+        for (let step = 0; step < last; step += 1) {
           const segment = group.append("line").attr("x1", xy[step][0]).attr("y1", xy[step][1])
             .attr("x2", xy[step + 1][0]).attr("y2", xy[step + 1][1])
-            .attr("stroke", at(step + 0.5)).attr("stroke-width",
-              step === 0 || step === xy.length - 2 ? 1.6 : 1.1);
-          if (step === 0 || step === xy.length - 2) {
-            segment.attr("marker-end", `url(#${marker.attr("id")})`);
-          }
+            .attr("stroke", at(step + 0.5)).attr("stroke-width", wide);
+          if (step === last - 1) segment.attr("marker-end", `url(#${marker.attr("id")})`);
         }
-        group.selectAll("circle.step").data(xy).join("circle").attr("class", "step")
-          .attr("cx", (d) => d[0]).attr("cy", (d) => d[1]).attr("r", 1.8)
-          .attr("fill", (_d, i) => at(i));
-        group.selectAll("circle.end").data([0, xy.length - 1]).join("circle")
-          .attr("class", "end").attr("cx", (i) => xy[i][0]).attr("cy", (i) => xy[i][1])
-          .attr("r", 4.2).attr("fill", (i) => at(i)).attr("stroke", "black")
-          .attr("stroke-width", 0.7);
-        group.append("text").attr("class", "geometryLabel").attr("x", xy[xy.length - 1][0] + 6)
-          .attr("y", xy[xy.length - 1][1] - 6).attr("fill", dark).text(data.senses[path.sense].label);
-      });
-      rightReady?.remove();
-      rightReady = nearest(rightSvg, right, centroids.filter((p) => shown(p.sense)),
-        (p) => centroid.x(p.x), (p) => centroid.y(p.y), (p) =>
-          `${dot(data.senses[p.sense].color)}${data.senses[p.sense].label} · ${data.periods[p.period]}`
-          + (data.categorical ? "" : `<div class="chartN">${p.step === 0 ? "first" :
-            p.step === p.last ? "last" : `step ${p.step + 1} of ${p.last + 1}`} centroid</div>`)
-      );
+        group.selectAll("circle.step").data(xy).join("circle").attr("cx", (d) => d[0])
+          .attr("cy", (d) => d[1]).attr("r", 1.8).attr("fill", (_d, i) => at(i));
+        group.selectAll("circle.end").data([0, last]).join("circle")
+          .attr("cx", (i) => xy[i][0]).attr("cy", (i) => xy[i][1]).attr("r", 4)
+          .attr("fill", (i) => at(i)).attr("stroke", "black").attr("stroke-width", 0.7);
+        // The grey path's label goes below its end, the senses' above theirs.
+        const below = path.label === data.all;
+        group.append("text").attr("class", "geometryLabel").attr("x", xy[last][0] + 6)
+          .attr("y", xy[last][1] + (below ? 16 : -6)).attr("fill", dark).text(path.label);
+      }
+      const items = ordered.flatMap((path) => path.xy.map((p, step) =>
+        ({path, p, step, px: x(p[0]), py: y(p[1])})));
+      const delaunay = d3.Delaunay.from(items, (d) => d.px, (d) => d.py);
+      hoverRect?.remove();
+      hoverRect = svg.append("rect").attr("class", "chartHover").attr("width", width)
+        .attr("height", height)
+        .on("pointerleave", () => { tooltip.hidden = true; })
+        .on("pointermove", (event) => {
+          const [mx, my] = d3.pointer(event, svg.node());
+          const i = items.length ? delaunay.find(mx, my) : -1;
+          if (i < 0 || Math.hypot(items[i].px - mx, items[i].py - my) > 10) {
+            tooltip.hidden = true;
+            return;
+          }
+          const {path, step} = items[i];
+          const [, a, b] = path.points[step];
+          const value = d3.format("+.2f");
+          tooltip.innerHTML = `${dot(path.color)}${path.label} · ${data.spans[path.points[step][0]]}`
+            + `<div class="chartN">Axis 1 ${value(a)}${b === null ? "" : `, Axis 2 ${value(b)}`}</div>`;
+          tooltip.hidden = false;
+          const box = svg.node().getBoundingClientRect();
+          const host = container.getBoundingClientRect();
+          const left = box.left - host.left + items[i].px / width * box.width;
+          tooltip.style.left = `${left + 12}px`;
+          tooltip.style.top = `${box.top - host.top + items[i].py / height * box.height + 12}px`;
+          tooltip.style.transform = left > host.width * 0.75 ? "translateX(calc(-100% - 24px))" : "";
+        });
     };
   };
 
@@ -632,13 +571,13 @@
       const key = keyOf.get(trend.dataset.senseTrend);
       if (key !== undefined) senseTrendChart(trend, data, key);
     });
-    const geometry = section.querySelector(".senseGeometry");
-    const redrawGeometry = geometry
-      ? geometryChart(geometry, JSON.parse(geometry.dataset.geometry)) : () => {};
+    const drift = section.querySelector(".driftPaths");
+    const redrawDrift = drift
+      ? driftPathChart(drift, JSON.parse(drift.dataset.driftPaths)) : () => {};
     const redraw = (visible) => {
       redrawMix(visible);
       redrawComparison(visible);
-      redrawGeometry(visible);
+      redrawDrift(visible);
     };
     sections.set(section, redraw);
     section.querySelectorAll("input[data-sense-toggle]")

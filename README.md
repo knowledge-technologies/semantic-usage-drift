@@ -79,8 +79,8 @@ The core package lives under `src/tracecc`:
   whatever word they match, using a temporary MinHash sidecar verified with
   RapidFuzz. A group is identified by its oldest member.
 - The `inventory` package builds sense inventories over the report's bins: `loading`
-  queries vectors and contexts, `clustering`, `communities`, `scoring` and
-  `geometry` hold the steps below, `rendering` writes the HTML, `model` holds the
+  queries vectors and contexts, `clustering`, `communities`, `scoring`,
+  `mix`, `frequency` and `drift` hold the steps below, `rendering` writes the HTML, `model` holds the
   shared data classes and constants, and `binned` assembles a concept's
   inventory. Leiden is igraph's CPM implementation. Each report is one
   self-contained HTML file: a row of sense checkboxes per concept shows or hides
@@ -322,7 +322,14 @@ occurrences past the median toward that end, with change points, and described
 by the context words most typical of each end (log-odds z-scores) and by
 passages. Both come from the occurrences farthest toward an end relative to
 their own bin, so that spelling, OCR and the periodicals of a period do not
-describe the axis. The overview's "Context drift" column gives the first axis's
+describe the axis. A chart below the sense mix follows the span averages of
+all occurrences and of each sense on the axes (Axis 1 across and Axis 2 up, or
+the spans across with one axis): senses moving together mean the whole concept
+drifts, one moving alone a change within that sense, and the grey path moving
+while the senses stay put a change in their mix. The axes hardly depend on the
+number of spans: Axis 1 found with 4, 8 or 16 spans, or from a cubic in the
+year, agrees with the one from 8 (cosine 0.97 or more for the sPeriodika
+poverty concepts, 0.88 for the smallest). The overview's "Context drift" column gives the first axis's
 spread (span averages in standard deviations) with its noise level, comparable
 across concepts. A drift common to all concepts can be a change of the corpus
 rather than of the concept.
@@ -582,8 +589,7 @@ and clustering use unique groups; category totals count memberships and can
 exceed the number of groups. The displayed top 10 frames are chosen by unique
 groups and shared by scores, plots, and cards. Frame-card sizes, shares, and
 general examples also use unique groups; reprinting does not increase frame
-support. Category plots use bars and labeled PCA centroids without temporal
-paths. The association score uses NMI with permutations of
+support. Category plots use bars; a category axis has no context drift. The association score uses NMI with permutations of
 labels between whole groups, preserving overlap between categories; reliability
 counts unique groups. Ranking requires at least two populated categories;
 other reliability gates still apply. Manual period comparisons require a date
@@ -595,8 +601,8 @@ shift with the data (`3M` are quarters, `2Y` are 2018-2019, 2020-2021, ...);
 for corpus order (no `--axis`) a count of equal-width bins over the positions of
 the documents passing the filters (default 20). A group falls in the earliest bin among its members, ties broken
 by position. Missing or unparseable dates, and year-only dates in bins finer
-than a year, are left out and listed in the report settings. Scores, plots
-(sampled occurrences per bin) and PCA paths use these bins; reports without an
+than a year, are left out and listed in the report settings. Scores and plots
+(sampled occurrences per bin) use these bins; reports without an
 axis are labelled as corpus order and warn when that order mixes source files.
 `--filter 'PATH=V1,V2'` (repeatable, equality only) keeps groups with a member
 passing every filter; the embedded passage never changes.

@@ -16,7 +16,11 @@ with change points by the same method as the sense mix. Each end is described
 by the context words most typical of it and by passages, both taken from the
 occurrences farthest along the axis relative to their own bin, so that what
 merely differs between periods (spelling, OCR, which periodicals exist) does
-not describe the axis.
+not describe the axis. Paths follow the span averages of all occurrences and
+of each displayed sense on the axes, to show whether the senses drift together.
+The axes hardly depend on the number of spans: for the sPeriodika poverty
+concepts, Axis 1 found with 4, 8 or 16 spans, or from a cubic in the year, has
+a cosine of at least 0.88 (mostly 0.98) with the one found with 8.
 """
 
 from __future__ import annotations
@@ -31,20 +35,23 @@ import pandas as pd
 from tracecc.axis import AnalysisAxis
 from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.communities import _community_examples
-from tracecc.inventory.geometry import _geometry_periods, _period_index, _sense_mix
+from tracecc.inventory.mix import _sense_mix
 from tracecc.inventory.model import (
     CHANGE_LEVEL,
     CHANGE_PERMUTATIONS,
     DRIFT_EXAMPLES,
     DRIFT_MAX_AXES,
+    DRIFT_MIN_SENSE_OCCURRENCES,
     DRIFT_POLE_MAX,
     DRIFT_POLE_SHARE,
     DRIFT_SPANS,
     DRIFT_WORDS,
+    OTHER_SENSE_COLOR,
     BinnedCommunitySummary,
     CommunityExample,
     Drift,
     DriftAxis,
+    DriftPath,
 )
 from tracecc.matcher import WORD_TOKEN_PATTERN
 from tracecc.report_data import occurrence_context_examples
@@ -52,6 +59,7 @@ from tracecc.report_data import occurrence_context_examples
 PLUS_END = "+ end"
 MINUS_END = "- end"
 END_COLORS = ("#c2410c", "#2563eb")
+ALL_OCCURRENCES = "All occurrences"
 # Fewest occurrences for which drift is estimated, and shortest context word.
 MIN_DRIFT_OCCURRENCES = 200
 MIN_WORD_LENGTH = 3
@@ -68,17 +76,23 @@ def _context_drift(
     weights: np.ndarray,
     concept_id: str,
     context_words: int,
+    labels: np.ndarray | None = None,
+    communities: Sequence[BinnedCommunitySummary] = (),
     show_fields: Sequence[str] = (),
     seed: int,
 ) -> Drift | None:
-    """The drift axes of one concept; None on a category axis or a small sample."""
+    """The drift axes of one concept; None on a category axis or a small sample.
+
+    ``labels`` (each occurrence's sense) and ``communities`` (the displayed
+    senses) add one path per sense to the path of all occurrences.
+    """
     if axis.is_category or len(frame) < MIN_DRIFT_OCCURRENCES:
         return None
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
     vectors -= vectors.mean(axis=0)
     keys = frame["bin"].to_numpy()
-    periods = _geometry_periods(keys, axis, None, count=DRIFT_SPANS)
-    spans = _period_index(keys, periods)
+    periods = _equal_spans(keys, axis, DRIFT_SPANS)
+    spans = _span_index(keys, periods)
     if len(periods) < 3:
         return None
 
@@ -98,7 +112,7 @@ def _context_drift(
 
     means, values, directions = observed
     total = float(values.sum())
-    axes = []
+    axes, shown = [], []
     for k in range(min(DRIFT_MAX_AXES, len(values))):
         if values[k] <= np.quantile(null_values[:, k], 1.0 - CHANGE_LEVEL):
             break
@@ -109,6 +123,7 @@ def _context_drift(
             break
         if np.corrcoef(span_means, np.arange(len(span_means)))[0, 1] < 0:
             direction, span_means = -direction, -span_means
+        shown.append(direction / float((vectors @ direction).std()))
         axes.append(_drift_axis(
             connection, frame, axis, vectors @ direction, direction,
             spread=spread,
@@ -118,7 +133,72 @@ def _context_drift(
             units=units, weights=weights, concept_id=concept_id,
             context_words=context_words, show_fields=show_fields, seed=seed,
         ))
-    return Drift(tuple(label for label, _keys in periods), tuple(axes))
+    paths = _drift_paths(vectors, spans, len(periods), shown, labels, communities)
+    return Drift(tuple(label for label, _keys in periods), tuple(axes), paths)
+
+
+def _equal_spans(
+    bins: np.ndarray, axis: AnalysisAxis, count: int,
+) -> list[tuple[str, tuple[int, ...]]]:
+    """``count`` labelled spans of whole bins with about equal occurrence counts."""
+    counts = pd.Series(bins).value_counts().reindex(list(axis.keys), fill_value=0)
+    before = counts.cumsum().to_numpy() - counts.to_numpy()
+    chunks = np.minimum((before * count) // max(int(counts.sum()), 1), count - 1)
+    occupied = np.flatnonzero(counts.to_numpy() > 0)
+    spans = [
+        (int(members[0]), int(members[-1]))
+        for chunk in np.unique(chunks[occupied])
+        for members in [occupied[chunks[occupied] == chunk]]
+    ]
+    return [
+        (
+            axis.labels[first] if first == last else f"{axis.labels[first]} to {axis.labels[last]}",
+            tuple(axis.keys[first:last + 1]),
+        )
+        for first, last in spans
+    ]
+
+
+def _span_index(bins: np.ndarray, spans: list[tuple[str, tuple[int, ...]]]) -> np.ndarray:
+    """Each occurrence's span."""
+    index = np.full(len(bins), -1, dtype=np.int64)
+    for position, (_label, keys) in enumerate(spans):
+        index[np.isin(bins, keys)] = position
+    return index
+
+
+def _drift_paths(
+    vectors: np.ndarray,
+    spans: np.ndarray,
+    count: int,
+    directions: list[np.ndarray],
+    labels: np.ndarray | None,
+    communities: Sequence[BinnedCommunitySummary],
+) -> tuple[DriftPath, ...]:
+    """Span averages on the shown axes (scaled to SD units): all occurrences, then each sense."""
+    if not directions:
+        return ()
+    positions = np.column_stack([vectors @ direction for direction in directions])
+    groups = [(ALL_OCCURRENCES, OTHER_SENSE_COLOR, np.ones(len(vectors), dtype=bool), 1)]
+    if labels is not None:
+        groups += [
+            (community.label, community.color, labels == community.raw_label,
+             DRIFT_MIN_SENSE_OCCURRENCES)
+            for community in communities
+        ]
+    paths = []
+    for label, color, members, least in groups:
+        points = []
+        for span in range(count):
+            inside = members & (spans == span)
+            if inside.sum() < least:
+                continue
+            mean = positions[inside].mean(axis=0)
+            points.append((span, round(float(mean[0]), 4),
+                           round(float(mean[1]), 4) if len(mean) > 1 else None))
+        if len(points) > 1:
+            paths.append(DriftPath(label, color, tuple(points)))
+    return tuple(paths)
 
 
 def _between_spans(

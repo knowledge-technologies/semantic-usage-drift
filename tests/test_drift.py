@@ -21,7 +21,7 @@ def _series(feature_share: list[float], *, per_bin: int = 150, seed: int = 0):
             vector = rng.normal(size=8)
             vector[0] += 1.5 if workers else 0.0
             rows.append({"bin": key, "occurrence_id": index, "document_id": f"d{index}",
-                         "vector": vector, "term": "beda"})
+                         "vector": vector, "term": "beda", "workers": int(workers)})
             contexts[str(index)] = {
                 "context_text": f"{'delavci vlada' if workers else 'bog srce'} beda tam",
                 "term": "beda", "document_id": f"d{index}", "fields": [],
@@ -29,7 +29,7 @@ def _series(feature_share: list[float], *, per_bin: int = 150, seed: int = 0):
     return pd.DataFrame(rows), contexts
 
 
-def _drift(feature_share: list[float], monkeypatch: pytest.MonkeyPatch):
+def _drift(feature_share: list[float], monkeypatch: pytest.MonkeyPatch, *, senses=()):
     frame, contexts = _series(feature_share)
     monkeypatch.setattr(
         drift_module, "occurrence_context_examples",
@@ -41,7 +41,7 @@ def _drift(feature_share: list[float], monkeypatch: pytest.MonkeyPatch):
     return drift_module._context_drift(
         None, frame, AnalysisAxis.numbered(list(range(len(feature_share))), metadata_dtype="date"),
         units=units, weights=bootstrap_weights(units, seed=13), concept_id="poverty",
-        context_words=10, seed=13,
+        context_words=10, labels=frame["workers"].to_numpy(), communities=senses, seed=13,
     )
 
 
@@ -64,3 +64,26 @@ def test_steady_contexts_have_no_axis(monkeypatch) -> None:
 
     assert found.axes == ()
     assert len(found.spans) == 8
+
+
+def test_paths_show_a_mix_change_moving_the_concept_but_not_its_senses(monkeypatch) -> None:
+    from tracecc.inventory.model import BinnedCommunitySummary
+
+    senses = [
+        BinnedCommunitySummary(label, raw, 0, 0.5, color, [])
+        for label, raw, color in [("god", 0, "#2563eb"), ("workers", 1, "#f97316")]
+    ]
+    found = _drift(list(np.linspace(0.1, 0.9, 16)), monkeypatch, senses=senses)
+
+    every, god, workers = found.paths
+    assert [path.label for path in found.paths] == [drift_module.ALL_OCCURRENCES, "god", "workers"]
+    # All occurrences follow the axis's span averages; one axis has no Axis 2.
+    assert [round(x, 2) for _span, x, _y in every.points] == [
+        round(value, 2) for value in found.axes[0].span_means
+    ]
+    assert all(y is None for _span, _x, y in every.points)
+    # The concept moves because the mix changes; each sense stays put.
+    position = [x for _span, x, _y in every.points]
+    for path in (god, workers):
+        values = [x for _span, x, _y in path.points]
+        assert max(values) - min(values) < (position[-1] - position[0]) / 2

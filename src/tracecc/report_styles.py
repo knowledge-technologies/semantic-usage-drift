@@ -66,7 +66,7 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .plotCaption { margin: 6px 2px 0; color: var(--muted); font-size: 12px; }
 .senseHidden { display: none !important; }
 .senseMix, .senseTrend, .senseComparison,
-.wordMix, .frequencyChart, .driftTrend { position: relative; }
+.wordMix, .frequencyChart, .driftTrend, .driftPaths { position: relative; }
 .comparisonGrid line { stroke: var(--line); }
 .changePoints { margin: 14px 0; }
 .changePoints p, .changePoints ul { margin: 6px 0; font-size: 14px; }
@@ -76,15 +76,7 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .chartBreak { stroke: #111827; stroke-width: 1.2; stroke-dasharray: 4 3; }
 .chartEvent { fill: #111827; }
 .chartBand { fill-opacity: 0.08; }
-.senseGeometry { position: relative; display: grid; grid-template-columns: 1fr 1fr;
-  gap: 10px; }
-.geometryPanel { position: relative; border: 1px solid var(--line); border-radius: 6px;
-  background: white; overflow: hidden; }
-.geometryPanel canvas { display: block; width: 100%; aspect-ratio: 540 / 440; }
-.geometryOverlay { position: absolute; inset: 0; }
-.geometryPanelSvg { display: block; width: 100%; height: auto; font-size: 11px; }
 .geometryLabel { font-size: 11px; font-weight: 600; }
-@media (max-width: 760px) { .senseGeometry { grid-template-columns: 1fr; } }
 .chartSvg { display: block; width: 100%; height: auto; border: 1px solid var(--line);
   border-radius: 6px; background: white; font-size: 12px; }
 .chartSvg .tick text { font-size: 11px; }
