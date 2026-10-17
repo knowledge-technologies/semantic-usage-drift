@@ -310,6 +310,23 @@ charts the rules like senses, with change points for the mix and each word, so
 that one word replacing another within a concept shows even where the senses
 stay put. A concept admitted by one rule has no word mix.
 
+Senses are discrete; a meaning can also drift within them. The context-drift
+section finds, from the data alone, the directions along which a concept's
+contexts change: the occurrences' vectors, with each word form centered, are
+averaged over eight spans of about equal counts, and the principal axes of the
+variation between those averages are kept while their variance and spread
+pass a permutation test that moves whole units between spans (at most two).
+Each axis is oriented so
+that later spans lie toward its + end, charted as each bin's share of
+occurrences past the median toward that end, with change points, and described
+by the context words most typical of each end (log-odds z-scores) and by
+passages. Both come from the occurrences farthest toward an end relative to
+their own bin, so that spelling, OCR and the periodicals of a period do not
+describe the axis. The overview's "Context drift" column gives the first axis's
+spread (span averages in standard deviations) with its noise level, comparable
+across concepts. A drift common to all concepts can be a change of the corpus
+rather than of the concept.
+
 A comparison sets metadata values against each other on the same clusters, for
 example `comparison = "$.periodical=Slovenec (1873),Slovenski narod"` or
 `--comparison '$.periodical=Slovenec (1873),Slovenski narod'`. Each sense chart

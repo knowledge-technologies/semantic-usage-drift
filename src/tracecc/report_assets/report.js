@@ -1,8 +1,9 @@
 // TRACE sense report: draws each concept's charts with d3 (inlined before this
 // script) from the data embedded in the page, and shows or hides senses.
 //
-// A section can also hold the concept's frequency (.frequencyChart) and its
-// word mix (.wordMix), which the sense checkboxes do not affect.
+// A section can also hold the concept's frequency (.frequencyChart), its
+// word mix (.wordMix) and its context-drift axes (.driftTrend, drawn as the
+// share of the "+ end" like a sense), which the sense checkboxes do not affect.
 //
 // Every concept section (.senseInventory) holds its sense-mix data in
 // .senseMix[data-sense-mix]: bin labels, senses (label, color) and counts per
@@ -283,7 +284,7 @@
     const svg = d3.create("svg").attr("viewBox", [0, 0, width, height])
       .attr("class", "chartSvg").attr("role", "img");
     svg.append("text").attr("x", width / 2).attr("y", 16).attr("text-anchor", "middle")
-      .attr("class", "chartTitle").text(`${sense.label} ${sequence(data)}`);
+      .attr("class", "chartTitle").text(data.title || `${sense.label} ${sequence(data)}`);
     if (data.categorical) {
       svg.append("g").attr("fill", sense.color).selectAll("rect").data(shares).join("rect")
         .attr("x", (_share, i) => scale.x(i)).attr("width", scale.x.bandwidth())
@@ -614,6 +615,8 @@
     const data = JSON.parse(mix.dataset.senseMix);
     const frequency = section.querySelector(".frequencyChart");
     if (frequency) frequencyChart(frequency, JSON.parse(frequency.dataset.frequency));
+    section.querySelectorAll(".driftTrend").forEach((drift) =>
+      senseTrendChart(drift, JSON.parse(drift.dataset.drift), 0));
     const words = section.querySelector(".wordMix");
     if (words) {
       const wordData = JSON.parse(words.dataset.wordMix);

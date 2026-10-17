@@ -249,6 +249,42 @@ class WordMix:
 
 
 @dataclass(frozen=True)
+class DriftAxis:
+    """One direction along which a concept's contexts change between spans.
+
+    ``spread`` is the range of the span averages along the axis in standard
+    deviations of the occurrences' positions, and ``null_spread`` its
+    ``1 - CHANGE_LEVEL`` quantile when spans are permuted between units.
+    ``share`` is the axis's part of the variation between span averages.
+    ``mix`` counts each bin's occurrences on the "+" and "-" side of the
+    median position, with ``change_points`` on that share. ``words`` hold the
+    context words typical of each end ("+" first), with log-odds z-scores, and
+    ``examples`` passages from each end.
+    """
+
+    spread: float
+    null_spread: float
+    share: float
+    span_means: tuple[float, ...]
+    mix: SenseMix
+    change_points: ChangePoints | None
+    words: tuple[tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]]
+    examples: tuple[tuple[CommunityExample, ...], tuple[CommunityExample, ...]]
+
+
+@dataclass(frozen=True)
+class Drift:
+    """How a concept's contexts change over the axis, beyond which words carry it.
+
+    ``spans`` label the equal-count spans the axes are fit on; ``axes`` lists
+    those that pass the permutation test, at most ``DRIFT_MAX_AXES``.
+    """
+
+    spans: tuple[str, ...]
+    axes: tuple[DriftAxis, ...]
+
+
+@dataclass(frozen=True)
 class BinnedSenseInventory:
     concept_id: str
     sampled_nodes: int
@@ -268,6 +304,7 @@ class BinnedSenseInventory:
     metadata_dtype: str | None = None
     words: WordMix | None = None
     frequency: Frequency | None = None
+    drift: Drift | None = None
 
 
 @dataclass(frozen=True)
@@ -311,6 +348,16 @@ CHANGE_PERMUTATIONS = 200
 # Cohen's h (|2 asin sqrt p1 - 2 asin sqrt p2|; 0.2 is "small"), which weighs a
 # change in a rare sense more than the same change in a common one.
 SENSE_MIN_EFFECT = 0.2
+# Context drift: axes are fit on this many spans of about equal occurrence
+# counts; at most this many axes are shown; the words of each end come from
+# this share of the occurrences (at most DRIFT_POLE_MAX), farthest along the
+# axis within their own bin.
+DRIFT_SPANS = 8
+DRIFT_MAX_AXES = 2
+DRIFT_POLE_SHARE = 0.1
+DRIFT_POLE_MAX = 1500
+DRIFT_WORDS = 15
+DRIFT_EXAMPLES = 3
 # A frequency change point must change the rate by at least this factor.
 FREQUENCY_MIN_RATIO = 1.5
 # Bootstrap resamples of units (see tracecc.inventory.uncertainty), and the

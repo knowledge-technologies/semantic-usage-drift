@@ -11,6 +11,7 @@ from tracecc.inventory.model import (
     CHANGE_MIN_PERIOD_BINS,
     CHANGE_MIN_SHIFT,
     COMPARISON_OTHER,
+    DRIFT_MAX_AXES,
     EXAMPLE_SNIPPET_WIDTH,
     FREQUENCY_MIN_RATIO,
     INTERVAL_LEVEL,
@@ -24,6 +25,7 @@ from tracecc.inventory.model import (
     BinnedSenseInventory,
     ChangePoints,
     CommunityExample,
+    Drift,
     Frequency,
     GeometryEndpointExample,
     GeometryProjection,
@@ -122,6 +124,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             '<section class="senseInventory binnedSenseInventory">',
             _render_frequency(inventory.frequency),
             _render_word_mix(inventory.words),
+            _render_drift(inventory.drift),
             "<h4>Sense mix over the axis</h4>",
             '<div class="senseInventoryIntro">',
             f'<p class="inventorySampling">{html_escape(sampling_note)}</p>',
@@ -425,6 +428,109 @@ def _render_frequency(frequency: Frequency | None) -> str:
             "</div>",
         ]
     return "\n".join(parts)
+
+
+def _render_drift(drift: Drift | None) -> str:
+    """Each drift axis: its chart, change points, and the words and passages of its ends."""
+    if drift is None:
+        return ""
+    spans = " | ".join(html_escape(label) for label in drift.spans)
+    caption = (
+        "Directions along which the concept's contexts change, found from the data: the "
+        "occurrences' vectors (each word form centered, so that a word replacing another "
+        f"is not a change) are averaged over {len(drift.spans)} spans of about equal "
+        "occurrence counts, and the principal axes of the variation between the span "
+        "averages are kept while each passes a permutation test that moves whole "
+        f"resampling units between spans (at {CHANGE_LEVEL:.0%}, at most "
+        f"{DRIFT_MAX_AXES} axes). The + end is where the later spans lie. Spread: the "
+        "range of the span averages in standard deviations of the occurrences, with "
+        "the permuted spread's 95% quantile as the noise level. The chart gives each "
+        "bin's share of occurrences past the median toward the + end, with change "
+        "points as for the sense mix. Words and passages of each end come from the "
+        "occurrences farthest toward it relative to their own bin, so that what only "
+        "differs between periods (spelling, OCR, the periodicals of the time) does not "
+        "describe the axis; words are the context words most typical of that end "
+        "(log-odds with an informative Dirichlet prior, z above 1.96)."
+    )
+    parts = [
+        '<div class="binnedSensePlot driftPlot">',
+        "<h4>Context drift over the axis</h4>",
+        f'<p class="plotCaption"><strong>Spans:</strong> {spans}</p>',
+    ]
+    if not drift.axes:
+        parts.append("<p>No direction of change passes the permutation test.</p>")
+    for number, axis in enumerate(drift.axes, start=1):
+        found = axis.change_points
+        bins = axis.mix.bin_labels
+        data = _mix_data(axis.mix, found)
+        data["title"] = f"Axis {number}: share past the median toward the + end"
+        data["senseChanges"] = {"+ end": {
+            "breakpoints": data["breakpoints"], "events": data["events"],
+        }}
+        averages = " | ".join(
+            f"{html_escape(label)}: {value:+.2f}"
+            for label, value in zip(drift.spans, axis.span_means, strict=True)
+        )
+        breaks = (
+            "; ".join(
+                f"{html_escape(bins[point.bin_index])} "
+                f"({_end_share(point.senses):s}, support {point.support:.0%})"
+                for point in found.breakpoints
+            ) or "none"
+        ) if found is not None else "none"
+        parts += [
+            f"<h5>Axis {number}</h5>",
+            '<div class="chipGrid">',
+            _metric_chip("spread", f"{axis.spread:.2f} SD (noise {axis.null_spread:.2f})",
+                         "Range of the span averages along the axis, in standard deviations "
+                         "of the occurrences; in brackets the 95% quantile when spans are "
+                         "permuted between units."),
+            _metric_chip("share", f"{axis.share:.0%}",
+                         "The axis's part of all variation between the span averages."),
+            "</div>",
+            f'<p class="plotCaption"><strong>Span averages (SD):</strong> {averages}</p>',
+            _chart_data("driftTrend", "data-drift", data),
+            f"<p><strong>Breakpoints:</strong> {breaks}</p>",
+            '<div class="geometryExamplesGrid">',
+            *(
+                _render_drift_end(label, color, words, examples)
+                for label, color, words, examples in zip(
+                    ("+ end", "- end"), ("#c2410c", "#2563eb"), axis.words, axis.examples,
+                    strict=True,
+                )
+            ),
+            "</div>",
+        ]
+    parts += [f'<p class="plotCaption">{html_escape(caption)}</p>', "</div>"]
+    return "\n".join(parts)
+
+
+def _end_share(shifts: tuple[SenseShift, ...]) -> str:
+    """The share past the median before and after a breakpoint."""
+    for shift in shifts:
+        if shift.sense == "+ end":
+            return f"{shift.before:.0%} → {shift.after:.0%} toward +"
+    return ""
+
+
+def _render_drift_end(
+    label: str, color: str, words: tuple[tuple[str, float], ...],
+    examples: tuple[CommunityExample, ...],
+) -> str:
+    listed = ", ".join(
+        f'<span title="z = {score:.1f}">{html_escape(word)}</span>' for word, score in words
+    ) or "no word passes the test"
+    passages = "".join(
+        f'<div class="geometryEndpoint"><p>{_render_example(example)}</p></div>'
+        for example in examples
+    )
+    return (
+        '<div class="geometryExampleCard">'
+        f'<strong><span class="communityDot" style="background: {color}"></span>'
+        f"{html_escape(label)}</strong>"
+        f"<p><strong>Typical context words:</strong> {listed}</p>"
+        f"{passages}</div>"
+    )
 
 
 def _render_sense_mix(mix: SenseMix, change_points: ChangePoints | None = None) -> str:

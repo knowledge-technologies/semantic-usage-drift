@@ -42,14 +42,15 @@ def _eligible_bins(bins: np.ndarray) -> list[int]:
 
 
 def _geometry_periods(
-    bins: np.ndarray, axis: AnalysisAxis, change_points: ChangePoints | None
+    bins: np.ndarray, axis: AnalysisAxis, change_points: ChangePoints | None,
+    *, count: int = GEOMETRY_PERIODS,
 ) -> list[tuple[str, tuple[int, ...]]]:
     """The labelled spans of bins that centroid paths step through, in axis order.
 
     A category axis keeps each category with enough occurrences. Other axes use
     the change-point periods, so that the paths show the same periods as the
-    change-point table; without a breakpoint, ``GEOMETRY_PERIODS`` spans of
-    about equal occurrence counts.
+    change-point table; without a breakpoint, ``count`` spans of about equal
+    occurrence counts.
     """
     if axis.is_category:
         return [(axis.label(key), (key,)) for key in _eligible_bins(bins)]
@@ -59,7 +60,7 @@ def _geometry_periods(
         counts = pd.Series(bins).value_counts().reindex(list(axis.keys), fill_value=0)
         before = counts.cumsum().to_numpy() - counts.to_numpy()
         chunks = np.minimum(
-            (before * GEOMETRY_PERIODS) // max(int(counts.sum()), 1), GEOMETRY_PERIODS - 1
+            (before * count) // max(int(counts.sum()), 1), count - 1
         )
         occupied = np.flatnonzero(counts.to_numpy() > 0)
         spans = [

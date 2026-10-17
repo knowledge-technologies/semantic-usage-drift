@@ -18,6 +18,7 @@ from tracecc.axis import AnalysisAxis, ReportFilter
 from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _community_examples, _summarize_binned_communities
+from tracecc.inventory.drift import _context_drift
 from tracecc.inventory.frequency import _frequency, _word_mix
 from tracecc.inventory.geometry import (
     _geometry_endpoint_selections,
@@ -306,6 +307,10 @@ def binned_sense_inventory_for_concept(
         working, inputs.analysis_axis, words, available_nodes,
         units=units, weights=weights, seed=seed,
     )
+    drift = _context_drift(
+        connection, working, inputs.analysis_axis, units=units, weights=weights,
+        concept_id=concept_id, context_words=context_words, show_fields=show_fields, seed=seed,
+    )
     inventory = _build_clustered_binned_sense_inventory(
         working,
         cluster_result=cluster_result,
@@ -322,7 +327,7 @@ def binned_sense_inventory_for_concept(
         comparison_groups=comparison_groups,
         sense_changes=sense_changes,
     )
-    return replace(inventory, words=word_mix, frequency=frequency)
+    return replace(inventory, words=word_mix, frequency=frequency, drift=drift)
 
 
 def _cluster_report_observations(

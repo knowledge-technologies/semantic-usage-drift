@@ -12,6 +12,7 @@ from tracecc.ingest import IngestError, ingest_corpus
 
 if TYPE_CHECKING:
     from tracecc.axis import Axis, Bins, ReportFilter
+    from tracecc.inventory.model import BinnedSenseInventory
     from tracecc.rules import TargetRuleSet
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -748,6 +749,7 @@ def write_sense_report(
                             '<td class="overviewOccurrences">'
                             f"{inventory.available_nodes:,}</td>"
                         ),
+                        f'<td class="overviewOccurrences">{_drift_cell(inventory)}</td>',
                         (
                             "<td>"
                             f'<span class="pill {pill_class}">{row_pill_text}</span>'
@@ -869,6 +871,17 @@ def _hero_meta(
     )
 
 
+def _drift_cell(inventory: "BinnedSenseInventory") -> str:
+    """The first drift axis's spread and noise level, for the overview table."""
+    drift = inventory.drift
+    if drift is None:
+        return "-"
+    if not drift.axes:
+        return "none"
+    first = drift.axes[0]
+    return f"{first.spread:.2f} ({first.null_spread:.2f})"
+
+
 def _sense_report_html(
     *,
     title: str,
@@ -897,6 +910,8 @@ def _sense_report_html(
                 "<tr><th>#</th><th>Concept</th>"
                 f"<th>{'Association score' if categorical else 'Change score'}</th>"
                 f"<th>{'Groups' if categorical else 'Occurrences'}</th>"
+                '<th title="Spread of the span averages along the first context-drift '
+                'axis, in standard deviations; noise level in brackets">Context drift</th>'
                 "<th>Ranking</th></tr>",
                 "</thead>",
                 "<tbody>",
