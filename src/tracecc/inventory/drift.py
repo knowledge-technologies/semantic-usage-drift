@@ -83,13 +83,16 @@ def _context_drift(
     context_words: int,
     labels: np.ndarray | None = None,
     communities: Sequence[BinnedCommunitySummary] = (),
+    word_labels: Sequence[str] | None = None,
     show_fields: Sequence[str] = (),
     seed: int,
 ) -> Drift | None:
     """The drift axes of one concept; None on a category axis or a small sample.
 
     ``labels`` (each occurrence's sense) and ``communities`` (the displayed
-    senses) add one path per sense to the path of all occurrences.
+    senses) add one path per sense to the path of all occurrences. ``word_labels``
+    (each occurrence's concept word, as in the word mix) tell which concept words
+    each end and each typical context word come with.
     """
     if axis.is_category or len(frame) < MIN_DRIFT_OCCURRENCES:
         return None
@@ -136,7 +139,8 @@ def _context_drift(
             share=float(values[k]) / total if total else 0.0,
             span_means=span_means,
             units=units, weights=weights, concept_id=concept_id,
-            context_words=context_words, show_fields=show_fields, seed=seed,
+            context_words=context_words, word_labels=word_labels,
+            show_fields=show_fields, seed=seed,
         ))
     paths = _drift_paths(vectors, spans, len(periods), shown, labels, communities)
     return Drift(tuple(label for label, _keys in periods), tuple(axes), paths)
@@ -251,6 +255,7 @@ def _drift_axis(
     weights: np.ndarray,
     concept_id: str,
     context_words: int,
+    word_labels: Sequence[str] | None,
     show_fields: Sequence[str],
     seed: int,
 ) -> DriftAxis:
@@ -286,8 +291,11 @@ def _drift_axis(
     plus_tokens = _context_tokens(frame, plus, contexts)
     minus_tokens = _context_tokens(frame, minus, contexts)
     plus_words, minus_words = _end_words(
-        [_kept(parts) for parts in plus_tokens], [_kept(parts) for parts in minus_tokens]
+        [_kept(parts) for _row, parts in plus_tokens],
+        [_kept(parts) for _row, parts in minus_tokens],
     )
+    # Concept words only say something when the concept has more than one.
+    named = word_labels if word_labels is not None and len(set(word_labels)) > 1 else None
 
     def examples(rows: np.ndarray, sign: float) -> tuple[CommunityExample, ...]:
         # The farthest occurrences, one per document.
@@ -305,18 +313,21 @@ def _drift_axis(
         span_means=tuple(round(float(value), 4) for value in span_means),
         mix=mix,
         change_points=change_points,
-        words=(_with_neighbours(plus_words, plus_tokens),
-               _with_neighbours(minus_words, minus_tokens)),
+        words=(_with_neighbours(plus_words, plus_tokens, named),
+               _with_neighbours(minus_words, minus_tokens, named)),
+        concept_words=(
+            () if named is None else (_concept_words(named, plus), _concept_words(named, minus))
+        ),
         examples=(examples(plus, 1.0), examples(minus, -1.0)),
     )
 
 
 def _context_tokens(
     frame: pd.DataFrame, rows: np.ndarray, contexts: dict[str, dict[str, object]],
-) -> list[tuple[list[str], ...]]:
-    """Each occurrence's casefolded context words before and after it, without it."""
+) -> list[tuple[int, tuple[list[str], ...]]]:
+    """Each occurrence's frame row and casefolded context words before and after it."""
     result = []
-    for occurrence_id in frame["occurrence_id"].iloc[rows]:
+    for row, occurrence_id in zip(rows, frame["occurrence_id"].iloc[rows], strict=True):
         loaded = contexts.get(str(occurrence_id))
         if loaded is None:
             continue
@@ -324,9 +335,9 @@ def _context_tokens(
         start, end = loaded.get("highlight_start"), loaded.get("highlight_end")
         parts = (text[:start], text[end:]) if isinstance(start, int) and isinstance(end, int) \
             else (text,)
-        result.append(tuple(
+        result.append((int(row), tuple(
             [token.casefold() for token in WORD_TOKEN_PATTERN.findall(part)] for part in parts
-        ))
+        )))
     return result
 
 
@@ -340,14 +351,17 @@ def _kept(parts: tuple[list[str], ...]) -> set[str]:
 
 
 def _with_neighbours(
-    words: tuple[tuple[str, float], ...], tokens: list[tuple[list[str], ...]],
+    words: tuple[tuple[str, float], ...], tokens: list[tuple[int, tuple[list[str], ...]]],
+    word_labels: Sequence[str] | None,
 ) -> tuple[DriftWord, ...]:
-    """Each typical word with the counted words most often right next to it at its end."""
+    """Each typical word with the counted words most often right next to it at its end,
+    and the concept words of the occurrences it comes with."""
     result = []
     for word, z in words:
         neighbours: Counter[str] = Counter()
+        targets: Counter[str] = Counter()
         contexts = 0
-        for parts in tokens:
+        for row, parts in tokens:
             found = set()
             for part in parts:
                 for index, token in enumerate(part):
@@ -360,12 +374,26 @@ def _with_neighbours(
                     )
             if any(word in part for part in parts):
                 contexts += 1
+                if word_labels is not None:
+                    targets[word_labels[row]] += 1
             neighbours.update(found)
         result.append(DriftWord(word, z, contexts, tuple(
             (neighbour, count) for neighbour, count in neighbours.most_common(DRIFT_NEIGHBOURS)
             if count >= DRIFT_NEIGHBOUR_CONTEXTS
-        )))
+        ), tuple(targets.most_common())))
     return tuple(result)
+
+
+def _concept_words(
+    word_labels: Sequence[str], rows: np.ndarray,
+) -> tuple[tuple[str, float, float], ...]:
+    """Each concept word's share of an end's occurrences and of all, largest at the end first."""
+    overall = Counter(word_labels)
+    here = Counter(word_labels[int(row)] for row in rows)
+    return tuple(
+        (word, count / len(rows), overall[word] / len(word_labels))
+        for word, count in here.most_common()
+    )
 
 
 def _end_words(

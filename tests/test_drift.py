@@ -29,7 +29,8 @@ def _series(feature_share: list[float], *, per_bin: int = 150, seed: int = 0):
     return pd.DataFrame(rows), contexts
 
 
-def _drift(feature_share: list[float], monkeypatch: pytest.MonkeyPatch, *, senses=()):
+def _drift(feature_share: list[float], monkeypatch: pytest.MonkeyPatch, *, senses=(),
+           named: bool = False):
     frame, contexts = _series(feature_share)
     monkeypatch.setattr(
         drift_module, "occurrence_context_examples",
@@ -41,7 +42,10 @@ def _drift(feature_share: list[float], monkeypatch: pytest.MonkeyPatch, *, sense
     return drift_module._context_drift(
         None, frame, AnalysisAxis.numbered(list(range(len(feature_share))), metadata_dtype="date"),
         units=units, weights=bootstrap_weights(units, seed=13), concept_id="poverty",
-        context_words=10, labels=frame["workers"].to_numpy(), communities=senses, seed=13,
+        context_words=10, labels=frame["workers"].to_numpy(), communities=senses,
+        word_labels=[("beda" if workers else "revščina") for workers in frame["workers"]]
+        if named else None,
+        seed=13,
     )
 
 
@@ -90,3 +94,15 @@ def test_paths_show_a_mix_change_moving_the_concept_but_not_its_senses(monkeypat
     for path in (god, workers):
         values = [x for _span, x, _y in path.points]
         assert max(values) - min(values) < (position[-1] - position[0]) / 2
+
+
+def test_each_end_says_which_concept_words_it_comes_with(monkeypatch) -> None:
+    found = _drift(list(np.linspace(0.1, 0.9, 16)), monkeypatch, named=True)
+
+    axis = found.axes[0]
+    plus, minus = axis.concept_words
+    # The "workers" contexts are beda's: the + end is mostly beda, more than overall.
+    assert plus[0][0] == "beda" and plus[0][1] > plus[0][2]
+    assert minus[0][0] == "revščina"
+    workers = next(item for item in axis.words[0] if item.word == "delavci")
+    assert workers.targets[0][0] == "beda" and workers.targets[0][1] == workers.contexts

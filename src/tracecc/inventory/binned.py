@@ -19,7 +19,13 @@ from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _summarize_binned_communities
 from tracecc.inventory.drift import _context_drift
-from tracecc.inventory.frequency import _admitting_rules, _frequency, _rule_counts, _word_mix
+from tracecc.inventory.frequency import (
+    _admitting_rules,
+    _frequency,
+    _rule_counts,
+    _word_labels,
+    _word_mix,
+)
 from tracecc.inventory.mix import _sense_mix
 from tracecc.inventory.model import (
     COMPARISON_OTHER,
@@ -265,6 +271,7 @@ def binned_sense_inventory_for_concept(
         connection, working, inputs.analysis_axis, units=units, weights=weights,
         concept_id=concept_id, context_words=context_words,
         labels=cluster_result.labels, communities=preliminary_communities[:MAX_DISPLAY_SENSES],
+        word_labels=None if admitting is None else _word_labels(working, admitting),
         show_fields=show_fields, seed=seed,
     )
     inventory = _build_clustered_binned_sense_inventory(

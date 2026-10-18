@@ -12,10 +12,13 @@ from tracecc.inventory.model import (
     CHANGE_MIN_PERIOD_BINS,
     CHANGE_MIN_SHIFT,
     COMPARISON_OTHER,
+    DRIFT_CONCEPT_WORDS,
+    DRIFT_MAIN_TARGET,
     DRIFT_MAX_AXES,
     DRIFT_MIN_SENSE_OCCURRENCES,
     DRIFT_NEIGHBOUR_CONTEXTS,
     DRIFT_NEIGHBOURS,
+    DRIFT_TARGET_LIFT,
     DRIFT_WORDS,
     EXAMPLE_SNIPPET_WIDTH,
     FREQUENCY_MIN_RATIO,
@@ -570,10 +573,11 @@ def _render_drift(drift: Drift | None) -> str:
             '<div class="geometryExamplesGrid">',
             # The earlier (-) end first, so the cards read in axis order.
             *(
-                _render_drift_end(label, color, words, examples)
-                for label, color, words, examples in zip(
+                _render_drift_end(label, color, words, examples, concept_words)
+                for label, color, words, examples, concept_words in zip(
                     (MINUS_END, PLUS_END), END_COLORS[::-1],
-                    axis.words[::-1], axis.examples[::-1], strict=True,
+                    axis.words[::-1], axis.examples[::-1],
+                    axis.concept_words[::-1] or ((), ()), strict=True,
                 )
             ),
             "</div>",
@@ -630,17 +634,38 @@ def _end_share(shifts: tuple[SenseShift, ...]) -> str:
 def _render_drift_end(
     label: str, color: str, words: tuple[DriftWord, ...],
     examples: tuple[CommunityExample, ...],
+    concept_words: tuple[tuple[str, float, float], ...] = (),
 ) -> str:
+    overall = {word: share for word, _here, share in concept_words}
+
     def listed_word(item: DriftWord) -> str:
         nearby = "/".join(neighbour for neighbour, _count in item.neighbours)
         counts = "".join(
-            f"; with {neighbour} {count}" for neighbour, count in item.neighbours
+            f"; next to {neighbour} {count}" for neighbour, count in item.neighbours
         )
-        title = f"z = {item.z:.1f}; in {item.contexts} contexts{counts}"
+        targets = ", ".join(f"{target} {count}" for target, count in item.targets)
+        title = f"z = {item.z:.1f}; in {item.contexts} contexts{counts}" + (
+            f"; with concept words: {targets}" if targets else ""
+        )
         shown = f"{item.word} ({nearby})" if nearby else item.word
+        # The concept word it comes with, when one carries most of its contexts,
+        # well above that word's share of the concept.
+        main = item.targets[0] if item.targets else None
+        if main is not None and item.contexts:
+            share = main[1] / item.contexts
+            if share >= DRIFT_MAIN_TARGET and share >= DRIFT_TARGET_LIFT * overall.get(main[0], 1):
+                shown += f" → {main[0]}"
         return f'<span title="{html_escape(title)}">{html_escape(shown)}</span>'
 
     listed = ", ".join(listed_word(item) for item in words) or "no word passes the test"
+    shares = ", ".join(
+        f"{html_escape(word)} {here:.0%} ({overall:.0%})"
+        for word, here, overall in concept_words[:DRIFT_CONCEPT_WORDS]
+    )
+    shares_line = (
+        f"<p><strong>Concept words here</strong> (overall in brackets): {shares}</p>"
+        if shares else ""
+    )
     passages = "".join(
         f'<div class="geometryEndpoint"><p>{_render_example(example)}</p></div>'
         for example in examples
@@ -649,7 +674,9 @@ def _render_drift_end(
         '<div class="geometryExampleCard">'
         f'<strong><span class="communityDot" style="background: {color}"></span>'
         f"{html_escape(label)}</strong>"
-        f"<p><strong>Typical context words</strong> (with their usual neighbours): {listed}</p>"
+        f"{shares_line}"
+        f"<p><strong>Typical context words</strong> (with their usual neighbours; "
+        f"→ the concept word they mostly come with): {listed}</p>"
         f"{passages}</div>"
     )
 

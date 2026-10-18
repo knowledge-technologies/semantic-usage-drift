@@ -337,7 +337,10 @@ with change points, and described
 by the context words most typical of each end (log-odds z-scores; at most
 eight, each with up to three words often right next to it, as in "glas
 (svobode/naroda)", since a few short phrases say more than a long list of single
-words) and by six passages from different documents. Both come from the occurrences farthest toward an end relative to
+words) and by six passages from different documents. For a concept of several
+words, each end lists its concept words' shares (overall in brackets), and a
+context word names the concept word it mostly comes with ("→ beda") when that
+one carries two thirds of its contexts. Both come from the occurrences farthest toward an end relative to
 their own bin, so that spelling, OCR and the periodicals of a period do not
 describe the axis. A chart below the sense mix follows the span averages of
 all occurrences and of each sense on the axes (Axis 1 across and Axis 2 up, or

@@ -252,6 +252,9 @@ class DriftAxis:
     change_points: ChangePoints | None
     words: tuple[tuple[DriftWord, ...], tuple[DriftWord, ...]]
     examples: tuple[tuple[CommunityExample, ...], tuple[CommunityExample, ...]]
+    # Per end ("+" first): each concept word's share there and overall; empty
+    # for a concept of one word.
+    concept_words: tuple[tuple[tuple[str, float, float], ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -259,13 +262,15 @@ class DriftWord:
     """A context word typical of one end of a drift axis, with its usual neighbours.
 
     ``z`` is its log-odds z-score, ``contexts`` the end's contexts it occurs in,
-    and ``neighbours`` the words next to it most often there, with their counts.
+    ``neighbours`` the words next to it most often there, and ``targets`` the
+    concept words of the occurrences it comes with, each with its count.
     """
 
     word: str
     z: float
     contexts: int
     neighbours: tuple[tuple[str, int], ...] = ()
+    targets: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -375,6 +380,12 @@ DRIFT_EXAMPLES = 6
 # DRIFT_NEIGHBOUR_CONTEXTS of the end's contexts.
 DRIFT_NEIGHBOURS = 3
 DRIFT_NEIGHBOUR_CONTEXTS = 3
+# A typical word names the concept word it comes with when that word carries
+# at least this share of its contexts, and this many times its share of the
+# concept; each end lists this many concept words.
+DRIFT_MAIN_TARGET = 2 / 3
+DRIFT_TARGET_LIFT = 1.5
+DRIFT_CONCEPT_WORDS = 4
 # A sense's drift path skips spans with fewer of its occurrences than this.
 DRIFT_MIN_SENSE_OCCURRENCES = 25
 # A frequency change point must change the rate by at least this factor.
