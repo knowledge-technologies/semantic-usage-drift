@@ -51,12 +51,15 @@ def test_a_gradual_change_of_context_is_an_axis_described_by_its_words(monkeypat
     assert len(found.axes) == 1
     axis = found.axes[0]
     assert axis.spread > 2 * axis.null_spread
-    # The + end is where the later spans lie.
+    # The orange (+) end is where the later spans lie.
     assert axis.span_means[-1] > axis.span_means[0]
-    plus, minus = ({word for word, _z in words} for words in axis.words)
+    plus, minus = ({item.word for item in words} for words in axis.words)
     assert {"delavci", "vlada"} <= plus and {"bog", "srce"} <= minus
     assert "beda" not in plus | minus
-    assert len(axis.examples[0]) == 3
+    assert len(axis.examples[0]) == 6
+    # "delavci vlada" is a fixed phrase: each word shows the other as its neighbour.
+    workers = next(item for item in axis.words[0] if item.word == "delavci")
+    assert workers.neighbours[0][0] == "vlada"
 
 
 def test_steady_contexts_have_no_axis(monkeypatch) -> None:

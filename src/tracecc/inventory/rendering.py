@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 
+from tracecc.inventory.drift import END_COLORS, MINUS_END, PLUS_END
 from tracecc.inventory.model import (
     BOOTSTRAP_RESAMPLES,
     CHANGE_LEVEL,
@@ -13,6 +14,9 @@ from tracecc.inventory.model import (
     COMPARISON_OTHER,
     DRIFT_MAX_AXES,
     DRIFT_MIN_SENSE_OCCURRENCES,
+    DRIFT_NEIGHBOUR_CONTEXTS,
+    DRIFT_NEIGHBOURS,
+    DRIFT_WORDS,
     EXAMPLE_SNIPPET_WIDTH,
     FREQUENCY_MIN_RATIO,
     INTERVAL_LEVEL,
@@ -28,6 +32,7 @@ from tracecc.inventory.model import (
     ChangePoints,
     CommunityExample,
     Drift,
+    DriftWord,
     Frequency,
     SenseMix,
     SenseShift,
@@ -444,15 +449,21 @@ def _render_drift(drift: Drift | None) -> str:
         "occurrence counts, and the principal axes of the variation between the span "
         "averages are kept while each passes a permutation test that moves whole "
         f"resampling units between spans (at {CHANGE_LEVEL:.0%}, at most "
-        f"{DRIFT_MAX_AXES} axes). The + end is where the later spans lie. Spread: the "
-        "range of the span averages in standard deviations of the occurrences, with "
-        "the permuted spread's 95% quantile as the noise level. The chart gives each "
-        "bin's share of occurrences past the median toward the + end, with change "
-        "points as for the sense mix. Words and passages of each end come from the "
+        f"{DRIFT_MAX_AXES} axes). Each axis has a {MINUS_END.lower()} (-) and an "
+        f"{PLUS_END.lower()} (+) side, oriented so that the later spans lie toward "
+        f"{PLUS_END.lower()}. Spread: the range of the span averages in standard deviations "
+        "of the occurrences, with the permuted spread's 95% quantile as the noise level. "
+        "Each axis's chart splits every bin's occurrences at the median position over all "
+        f"bins, {PLUS_END.lower()} side below, with change points as for the sense mix; "
+        "faint bars have fewer than "
+        f"{MIN_SHARE_SAMPLES} sampled occurrences. Words and passages of each end come from the "
         "occurrences farthest toward it relative to their own bin, so that what only "
         "differs between periods (spelling, OCR, the periodicals of the time) does not "
         "describe the axis; words are the context words most typical of that end "
-        "(log-odds with an informative Dirichlet prior, z above 1.96)."
+        f"(log-odds with an informative Dirichlet prior, z above 1.96, at most "
+        f"{DRIFT_WORDS}), each with up to {DRIFT_NEIGHBOURS} words found right next to it in "
+        f"at least {DRIFT_NEIGHBOUR_CONTEXTS} of that end's contexts; passages come from "
+        "different documents."
     )
     parts = [
         '<div class="binnedSensePlot driftPlot">',
@@ -466,10 +477,7 @@ def _render_drift(drift: Drift | None) -> str:
         found = axis.change_points
         bins = axis.mix.bin_labels
         data = _mix_data(axis.mix, found)
-        data["title"] = f"Axis {number}: share past the median toward the + end"
-        data["senseChanges"] = {"+ end": {
-            "breakpoints": data["breakpoints"], "events": data["events"],
-        }}
+        data["title"] = f"Axis {number}: occurrences on each side of the median"
         averages = " | ".join(
             f"{html_escape(label)}: {value:+.2f}"
             for label, value in zip(drift.spans, axis.span_means, strict=True)
@@ -499,7 +507,7 @@ def _render_drift(drift: Drift | None) -> str:
             *(
                 _render_drift_end(label, color, words, examples)
                 for label, color, words, examples in zip(
-                    ("- end", "+ end"), ("#2563eb", "#c2410c"),
+                    (MINUS_END, PLUS_END), END_COLORS[::-1],
                     axis.words[::-1], axis.examples[::-1], strict=True,
                 )
             ),
@@ -522,10 +530,14 @@ def _render_drift_paths(drift: Drift) -> str:
         ],
         "twoAxes": two,
         "all": drift.paths[0].label,
+        "ends": [
+            {"label": label, "color": color}
+            for label, color in zip((MINUS_END, PLUS_END), END_COLORS[::-1], strict=True)
+        ],
     }
     layout = (
         "Axis 1 across, Axis 2 up; each path runs from its first span (light, outlined) "
-        "to its last (dark, outlined)"
+        "to its last (dark, outlined); each axis's ends are named in their colors"
         if two else "the spans across, Axis 1 up"
     )
     caption = (
@@ -545,18 +557,25 @@ def _render_drift_paths(drift: Drift) -> str:
 def _end_share(shifts: tuple[SenseShift, ...]) -> str:
     """The share past the median before and after a breakpoint."""
     for shift in shifts:
-        if shift.sense == "+ end":
-            return f"{shift.before:.0%} → {shift.after:.0%} toward +"
+        if shift.sense == PLUS_END:
+            return f"{PLUS_END.lower()} {shift.before:.0%} → {shift.after:.0%}"
     return ""
 
 
 def _render_drift_end(
-    label: str, color: str, words: tuple[tuple[str, float], ...],
+    label: str, color: str, words: tuple[DriftWord, ...],
     examples: tuple[CommunityExample, ...],
 ) -> str:
-    listed = ", ".join(
-        f'<span title="z = {score:.1f}">{html_escape(word)}</span>' for word, score in words
-    ) or "no word passes the test"
+    def listed_word(item: DriftWord) -> str:
+        nearby = "/".join(neighbour for neighbour, _count in item.neighbours)
+        counts = "".join(
+            f"; with {neighbour} {count}" for neighbour, count in item.neighbours
+        )
+        title = f"z = {item.z:.1f}; in {item.contexts} contexts{counts}"
+        shown = f"{item.word} ({nearby})" if nearby else item.word
+        return f'<span title="{html_escape(title)}">{html_escape(shown)}</span>'
+
+    listed = ", ".join(listed_word(item) for item in words) or "no word passes the test"
     passages = "".join(
         f'<div class="geometryEndpoint"><p>{_render_example(example)}</p></div>'
         for example in examples
@@ -565,7 +584,7 @@ def _render_drift_end(
         '<div class="geometryExampleCard">'
         f'<strong><span class="communityDot" style="background: {color}"></span>'
         f"{html_escape(label)}</strong>"
-        f"<p><strong>Typical context words:</strong> {listed}</p>"
+        f"<p><strong>Typical context words</strong> (with their usual neighbours): {listed}</p>"
         f"{passages}</div>"
     )
 

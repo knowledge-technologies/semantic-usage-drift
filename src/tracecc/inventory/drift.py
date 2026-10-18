@@ -42,6 +42,8 @@ from tracecc.inventory.model import (
     DRIFT_EXAMPLES,
     DRIFT_MAX_AXES,
     DRIFT_MIN_SENSE_OCCURRENCES,
+    DRIFT_NEIGHBOUR_CONTEXTS,
+    DRIFT_NEIGHBOURS,
     DRIFT_POLE_MAX,
     DRIFT_POLE_SHARE,
     DRIFT_SPANS,
@@ -52,13 +54,16 @@ from tracecc.inventory.model import (
     Drift,
     DriftAxis,
     DriftPath,
+    DriftWord,
 )
 from tracecc.matcher import WORD_TOKEN_PATTERN
 from tracecc.report_data import occurrence_context_examples
 
-PLUS_END = "+ end"
-MINUS_END = "- end"
-END_COLORS = ("#c2410c", "#2563eb")
+# The ends of an axis are named by their colors in every chart and list: the
+# "+" end, toward which later spans lie, orange; the "-" end blue.
+PLUS_END = "Orange"
+MINUS_END = "Blue"
+END_COLORS = ("#ea580c", "#2563eb")
 ALL_OCCURRENCES = "All occurrences"
 # Fewest occurrences for which drift is estimated, and shortest context word.
 MIN_DRIFT_OCCURRENCES = 200
@@ -278,13 +283,18 @@ def _drift_axis(
         context_words=context_words,
         show_fields=show_fields,
     )
+    plus_tokens = _context_tokens(frame, plus, contexts)
+    minus_tokens = _context_tokens(frame, minus, contexts)
     plus_words, minus_words = _end_words(
-        _context_words(frame, plus, contexts), _context_words(frame, minus, contexts)
+        [_kept(parts) for parts in plus_tokens], [_kept(parts) for parts in minus_tokens]
     )
 
     def examples(rows: np.ndarray, sign: float) -> tuple[CommunityExample, ...]:
+        # The farthest occurrences, one per document.
+        documents = frame["document_id"].iloc[rows].to_numpy()
+        first = rows[np.sort(np.unique(documents, return_index=True)[1])][:DRIFT_EXAMPLES]
         return tuple(_community_examples(
-            frame.iloc[rows[:DRIFT_EXAMPLES]], sign * direction, context_examples=contexts,
+            frame.iloc[first], sign * direction, context_examples=contexts,
             fallback_term=concept_id,
         ))
 
@@ -295,15 +305,16 @@ def _drift_axis(
         span_means=tuple(round(float(value), 4) for value in span_means),
         mix=mix,
         change_points=change_points,
-        words=(plus_words, minus_words),
+        words=(_with_neighbours(plus_words, plus_tokens),
+               _with_neighbours(minus_words, minus_tokens)),
         examples=(examples(plus, 1.0), examples(minus, -1.0)),
     )
 
 
-def _context_words(
+def _context_tokens(
     frame: pd.DataFrame, rows: np.ndarray, contexts: dict[str, dict[str, object]],
-) -> list[set[str]]:
-    """The distinct context words of each occurrence, without the occurrence itself."""
+) -> list[tuple[list[str], ...]]:
+    """Each occurrence's casefolded context words before and after it, without it."""
     result = []
     for occurrence_id in frame["occurrence_id"].iloc[rows]:
         loaded = contexts.get(str(occurrence_id))
@@ -311,13 +322,50 @@ def _context_words(
             continue
         text = str(loaded["context_text"])
         start, end = loaded.get("highlight_start"), loaded.get("highlight_end")
-        if isinstance(start, int) and isinstance(end, int):
-            text = f"{text[:start]} {text[end:]}"
-        result.append({
-            word for word in (token.casefold() for token in WORD_TOKEN_PATTERN.findall(text))
-            if len(word) >= MIN_WORD_LENGTH and not word.isdigit()
-        })
+        parts = (text[:start], text[end:]) if isinstance(start, int) and isinstance(end, int) \
+            else (text,)
+        result.append(tuple(
+            [token.casefold() for token in WORD_TOKEN_PATTERN.findall(part)] for part in parts
+        ))
     return result
+
+
+def _counted(word: str) -> bool:
+    return len(word) >= MIN_WORD_LENGTH and not word.isdigit()
+
+
+def _kept(parts: tuple[list[str], ...]) -> set[str]:
+    """The distinct context words of one occurrence that are counted."""
+    return {word for part in parts for word in part if _counted(word)}
+
+
+def _with_neighbours(
+    words: tuple[tuple[str, float], ...], tokens: list[tuple[list[str], ...]],
+) -> tuple[DriftWord, ...]:
+    """Each typical word with the counted words most often right next to it at its end."""
+    result = []
+    for word, z in words:
+        neighbours: Counter[str] = Counter()
+        contexts = 0
+        for parts in tokens:
+            found = set()
+            for part in parts:
+                for index, token in enumerate(part):
+                    if token != word:
+                        continue
+                    found.update(
+                        part[other] for other in (index - 1, index + 1)
+                        if 0 <= other < len(part) and _counted(part[other])
+                        and part[other] != word
+                    )
+            if any(word in part for part in parts):
+                contexts += 1
+            neighbours.update(found)
+        result.append(DriftWord(word, z, contexts, tuple(
+            (neighbour, count) for neighbour, count in neighbours.most_common(DRIFT_NEIGHBOURS)
+            if count >= DRIFT_NEIGHBOUR_CONTEXTS
+        )))
+    return tuple(result)
 
 
 def _end_words(

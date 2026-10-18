@@ -321,11 +321,15 @@ contexts change: the occurrences' vectors, with each word form centered, are
 averaged over eight spans of about equal counts, and the principal axes of the
 variation between those averages are kept while their variance and spread
 pass a permutation test that moves whole units between spans (at most two).
-Each axis is oriented so
-that later spans lie toward its + end, charted as each bin's share of
-occurrences past the median toward that end, with change points, and described
-by the context words most typical of each end (log-odds z-scores) and by
-passages. Both come from the occurrences farthest toward an end relative to
+Each axis has a Blue (-) and an
+Orange (+) side, oriented so that later spans lie toward Orange (the names stay
+the same whatever the axis's shape over time). It is charted as stacked
+bars, each bin's occurrences on the orange and the blue side of the median,
+with change points, and described
+by the context words most typical of each end (log-odds z-scores; at most
+eight, each with up to three words often right next to it, as in "glas
+(svobode/naroda)", since a few short phrases say more than a long list of single
+words) and by six passages from different documents. Both come from the occurrences farthest toward an end relative to
 their own bin, so that spelling, OCR and the periodicals of a period do not
 describe the axis. A chart below the sense mix follows the span averages of
 all occurrences and of each sense on the axes (Axis 1 across and Axis 2 up, or

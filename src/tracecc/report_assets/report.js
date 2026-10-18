@@ -107,7 +107,9 @@
   // Shares of the shown senses per bin, stacked to 100%, with the number of
   // shown occurrences sampled per bin as a dashed line on the right axis. The
   // word mix draws the same chart over words, all always shown.
-  const senseMixChart = (container, data, title = "Sense mix") => {
+  // ``bars`` draws one stacked bar per bin instead of areas, faint where a bin
+  // has fewer than data.minShareSamples sampled occurrences.
+  const senseMixChart = (container, data, title = "Sense mix", bars = false) => {
     const height = 380;
     const margin = {top: 30, right: 70, bottom: 70, left: 62};
     const scale = binScale(data, margin);
@@ -176,11 +178,15 @@
       const totals = source.map((row) => keys.reduce((sum, key) => sum + row[key], 0));
       current = {series, totals};
       const transition = svg.transition().duration(300);
-      if (data.categorical) {
+      if (data.categorical || bars) {
+        const barWidth = data.categorical ? scale.x.bandwidth()
+          : Math.max(1, (scale.center(1) - scale.center(0)) * 0.8);
+        const left = (i) => data.categorical ? scale.x(i) : scale.center(i) - barWidth / 2;
         layer.selectAll("g").data(series, (s) => s.key).join("g")
           .attr("fill", (s) => data.senses[s.key].color)
           .selectAll("rect").data((s) => s.map((point, i) => ({point, i})))
-          .join("rect").attr("x", (d) => scale.x(d.i)).attr("width", scale.x.bandwidth())
+          .join("rect").attr("x", (d) => left(d.i)).attr("width", barWidth)
+          .attr("fill-opacity", (d) => totals[d.i] < data.minShareSamples ? 0.3 : 1)
           .transition(transition)
           .attr("y", (d) => y(d.point[1])).attr("height", (d) => y(d.point[0]) - y(d.point[1]));
       } else {
@@ -478,8 +484,20 @@
     }
     svg.append("text").attr("x", (margin.left + width - margin.right) / 2)
       .attr("y", height - 8).attr("text-anchor", "middle").attr("class", "chartLabel")
-      .text(data.twoAxes ? "Axis 1 (+ = later)" : "Span");
-    sideLabel(svg, data.twoAxes ? "Axis 2" : "Axis 1 (+ = later)", 16, height, margin, -90);
+      .text(data.twoAxes ? "Axis 1" : "Span");
+    sideLabel(svg, data.twoAxes ? "Axis 2" : "Axis 1", 16, height, margin, -90);
+    // Each axis's ends in their colors: the minus end low or left, the plus end
+    // high or right.
+    const [minus, plus] = data.ends;
+    const endLabel = (end, x0, y0, anchor, angle = 0) => svg.append("text")
+      .attr("class", "geometryLabel").attr("fill", end.color).attr("text-anchor", anchor)
+      .attr("transform", `translate(${x0},${y0}) rotate(${angle})`).text(end.label);
+    if (data.twoAxes) {
+      endLabel(minus, margin.left, height - 8, "start");
+      endLabel(plus, width - margin.right, height - 8, "end");
+    }
+    endLabel(minus, 30, height - margin.bottom, "start", -90);
+    endLabel(plus, 30, margin.top, "end", -90);
     const marker = svg.append("defs").append("marker").attr("id",
       `arrow-${Math.random().toString(36).slice(2)}`).attr("viewBox", "0 0 10 10")
       .attr("refX", 9).attr("refY", 5).attr("markerWidth", 7).attr("markerHeight", 7)
@@ -569,8 +587,11 @@
     const data = JSON.parse(mix.dataset.senseMix);
     const frequency = section.querySelector(".frequencyChart");
     if (frequency) frequencyChart(frequency, JSON.parse(frequency.dataset.frequency));
-    section.querySelectorAll(".driftTrend").forEach((drift) =>
-      senseTrendChart(drift, JSON.parse(drift.dataset.drift), 0));
+    section.querySelectorAll(".driftTrend").forEach((drift) => {
+      const driftData = JSON.parse(drift.dataset.drift);
+      senseMixChart(drift, driftData, driftData.title, true)(
+        new Set(driftData.senses.map((end) => end.label)));
+    });
     const words = section.querySelector(".wordMix");
     if (words) {
       const wordData = JSON.parse(words.dataset.wordMix);

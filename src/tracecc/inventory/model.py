@@ -228,8 +228,22 @@ class DriftAxis:
     span_means: tuple[float, ...]
     mix: SenseMix
     change_points: ChangePoints | None
-    words: tuple[tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]]
+    words: tuple[tuple[DriftWord, ...], tuple[DriftWord, ...]]
     examples: tuple[tuple[CommunityExample, ...], tuple[CommunityExample, ...]]
+
+
+@dataclass(frozen=True)
+class DriftWord:
+    """A context word typical of one end of a drift axis, with its usual neighbours.
+
+    ``z`` is its log-odds z-score, ``contexts`` the end's contexts it occurs in,
+    and ``neighbours`` the words next to it most often there, with their counts.
+    """
+
+    word: str
+    z: float
+    contexts: int
+    neighbours: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -331,8 +345,12 @@ DRIFT_SPANS = 8
 DRIFT_MAX_AXES = 2
 DRIFT_POLE_SHARE = 0.1
 DRIFT_POLE_MAX = 1500
-DRIFT_WORDS = 15
-DRIFT_EXAMPLES = 3
+DRIFT_WORDS = 8
+DRIFT_EXAMPLES = 6
+# A typical word shows up to this many neighbours, each next to it in at least
+# DRIFT_NEIGHBOUR_CONTEXTS of the end's contexts.
+DRIFT_NEIGHBOURS = 3
+DRIFT_NEIGHBOUR_CONTEXTS = 3
 # A sense's drift path skips spans with fewer of its occurrences than this.
 DRIFT_MIN_SENSE_OCCURRENCES = 25
 # A frequency change point must change the rate by at least this factor.
