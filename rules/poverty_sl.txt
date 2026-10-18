@@ -51,26 +51,26 @@
 
 # --- The poor as people -------------------------------------------------------
 # revež (808)
-+revež*:concept=poor_people
++revež*:concept=poor_people,word=revež
 # siromak (358)
-+siromak*:concept=poor_people
++siromak*:concept=poor_people,word=siromak
 # ubožec, ubožica (about 130)
 +ubožec:concept=poor_people,word=ubožec
 +ubožc*:concept=poor_people,word=ubožec
-+ubožic*:concept=poor_people
++ubožic*:concept=poor_people,word=ubožica
 # ubožček, "poor fellow" (about 20)
 +ubožček*:concept=poor_people,word=ubožček
 +ubožčk*:concept=poor_people,word=ubožček
 +ubožčik*:concept=poor_people,word=ubožček
 # berač, beračiti, beraški, beraštvo (771)
-+berač*:concept=poor_people
-+beraš*:concept=poor_people
++berač*:concept=poor_people,word=berač
++beraš*:concept=poor_people,word=berač
 
 # --- Poor as a description ----------------------------------------------------
 # reven, revni, revnejši, revnost (1002)
-+revn*:concept=poor_description
++revn*:concept=poor_description,word=reven
 # ubog, ubogi (about 2390); forms of ubogati "to obey" are denied
-+ubog*:concept=poor_description
++ubog*:concept=poor_description,word=ubog
 -ubogat*:concept=poor_description
 -ubogal*:concept=poor_description
 -ubogaj*:concept=poor_description
@@ -89,27 +89,27 @@
 +ubožen:concept=poor_relief,word=ubožen
 +ubožn*:concept=poor_relief,word=ubožen
 # miloščina, alms (128)
-+miloščin*:concept=poor_relief
++miloščin*:concept=poor_relief,word=miloščina
 
 # --- Charity (kept apart: mostly benefit concerts and charitable institutions)
 # dobrodelnost, dobrodelni (477)
-+dobrodel*:concept=charity
++dobrodel*:concept=charity,word=dobrodelnost
 
 # --- Economic hardship --------------------------------------------------------
 # pomanjkanje (980) is a word concept below: it is mostly "lack of" teachers,
 # appetite, fodder or loyalty, and swamped this group.
 # brezposelnost, brezposelni (142)
-+brezposel*:concept=economic_hardship
++brezposel*:concept=economic_hardship,word=brezposelnost
 # životarjenje (95) is a word concept below: it is mostly figurative
 # ("zadruge so životarile").
 # gmotne razmere, gmotna stiska, gmotni položaj (107); gmoten alone is too broad
-+gmotn* razmer*:concept=economic_hardship
-+gmotn* stisk*:concept=economic_hardship
-+gmotn* položaj*:concept=economic_hardship
++gmotn* razmer*:concept=economic_hardship,word=gmotne razmere
++gmotn* stisk*:concept=economic_hardship,word=gmotna stiska
++gmotn* položaj*:concept=economic_hardship,word=gmotni položaj
 # nepreskrbljen (49)
-+nepreskrb*:concept=economic_hardship
++nepreskrb*:concept=economic_hardship,word=nepreskrbljen
 # draginja, cost of living (509)
-+draginj*:concept=economic_hardship
++draginj*:concept=economic_hardship,word=draginja
 # ubožati, "to become poor" (about 25)
 +ubožal*:concept=economic_hardship,word=ubožati
 +ubožan*:concept=economic_hardship,word=ubožati
@@ -118,9 +118,9 @@
 
 # --- The labour question ------------------------------------------------------
 # delavski razred (7), proletariat (147), stanovanjsko vprašanje (20)
-+delavsk* razred*:concept=labour_question
-+proletar*:concept=labour_question
-+stanovanjsk* vprašanj*:concept=labour_question
++delavsk* razred*:concept=labour_question,word=delavski razred
++proletar*:concept=labour_question,word=proletariat
++stanovanjsk* vprašanj*:concept=labour_question,word=stanovanjsko vprašanje
 
 # --- Disability (kept apart: more about disability than poverty) -------------
 # invalid, invalidski (166). Not names: the Russian army newspaper "Russkij
@@ -130,7 +130,7 @@
 # The title is capitalized, often quoted („Invalid"), and follows a Russian
 # adjective, its abbreviation (Rus., Russ., R.; their dot is no sentence end) or a
 # word for newspaper; lowercase "ruski invalidi" are soldiers.
-+invalid*:concept=disability
++invalid*:concept=disability,word=invalid
 -Invalid*:concept=disability,case=sensitive,context=Rus*|rus*|Russ*|Rus.|Russ.|Rusk.|rusk.|R.|Buski|Euski|časnik*|Časnik*|časopis*|Časopis*|list|organ,window=2
 # A lowercase title ("Ruskega invalida") follows a capitalized Russian adjective.
 -invalid*:concept=disability,case=sensitive,context=Rus*|Russ*|Rus.|Russ.|Rusk.,window=1
@@ -166,8 +166,8 @@
 +životar*:concept=word_zivotarjenje
 
 # berač (771)
-+berač*:concept=word_berac
-+beraš*:concept=word_berac
++berač*:concept=word_berac,word=berač
++beraš*:concept=word_berac,word=berač
 
 # ubožen, ubožni, ubožnica, ubožec (about 680)
 +ubož*:concept=word_ubozen

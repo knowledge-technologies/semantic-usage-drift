@@ -23,101 +23,101 @@
 # --- Poverty as a measured risk ----------------------------------------------
 # The statistical and EU policy framing: tveganje revščine (440), prag
 # (tveganja) revščine (560), pod pragom revščine, socialna izključenost (260).
-+tveganj* revščin*:concept=poverty_risk
-+prag* revščin*:concept=poverty_risk
-+prag* tveganja revščin*:concept=poverty_risk
-+socialn* izključenost*:concept=poverty_risk
++tveganj* revščin*:concept=poverty_risk,word=tveganje revščine
++prag* revščin*:concept=poverty_risk,word=prag revščine
++prag* tveganja revščin*:concept=poverty_risk,word=prag tveganja revščine
++socialn* izključenost*:concept=poverty_risk,word=socialna izključenost
 
 # --- Hardship ------------------------------------------------------------------
 # socialna stiska (655), finančna stiska (210), materialna stiska (114),
 # materialna prikrajšanost (22). Gmotna stiska stays in economic_hardship.
-+socialn* stisk*:concept=material_hardship
-+finančn* stisk*:concept=material_hardship
-+materialn* stisk*:concept=material_hardship
-+denarn* stisk*:concept=material_hardship
-+eksistenčn* stisk*:concept=material_hardship
-+materialn* prikrajšan*:concept=material_hardship
++socialn* stisk*:concept=material_hardship,word=socialna stiska
++finančn* stisk*:concept=material_hardship,word=finančna stiska
++materialn* stisk*:concept=material_hardship,word=materialna stiska
++denarn* stisk*:concept=material_hardship,word=denarna stiska
++eksistenčn* stisk*:concept=material_hardship,word=eksistenčna stiska
++materialn* prikrajšan*:concept=material_hardship,word=materialna prikrajšanost
 
 # --- Vulnerable people ----------------------------------------------------------
 # socialno ogroženi (1,000), ranljive skupine (560), socialno šibki (420),
 # socialno izključeni (120), materialno ogroženi (54), and benefit recipients.
-+socialno ogrožen*:concept=vulnerable_people
-+socialno šibk*:concept=vulnerable_people
-+socialno izključen*:concept=vulnerable_people
-+materialno ogrožen*:concept=vulnerable_people
-+ranljiv* skupin*:concept=vulnerable_people
-+prejemnik* socialne pomoči:concept=vulnerable_people
-+prejemnik* denarne socialne pomoči:concept=vulnerable_people
++socialno ogrožen*:concept=vulnerable_people,word=socialno ogroženi
++socialno šibk*:concept=vulnerable_people,word=socialno šibki
++socialno izključen*:concept=vulnerable_people,word=socialno izključeni
++materialno ogrožen*:concept=vulnerable_people,word=materialno ogroženi
++ranljiv* skupin*:concept=vulnerable_people,word=ranljive skupine
++prejemnik* socialne pomoči:concept=vulnerable_people,word=prejemniki socialne pomoči
++prejemnik* denarne socialne pomoči:concept=vulnerable_people,word=prejemniki denarne socialne pomoči
 
 # --- Social assistance ------------------------------------------------------------
 # socialna pomoč (5,100), denarna socialna pomoč (2,800), otroški dodatek
 # (2,250), varstveni dodatek (1,900), socialni transferji (1,200), izredna
 # denarna pomoč (310), subvencija najemnine (180). Pomočni* (pomočnik,
 # pomočnica: "assistant") is denied.
-+socialn* pomoč*:concept=social_assistance
-+denarn* socialn* pomoč*:concept=social_assistance
-+izredn* denarn* pomoč*:concept=social_assistance
++socialn* pomoč*:concept=social_assistance,word=socialna pomoč
++denarn* socialn* pomoč*:concept=social_assistance,word=denarna socialna pomoč
++izredn* denarn* pomoč*:concept=social_assistance,word=izredna denarna pomoč
 -socialn* pomočni*:concept=social_assistance
 -denarn* socialn* pomočni*:concept=social_assistance
 -izredn* denarn* pomočni*:concept=social_assistance
-+varstven* dodat{ek,ka,ku,kom,ki,kov,kih}:concept=social_assistance
-+otrošk* dodat{ek,ka,ku,kom,ki,kov,kih}:concept=social_assistance
-+socialn* transfer*:concept=social_assistance
-+subvencij* najemnin*:concept=social_assistance
++varstven* dodat{ek,ka,ku,kom,ki,kov,kih}:concept=social_assistance,word=varstveni dodatek
++otrošk* dodat{ek,ka,ku,kom,ki,kov,kih}:concept=social_assistance,word=otroški dodatek
++socialn* transfer*:concept=social_assistance,word=socialni transferji
++subvencij* najemnin*:concept=social_assistance,word=subvencija najemnine
 
 # --- Social services ----------------------------------------------------------------
 # center za socialno delo (16,000), CSD (9,300), socialni delavec (5,300),
 # socialno varstvo (1,800), socialna služba (580). See the caveat above.
 # Delav* is listed by its forms, since it would also match delavnica.
-+cent* za socialno delo:concept=social_services
-+CSD{,-ja,-ju,-jem,-ji,-jev,-jih,-je}:concept=social_services,case=sensitive
-+socialn* delav{ec,ca,cu,cem,ci,cev,cih,cema,ka,ke,ki,ko,k,kam,kah,kami}:concept=social_services
-+socialn* služb*:concept=social_services
-+socialn* varstv*:concept=social_services
++cent* za socialno delo:concept=social_services,word=center za socialno delo
++CSD{,-ja,-ju,-jem,-ji,-jev,-jih,-je}:concept=social_services,case=sensitive,word=CSD
++socialn* delav{ec,ca,cu,cem,ci,cev,cih,cema,ka,ke,ki,ko,k,kam,kah,kami}:concept=social_services,word=socialni delavec
++socialn* služb*:concept=social_services,word=socialna služba
++socialn* varstv*:concept=social_services,word=socialno varstvo
 
 # --- Homelessness -------------------------------------------------------------------
 # brezdom* (3,650), deložacija (840), brez strehe nad glavo (250).
-+brezdom*:concept=homelessness
-+deložacij*:concept=homelessness
-+deložir*:concept=homelessness
-+brez strehe nad glavo:concept=homelessness
++brezdom*:concept=homelessness,word=brezdomec
++deložacij*:concept=homelessness,word=deložacija
++deložir*:concept=homelessness,word=deložirati
++brez strehe nad glavo:concept=homelessness,word=brez strehe nad glavo
 
 # --- Humanitarian aid ----------------------------------------------------------------
 # Karitas (2,300), Rdeči križ (2,200), humanitarne organizacije (840),
 # ljudska or javna kuhinja (470), paketi hrane (200), humanitarna pomoč (160),
 # banka hrane (15). Dobrodel* stays in charity.
-+karitas*:concept=humanitarian_aid
-+rdeč* križ*:concept=humanitarian_aid
-+humanitarn* organizacij*:concept=humanitarian_aid
-+humanitarn* pomoč*:concept=humanitarian_aid
++karitas*:concept=humanitarian_aid,word=Karitas
++rdeč* križ*:concept=humanitarian_aid,word=Rdeči križ
++humanitarn* organizacij*:concept=humanitarian_aid,word=humanitarna organizacija
++humanitarn* pomoč*:concept=humanitarian_aid,word=humanitarna pomoč
 -humanitarn* pomočni*:concept=humanitarian_aid
-+paket* hrane:concept=humanitarian_aid
-+paket* s hrano:concept=humanitarian_aid
-+ljudsk* kuhinj*:concept=humanitarian_aid
-+javn* kuhinj*:concept=humanitarian_aid
-+bank* hrane:concept=humanitarian_aid
++paket* hrane:concept=humanitarian_aid,word=paket hrane
++paket* s hrano:concept=humanitarian_aid,word=paket hrane
++ljudsk* kuhinj*:concept=humanitarian_aid,word=ljudska kuhinja
++javn* kuhinj*:concept=humanitarian_aid,word=javna kuhinja
++bank* hrane:concept=humanitarian_aid,word=banka hrane
 
 # --- Low income -------------------------------------------------------------------------
 # minimalna plača (1,050), nizke pokojnine (220), nizki dohodki (180), the
 # working poor (84). Plača is listed by its forms, since plač* would also match
 # plačilo ("payment").
-+minimaln* plač{a,e,i,o,ah,am,ami}:concept=low_income
-+nizk* plač{a,e,i,o,ah,am,ami}:concept=low_income
-+nizk* dohod*:concept=low_income
-+nizk* pokojnin*:concept=low_income
-+revn* zaposlen*:concept=low_income
-+zaposlen* revn*:concept=low_income
++minimaln* plač{a,e,i,o,ah,am,ami}:concept=low_income,word=minimalna plača
++nizk* plač{a,e,i,o,ah,am,ami}:concept=low_income,word=nizka plača
++nizk* dohod*:concept=low_income,word=nizki dohodki
++nizk* pokojnin*:concept=low_income,word=nizka pokojnina
++revn* zaposlen*:concept=low_income,word=revni zaposleni
++zaposlen* revn*:concept=low_income,word=revni zaposleni
 
 # --- Debt ------------------------------------------------------------------------------------
 # izvršba (1,230), zadolženost (230), osebni stečaj (180). Zadolžen alone also
 # means "in charge of", so only the noun and prezadolžen* are listed.
-+zadolženost*:concept=debt
-+prezadolžen*:concept=debt
-+izvršb*:concept=debt
-+osebn* stečaj*:concept=debt
++zadolženost*:concept=debt,word=zadolženost
++prezadolžen*:concept=debt,word=prezadolženost
++izvršb*:concept=debt,word=izvršba
++osebn* stečaj*:concept=debt,word=osebni stečaj
 
 # --- Single parents ---------------------------------------------------------------------
 # samohranilke (380), enostarševske družine (285), samske matere (8).
-+samohranil*:concept=single_parents
-+enostaršev*:concept=single_parents
-+samsk* mater*:concept=single_parents
++samohranil*:concept=single_parents,word=samohranilec
++enostaršev*:concept=single_parents,word=enostarševska družina
++samsk* mater*:concept=single_parents,word=samska mati
