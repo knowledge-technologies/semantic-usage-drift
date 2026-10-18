@@ -143,6 +143,26 @@ class EventBin:
 
 
 @dataclass(frozen=True)
+class Episode:
+    """A run of bins whose mix differs from the bins before it and after it.
+
+    ``first`` and ``last`` are bin indices; ``shift`` and ``shift_low`` compare
+    the run with the equally long stretches just before and after it (outside
+    other episodes), and ``senses`` list the change from those to the run.
+    ``support`` is the share of bootstrap resamples whose best run overlaps
+    this one by at least half.
+    """
+
+    first: int
+    last: int
+    shift: float
+    shift_low: float
+    senses: tuple[SenseShift, ...]
+    support: float
+    samples: int
+
+
+@dataclass(frozen=True)
 class SenseChangePoints:
     """Periods of one sense's share, by the same method as the sense mix.
 
@@ -154,6 +174,7 @@ class SenseChangePoints:
     periods: tuple[tuple[int, int], ...]
     breakpoints: tuple[Breakpoint, ...]
     events: tuple[EventBin, ...]
+    episodes: tuple[Episode, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -172,6 +193,7 @@ class ChangePoints:
     penalty: float
     senses: tuple[SenseChangePoints, ...] = ()
     sense_penalty: float = 0.0
+    episodes: tuple[Episode, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -333,6 +355,8 @@ CHANGE_LEVEL = 0.05
 CHANGE_MIN_SHIFT = 0.15
 CHANGE_MIN_PERIOD_BINS = 3
 CHANGE_PERMUTATIONS = 200
+# At most this many episodes (runs of bins unlike the bins on both sides) per series.
+CHANGE_MAX_EPISODES = 3
 # A single sense's change point must change its share by at least this
 # Cohen's h (|2 asin sqrt p1 - 2 asin sqrt p2|; 0.2 is "small"), which weighs a
 # change in a rare sense more than the same change in a common one.

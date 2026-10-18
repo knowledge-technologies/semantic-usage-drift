@@ -286,13 +286,21 @@ and a binomial (Wilson) interval, so that a bin with a single unit does not
 look certain.
 
 On a date axis or in corpus order, each concept also gets change points:
-periods within which its sense mix is stable, the breakpoints that start them
-and event bins that stand out from the two bins on each side. A
+periods within which its sense mix is stable, the breakpoints that start them,
+episodes and event bins. An episode is a change that returns, as in the
+"epidemic" change-point model (Levin and Kline 1985): a run of at least three
+bins unlike the equally long stretches just before and after it, which are
+closer to each other than to the run, and which no single bin of the run
+carries alone; up to three per series, by the same tests as a breakpoint,
+calibrated on the same search. An event bin is the one-bin case, against the
+two bins on each side. Both are left out of the periods, so that breakpoints
+mark lasting changes. A
 breakpoint must pass a permutation test of the bins between units and shift
 at least 15% of the usage at its lower bootstrap bound, since the observed
 shift between small samples is inflated by noise; periods span at least three
 bins; bootstrap resamples of units give each breakpoint its support and range. The
-breakpoints are drawn as dashed lines and the event bins as markers. Change
+breakpoints are drawn as dashed lines, episodes as shaded bands and the event
+bins as markers. Change
 points work best on fine bins (`1Y` for sPeriodika), since they choose the
 periods themselves. Each sense also gets its own change points, by the same
 method on its share against the rest of the concept, so that a change in a small

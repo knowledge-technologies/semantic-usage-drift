@@ -67,6 +67,29 @@ def test_a_one_bin_spike_is_an_event_not_a_period(spike: int) -> None:
     assert abs(found.events[0].shift - 0.6) < 0.1
 
 
+def test_a_change_that_returns_is_an_episode_not_two_breakpoints() -> None:
+    found = _detect([0.2] * 10 + [0.6] * 4 + [0.2] * 10)
+
+    assert found.breakpoints == ()
+    assert [(episode.first, episode.last) for episode in found.episodes] == [(10, 13)]
+    episode = found.episodes[0]
+    assert episode.shift_low >= 0.15 and episode.support >= 0.8
+    # Each sense sees the same episode, and nothing in it is an event bin.
+    assert [(e.first, e.last) for e in found.senses[0].episodes] == [(10, 13)]
+    assert not any(10 <= event.bin_index <= 13 for event in found.events)
+
+
+@pytest.mark.parametrize("shares", [
+    [0.2] * 10 + [0.6] * 14,  # a lasting step
+    [0.1] * 8 + [0.4] * 8 + [0.7] * 8,  # a staircase
+])
+def test_a_lasting_change_is_no_episode(shares: list[float]) -> None:
+    found = _detect(shares)
+
+    assert found.episodes == ()
+    assert found.breakpoints
+
+
 def test_category_axes_have_no_change_points() -> None:
     frame, labels, mix = _series([0.2, 0.6])
     axis = AnalysisAxis.numbered([0, 1], metadata_dtype="category")
@@ -242,3 +265,21 @@ def test_change_points_within_a_few_bins_are_one_moment() -> None:
     # A word's own breakpoint replaces the mix's largest changes.
     assert "beda ↑ (5% → 24%)" in html and "6% → 33%" not in html
     assert "1890" in html and "no breakpoint" in html
+
+
+def test_an_episode_is_a_row_that_says_it_returns() -> None:
+    from tracecc.inventory.model import ChangePoints, Episode, SenseChangePoints, SenseShift
+    from tracecc.inventory.rendering import _render_change_points
+
+    labels = tuple(str(year) for year in range(1900, 1915))
+    mix = SenseMix(labels, (("S1", "#111"), ("S2", "#222")), (), False, "Date")
+    whole = Episode(9, 11, 0.29, 0.28, (SenseShift("S1", 0.52, 0.24),), 1.0, 4000)
+    own = Episode(9, 11, 0.59, 0.55, (SenseShift("S1", 0.52, 0.24),), 1.0, 4000)
+    found = ChangePoints(((0, 14),), (), (), 0.0,
+                         senses=(SenseChangePoints("S1", (), (), (), (own,)),),
+                         episodes=(whole,))
+    html = _render_change_points(found, mix)
+
+    assert html.count('class="episodeRow"') == 1
+    assert "1909 to 1911, then back" in html and "S1 ↓ (52% → 24%)" in html
+    assert "1909 to 1911: shifts 29% (at least 28%)" in html

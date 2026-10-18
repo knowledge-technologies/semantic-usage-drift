@@ -33,6 +33,7 @@ from tracecc.inventory.model import (
     CommunityExample,
     Drift,
     DriftWord,
+    Episode,
     Frequency,
     SenseMix,
     SenseShift,
@@ -251,7 +252,7 @@ def _render_change_points(
         else:
             moments.append([entry])
 
-    rows = []
+    rows: list[tuple[int, str]] = []
     for moment in moments:
         years = sorted({bin_index for bin_index, _mix, _sense in moment})
         whole = [point for _bin, point, _sense in moment if point is not None]
@@ -268,13 +269,51 @@ def _render_change_points(
             f"{point.shift:.0%} (at least {point.shift_low:.0%})</span>"
             for point in whole
         ) or "no breakpoint"
-        rows.append(
+        rows.append((years[0], (
             "<tr>"
             f"<td>{html_escape(span(years[0], years[-1]))}</td>"
             f"<td>{', '.join(changed)}</td>"
             f"<td>{mixed}</td>"
             "</tr>"
-        )
+        )))
+    # Episodes, of the mix or of single senses, that overlap are one row.
+    spells = sorted(
+        [(episode.first, episode.last, episode, None) for episode in found.episodes]
+        + [(episode.first, episode.last, None, episode)
+           for sense in found.senses for episode in sense.episodes],
+        key=lambda entry: (entry[0], entry[2] is None),
+    )
+    grouped: list[list[tuple[int, int, Episode | None, Episode | None]]] = []
+    for entry in spells:
+        if grouped and entry[0] <= max(last for _first, last, _mix, _sense in grouped[-1]):
+            grouped[-1].append(entry)
+        else:
+            grouped.append([entry])
+    for group in grouped:
+        first = min(entry[0] for entry in group)
+        last = max(entry[1] for entry in group)
+        whole = [episode for _first, _last, episode, _sense in group if episode is not None]
+        own = [episode for _first, _last, _mix, episode in group if episode is not None]
+        changed = [
+            change(shift, f"{span(episode.first, episode.last)} against the same number of "
+                          f"bins on each side; h {episode.shift:.2f} (at least "
+                          f"{episode.shift_low:.2f}); support {episode.support:.0%}")
+            for episode in own for shift in episode.senses
+        ] or [change(shift) for episode in whole for shift in episode.senses]
+        mixed = "; ".join(
+            f'<span title="support {episode.support:.0%}">'
+            f"{html_escape(span(episode.first, episode.last))}: shifts {episode.shift:.0%} "
+            f"(at least {episode.shift_low:.0%})</span>"
+            for episode in whole
+        ) or "no episode"
+        rows.append((first, (
+            '<tr class="episodeRow">'
+            f"<td>{html_escape(span(first, last))}, then back</td>"
+            f"<td>{', '.join(changed)}</td>"
+            f"<td>{mixed}</td>"
+            "</tr>"
+        )))
+    rows = [row for _first, row in sorted(rows, key=lambda entry: entry[0])]
     events = sorted(
         [(event.bin_index, event.senses, f"whole mix {event.shift:.0%}")
          for event in found.events]
@@ -289,7 +328,12 @@ def _render_change_points(
     periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
     method = (
         f"A row is a moment: breakpoints of the whole {item} mix or of single {item}s "
-        f"within {CHANGE_MIN_PERIOD_BINS} bins of each other. Each {item}'s change is its "
+        f"within {CHANGE_MIN_PERIOD_BINS} bins of each other, or an episode (\"then back\"): "
+        f"a run of at least {CHANGE_MIN_PERIOD_BINS} bins unlike the equally long stretches "
+        "just before and after it, which are closer to each other than to the run, found by "
+        "the same tests and calibrated on the same search; it is a change that returns, and "
+        "is left out of the periods, so that breakpoints mark lasting changes. "
+        f"Each {item}'s change is its "
         f"own breakpoint (its share against the rest of the concept), or, where no {item} "
         f"has one, the largest changes at the mix's breakpoint; hover for its effect, range "
         f"and support. The whole mix is segmented into periods of at least "
@@ -387,6 +431,8 @@ def _render_frequency(frequency: Frequency | None) -> str:
             "xTitle": frequency.x_title,
             "breakpoints": [] if found is None else [p.bin_index for p in found.breakpoints],
             "events": [] if found is None else [e.bin_index for e in found.events],
+            "episodes": [] if found is None
+            else [[episode.first, episode.last] for episode in found.episodes],
         }),
         f'<p class="plotCaption">{html_escape(caption)}</p>',
         "</div>",
@@ -406,6 +452,12 @@ def _render_frequency(frequency: Frequency | None) -> str:
             f"x{math.exp(event.shift_low):.2f}): {rates(event.senses)} per million words"
             for event in found.events
         ]
+        episodes = [
+            f"{html_escape(span(episode.first, episode.last))}, then back "
+            f"(x{math.exp(episode.shift):.2f}, at least x{math.exp(episode.shift_low):.2f}): "
+            f"{rates(episode.senses)} per million words"
+            for episode in found.episodes
+        ]
         periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
         test = (
             "Periods of a stable rate, by the same method as the sense mix on two columns "
@@ -414,7 +466,10 @@ def _render_frequency(frequency: Frequency | None) -> str:
             f"lower {CHANGE_LEVEL:.0%} bootstrap bound, given in brackets, and pass a "
             f"permutation test at {CHANGE_LEVEL:.0%} that places each resampling unit's "
             "occurrences in a random bin in proportion to the bins' words. The bootstrap "
-            "keeps the words fixed."
+            "keeps the words fixed. An episode is a run of at least "
+            f"{CHANGE_MIN_PERIOD_BINS} bins whose rate differs from the equally long "
+            "stretches just before and after it, which are closer to each other than to the "
+            "run, by the same tests; it is left out of the periods."
         )
         parts += [
             '<div class="changePoints frequencyChanges">',
@@ -424,6 +479,10 @@ def _render_frequency(frequency: Frequency | None) -> str:
                 "<th>Range, support</th><th>Rate ratio</th><th>Per million words</th>"
                 f"</tr></thead><tbody>{''.join(rows)}</tbody></table>"
                 if rows else "<p>No breakpoint passes both tests.</p>"
+            ),
+            (
+                "<p><strong>Episodes:</strong> " + "; ".join(episodes) + "</p>"
+                if episodes else ""
             ),
             (
                 "<p><strong>One-bin events:</strong> " + "; ".join(events) + "</p>"
@@ -489,6 +548,11 @@ def _render_drift(drift: Drift | None) -> str:
                 for point in found.breakpoints
             ) or "none"
         ) if found is not None else "none"
+        spells = "; ".join(
+            f"{html_escape(bins[episode.first])} to {html_escape(bins[episode.last])}, then "
+            f"back ({_end_share(episode.senses):s}, support {episode.support:.0%})"
+            for episode in (() if found is None else found.episodes)
+        )
         parts += [
             f"<h5>Axis {number}</h5>",
             '<div class="chipGrid">',
@@ -502,6 +566,7 @@ def _render_drift(drift: Drift | None) -> str:
             f'<p class="plotCaption"><strong>Span averages (SD):</strong> {averages}</p>',
             _chart_data("driftTrend", "data-drift", data),
             f"<p><strong>Breakpoints:</strong> {breaks}</p>",
+            f"<p><strong>Episodes:</strong> {spells}</p>" if spells else "",
             '<div class="geometryExamplesGrid">',
             # The earlier (-) end first, so the cards read in axis order.
             *(
@@ -619,10 +684,13 @@ def _mix_data(mix: SenseMix, change_points: ChangePoints | None) -> dict[str, ob
         else [point.bin_index for point in change_points.breakpoints],
         "events": [] if change_points is None
         else [event.bin_index for event in change_points.events],
+        "episodes": [] if change_points is None
+        else [[episode.first, episode.last] for episode in change_points.episodes],
         "senseChanges": {} if change_points is None else {
             sense.sense: {
                 "breakpoints": [point.bin_index for point in sense.breakpoints],
                 "events": [event.bin_index for event in sense.events],
+                "episodes": [[episode.first, episode.last] for episode in sense.episodes],
             }
             for sense in change_points.senses
         },

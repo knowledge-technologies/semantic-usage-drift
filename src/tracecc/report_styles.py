@@ -90,6 +90,8 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
   text-align: left; vertical-align: top; }
 .chartBreak { stroke: #111827; stroke-width: 1.2; stroke-dasharray: 4 3; }
 .chartEvent { fill: #111827; }
+.chartEpisode { fill: #111827; fill-opacity: 0.07; }
+.chartEpisodeBar { fill: none; stroke: #111827; stroke-width: 1.6; }
 .chartBand { fill-opacity: 0.08; }
 .geometryLabel { font-size: 11px; font-weight: 600; }
 .chartSvg { display: block; width: 100%; height: auto; border: 1px solid var(--line);

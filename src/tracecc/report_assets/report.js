@@ -86,21 +86,34 @@
       });
   };
 
-  // Change points: a dashed line where a new period starts, and a marker
-  // over each event bin. The hover readout names both.
+  // Change points: a dashed line where a new period starts, a marker over
+  // each event bin, and a shaded band over each episode. The hover readout
+  // names them.
   const drawChanges = (svg, data, scale, height, margin) => {
     if (data.categorical) return;
     const layer = svg.append("g").attr("pointer-events", "none");
+    layer.selectAll("rect").data(data.episodes || []).join("rect").attr("class", "chartEpisode")
+      .attr("x", ([first]) => scale.x(first - 0.5))
+      .attr("width", ([first, last]) => scale.x(last + 0.5) - scale.x(first - 0.5))
+      .attr("y", margin.top).attr("height", height - margin.top - margin.bottom);
+    // A bracket over the plot, since the band is faint on stacked charts.
+    layer.selectAll("path.chartEpisodeBar").data(data.episodes || []).join("path")
+      .attr("class", "chartEpisodeBar").attr("d", ([first, last]) => {
+        const [x0, x1, y] = [scale.x(first - 0.5) + 1, scale.x(last + 0.5) - 1, margin.top - 4];
+        return `M${x0},${y + 4}V${y}H${x1}V${y + 4}`;
+      });
     layer.selectAll("line").data(data.breakpoints).join("line").attr("class", "chartBreak")
       .attr("x1", (i) => scale.x(i - 0.5)).attr("x2", (i) => scale.x(i - 0.5))
       .attr("y1", margin.top).attr("y2", height - margin.bottom);
-    layer.selectAll("path").data(data.events).join("path").attr("class", "chartEvent")
+    layer.selectAll("path.chartEvent").data(data.events).join("path").attr("class", "chartEvent")
       .attr("d", d3.symbol(d3.symbolTriangle, 30))
       .attr("transform", (i) => `translate(${scale.center(i)},${margin.top - 5}) rotate(180)`);
   };
   const changeNote = (data, i) =>
     (data.breakpoints.includes(i) ? '<div class="chartN">new period starts</div>' : "")
-    + (data.events.includes(i) ? '<div class="chartN">event bin</div>' : "");
+    + (data.events.includes(i) ? '<div class="chartN">event bin</div>' : "")
+    + ((data.episodes || []).some(([first, last]) => first <= i && i <= last)
+      ? '<div class="chartN">episode</div>' : "");
 
   const dot = (color) => `<span class="communityDot" style="background:${color}"></span>`;
 
@@ -280,7 +293,7 @@
     const band = data.low.length && !data.categorical;
     // The sense's own change points, not the mix's.
     const changes = {categorical: data.categorical,
-      ...(data.senseChanges[sense.label] || {breakpoints: [], events: []})};
+      ...(data.senseChanges[sense.label] || {breakpoints: [], events: [], episodes: []})};
     const top = d3.max([...solid, ...(band
       ? scale.bins.filter((i) => solid[i] !== null).map((i) => data.high[i][key]) : [])])
       ?? d3.max(shares);
