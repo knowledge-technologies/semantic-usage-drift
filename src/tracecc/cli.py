@@ -609,6 +609,7 @@ def write_sense_report(
         observed_concepts,
         prepare_report_inputs,
     )
+    from tracecc.report_rules import concept_rules_html, shared_rules_html
     from tracecc.resolution import (
         FormEvaluator,
         ResolutionError,
@@ -693,22 +694,24 @@ def write_sense_report(
             )
         )
         sections: list[str] = []
+        tabs: list[tuple[str, str]] = []
         overview_rows: list[str] = []
         top_score = max((inventory.change_score.score for inventory in inventories), default=0.0)
         for rank, inventory in enumerate(inventories, start=1):
-            anchor = f"concept-{rank}"
+            anchor = inventory.concept_id
             eligible = inventory.change_score.eligible
             pill_class = "pillEligible" if eligible else "pillIneligible"
             pill_text = "ranking eligible" if eligible else "not ranked"
             row_pill_text = "eligible" if eligible else "not ranked"
             band = score_band(inventory.change_score.score).capitalize()
             counted = "groups" if inventory.metadata_dtype == "category" else "occurrences"
+            tabs.append((anchor, f"{rank}. {inventory.concept_id}"))
             sections.append(
                 "\n".join(
                     [
-                        f'<details class="target" id="{anchor}" open>',
+                        f'<section class="tab target" id="{_html_escape(anchor)}">',
                         (
-                            "<summary>"
+                            '<header class="targetHeader">'
                             f'<span class="targetRank">{rank}</span>'
                             f"<h2>{_html_escape(inventory.concept_id)}</h2>"
                             '<span class="targetSummaryMeta">'
@@ -719,10 +722,13 @@ def write_sense_report(
                             f"{inventory.available_nodes:,} {counted}"
                             "</span>"
                             "</span>"
-                            "</summary>"
+                            "</header>"
+                        ),
+                        concept_rules_html(
+                            rule_set.rules, inventory.concept_id, inventory.rule_counts
                         ),
                         render_binned_sense_inventory_html(inventory),
-                        "</details>",
+                        "</section>",
                     ]
                 )
             )
@@ -733,7 +739,8 @@ def write_sense_report(
                         f'<td class="overviewRank">{rank}</td>',
                         (
                             "<td>"
-                            f'<a href="#{anchor}">{_html_escape(inventory.concept_id)}</a>'
+                            f'<a href="#{_html_escape(anchor)}">'
+                            f"{_html_escape(inventory.concept_id)}</a>"
                             "</td>"
                         ),
                         (
@@ -774,6 +781,8 @@ def write_sense_report(
                 ),
                 overview_rows=overview_rows,
                 sections=sections,
+                tabs=tabs,
+                shared_rules=shared_rules_html(rule_set.rules),
                 settings=summary,
                 categorical=inputs.metadata_dtype == "category",
             ),
@@ -889,9 +898,16 @@ def _sense_report_html(
     hero_meta: str,
     overview_rows: list[str],
     sections: list[str],
+    tabs: Sequence[tuple[str, str]] = (),
+    shared_rules: str = "",
     settings: Sequence[str] = (),
     categorical: bool = False,
 ) -> str:
+    """The report page: an overview tab and one tab per concept (``tabs``: id, label).
+
+    The report script shows the tab named by the URL's fragment, so each tab has
+    its own link; without a script every tab shows, one after another.
+    """
     from tracecc.report_styles import REPORT_CSS
 
     body = sections or [
@@ -940,8 +956,18 @@ def _sense_report_html(
             f"<p>{concept_count} concepts.</p>",
             f'<p class="heroMeta">{_html_escape(hero_meta)}</p>',
             "</header>",
+            '<nav class="tabs">',
+            '<a href="#overview">Overview</a>',
+            *(
+                f'<a href="#{_html_escape(anchor)}">{_html_escape(label)}</a>'
+                for anchor, label in tabs
+            ),
+            "</nav>",
+            '<section class="tab" id="overview">',
             _settings_html(settings),
             overview,
+            shared_rules,
+            "</section>",
             *body,
             "</main>",
             f"<script>{_report_asset('d3.v7.min.js')}</script>",

@@ -296,6 +296,11 @@ def test_sense_report_compares_groups_on_the_same_clusters(tmp_path) -> None:
     ]
     assert mixes
     assert page.count('<div class="changePoints">') == len(mixes)
+    # One tab per concept after the overview, each linked from the tab bar.
+    assert page.count('<section class="tab target" id="') == len(mixes)
+    assert '<a href="#overview">Overview</a>' in page
+    for concept in re.findall(r'<section class="tab target" id="([^"]*)"', page):
+        assert f'<a href="#{concept}">' in page
     frequencies = [
         json.loads(html_lib.unescape(value))
         for value in re.findall(r'data-frequency="([^"]*)"', page)

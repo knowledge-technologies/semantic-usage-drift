@@ -278,6 +278,8 @@ class BinnedSenseInventory:
     words: WordMix | None = None
     frequency: Frequency | None = None
     drift: Drift | None = None
+    # Sampled occurrences per admitting allow rule line: (source, line, count).
+    rule_counts: tuple[tuple[str, int, int], ...] = ()
 
 
 @dataclass(frozen=True)

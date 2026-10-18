@@ -38,9 +38,24 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .overviewOccurrences { color: var(--muted); font-variant-numeric: tabular-nums; }
 .target { margin: 0 0 18px; background: var(--panel); border: 1px solid var(--line);
   border-radius: 8px; scroll-margin-top: 16px; }
-.target > summary { display: flex; align-items: center; gap: 12px; padding: 14px 18px;
-  cursor: pointer; }
-.target > summary h2 { margin: 0; font-size: 25px; }
+.targetHeader { display: flex; align-items: center; gap: 12px; padding: 14px 18px; }
+.targetHeader h2 { margin: 0; font-size: 25px; }
+.tabs { position: sticky; top: 0; z-index: 5; display: flex; gap: 4px; margin: 0 0 20px;
+  padding: 8px 0; overflow-x: auto; background: var(--page);
+  border-bottom: 1px solid var(--line); }
+.tabs a { flex: none; padding: 6px 12px; border-radius: 6px; color: var(--accent-strong);
+  font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.tabs a:hover { background: var(--panel); }
+.tabs a.tabActive { background: var(--accent-strong); color: white; }
+.tab[hidden] { display: none; }
+.tab { scroll-margin-top: 64px; }
+.ruleList { margin: 0 18px 12px; }
+.ruleList > summary { cursor: pointer; color: var(--accent-strong); font-weight: 600; }
+.ruleList code { font-size: 13px; word-break: break-all; }
+.ruleComment { color: var(--muted); font-size: 12px; }
+.ruleDeny code { color: var(--baseline); }
+.ruleWhere, .ruleCount { color: var(--muted); font-size: 12px; white-space: nowrap;
+  font-variant-numeric: tabular-nums; }
 .targetRank { display: grid; flex: none; place-items: center; width: 30px; height: 30px;
   border: 1px solid var(--line); border-radius: 8px; background: var(--page);
   color: var(--accent-strong); font-size: 14px; font-weight: 700; }

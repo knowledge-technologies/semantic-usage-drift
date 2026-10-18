@@ -83,7 +83,12 @@ The core package lives under `src/tracecc`:
   `mix`, `frequency` and `drift` hold the steps below, `rendering` writes the HTML, `model` holds the
   shared data classes and constants, and `binned` assembles a concept's
   inventory. Leiden is igraph's CPM implementation. Each report is one
-  self-contained HTML file: a row of sense checkboxes per concept shows or hides
+  self-contained HTML file with an overview tab (settings, the ranked concepts
+  and the rules for all concepts) and one tab per concept, linked as
+  `report.html#concept`. A concept's tab opens with its rules as written in the
+  rules file, each with the comment above it and, for allow rules, the sampled
+  occurrences it admits (`report_rules`); rules stored at indexing time have no
+  comments. A row of sense checkboxes per concept shows or hides
   a sense in the charts, passages and sense list. The report embeds the chart
   data and draws every chart in the browser with d3 (vendored in
   `src/tracecc/report_assets` with `report.js`, ISC licence, inlined so reports

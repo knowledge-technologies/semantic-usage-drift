@@ -19,7 +19,7 @@ from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _summarize_binned_communities
 from tracecc.inventory.drift import _context_drift
-from tracecc.inventory.frequency import _frequency, _word_mix
+from tracecc.inventory.frequency import _admitting_rules, _frequency, _rule_counts, _word_mix
 from tracecc.inventory.mix import _sense_mix
 from tracecc.inventory.model import (
     COMPARISON_OTHER,
@@ -252,8 +252,9 @@ def binned_sense_inventory_for_concept(
     )
     units = observation_units(working)
     weights = bootstrap_weights(units, seed=seed)
-    word_mix = None if evaluator is None else _word_mix(
-        working, evaluator, concept_id, inputs.analysis_axis, comparison_groups,
+    admitting = None if evaluator is None else _admitting_rules(working, evaluator, concept_id)
+    word_mix = None if admitting is None else _word_mix(
+        working, admitting, inputs.analysis_axis, comparison_groups,
         units=units, weights=weights, seed=seed,
     )
     frequency = None if words is None else _frequency(
@@ -281,7 +282,10 @@ def binned_sense_inventory_for_concept(
         comparison_groups=comparison_groups,
         sense_changes=sense_changes,
     )
-    return replace(inventory, words=word_mix, frequency=frequency, drift=drift)
+    return replace(
+        inventory, words=word_mix, frequency=frequency, drift=drift,
+        rule_counts=() if admitting is None else _rule_counts(admitting),
+    )
 
 
 def _cluster_report_observations(

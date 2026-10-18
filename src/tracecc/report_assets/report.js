@@ -628,4 +628,23 @@
     });
     redraw(section);
   });
+
+  // Tabs: the URL's fragment names the tab shown, the overview by default.
+  // Charts are drawn when their tab first shows (the observer above).
+  const tabs = [...document.querySelectorAll("section.tab")];
+  const links = [...document.querySelectorAll("nav.tabs a")];
+  const showTab = () => {
+    const name = decodeURIComponent(location.hash.slice(1));
+    const shown = tabs.find((tab) => tab.id === name) || tabs[0];
+    if (!shown) return;
+    tabs.forEach((tab) => { tab.hidden = tab !== shown; });
+    links.forEach((link) => {
+      const active = decodeURIComponent(link.hash.slice(1)) === shown.id;
+      link.classList.toggle("tabActive", active);
+      if (active) link.scrollIntoView({block: "nearest", inline: "nearest"});
+    });
+    window.scrollTo(0, 0);
+  };
+  window.addEventListener("hashchange", showTab);
+  showTab();
 })();

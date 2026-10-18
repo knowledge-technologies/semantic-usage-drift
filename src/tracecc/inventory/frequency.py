@@ -10,6 +10,7 @@ concept shows even where the senses do not change.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping, Sequence
 
 import numpy as np
@@ -28,27 +29,44 @@ from tracecc.inventory.model import (
     WordMix,
 )
 from tracecc.resolution import FormEvaluator
+from tracecc.rules import TargetRule
 
 
-def _word_labels(frame: pd.DataFrame, evaluator: FormEvaluator, concept_id: str) -> list[str]:
-    """Each occurrence's admitting rule's word label, or its lowercased form without one."""
-    labels: dict[tuple[str, str | None, bool], str] = {}
+def _admitting_rules(
+    frame: pd.DataFrame, evaluator: FormEvaluator, concept_id: str,
+) -> list[TargetRule | None]:
+    """Each occurrence's admitting allow rule (``FormEvaluator.admitting_rule``)."""
+    rules: dict[tuple[str, str | None, bool], TargetRule | None] = {}
     result = []
     for term, lemma, hyphen in zip(
         frame["term"], frame["lemma"], frame["hyphen_joined"], strict=True
     ):
         key = (str(term), None if pd.isna(lemma) else str(lemma), bool(hyphen))
-        if key not in labels:
-            rule = evaluator.admitting_rule(*key, concept_id)
-            labels[key] = rule.word_label if rule is not None else key[0].lower()
-        result.append(labels[key])
+        if key not in rules:
+            rules[key] = evaluator.admitting_rule(*key, concept_id)
+        result.append(rules[key])
     return result
+
+
+def _word_labels(
+    frame: pd.DataFrame, rules: Sequence[TargetRule | None],
+) -> list[str]:
+    """Each occurrence's admitting rule's word label, or its lowercased form without one."""
+    return [
+        rule.word_label if rule is not None else str(term).lower()
+        for term, rule in zip(frame["term"], rules, strict=True)
+    ]
+
+
+def _rule_counts(rules: Sequence[TargetRule | None]) -> tuple[tuple[str, int, int], ...]:
+    """Sampled occurrences per admitting rule line, as (source, line number, count)."""
+    counts = Counter((rule.source, rule.line_number) for rule in rules if rule is not None)
+    return tuple((source, line, count) for (source, line), count in sorted(counts.items()))
 
 
 def _word_mix(
     frame: pd.DataFrame,
-    evaluator: FormEvaluator,
-    concept_id: str,
+    rules: Sequence[TargetRule | None],
     axis: AnalysisAxis,
     comparison_groups: Sequence[str],
     *,
@@ -57,7 +75,7 @@ def _word_mix(
     seed: int,
 ) -> WordMix | None:
     """The words' mix and change points; None when one word carries the concept."""
-    words = pd.Series(_word_labels(frame, evaluator, concept_id))
+    words = pd.Series(_word_labels(frame, rules))
     sizes = words.value_counts()
     if len(sizes) < 2:
         return None
