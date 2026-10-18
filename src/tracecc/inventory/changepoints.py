@@ -20,7 +20,8 @@ first.
 
 Episodes are runs of at least ``CHANGE_MIN_PERIOD_BINS`` bins whose mix differs
 from the equally long stretch just before the run and from the one just after
-it, as in the "epidemic" change-point model (Levin and Kline 1985): a change
+it (where the series ends, down to half the run), as in the "epidemic"
+change-point model (Levin and Kline 1985): a change
 that returns. An event bin is the one-bin case. The run most unlike its two
 sides, by log-likelihood gain, must pass a permutation test calibrated on the
 same search, and its effect against the two sides must pass at its lower
@@ -355,7 +356,7 @@ def _episodes(
         run[start:end] = True
         length = end - start
         before = np.zeros(len(observed), dtype=bool)
-        before[start - length:start] = True
+        before[max(0, start - length):start] = True
         after = np.zeros(len(observed), dtype=bool)
         after[end:end + length] = True
         before &= ~blocked
@@ -413,8 +414,9 @@ def _best_run(
     """The run of rows most unlike its neighbouring rows: (gain, start, end).
 
     A run of ``L >= CHANGE_MIN_PERIOD_BINS`` rows is compared with the ``L``
-    rows just before it and the ``L`` just after it (blocked rows count as
-    empty), as an event bin is with its neighbours, so that a slow trend or a
+    rows just before it and the ``L`` just after it, or as many as the series
+    has there, but at least half of ``L`` and ``CHANGE_MIN_PERIOD_BINS``
+    (blocked rows count as empty), as an event bin is with its neighbours, so that a slow trend or a
     change elsewhere does not make it stand out. It must differ from each side
     by at least the measure's threshold, and the sides must be closer to each
     other than either is to the run, so that it returns: a lasting step or a
@@ -426,10 +428,14 @@ def _best_run(
     prefix = np.vstack([np.zeros(table.shape[1]), np.cumsum(used, axis=0)])
     starts, ends = np.meshgrid(np.arange(rows + 1), np.arange(rows + 1), indexing="ij")
     length = ends - starts
-    first, last = 2 * starts - ends, 2 * ends - starts
+    # Sides as long as the run, shorter only where the series ends.
+    first, last = np.clip(2 * starts - ends, 0, rows), np.clip(2 * ends - starts, 0, rows)
     held = np.concatenate([[0], np.cumsum(blocked)])
-    valid = (length >= CHANGE_MIN_PERIOD_BINS) & (first >= 0) & (last <= rows)
-    first, last = np.clip(first, 0, rows), np.clip(last, 0, rows)
+    # A side cut short by the series end keeps at least half the run's length.
+    least = np.maximum(CHANGE_MIN_PERIOD_BINS, (length + 1) // 2)
+    valid = (
+        (length >= CHANGE_MIN_PERIOD_BINS) & (starts - first >= least) & (last - ends >= least)
+    )
     valid &= held[ends] == held[starts]
     inside = prefix[ends] - prefix[starts]
     before = prefix[starts] - prefix[first]

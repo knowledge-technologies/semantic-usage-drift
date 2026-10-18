@@ -79,6 +79,13 @@ def test_a_change_that_returns_is_an_episode_not_two_breakpoints() -> None:
     assert not any(10 <= event.bin_index <= 13 for event in found.events)
 
 
+def test_an_episode_near_the_end_has_a_shorter_side() -> None:
+    # Six bins up, then three back before the series ends: half the run is enough.
+    found = _detect([0.2] * 12 + [0.6] * 6 + [0.2] * 3)
+
+    assert [(episode.first, episode.last) for episode in found.episodes] == [(12, 17)]
+
+
 @pytest.mark.parametrize("shares", [
     [0.2] * 10 + [0.6] * 14,  # a lasting step
     [0.1] * 8 + [0.4] * 8 + [0.7] * 8,  # a staircase
