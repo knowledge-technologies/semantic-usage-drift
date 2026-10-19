@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 
+from tracecc.inventory.changepoints import CHANGE_EVENT_NEIGHBOURS
 from tracecc.inventory.drift import END_COLORS, MINUS_END, PLUS_END
 from tracecc.inventory.model import (
     BOOTSTRAP_RESAMPLES,
@@ -317,17 +318,27 @@ def _render_change_points(
             "</tr>"
         )))
     rows = [row for _first, row in sorted(rows, key=lambda entry: entry[0])]
-    events = sorted(
-        [(event.bin_index, event.senses, f"whole mix {event.shift:.0%}")
-         for event in found.events]
-        + [(event.bin_index, event.senses, f"h {event.shift:.2f}")
-           for sense in found.senses for event in sense.events],
-        key=lambda entry: entry[0],
-    )
-    listed = [
-        f"{html_escape(bins[bin_index])}: {', '.join(change(shift, note) for shift in shifts)}"
-        for bin_index, shifts, note in events
-    ]
+    # One line per event bin: each sense's own event once, or the mix's
+    # largest changes where no sense has one.
+    listed = []
+    for bin_index in sorted(
+        {event.bin_index for event in found.events}
+        | {event.bin_index for sense in found.senses for event in sense.events}
+    ):
+        whole = [event for event in found.events if event.bin_index == bin_index]
+        own = [event for sense in found.senses for event in sense.events
+               if event.bin_index == bin_index]
+        changed = [
+            change(shift, f"h {event.shift:.2f} (at least {event.shift_low:.2f}) against the "
+                          f"{CHANGE_EVENT_NEIGHBOURS} bins on each side")
+            for event in own for shift in event.senses
+        ] or [change(shift) for event in whole for shift in event.senses]
+        note = "".join(
+            f'; <span class="chartN">whole mix shifts {event.shift:.0%}</span>' for event in whole
+        )
+        listed.append(
+            f"<li><strong>{html_escape(bins[bin_index])}</strong>: {', '.join(changed)}{note}</li>"
+        )
     periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
     method = (
         f"A row is a moment: breakpoints of the whole {item} mix or of single {item}s "
@@ -366,7 +377,8 @@ def _render_change_points(
             if rows else "<p>No breakpoint passes the tests.</p>"
         ),
         (
-            "<p><strong>One-bin events:</strong> " + "; ".join(listed) + "</p>"
+            '<p><strong>One-bin events:</strong></p><ul class="eventList">'
+            + "".join(listed) + "</ul>"
             if listed else ""
         ),
         f'<p class="plotCaption"><strong>Mix periods:</strong> {periods}</p>',
@@ -488,7 +500,8 @@ def _render_frequency(frequency: Frequency | None) -> str:
                 if episodes else ""
             ),
             (
-                "<p><strong>One-bin events:</strong> " + "; ".join(events) + "</p>"
+                '<p><strong>One-bin events:</strong></p><ul class="eventList">'
+                + "".join(f"<li>{event}</li>" for event in events) + "</ul>"
                 if events else ""
             ),
             f'<p class="plotCaption"><strong>Periods:</strong> {periods}</p>',
