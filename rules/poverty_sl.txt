@@ -32,8 +32,9 @@
 # revščina (344) and the older spelling revšina (29)
 +revščin*:concept=poverty_condition,word=revščina
 +revšin*:concept=poverty_condition,word=revščina
-# siromaštvo (109)
+# siromaštvo (109) and siromaščina (about 300 in the whole corpus)
 +siromašt*:concept=poverty_condition,word=siromaštvo
++siromaščin*:concept=poverty_condition,word=siromaštvo
 # beda (about 640); bedak, bedast and bedarija ("fool", "silly") are not listed
 +bed{a,e,i,o,ah,ami,am}:concept=poverty_condition,word=beda
 # "bedo" and "bede" are also dialect or OCR forms of "bodo" and "bode" (will):
@@ -43,11 +44,25 @@
 # do not match across punctuation, so "radi bede; zapustil" stays.
 -{da,ne,se,ki,ko,kjer,kakor,ako,če,jim,jih,ga,mu,nam,vam,si,vsi,oni,li,najbrže,gotovo,menda,kmalu,sedaj,zdaj,potem,tedaj} bed{o,e}:concept=poverty_condition
 -bed{o,e} *{l,li,le,la,lo}:concept=poverty_condition
+# Further verb contexts from the report's "bedo/bede = bodo/bode" usage: after a
+# subject pronoun, "pa", "ali", "kedar", a weekday or "se" in OCR ("ee"); before
+# "se" or an adverb ("bedo se baje sešle", "bede najbrže"); and the plural "bedo"
+# with one word before a plural participle ("bedo veleposestniki glasovali").
+# Nouns before the participle are rare: "v bedo in revo padli" has two words.
+-{pa,ali,kedar,kadar,kdaj,on,ona,ono,one,mi,vi,ti,jutri,zato,ee,ponedeljek,torek,sredo,četrtek,petek,soboto,nedeljo} bed{o,e}:concept=poverty_condition
+-bed{o,e} {se,najbrže,najbržeje,baje,gotovo,menda,kmalu,brž}:concept=poverty_condition
+-bedo * *{li,le}:concept=poverty_condition
+# "bedi" is also "bodi" in the thanks formula "bedi tem potom izrečena zahvala".
+# Still left: "bede/bedo" further from its participle ("bede volilna komisija
+# ... začela"), which the report keeps as a usage of its own (about 8%).
+-bedi:concept=poverty_condition,context=potom|izrečena|izražena|zahvala|hvala,window=4
 # Figurative "spiritual poverty"
 -duševn* revščin*:concept=poverty_condition
 -duševn* bed*:concept=poverty_condition
-# ubožtvo, older word for poverty (about 10)
-+ubožtv*:concept=poverty_condition,word=ubožtvo
+# uboštvo (about 5,000 in the whole corpus) and its older spelling ubožtvo
+# (about 260)
++uboštv*:concept=poverty_condition,word=uboštvo
++ubožtv*:concept=poverty_condition,word=uboštvo
 
 # --- The poor as people -------------------------------------------------------
 # revež (808)
@@ -88,8 +103,10 @@
 # ubožen, ubožni (zaklad, hiša), ubožnica (about 550)
 +ubožen:concept=poor_relief,word=ubožen
 +ubožn*:concept=poor_relief,word=ubožen
-# miloščina, alms (128)
+# miloščina, alms (128), and its older spelling milošnja (about 750 in the whole
+# corpus, most before 1880)
 +miloščin*:concept=poor_relief,word=miloščina
++milošnj*:concept=poor_relief,word=miloščina
 
 # --- Charity (kept apart: mostly benefit concerts and charitable institutions)
 # dobrodelnost, dobrodelni (477)
@@ -120,6 +137,15 @@
 # delavski razred (7), proletariat (147), stanovanjsko vprašanje (20)
 +delavsk* razred*:concept=labour_question,word=delavski razred
 +proletar*:concept=labour_question,word=proletariat
+# Newspaper titles, not the class: the Chicago Slovene weekly "Proletarec" (and
+# the "Proletarčarji" around it, in the Glas svobode polemics of 1908-1913), the
+# Brno "Proletar", the Pula "Proletario" and the German "Der Proletarier". The
+# title is capitalized mid-sentence; a sentence opening with "Proletarec" is rare.
+-Proletar{ec,ca,cu,cem}:concept=labour_question,case=sensitive
+-Proletar:concept=labour_question,case=sensitive
+-proletarčar*:concept=labour_question
+-proletario*:concept=labour_question
+-proletarier*:concept=labour_question
 +stanovanjsk* vprašanj*:concept=labour_question,word=stanovanjsko vprašanje
 
 # --- Disability (kept apart: more about disability than poverty) -------------
@@ -136,6 +162,8 @@
 -invalid*:concept=disability,case=sensitive,context=Rus*|Russ*|Rus.|Russ.|Rusk.,window=1
 -invalidendank*:concept=disability
 -des invalid*:concept=disability
+# The Invalides in Slovene: "invalidska cerkev v Parizu", where Napoleon lies.
+-invalid*:concept=disability,context=Pariz*|Napoleon*,window=5
 
 # === Word concepts ===========================================================
 
@@ -156,11 +184,15 @@
 +revšin*:concept=word_revscina,word=revščina
 -duševn* revščin*:concept=word_revscina
 
-# pomanjkanje (980); "zaradi pomanjkanja prostora" is newspaper boilerplate
-# ("for lack of space")
-+pomanjkanj*:concept=word_pomanjkanje
--{zaradi,radi,vsled,zavoljo} pomanjkanj* prostor*:concept=word_pomanjkanje
--pomanjkanj* časa in prostor*:concept=word_pomanjkanje
+# pomanjkanje (980) and the older spelling pomankanje (about 1,300 in the whole
+# corpus). "Zaradi pomanjkanja prostora/časa" is newspaper and meeting
+# boilerplate ("for lack of space/time"), after any preposition (zarad, zavoljo).
++pomanjkanj*:concept=word_pomanjkanje,word=pomanjkanje
++pomankanj*:concept=word_pomanjkanje,word=pomanjkanje
+-pomanjkanj* prostor*:concept=word_pomanjkanje
+-pomanjkanj* časa:concept=word_pomanjkanje
+-pomankanj* prostor*:concept=word_pomanjkanje
+-pomankanj* časa:concept=word_pomanjkanje
 
 # životarjenje, životariti (95)
 +životar*:concept=word_zivotarjenje
