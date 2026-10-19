@@ -78,6 +78,9 @@ The core package lives under `src/tracecc`:
 - `dedup.py` groups occurrences whose surrounding text is a near duplicate,
   whatever word they match, using a temporary MinHash sidecar verified with
   RapidFuzz. A group is identified by its oldest member.
+- Reports call the clusters usages: ways a concept is used, found from the
+  contexts of all its words with each word form's average removed, so they are
+  not dictionary senses of single words. The code still calls them senses.
 - The `inventory` package builds sense inventories over the report's bins: `loading`
   queries vectors and contexts, `clustering`, `communities`, `scoring`,
   `mix`, `frequency` and `drift` hold the steps below, `rendering` writes the HTML, `model` holds the
@@ -85,20 +88,22 @@ The core package lives under `src/tracecc`:
   inventory. Leiden is igraph's CPM implementation. Each report is one
   self-contained HTML file with an overview tab (settings, the ranked concepts
   and the rules for all concepts) and one tab per concept, linked as
-  `report.html#concept`. A concept's tab opens with its rules as written in the
+  `report.html#concept`. The overview also explains how each chart and list is
+  found ("How to read this report", `report_methods`); the concept tabs keep a
+  one-line caption per chart with a "How?" link there. A concept's tab opens with its rules as written in the
   rules file, each with the comment above it and, for allow rules, the sampled
   occurrences it admits (`report_rules`); rules stored at indexing time have no
-  comments. A row of sense checkboxes per concept shows or hides
-  a sense in the charts, passages and sense list. The report embeds the chart
+  comments. A row of usage checkboxes per concept shows or hides
+  a usage in the charts, passages and usage list. The report embeds the chart
   data and draws every chart in the browser with d3 (vendored in
   `src/tracecc/report_assets` with `report.js`, ISC licence, inlined so reports
-  work offline); the sense-mix chart rescales the shares to the senses shown.
+  work offline); the usage-mix chart rescales the shares to the usages shown.
   It prepares framing vectors by removing frequent target-form
   centroids and applying partial PCA whitening, constructs an unweighted
   reciprocal nearest-neighbor graph, and runs Leiden with a CPM resolution of
   0.25 times the graph's edge density, so that the resolution means the same for
   every sample size and k (`scripts/cluster_sensitivity.py` measures how the
-  senses and change points respond to it). It stabilizes Leiden with edge consensus:
+  usages and change points respond to it). It stabilizes Leiden with edge consensus:
   edges are reweighted by the squared fraction of initial runs that place their
   endpoints together, followed by a multi-run medoid partition. Independent,
   fully converged Leiden seeds run in parallel worker processes. It then computes
@@ -108,7 +113,7 @@ The core package lives under `src/tracecc`:
   group by average centroid distance, and
   deterministic ordering makes the result independent of Leiden's numeric labels.
   It then selects representative contexts and measures how strongly the resulting
-  sense distribution depends on the report's bins (calendar or corpus-order). Ranking
+  usage distribution depends on the report's bins (calendar or corpus-order). Ranking
   uses a reliability-gated, permutation-corrected normalized mutual-information
   score, with additional emergence and early-versus-late diagnostics. Change-type
   labels require a diagnostic at least two null standard deviations above its
@@ -276,7 +281,7 @@ one filter are OR-ed; separate filters are AND-ed. A native JSON array matches
 when one element equals a requested value. Changing report filters never changes
 the embedded representative or its vector.
 
-Occurrences of one document often share a sense, and in a corpus of paragraphs
+Occurrences of one document often share a usage, and in a corpus of paragraphs
 so do the paragraphs of one issue. `resample_by` (`--resample-by`) names the
 metadata field of the independent unit, for example `"$.issue_id"`; every
 permutation test and bootstrap interval resamples whole units, so that
@@ -286,7 +291,7 @@ and a binomial (Wilson) interval, so that a bin with a single unit does not
 look certain.
 
 On a date axis or in corpus order, each concept also gets change points:
-periods within which its sense mix is stable, the breakpoints that start them,
+periods within which its usage mix is stable, the breakpoints that start them,
 episodes and event bins. An episode is a change that returns, as in the
 "epidemic" change-point model (Levin and Kline 1985): a run of at least three
 bins unlike the equally long stretches just before and after it, which are
@@ -302,14 +307,14 @@ bins; bootstrap resamples of units give each breakpoint its support and range. T
 breakpoints are drawn as dashed lines, episodes as shaded bands and the event
 bins as markers. Change
 points work best on fine bins (`1Y` for sPeriodika), since they choose the
-periods themselves. Each sense also gets its own change points, by the same
+periods themselves. Each usage also gets its own change points, by the same
 method on its share against the rest of the concept, so that a change in a small
-sense is found even when little of the mix shifts: a sense's breakpoint must
+usage is found even when little of the mix shifts: a usage's breakpoint must
 change its share by Cohen's h of at least 0.2 at its lower bootstrap bound, and
-all senses of a concept share one permutation threshold. Each sense's chart marks
+all usages of a concept share one permutation threshold. Each usage's chart marks
 its own change points.
 
-Senses describe what a fixed set of words means; two more charts above them show
+Usages describe how a fixed set of words is used; two more charts above them show
 what changes around it. The frequency chart gives the concept's observations per
 million words of the documents in each bin, estimated from the sample, with a
 bootstrap and Poisson interval. Its change points use the same method on
@@ -319,11 +324,11 @@ in the scanned text, once per exact-duplicate document; near-duplicate documents
 count separately, while a concept counts each near-duplicate group once, so
 heavily reprinted text lowers the rate. The word mix labels each occurrence with
 the allow rule that admits its form (`bed{a,e,i,o,ah,ami,am}`, `revščin*`) and
-charts the rules like senses, with change points for the mix and each word, so
-that one word replacing another within a concept shows even where the senses
+charts the rules like usages, with change points for the mix and each word, so
+that one word replacing another within a concept shows even where the usages
 stay put. A concept admitted by one rule has no word mix.
 
-Senses are discrete; a meaning can also drift within them. The context-drift
+Usages are discrete; a meaning can also drift within them. The context-drift
 section finds, from the data alone, the directions along which a concept's
 contexts change: the occurrences' vectors, with each word form centered, are
 averaged over eight spans of about equal counts, and the principal axes of the
@@ -342,11 +347,11 @@ words, each end lists its concept words with their shares there and overall,
 each followed by the context words it carries two thirds of the contexts of;
 the rest come last, as coming with several concept words. Both come from the occurrences farthest toward an end relative to
 their own bin, so that spelling, OCR and the periodicals of a period do not
-describe the axis. A chart below the sense mix follows the span averages of
-all occurrences and of each sense on the axes (Axis 1 across and Axis 2 up, or
-the spans across with one axis): senses moving together mean the whole concept
-drifts, one moving alone a change within that sense, and the grey path moving
-while the senses stay put a change in their mix. The axes hardly depend on the
+describe the axis. A chart below the usage mix follows the span averages of
+all occurrences and of each usage on the axes (Axis 1 across and Axis 2 up, or
+the spans across with one axis): usages moving together mean the whole concept
+drifts, one moving alone a change within that usage, and the grey path moving
+while the usages stay put a change in their mix. The axes hardly depend on the
 number of spans: Axis 1 found with 4, 8 or 16 spans, or from a cubic in the
 year, agrees with the one from 8 (cosine 0.97 or more for the sPeriodika
 poverty concepts, 0.88 for the smallest). The overview's "Context drift" column gives the first axis's
@@ -356,12 +361,12 @@ rather than of the concept.
 
 A comparison sets metadata values against each other on the same clusters, for
 example `comparison = "$.periodical=Slovenec (1873),Slovenski narod"` or
-`--comparison '$.periodical=Slovenec (1873),Slovenski narod'`. Each sense chart
-then draws the sense's share within each listed value and within all other
-documents ("All others"), and the sense mix can show one group at a time. A
+`--comparison '$.periodical=Slovenec (1873),Slovenski narod'`. Each usage chart
+then draws the usage's share within each listed value and within all other
+documents ("All others"), and the usage mix can show one group at a time. A
 near-duplicate group belongs to the value of its axis source. Unlike a filtered
 report, which clusters only the filtered documents, a comparison keeps the
-clusters, and so the sense labels, of the full report. Comparisons need a date
+clusters, and so the usage labels, of the full report. Comparisons need a date
 axis or corpus order; on a category axis, the categories already compare.
 
 `tracecc run` calls the same code as the individual commands, which can also be

@@ -13,6 +13,7 @@ from tracecc.ingest import IngestError, ingest_corpus
 if TYPE_CHECKING:
     from tracecc.axis import Axis, Bins, ReportFilter
     from tracecc.inventory.model import BinnedSenseInventory
+    from tracecc.report_data import ReportSetting
     from tracecc.rules import TargetRuleSet
 
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -464,7 +465,7 @@ def sense_report(
         int,
         typer.Option(
             "--null-permutations",
-            help="Permutation count for bias-correcting the axis/sense ranking score.",
+            help="Permutation count for bias-correcting the axis/usage ranking score.",
         ),
     ] = 100,
     seed: Annotated[
@@ -474,7 +475,7 @@ def sense_report(
     title: Annotated[
         str,
         typer.Option("--title", help="Report title."),
-    ] = "Sense Report",
+    ] = "Usage Report",
     targets: Annotated[
         Path | None,
         typer.Option(
@@ -516,7 +517,7 @@ def sense_report(
         str | None,
         typer.Option(
             "--comparison",
-            help="Compare sense shares between metadata values 'PATH=V1,V2' and all other "
+            help="Compare usage shares between metadata values 'PATH=V1,V2' and all other "
             "documents, on the same clusters. Date axes and corpus order only.",
         ),
     ] = None,
@@ -591,7 +592,7 @@ def write_sense_report(
     context_words: int = 10,
     null_permutations: int = 100,
     seed: int = 13,
-    title: str = "Sense Report",
+    title: str = "Usage Report",
     targets: Path | None = None,
     show_fields: Sequence[str] = (),
     resample_by: str | None = None,
@@ -605,7 +606,10 @@ def write_sense_report(
     from tracecc.report_data import (
         MissingVectorsError,
         ReportAxisError,
+        ReportSetting,
         bin_word_counts,
+        dataset_counts,
+        metadata_fields,
         observed_concepts,
         prepare_report_inputs,
     )
@@ -647,27 +651,40 @@ def write_sense_report(
                 "A comparison needs a date axis or corpus order; on a category axis, "
                 "make the compared field the axis instead"
             )
-        summary = inputs.summary_lines()
-        summary.append(
-            f"Resampling unit: {resample_by or 'the document'}; permutation tests, bootstrap "
-            "intervals and change-point support resample these units, so that occurrences "
-            "of one unit are not counted as independent evidence."
-        )
+        summary = inputs.settings()
+        summary.append(ReportSetting(
+            "Resampling unit", f"{resample_by or 'the document'}; permutation tests, "
+            "bootstrap intervals and change-point support resample these units, so that "
+            "occurrences of one unit are not counted as independent evidence",
+        ))
         if comparison is not None:
-            summary.append(
-                f"Comparison: {comparison.spec}; each group of near-duplicates belongs to "
+            summary.append(ReportSetting(
+                "Comparison", f"{comparison.spec}; each group of near-duplicates belongs to "
                 f"the value of its axis source, and any other value counts as "
-                f"\"{COMPARISON_OTHER}\". The clusters are the same for every group."
-            )
-        for line in summary:
-            typer.echo(line)
+                f"\"{COMPARISON_OTHER}\". The clusters are the same for every group",
+            ))
+        summary = _with_options(
+            summary,
+            fields=metadata_fields(connection),
+            dtype=inputs.metadata_dtype,
+            comparison=comparison is not None,
+            concept=concept,
+            targets=targets,
+            show_fields=show_fields,
+            max_sample=max_sample,
+            context_words=context_words,
+            null_permutations=null_permutations,
+            seed=seed,
+        )
+        for setting in summary:
+            typer.echo(setting.line)
         concepts = observed_concepts(connection, inputs)
         evaluator = FormEvaluator(rule_set.rules, language=language)
         typer.echo("Counting words per bin...")
         words = bin_word_counts(connection, inputs)
         inventories = []
         for index, concept in enumerate(concepts, start=1):
-            typer.echo(f"Building sense inventory {index} for {concept}...")
+            typer.echo(f"Building usage inventory {index} for {concept}...")
             inventory = binned_sense_inventory_for_concept(
                 connection,
                 inputs,
@@ -783,6 +800,7 @@ def write_sense_report(
                 sections=sections,
                 tabs=tabs,
                 shared_rules=shared_rules_html(rule_set.rules),
+                dataset=dataset_counts(connection, inputs, sum(words.values())),
                 settings=summary,
                 categorical=inputs.metadata_dtype == "category",
             ),
@@ -900,7 +918,8 @@ def _sense_report_html(
     sections: list[str],
     tabs: Sequence[tuple[str, str]] = (),
     shared_rules: str = "",
-    settings: Sequence[str] = (),
+    dataset: Sequence[tuple[str, int, str]] = (),
+    settings: "Sequence[ReportSetting]" = (),
     categorical: bool = False,
 ) -> str:
     """The report page: an overview tab and one tab per concept (``tabs``: id, label).
@@ -908,6 +927,7 @@ def _sense_report_html(
     The report script shows the tab named by the URL's fragment, so each tab has
     its own link; without a script every tab shows, one after another.
     """
+    from tracecc.report_methods import methods_html
     from tracecc.report_styles import REPORT_CSS
 
     body = sections or [
@@ -964,9 +984,11 @@ def _sense_report_html(
             ),
             "</nav>",
             '<section class="tab" id="overview">',
+            _dataset_html(dataset),
             _settings_html(settings),
             overview,
             shared_rules,
+            methods_html(categorical),
             "</section>",
             *body,
             "</main>",
@@ -989,20 +1011,145 @@ def _report_asset(name: str) -> str:
     return (files("tracecc") / "report_assets" / name).read_text(encoding="utf-8")
 
 
-def _settings_html(settings: Sequence[str]) -> str:
-    if not settings:
+def _with_options(
+    settings: "list[ReportSetting]",
+    *,
+    fields: Sequence[str],
+    dtype: str | None,
+    comparison: bool,
+    concept: str | None,
+    targets: Path | None,
+    show_fields: Sequence[str],
+    max_sample: int,
+    context_words: int,
+    null_permutations: int,
+    seed: int,
+) -> "list[ReportSetting]":
+    """The settings with their other options, and the choices the settings omit.
+
+    Each option names its command-line flag and its key in a run file's
+    [report] (or [index]) table.
+    """
+    from dataclasses import replace
+
+    from tracecc.report_data import ReportSetting
+
+    listed = ", ".join(fields) or "none found"
+
+    def how(flag: str, key: str, text: str) -> str:
+        return f"{flag} (run file: {key}): {text}"
+
+    bins = {
+        "date": "1M, 3M, 6M, 1Y or 2Y, counted from a fixed calendar epoch",
+        "category": "one bin per category; order them with --categories",
+        None: "a number of equal-width bins over the positions (default 20)",
+    }[dtype]
+    options = {
+        "Axis": how("--axis", "report.axis", f"a metadata field with :date or :category "
+                    f"({listed}); none for corpus order"),
+        "Bins": how("--bins", "report.bins", bins),
+        "Filters": how("--filter", "report.filters", "PATH=V1,V2 on any field, repeatable; "
+                       "values are OR-ed and filters AND-ed"),
+        "Resampling unit": how("--resample-by", "report.resample_by",
+                               f"the document (default) or a field ({listed})"),
+        "Comparison": how("--comparison", "report.comparison",
+                          "PATH=V1,V2: these values against all others, on any field"),
+    }
+    result = [replace(setting, options=options.get(setting.label, "")) for setting in settings]
+    extra = [] if comparison else [
+        ReportSetting("Comparison", "none", options=options["Comparison"])
+    ]
+    extra += [
+        ReportSetting("Concepts", concept or "all", options=how(
+            "--concept", "report.concept", "one concept by its id")),
+        ReportSetting("Rules", str(targets) if targets else "the rules stored at indexing",
+                      options=how("--targets", "index.rules", "another rules file; word= "
+                                  "names and comments need no reindexing")),
+        ReportSetting("Example labels", ", ".join(show_fields) or "none", options=how(
+            "--show-field", "report.show_fields", f"any fields ({listed})")),
+        ReportSetting("Sample cap", f"{max_sample:,} occurrences per concept", options=how(
+            "--max-sample", "report.max_sample", "any number; more is slower and steadier")),
+        ReportSetting("Context words", f"{context_words} on each side", options=how(
+            "--context-words", "report.context_words", "any number")),
+        ReportSetting("Permutations", f"{null_permutations} for the ranking score",
+                      options=how("--null-permutations", "report.null_permutations",
+                                  "any number; 0 skips the test")),
+        ReportSetting("Seed", str(seed), options=how(
+            "--seed", "report.seed", "any integer; changes the sample and resamples")),
+    ]
+    return result + extra
+
+
+def _dataset_html(rows: Sequence[tuple[str, int, str]]) -> str:
+    """The dataset's counts, as a table on the overview."""
+    if not rows:
         return ""
-    # Warnings (such as corpus order mixing source files) stand above the settings.
-    warnings = "".join(
-        f'<p class="reportWarning">{_html_escape(line)}</p>'
-        for line in settings
-        if line.startswith("Warning:")
-    )
-    items = "".join(
-        f"<li>{_html_escape(line)}</li>" for line in settings if not line.startswith("Warning:")
+    body = "".join(
+        f'<tr><td>{_html_escape(label)}</td><td class="datasetCount">{count:,}</td>'
+        f'<td class="datasetNote">{_html_escape(note)}</td></tr>'
+        for label, count, note in rows
     )
     return (
-        f'{warnings}<section class="legend"><h2>Report settings</h2><ul>{items}</ul></section>'
+        '<section class="legend dataset"><h2>Dataset</h2>'
+        f'<table class="changeTable"><tbody>{body}</tbody></table></section>'
+    )
+
+
+def _settings_html(settings: "Sequence[ReportSetting]") -> str:
+    """The report settings as a table; warnings stand above it.
+
+    Settings with the same label share a row as a list, and example documents
+    are listed under their setting.
+    """
+    import re
+
+    if not settings:
+        return ""
+    warnings = "".join(
+        f'<p class="reportWarning">Warning: {_html_escape(setting.text)}.</p>'
+        for setting in settings if setting.label == "Warning"
+    )
+    rows: list[tuple[str, list[ReportSetting]]] = []
+    for setting in settings:
+        if setting.label == "Warning":
+            continue
+        if rows and rows[-1][0] == setting.label:
+            rows[-1][1].append(setting)
+        else:
+            rows.append((setting.label, [setting]))
+
+    def value(setting: "ReportSetting") -> str:
+        examples = (
+            '<ul class="settingExamples">'
+            + "".join(
+                f'<li title="{_html_escape(title)}"><code>{_html_escape(example)}</code></li>'
+                if title else f"<li><code>{_html_escape(example)}</code></li>"
+                for example, title in zip(
+                    setting.examples,
+                    (*setting.example_titles, *[""] * len(setting.examples)),
+                    strict=False,
+                )
+            )
+            + "</ul>"
+        ) if setting.examples else ""
+        lead = ("by concept and value (hover for documents):" if setting.example_titles
+                else "for example:") if setting.examples else ""
+        # Capitalize a leading plain word ("none" -> "None"), not an id or a path.
+        plain = re.match(r"[a-z]+(?=[\s,;:]|$)", setting.text)
+        text = setting.text[:1].upper() + setting.text[1:] if plain else setting.text
+        return f"{_html_escape(text)}{'; ' + lead if lead else ''}{examples}"
+
+    body = "".join(
+        f"<tr><th>{_html_escape(label)}</th><td>"
+        + (value(items[0]) if len(items) == 1 else
+           "<ul>" + "".join(f"<li>{value(item)}</li>" for item in items) + "</ul>")
+        + f'</td><td class="settingOptions">{_html_escape(items[0].options)}</td></tr>'
+        for label, items in rows
+    )
+    return (
+        f'{warnings}<section class="legend settings"><h2>Report settings</h2>'
+        '<table class="settingsTable"><thead><tr><th>Setting</th><th>This report</th>'
+        f'<th>Other options</th></tr></thead><tbody>{body}</tbody></table></section>'
     )
 
 

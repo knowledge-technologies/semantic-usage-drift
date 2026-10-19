@@ -93,6 +93,9 @@ class ReportInputs:
     groups: int = 0
     filtered_groups: int = 0
     groups_without_value: int = 0
+    # Them by concept and raw value: (concept, raw, groups, up to
+    # EXCLUDED_GROUP_EXAMPLES of their documents).
+    unusable_groups: tuple[tuple[str, str | None, int, tuple[str, ...]], ...] = ()
     incomplete_import: bool = False
     observations: str = REPORT_OBSERVATIONS
     members: str = REPORT_GROUP_MEMBERS
@@ -113,72 +116,120 @@ class ReportInputs:
 
     def summary_lines(self) -> list[str]:
         """The report settings and exclusions, one plain-text statement per line."""
+        return [setting.line for setting in self.settings()]
+
+    def settings(self) -> list[ReportSetting]:
+        """The report settings and exclusions, as label, value and examples."""
         values = self.axis_values
         if values.axis is None:
-            lines = ["Axis: none (corpus order, ingestion position)."]
+            settings = [ReportSetting("Axis", "none (corpus order, ingestion position)")]
         else:
-            lines = [
-                f"Axis: {values.axis.path}, dtype {values.metadata_dtype} "
-                f"({values.dtype_reason})."
-            ]
+            settings = [ReportSetting(
+                "Axis", f"{values.axis.path}, dtype {values.metadata_dtype} "
+                f"({values.dtype_reason})",
+            )]
         if values.metadata_dtype is None:
             edges = ", ".join(f"{edge:,}" for edge in values.position_edges)
-            lines.append(
-                f"Bins: {values.bin_description} over the positions of the "
-                f"documents passing the filters; edges {edges}."
-            )
+            settings.append(ReportSetting(
+                "Bins", f"{values.bin_description} over the positions of the documents "
+                f"passing the filters; edges {edges}",
+            ))
             if values.source_files > 1:
-                lines.append(
-                    f"Warning: corpus order mixes {values.source_files} source files; "
+                settings.append(ReportSetting(
+                    "Warning", f"corpus order mixes {values.source_files} source files; "
                     "file order can be arbitrary and is not evidence of chronology. "
-                    "Prefer a date axis or reorder positions by a field."
-                )
+                    "Prefer a date axis or reorder positions by a field",
+                ))
         elif values.metadata_dtype == "category":
-            lines.append(
-                f"Bins: {values.bin_description}; each group counts once in each "
+            settings.append(ReportSetting(
+                "Bins", f"{values.bin_description}; each group counts once in each "
                 "category represented by members passing the filters. Category order: "
-                + ", ".join(values.analysis_axis.labels) + "."
-            )
-            lines.append("Categories can overlap; totals across categories count memberships.")
+                + ", ".join(values.analysis_axis.labels),
+            ))
+            settings.append(ReportSetting(
+                "Categories", "they can overlap; totals across categories count memberships",
+            ))
         else:
-            lines.append(
-                f"Bins: {values.bin_description}, anchored to the calendar; a group's "
+            settings.append(ReportSetting(
+                "Bins", f"{values.bin_description}, anchored to the calendar; a group's "
                 "bin is the earliest bin among its members passing the filters, ties "
-                "broken by position."
-            )
-            lines.append(f"Timezone: {TIMEZONE_POLICY}.")
+                "broken by position",
+            ))
+            settings.append(ReportSetting("Timezone", TIMEZONE_POLICY))
         if values.filters:
             listed = " AND ".join(item.spec for item in values.filters)
-            lines.append(
-                f"Filters: {listed} ({values.documents:,} documents pass); a group "
-                "counts if any of its qualifying members passes."
-            )
+            settings.append(ReportSetting(
+                "Filters", f"{listed} ({values.documents:,} documents pass); a group "
+                "counts if any of its qualifying members passes",
+            ))
         else:
-            lines.append("Filters: none.")
+            settings.append(ReportSetting("Filters", "none"))
         for item in values.excluded:
-            examples = ", ".join(
-                document_id if raw is None else f"{document_id} ({raw!r})"
-                for document_id, raw in item.examples
-            )
-            lines.append(
-                f"Excluded documents, {_EXCLUSIONS[item.reason]}: {item.count:,} of "
-                f"{values.documents:,} passing the filters; for example {examples}."
-            )
+            settings.append(ReportSetting(
+                "Excluded documents",
+                f"{_EXCLUSIONS[item.reason]}: {item.count:,} of {values.documents:,} "
+                "passing the filters",
+                tuple(
+                    document_id if raw is None else f"{document_id} ({raw!r})"
+                    for document_id, raw in item.examples
+                ),
+            ))
         if self.groups_without_value:
-            lines.append(
-                f"Excluded concept groups without a usable value: "
-                f"{self.groups_without_value:,} of {self.groups:,}."
-            )
+            by_concept: dict[str, list[tuple[str | None, int, tuple[str, ...]]]] = {}
+            for concept, raw, count, documents in self.unusable_groups:
+                by_concept.setdefault(concept, []).append((raw, count, documents))
+            settings.append(ReportSetting(
+                "Excluded occurrences",
+                f"{self.groups_without_value:,} of {self.groups:,} passages: no usable "
+                "axis value in any of their documents",
+                tuple(
+                    f"{concept} {sum(count for _raw, count, _docs in values):,}: "
+                    + ", ".join(
+                        f"{'no value' if raw is None else repr(raw)} {count:,}"
+                        for raw, count, _docs in values
+                    )
+                    for concept, values in by_concept.items()
+                ),
+                tuple(
+                    "; ".join(
+                        f"{'no value' if raw is None else repr(raw)}: {', '.join(docs)}"
+                        for raw, _count, docs in values
+                    )
+                    for values in by_concept.values()
+                ),
+            ))
         if self.filtered_groups:
-            lines.append(
-                f"Concept groups with no member passing the filters: "
-                f"{self.filtered_groups:,} of {self.groups:,}."
-            )
-        lines.append(f"Near duplicates: {NEAR_DUPLICATE_POLICY}.")
+            settings.append(ReportSetting(
+                "Concept groups with no member passing the filters",
+                f"{self.filtered_groups:,} of {self.groups:,}",
+            ))
+        settings.append(ReportSetting("Near duplicates", NEAR_DUPLICATE_POLICY))
         if self.incomplete_import:
-            lines.append("Warning: the latest import is incomplete.")
-        return lines
+            settings.append(ReportSetting("Warning", "the latest import is incomplete"))
+        return settings
 
+
+@dataclass(frozen=True)
+class ReportSetting:
+    """One report setting or exclusion: its label, value and example documents."""
+
+    label: str
+    text: str
+    examples: tuple[str, ...] = ()
+    # Hover text for each example, such as the documents behind it.
+    example_titles: tuple[str, ...] = ()
+    # The other values this setting can take, and how to set them.
+    options: str = ""
+
+    @property
+    def line(self) -> str:
+        """The setting as one plain-text statement."""
+        listed = f"; for example {', '.join(self.examples)}" if self.examples else ""
+        return f"{self.label}: {self.text}{listed}."
+
+
+# Documents named per excluded value in the report settings' hover.
+EXCLUDED_GROUP_EXAMPLES = 10
 
 _EXCLUSIONS = {
     "missing": "missing value",
@@ -296,6 +347,22 @@ def prepare_report_inputs(
         )
         """
     ).fetchone()
+    # The excluded groups by concept and raw value, with a few documents each.
+    unusable = connection.execute(
+        f"""
+        SELECT concept_id, raw, count(*) AS groups,
+               list(DISTINCT document ORDER BY document)[:{EXCLUDED_GROUP_EXAMPLES}]
+        FROM (
+            SELECT concept_id,
+                   any_value(embedding_raw ORDER BY embedding_position) AS raw,
+                   any_value(embedding_document_id ORDER BY embedding_position) AS document
+            FROM {REPORT_OBSERVATIONS}
+            GROUP BY concept_id, near_duplicate_id
+            HAVING bool_or(passes_filters) AND NOT bool_or(bin IS NOT NULL)
+        )
+        GROUP BY ALL ORDER BY concept_id, groups DESC, raw
+        """
+    ).fetchall()
     connection.execute(f"DELETE FROM {REPORT_OBSERVATIONS} WHERE bin IS NULL")
     connection.execute(f"ALTER TABLE {REPORT_OBSERVATIONS} DROP COLUMN passes_filters")
     if groups and filtered + without_value == groups:
@@ -322,6 +389,10 @@ def prepare_report_inputs(
         groups=int(groups),
         filtered_groups=int(filtered),
         groups_without_value=int(without_value),
+        unusable_groups=tuple(
+            (str(concept), None if raw is None else str(raw), int(count), tuple(documents))
+            for concept, raw, count, documents in unusable
+        ),
         incomplete_import=incomplete,
     )
 
@@ -518,6 +589,63 @@ def sampled_observations(
     finally:
         connection.unregister("_tracecc_sample_indices")
     return frame
+
+
+def metadata_fields(connection: duckdb.DuckDBPyConnection, sample: int = 5000) -> list[str]:
+    """The metadata JSON paths of the documents, from a sample, most common first."""
+    rows = connection.execute(
+        f"""
+        SELECT key, count(*) FROM (
+            SELECT unnest(json_keys(metadata)) AS key
+            FROM (SELECT metadata FROM documents USING SAMPLE {int(sample)})
+        ) GROUP BY key ORDER BY 2 DESC, 1
+        """
+    ).fetchall()
+    return [f"$.{key}" for key, _count in rows]
+
+
+def dataset_counts(
+    connection: duckdb.DuckDBPyConnection, inputs: ReportInputs, words: int,
+) -> list[tuple[str, int, str]]:
+    """The dataset behind a report, as (label, count, note) rows for its overview.
+
+    ``words`` counts the words of the report's documents (``bin_word_counts``).
+    """
+    documents, unique = connection.execute(
+        "SELECT count(*), count(DISTINCT exact_duplicate_id) FROM documents"
+    ).fetchone() or (0, 0)
+    spans, groups = connection.execute(
+        "SELECT count(*), count(DISTINCT near_duplicate_id) FROM occurrence_spans"
+    ).fetchone() or (0, 0)
+    (embedded,) = connection.execute(
+        "SELECT count(*) FROM occurrence_embeddings"
+    ).fetchone() or (0,)
+    values = inputs.axis_values
+
+    def share(part: int, whole: int) -> str:
+        return f"{part / whole:.1%} of " if whole else ""
+
+    rows = [
+        ("Documents", documents, "the text units ingested (articles, paragraphs or "
+         "sentences, as the dataset was prepared)"),
+        ("Exact duplicates", documents - unique,
+         f"{share(documents - unique, documents)}documents repeat another's text; each "
+         "text counts once"),
+    ]
+    if values.filters:
+        rows.append(("Passing the filters", values.documents, "documents"))
+    rows += [
+        ("In the report", values.usable,
+         f"{share(values.usable, values.documents)}documents have a usable axis value"),
+        ("Words", words, "in the report's documents, each exact duplicate once"),
+        ("Matched occurrences", spans, "of all concepts' rules, in all documents"),
+        ("Near-duplicate occurrences", spans - groups,
+         f"{share(spans - groups, spans)}occurrences repeat a passage found elsewhere; "
+         "each group counts once"),
+        ("Embedded occurrences", embedded, "occurrences with a vector; a near-duplicate group "
+         "uses one"),
+    ]
+    return rows
 
 
 def bin_word_counts(connection: duckdb.DuckDBPyConnection, inputs: ReportInputs) -> dict[int, int]:

@@ -94,6 +94,24 @@ h1 { margin: 0 0 8px; font-size: 38px; } .hero p { margin: 0; color: var(--muted
 .conceptWords { margin: 2px 0 8px; padding: 0; list-style: none; font-size: 13px; }
 .conceptWords li { margin: 0 0 4px; }
 .conceptWords li > div { padding-left: 18px; }
+.methodLink { margin-left: 4px; color: var(--accent-strong); font-size: 12px;
+  font-weight: 600; text-decoration: none; white-space: nowrap; }
+.methodLink:hover { text-decoration: underline; }
+.methods h3 { margin: 18px 0 4px; font-size: 16px; scroll-margin-top: 64px; }
+.methods p { margin: 0 0 8px; font-size: 14px; }
+.datasetCount { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.datasetNote { color: var(--muted); font-size: 13px; }
+.settingsTable { width: 100%; border-collapse: collapse; font-size: 14px; }
+.settingsTable th { width: 12em; padding: 6px 12px 6px 0; text-align: left;
+  vertical-align: top; font-weight: 600; }
+.settingsTable td { padding: 6px 0; border-top: 1px solid var(--line); }
+.settingsTable th { border-top: 1px solid var(--line); }
+.settingsTable ul { margin: 0; padding-left: 18px; }
+.settingsTable thead th { border-top: 0; color: var(--muted); font-size: 12px;
+  text-transform: uppercase; letter-spacing: 0.04em; }
+.settingOptions { width: 34%; padding-left: 14px !important; color: var(--muted);
+  font-size: 12px; }
+.settingExamples { margin: 2px 0 4px; font-size: 12px; color: var(--muted); }
 .eventList { margin: 2px 0 10px; padding-left: 20px; font-size: 13px; }
 .eventList li { margin: 1px 0; }
 .chartEpisodeBar { fill: none; stroke: #111827; stroke-width: 1.6; }

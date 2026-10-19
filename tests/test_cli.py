@@ -218,7 +218,7 @@ def test_sense_report_states_its_axis_filters_and_exclusions(tmp_path) -> None:
     assert "year-only value in bins finer than a year: 1 of" in result.output
     html = out.read_text(encoding="utf-8")
     assert "Report settings" in html
-    assert "Filters: $.source=Morning Post,Daily Echo,Evening Herald" in html
+    assert "<th>Filters</th><td>$.source=Morning Post,Daily Echo,Evening Herald" in html
 
 
 def test_corpus_order_sense_report_uses_position_bins_and_warns_about_files(tmp_path) -> None:
@@ -287,8 +287,12 @@ def test_sense_report_compares_groups_on_the_same_clusters(tmp_path) -> None:
 
     assert result.exit_code == 0, result.output
     page = out.read_text(encoding="utf-8")
-    assert "Comparison: $.source=Morning Post,Daily Echo" in page
-    assert "Resampling unit: $.source;" in page
+    assert "<th>Comparison</th><td>$.source=Morning Post,Daily Echo" in page
+    assert "<th>Resampling unit</th><td>$.source; permutation tests" in page
+    # Each setting says how else it can be set, from the dataset's own fields.
+    assert "<th>Other options</th>" in page and "<th>Seed</th><td>13</td>" in page
+    resample = re.search(r"--resample-by \(run file: report.resample_by\): ([^<]*)", page)
+    assert resample and "$.source" in resample.group(1)
     assert page.count('<div class="senseComparison"></div>') == page.count("data-sense-mix=")
     mixes = [
         json.loads(html_lib.unescape(value))
@@ -299,8 +303,15 @@ def test_sense_report_compares_groups_on_the_same_clusters(tmp_path) -> None:
     # One tab per concept after the overview, each linked from the tab bar.
     assert page.count('<section class="tab target" id="') == len(mixes)
     assert '<a href="#overview">Overview</a>' in page
+    assert '<section class="legend dataset"><h2>Dataset</h2>' in page
+    assert "Matched occurrences" in page and "Exact duplicates" in page
     for concept in re.findall(r'<section class="tab target" id="([^"]*)"', page):
         assert f'<a href="#{concept}">' in page
+    # Every "How?" link from a concept tab leads to a method on the overview.
+    links = set(re.findall(r'class="methodLink" href="#(method-[a-z]+)"', page))
+    assert {"method-changes", "method-frequency", "method-usages"} <= links
+    for link in links:
+        assert f'id="{link}"' in page
     frequencies = [
         json.loads(html_lib.unescape(value))
         for value in re.findall(r'data-frequency="([^"]*)"', page)

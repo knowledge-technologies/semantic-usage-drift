@@ -137,7 +137,7 @@ def test_category_cli_builds_html_without_temporal_labels(tmp_path):
     assert "association type" in html
     assert "Association score" in html
     assert "early-late" not in html
-    assert "sense emergence" not in html
+    assert "usage emergence" not in html
     assert "group category" in html
     assert "Timezone:" not in result.output
     connection = duckdb.connect(str(path))
@@ -273,10 +273,10 @@ def test_display_and_score_share_top_frames_by_unique_groups(monkeypatch):
     assert scored_labels[0].tolist() == [label if label < 10 else -1
                                         for label in frame.frame_label]
     counts = plotted_counts[0]
-    assert counts.loc[0, "S10"] == 20
-    assert counts.loc[0, "S1"] == 20
-    assert counts.loc[1, "S1"] == 0
-    assert counts.loc[1, "10"] == 2  # Undisplayed frame, not mislabeled as S1.
+    assert counts.loc[0, "U10"] == 20
+    assert counts.loc[0, "U1"] == 20
+    assert counts.loc[1, "U1"] == 0
+    assert counts.loc[1, "10"] == 2  # Undisplayed frame, not mislabeled as U1.
 
 
 def test_frame_examples_and_support_count_unique_groups():
@@ -323,5 +323,5 @@ def test_category_plot_maps_raw_labels_to_the_selected_frames(monkeypatch):
         frame, labels, communities,
         AnalysisAxis("category", (0, 1, 2), ("A", "B", "C"), "3 categories", "Category"),
     )
-    assert seen[0]["S1"].tolist() == [2, 0, 0]
-    assert seen[0]["S2"].tolist() == [1, 1, 1]
+    assert seen[0]["U1"].tolist() == [2, 0, 0]
+    assert seen[0]["U2"].tolist() == [1, 1, 1]

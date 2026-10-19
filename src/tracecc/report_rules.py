@@ -39,10 +39,8 @@ def concept_rules_html(
     ]
     return _rules_block(
         f"Rules ({len(rows)})",
-        "Allow (+) and deny (-) rules of this concept as written, with the comment above "
-        "each; counts are the sampled occurrences each allow rule admits (the last "
-        "matching rule; a rule with context= only where no other allow rule matches). "
-        "Rules for all concepts are on the overview.",
+        "As written in the rules file; counts are the sampled occurrences each allow "
+        "rule admits.",
         rows,
     )
 
@@ -94,7 +92,8 @@ def _rules_block(title: str, caption: str, rows: Sequence[str]) -> str:
     return "\n".join([
         '<details class="ruleList">',
         f"<summary>{html.escape(title)}</summary>",
-        f'<p class="plotCaption">{html.escape(caption)}</p>',
+        f'<p class="plotCaption">{html.escape(caption)}'
+        ' <a class="methodLink" href="#method-rules">How?</a></p>',
         '<table class="changeTable"><thead><tr><th>Line</th><th>Rule</th>'
         "<th>Sampled</th></tr></thead>",
         f"<tbody>{''.join(rows)}</tbody></table>",

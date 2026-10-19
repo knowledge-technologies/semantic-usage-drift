@@ -122,7 +122,7 @@
   // word mix draws the same chart over words, all always shown.
   // ``bars`` draws one stacked bar per bin instead of areas, faint where a bin
   // has fewer than data.minShareSamples sampled occurrences.
-  const senseMixChart = (container, data, title = "Sense mix", bars = false) => {
+  const senseMixChart = (container, data, title = "Usage mix", bars = false) => {
     const height = 380;
     const margin = {top: 30, right: 70, bottom: 70, left: 62};
     const scale = binScale(data, margin);
@@ -215,7 +215,7 @@
       countLine.datum(totals).transition(transition).attr("d",
         d3.line().x((_total, i) => scale.center(i)).y((total) => count(total)));
       yLabel.text(keys.length < data.senses.length
-        ? "Share of shown senses" : "Share of sampled occurrences");
+        ? "Share of shown usages" : "Share of sampled occurrences");
     };
     return draw;
   };
@@ -394,7 +394,7 @@
       const svg = d3.create("svg").attr("viewBox", [0, 0, width, height])
         .attr("class", "chartSvg").attr("role", "img");
       svg.append("text").attr("x", width / 2).attr("y", 16).attr("text-anchor", "middle")
-        .attr("class", "chartTitle").text(`Sense shares by group, ${period}`);
+        .attr("class", "chartTitle").text(`Usage shares by group, ${period}`);
       svg.append("g").selectAll("text").data(data.groups).join("text")
         .attr("class", "chartLegend").attr("y", 38)
         .attr("x", (_name, g) => margin.left + g * 200)
@@ -667,9 +667,12 @@
   // Charts are drawn when their tab first shows (the observer above).
   const tabs = [...document.querySelectorAll("section.tab")];
   const links = [...document.querySelectorAll("nav.tabs a")];
+  // A fragment naming a place inside a tab (a method on the overview) shows
+  // that tab and scrolls to the place.
   const showTab = () => {
     const name = decodeURIComponent(location.hash.slice(1));
-    const shown = tabs.find((tab) => tab.id === name) || tabs[0];
+    const target = name ? document.getElementById(name) : null;
+    const shown = target?.closest("section.tab") || tabs[0];
     if (!shown) return;
     tabs.forEach((tab) => { tab.hidden = tab !== shown; });
     links.forEach((link) => {
@@ -677,7 +680,8 @@
       link.classList.toggle("tabActive", active);
       if (active) link.scrollIntoView({block: "nearest", inline: "nearest"});
     });
-    window.scrollTo(0, 0);
+    if (target && target !== shown) target.scrollIntoView();
+    else window.scrollTo(0, 0);
   };
   window.addEventListener("hashchange", showTab);
   showTab();

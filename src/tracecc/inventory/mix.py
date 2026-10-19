@@ -67,9 +67,9 @@ def _sense_mix(
         shown["Other"] = other
         colors.append(OTHER_SENSE_COLOR)
     caption = (
-        f"each sense's share of the sampled occurrences per bin ({axis.description}), "
-        "stacked; senses hidden with the checkboxes are left out and the shares are "
-        "rescaled to the senses shown; the dashed line (right axis) is the number of "
+        f"each usage's share of the sampled occurrences per bin ({axis.description}), "
+        "stacked; usages hidden with the checkboxes are left out and the shares are "
+        "rescaled to the usages shown; the dashed line (right axis) is the number of "
         "shown occurrences sampled in each bin; not smoothed further"
     )
     group_counts = []
@@ -85,7 +85,7 @@ def _sense_mix(
         caption += f"; the selector shows the mix within one of {', '.join(groups)}"
     if not axis.is_category:
         caption += (
-            f"; in the per-sense charts, shares from fewer than {MIN_SHARE_SAMPLES} "
+            f"; in the per-usage charts, shares from fewer than {MIN_SHARE_SAMPLES} "
             "sampled occurrences in a bin are hollow dots off the line"
         )
     names = [str(label) for label in shown.columns]

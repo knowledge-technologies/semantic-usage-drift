@@ -8,26 +8,16 @@ import re
 from tracecc.inventory.changepoints import CHANGE_EVENT_NEIGHBOURS
 from tracecc.inventory.drift import END_COLORS, MINUS_END, PLUS_END
 from tracecc.inventory.model import (
-    BOOTSTRAP_RESAMPLES,
-    CHANGE_LEVEL,
     CHANGE_MIN_PERIOD_BINS,
-    CHANGE_MIN_SHIFT,
     COMPARISON_OTHER,
     DRIFT_CONCEPT_WORDS,
     DRIFT_MAIN_TARGET,
-    DRIFT_MAX_AXES,
-    DRIFT_MIN_SENSE_OCCURRENCES,
-    DRIFT_NEIGHBOUR_CONTEXTS,
-    DRIFT_NEIGHBOURS,
-    DRIFT_WORDS,
     EXAMPLE_SNIPPET_WIDTH,
-    FREQUENCY_MIN_RATIO,
     INTERVAL_LEVEL,
     MAX_DISPLAY_SENSES,
     MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
     RELATIVE_CPM_RESOLUTION,
-    SENSE_MIN_EFFECT,
     VISIBLE_EXAMPLES,
     BinnedCommunitySummary,
     BinnedSenseInventory,
@@ -43,6 +33,7 @@ from tracecc.inventory.model import (
     WordMix,
 )
 from tracecc.inventory.scoring import score_band
+from tracecc.report_methods import method_link
 
 
 def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -> str:
@@ -54,15 +45,15 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
         _metric_chip(
             "Score",
             f"{change_score.score:.4f} · {band.capitalize()}",
-            "Ranking score: NMI(B;S) above the permutation null mean, times reliability. "
+            "Ranking score: NMI(B;U) above the permutation null mean, times reliability. "
             "Zero when the concept is ineligible for ranking gates. Qualitative band: "
             "very low < 0.01, low < 0.05, medium < 0.15, high < 0.30, otherwise very high.",
         ),
         _metric_chip(
-            "NMI(B;S)",
+            "NMI(B;U)",
             f"{change_score.nmi_bin_sense:.4f}",
-            "Normalized mutual information between axis bins and senses: how much "
-            "knowing the bin of an occurrence tells you about its sense. Minor senses "
+            "Normalized mutual information between axis bins and usages: how much "
+            "knowing the bin of an occurrence tells you about its usage. Minor usages "
             "beyond the top 10 are aggregated into an 'other' bucket.",
         ),
         _metric_chip(
@@ -74,19 +65,19 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             "reliability",
             f"{change_score.reliability:.2f}",
             "Product of coverage gates: effective documents, active bins, "
-            "sense entropy, and non-dominant mass.",
+            "usage entropy, and non-dominant mass.",
         ),
         _metric_chip(
-            "H(C)",
+            "H(U)",
             f"{change_score.sense_entropy:.2f}",
-            "Entropy of the sense distribution in nats (C = the sense distribution); "
-            "higher means senses are more balanced. Minor senses beyond the top 10 "
+            "Entropy of the usage distribution in nats (U = the usages); "
+            "higher means usages are more balanced. Minor usages beyond the top 10 "
             "are aggregated into an 'other' bucket.",
         ),
         _metric_chip(
             "non-dominant",
             f"{change_score.non_dominant_sense_mass:.2f}",
-            "Share of occurrences outside the dominant sense.",
+            "Share of occurrences outside the dominant usage.",
         ),
         _metric_chip(
             "association type" if inventory.metadata_dtype == "category" else "change type",
@@ -96,8 +87,8 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
              "With zero null variance, the excess must exceed 0.01; descriptive only.")
             if inventory.metadata_dtype == "category" else
             "Axis diagnostic with the largest advantage over its bin-shuffle null "
-            "(z >= 2), among supported senses (>= 5% of occurrences): early-late "
-            "redistribution, sense emergence, or concentration in few bins. When null "
+            "(z >= 2), among supported usages (>= 5% of occurrences): early-late "
+            "redistribution, usage emergence, or concentration in few bins. When null "
             "variance is zero (including disabled permutations), the excess must exceed "
             "0.01; this fallback is descriptive, not a significance test.",
         ),
@@ -111,18 +102,16 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             + "</p>"
         )
     )
+    counted = "groups" if inventory.metadata_dtype == "category" else "occurrences"
     sampling_note = (
-        f"Leiden inventory over {inventory.sampled_nodes:,} sampled "
-        f"{'groups' if inventory.metadata_dtype == 'category' else 'occurrences'} "
-        f"from {inventory.available_nodes:,} available "
-        f"(cap {inventory.max_sample:,}, mutual k={inventory.realized_mutual_k}, "
-        f"density {inventory.graph_density:.3f}, "
-        f"CPM resolution {RELATIVE_CPM_RESOLUTION:g} x density, "
-        f"{change_score.bins}). "
-        + ("Groups can occur in several categories; the sampling cap applies to unique groups. "
-           if inventory.metadata_dtype == "category" else "")
-        + "Sense metrics use a Laplace-smoothed (alpha = 0.5) bin x sense table; "
-        "senses beyond the top 10 aggregate into an 'other' bucket."
+        f"Usages from {inventory.sampled_nodes:,} sampled {counted} of "
+        f"{inventory.available_nodes:,}."
+    )
+    sampling_detail = (
+        f"cap {inventory.max_sample:,}, mutual k={inventory.realized_mutual_k}, "
+        f"density {inventory.graph_density:.3f}, CPM resolution "
+        f"{RELATIVE_CPM_RESOLUTION:g} x density, {change_score.bins}; usage metrics use a "
+        "Laplace-smoothed (alpha = 0.5) bin x usage table"
     )
     community_rows = "\n".join(
         _render_binned_community_row(community, categorical=inventory.metadata_dtype == "category")
@@ -133,9 +122,10 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             '<section class="senseInventory binnedSenseInventory">',
             _render_frequency(inventory.frequency),
             _render_word_mix(inventory.words),
-            "<h4>Sense mix over the axis</h4>",
+            "<h4>Usage mix over the axis</h4>",
             '<div class="senseInventoryIntro">',
-            f'<p class="inventorySampling">{html_escape(sampling_note)}</p>',
+            f'<p class="inventorySampling" title="{html_escape(sampling_detail)}">'
+            f'{html_escape(sampling_note)}{method_link("usages")}</p>',
             '<div class="chipGrid">',
             *chips,
             "</div>",
@@ -144,7 +134,8 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             _render_sense_toggles(inventory),
             '<div class="binnedSensePlot">',
             _render_sense_mix(inventory.sense_mix, inventory.change_points),
-            f'<p class="plotCaption">Plotted: {html_escape(inventory.bucket_label)}.</p>',
+            '<p class="plotCaption">Each usage\'s share of the occurrences in each bin; the '
+            f'dashed line is the number of occurrences.{method_link("usages")}</p>',
             "</div>",
             _render_change_points(inventory.change_points, inventory.sense_mix),
             _render_comparison(inventory.sense_mix),
@@ -183,7 +174,7 @@ def _render_sense_toggles(inventory: BinnedSenseInventory) -> str:
         )
     return "\n".join([
         f'<div class="senseToggles" title="Shares are of sampled {unit}.">',
-        '<span class="senseTogglesLabel">Senses</span>',
+        '<span class="senseTogglesLabel">Usages</span>',
         *boxes,
         '<button type="button" data-sense-all="1">All</button>',
         '<button type="button" data-sense-all="0">None</button>',
@@ -196,23 +187,20 @@ def _render_comparison(mix: SenseMix) -> str:
     if not mix.groups:
         return ""
     caption = (
-        "Each sense's share of the sampled occurrences of each group, pooled over the "
-        f"bins in which every group has at least {MIN_SHARE_SAMPLES} sampled occurrences, "
-        "so that the groups are compared over the same bins. Lines are "
-        f"{INTERVAL_LEVEL:.0%} intervals, the wider of a bootstrap over resampling units "
-        "and a binomial interval."
+        "Each usage's share in each group, over the bins in which every group has "
+        "occurrences."
     )
     return "\n".join([
         '<div class="binnedSensePlot">',
         "<h4>Comparison</h4>",
         '<div class="senseComparison"></div>',
-        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        f'<p class="plotCaption">{html_escape(caption)}{method_link("comparison")}</p>',
         "</div>",
     ])
 
 
 def _render_change_points(
-    found: ChangePoints | None, mix: SenseMix, item: str = "sense"
+    found: ChangePoints | None, mix: SenseMix, item: str = "usage"
 ) -> str:
     """The mix's and each sense's (or word's) change points as one table of moments.
 
@@ -339,35 +327,10 @@ def _render_change_points(
             f"<li><strong>{html_escape(bins[bin_index])}</strong>: {', '.join(changed)}{note}</li>"
         )
     periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
-    method = (
-        f"A row is a moment: breakpoints of the whole {item} mix or of single {item}s "
-        f"within {CHANGE_MIN_PERIOD_BINS} bins of each other, or an episode (\"then back\"): "
-        f"a run of at least {CHANGE_MIN_PERIOD_BINS} bins unlike the equally long stretches "
-        "just before and after it, which are closer to each other than to the run, found by "
-        "the same tests and calibrated on the same search; it is a change that returns, and "
-        "is left out of the periods, so that breakpoints mark lasting changes. "
-        f"Each {item}'s change is its "
-        f"own breakpoint (its share against the rest of the concept), or, where no {item} "
-        f"has one, the largest changes at the mix's breakpoint; hover for its effect, range "
-        f"and support. The whole mix is segmented into periods of at least "
-        f"{CHANGE_MIN_PERIOD_BINS} bins with one {item} mix, exactly (dynamic programming "
-        "over a multinomial likelihood). A mix breakpoint must pass a permutation test of "
-        f"the bins between resampling units at {CHANGE_LEVEL:.0%} and shift at least "
-        f"{CHANGE_MIN_SHIFT:.0%} of the usage (the share of occurrences whose {item} would "
-        f"have to change) at its lower {CHANGE_LEVEL:.0%} bootstrap bound. A single "
-        f"{item}'s breakpoint, by the same method on its share, must change the share by "
-        f"Cohen's h of at least {SENSE_MIN_EFFECT:g} (h = |2 asin √p₁ - 2 asin √p₂|; 0.2 is "
-        f"a small effect, and a change in a rare {item} counts more than the same change in "
-        f"a common one) and pass one permutation threshold for all {item}s together. Event "
-        "bins stand out from the two bins on each side by the same tests and are left out "
-        "of the segmentation, so that a one-bin spike is not a period. Range and support: "
-        f"breakpoints within {CHANGE_MIN_PERIOD_BINS} bins in {BOOTSTRAP_RESAMPLES} "
-        "bootstrap resamples of units."
-    )
     return "\n".join([
-        '<div class="changePoints">' if item == "sense"
+        '<div class="changePoints">' if item == "usage"
         else f'<div class="changePoints {item}Changes">',
-        "<h4>Change points</h4>" if item == "sense"
+        "<h4>Change points</h4>" if item == "usage"
         else f"<h5>{item.capitalize()} change points</h5>",
         (
             '<table class="changeTable"><thead><tr><th>When</th>'
@@ -380,9 +343,8 @@ def _render_change_points(
             + "".join(listed) + "</ul>"
             if listed else ""
         ),
-        f'<p class="plotCaption"><strong>Mix periods:</strong> {periods}</p>',
-        '<details class="plotCaption"><summary>How change points are found</summary>'
-        f"<p>{html_escape(method)}</p></details>",
+        f'<p class="plotCaption"><strong>Mix periods:</strong> {periods}'
+        f'{method_link("changes")}</p>',
         "</div>",
     ])
 
@@ -392,18 +354,14 @@ def _render_word_mix(words: WordMix | None) -> str:
     if words is None:
         return ""
     caption = (
-        "Each word's share of the sampled occurrences per bin, stacked. A word is the "
-        "allow rule that admits an occurrence's form, as written in the rules file or "
-        "named by its word= option, so that rules with one word= count together; a "
-        "rule with context= counts only for forms no other allow rule admits. Up to "
-        f"{MAX_DISPLAY_SENSES} words, the rest as Other; the dashed line (right axis) is "
-        "the number of sampled occurrences per bin."
+        "Each word's share of the concept in each bin; the dashed line is the number of "
+        "occurrences."
     )
     return "\n".join([
         '<div class="binnedSensePlot">',
         "<h4>Word mix over the axis</h4>",
         _chart_data("wordMix", "data-word-mix", _mix_data(words.mix, words.change_points)),
-        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        f'<p class="plotCaption">{html_escape(caption)}{method_link("words")}</p>',
         "</div>",
         _render_change_points(words.change_points, words.mix, "word"),
     ])
@@ -423,13 +381,7 @@ def _render_frequency(frequency: Frequency | None) -> str:
         return "; ".join(f"{shift.before:.2f} → {shift.after:.2f}" for shift in shifts)
 
     caption = (
-        "Observations per million words of the documents in each bin, estimated from "
-        "the sample (sampled observations over the bin's words times the sampled share). "
-        "Words are runs of letters and digits in the scanned text; each exact-duplicate "
-        "document counts once, but near-duplicate documents count separately while the "
-        "concept counts each near-duplicate group once, so heavily reprinted text lowers "
-        f"the rate. The band is a {INTERVAL_LEVEL:.0%} interval, the wider of a bootstrap "
-        "over resampling units and the exact Poisson interval on the sampled count."
+        f"Occurrences per million words in each bin, with a {INTERVAL_LEVEL:.0%} interval."
     )
     parts = [
         '<div class="binnedSensePlot">',
@@ -448,7 +400,7 @@ def _render_frequency(frequency: Frequency | None) -> str:
             "episodes": [] if found is None
             else [[episode.first, episode.last] for episode in found.episodes],
         }),
-        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        f'<p class="plotCaption">{html_escape(caption)}{method_link("frequency")}</p>',
         "</div>",
     ]
     if found is not None:
@@ -473,18 +425,6 @@ def _render_frequency(frequency: Frequency | None) -> str:
             for episode in found.episodes
         ]
         periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
-        test = (
-            "Periods of a stable rate, by the same method as the sense mix on two columns "
-            "per bin (sampled occurrences and the rest of the bin's words). A breakpoint "
-            f"must change the rate by a factor of at least {FREQUENCY_MIN_RATIO:g} at its "
-            f"lower {CHANGE_LEVEL:.0%} bootstrap bound, given in brackets, and pass a "
-            f"permutation test at {CHANGE_LEVEL:.0%} that places each resampling unit's "
-            "occurrences in a random bin in proportion to the bins' words. The bootstrap "
-            "keeps the words fixed. An episode is a run of at least "
-            f"{CHANGE_MIN_PERIOD_BINS} bins whose rate differs from the equally long "
-            "stretches just before and after it, which are closer to each other than to the "
-            "run, by the same tests; it is left out of the periods."
-        )
         parts += [
             '<div class="changePoints frequencyChanges">',
             "<h5>Frequency change points</h5>",
@@ -503,9 +443,8 @@ def _render_frequency(frequency: Frequency | None) -> str:
                 + "".join(f"<li>{event}</li>" for event in events) + "</ul>"
                 if events else ""
             ),
-            f'<p class="plotCaption"><strong>Periods:</strong> {periods}</p>',
-            '<details class="plotCaption"><summary>How change points are found</summary>'
-            f"<p>{html_escape(test)}</p></details>",
+            f'<p class="plotCaption"><strong>Periods:</strong> {periods}'
+            f'{method_link("frequency")}</p>',
             "</div>",
         ]
     return "\n".join(parts)
@@ -516,32 +455,11 @@ def _render_drift(drift: Drift | None) -> str:
     if drift is None:
         return ""
     spans = " | ".join(html_escape(label) for label in drift.spans)
-    caption = (
-        "Directions along which the concept's contexts change, found from the data: the "
-        "occurrences' vectors (each word form centered, so that a word replacing another "
-        f"is not a change) are averaged over {len(drift.spans)} spans of about equal "
-        "occurrence counts, and the principal axes of the variation between the span "
-        "averages are kept while each passes a permutation test that moves whole "
-        f"resampling units between spans (at {CHANGE_LEVEL:.0%}, at most "
-        f"{DRIFT_MAX_AXES} axes). Each axis has a {MINUS_END.lower()} (-) and an "
-        f"{PLUS_END.lower()} (+) side, oriented so that the later spans lie toward "
-        f"{PLUS_END.lower()}. Spread: the range of the span averages in standard deviations "
-        "of the occurrences, with the permuted spread's 95% quantile as the noise level. "
-        "Each axis's chart splits every bin's occurrences at the median position over all "
-        f"bins, {PLUS_END.lower()} side below, with change points as for the sense mix; "
-        "faint bars have fewer than "
-        f"{MIN_SHARE_SAMPLES} sampled occurrences. Words and passages of each end come from the "
-        "occurrences farthest toward it relative to their own bin, so that what only "
-        "differs between periods (spelling, OCR, the periodicals of the time) does not "
-        "describe the axis; words are the context words most typical of that end "
-        f"(log-odds with an informative Dirichlet prior, z above 1.96, at most "
-        f"{DRIFT_WORDS}), each with up to {DRIFT_NEIGHBOURS} words found right next to it in "
-        f"at least {DRIFT_NEIGHBOUR_CONTEXTS} of that end's contexts; passages come from "
-        "different documents."
-    )
     parts = [
         '<div class="binnedSensePlot driftPlot">',
         "<h4>Context drift over the axis</h4>",
+        '<p class="plotCaption">Directions along which the concept\'s contexts change, '
+        f"found from the data.{method_link('drift')}</p>",
         f'<p class="plotCaption"><strong>Spans:</strong> {spans}</p>',
         _render_drift_paths(drift),
     ]
@@ -594,7 +512,7 @@ def _render_drift(drift: Drift | None) -> str:
             ),
             "</div>",
         ]
-    parts += [f'<p class="plotCaption">{html_escape(caption)}</p>', "</div>"]
+    parts.append("</div>")
     return "\n".join(parts)
 
 
@@ -622,16 +540,13 @@ def _render_drift_paths(drift: Drift) -> str:
         if two else "the spans across, Axis 1 up"
     )
     caption = (
-        f"The span averages of all occurrences (grey) and of each sense on the context-drift "
-        f"axes below, in standard deviations of the occurrences: {layout}. A sense skips "
-        f"spans with fewer than {DRIFT_MIN_SENSE_OCCURRENCES} of its occurrences. Paths that "
-        "move together mean the whole concept drifts; a path that moves alone is a change "
-        "within that sense."
+        f"Where all occurrences (grey) and each usage sit on the axes below, span by span: "
+        f"{layout}."
     )
     return "\n".join([
-        "<h5>Senses on the drift axes</h5>",
+        "<h5>Usages on the drift axes</h5>",
         _chart_data("driftPaths", "data-drift-paths", data),
-        f'<p class="plotCaption">{html_escape(caption)}</p>',
+        f'<p class="plotCaption">{html_escape(caption)}{method_link("drift")}</p>',
     ])
 
 
@@ -679,12 +594,12 @@ def _render_drift_end(
         listed = f"<p>{', '.join(listed_word(item) for item in words)}</p>"
     else:
         groups = [
-            (f"{html_escape(word)} {here:.0%} ({overall:.0%} overall)",
+            (f"with {html_escape(word)} ({here:.0%} here, {overall:.0%} overall)",
              [item for item in words if main(item) == word])
             for word, here, overall in concept_words[:DRIFT_CONCEPT_WORDS]
         ]
         shown = {word for word, _here, _overall in concept_words[:DRIFT_CONCEPT_WORDS]}
-        groups += [(f"{html_escape(word)} {here:.0%} ({overall:.0%} overall)",
+        groups += [(f"with {html_escape(word)} ({here:.0%} here, {overall:.0%} overall)",
                     [item for item in words if main(item) == word])
                    for word, here, overall in concept_words[DRIFT_CONCEPT_WORDS:]
                    if any(main(item) == word for item in words)]
@@ -706,9 +621,7 @@ def _render_drift_end(
         '<div class="geometryExampleCard">'
         f'<strong><span class="communityDot" style="background: {color}"></span>'
         f"{html_escape(label)}</strong>"
-        "<p><strong>Typical context words</strong> (with their usual neighbours)"
-        + (", by the concept word they mostly come with:" if concept_words else ":")
-        + f"</p>{listed}{passages}</div>"
+        f"<p><strong>Context words</strong></p>{listed}{passages}</div>"
     )
 
 

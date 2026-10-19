@@ -68,7 +68,7 @@ def summarize_joint_communities(
     displayed = _filter_display_communities(communities)
     return [
         CommunitySummary(
-            label=f"S{index}",
+            label=f"U{index}",
             baseline_size=int(item["baseline_size"]),
             current_size=int(item["current_size"]),
             baseline_share=float(item["baseline_share"]),
@@ -134,7 +134,7 @@ def _summarize_binned_communities(
         size = int(member_mask.sum())
         summaries.append(
             BinnedCommunitySummary(
-                label=f"S{index}",
+                label=f"U{index}",
                 raw_label=int(label),
                 size=size,
                 share=size / float(total) if total else 0.0,

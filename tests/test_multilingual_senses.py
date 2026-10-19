@@ -621,7 +621,7 @@ def test_binned_sense_inventory_uses_occurrence_embeddings() -> None:
     assert inventory.change_score.active_bins > 0
     assert inventory.change_score.bins == "3M bins"
     assert not inventory.change_score.eligible
-    assert "Sense mix over the axis" in html
+    assert "Usage mix over the axis" in html
     assert 'class="chipGrid"' in html
     assert "3M bins" in html
     assert "Ineligible for ranking gates" in html
@@ -1060,7 +1060,7 @@ def test_zero_variance_null_selects_largest_excess_above_effect_floor() -> None:
             max_cluster_concentration=0.1,
             null=null,
         )
-        == "sense emergence"
+        == "usage emergence"
     )
     # A constant, nonzero permutation null still requires excess over its mean.
     null = replace(null, jsd_mean=0.2)

@@ -407,7 +407,10 @@ def test_filters_drop_groups_without_an_eligible_member(tmp_path: Path) -> None:
         "value not parseable as a date: 1 of 2 passing the filters; for example c ('unknown')"
         in summary
     )
-    assert "Excluded concept groups without a usable value: 1 of 3." in summary
+    # The passage is listed by its concept and value, with its document.
+    assert inputs.unusable_groups == (("c", "unknown", 1, ("c",)),)
+    assert "Excluded occurrences: 1 of 3 passages: no usable axis value" in summary
+    assert "for example c 1: 'unknown' 1." in summary
     assert "Concept groups with no member passing the filters: 1 of 3." in summary
     with pytest.raises(ReportAxisError, match="of 3 groups, 3 have no member passing"):
         prepare_report_inputs(

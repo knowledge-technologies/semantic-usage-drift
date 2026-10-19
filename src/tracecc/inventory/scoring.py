@@ -325,12 +325,12 @@ def _ranking_ineligibility_reasons(
     if active_bins < min_active_bins:
         reasons.append(f"active bins < {min_active_bins}")
     if sense_entropy < MIN_RANKING_SENSE_ENTROPY:
-        reasons.append(f"sense entropy < {MIN_RANKING_SENSE_ENTROPY:.2f}")
+        reasons.append(f"usage entropy < {MIN_RANKING_SENSE_ENTROPY:.2f}")
     if non_dominant_mass < MIN_RANKING_NON_DOMINANT_MASS:
         reasons.append(f"non-dominant mass < {MIN_RANKING_NON_DOMINANT_MASS:.2f}")
     if supported_clusters < MIN_RANKING_SUPPORTED_CLUSTERS:
         reasons.append(
-            f"senses with >= {MIN_RANKING_CLUSTER_MASS:.0%} of occurrences < "
+            f"usages with >= {MIN_RANKING_CLUSTER_MASS:.0%} of occurrences < "
             f"{MIN_RANKING_SUPPORTED_CLUSTERS}"
         )
     return tuple(reasons)
@@ -441,7 +441,7 @@ def _dominant_change_type(
 ) -> str:
     diagnostics = [
         ("early-late redistribution", early_late_jsd, null.jsd_mean, null.jsd_std),
-        ("sense emergence", max_emergence, null.emergence_mean, null.emergence_std),
+        ("usage emergence", max_emergence, null.emergence_mean, null.emergence_std),
         (
             "concentration in few bins",
             max_cluster_concentration,
