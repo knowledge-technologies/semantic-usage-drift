@@ -380,11 +380,9 @@ DRIFT_EXAMPLES = 6
 # DRIFT_NEIGHBOUR_CONTEXTS of the end's contexts.
 DRIFT_NEIGHBOURS = 3
 DRIFT_NEIGHBOUR_CONTEXTS = 3
-# A typical word names the concept word it comes with when that word carries
-# at least this share of its contexts, and this many times its share of the
-# concept; each end lists this many concept words.
+# A typical word is listed under the concept word that carries at least this
+# share of its contexts; each end lists at least this many concept words.
 DRIFT_MAIN_TARGET = 2 / 3
-DRIFT_TARGET_LIFT = 1.5
 DRIFT_CONCEPT_WORDS = 4
 # A sense's drift path skips spans with fewer of its occurrences than this.
 DRIFT_MIN_SENSE_OCCURRENCES = 25

@@ -19,7 +19,6 @@ from tracecc.inventory.model import (
     DRIFT_MIN_SENSE_OCCURRENCES,
     DRIFT_NEIGHBOUR_CONTEXTS,
     DRIFT_NEIGHBOURS,
-    DRIFT_TARGET_LIFT,
     DRIFT_WORDS,
     EXAMPLE_SNIPPET_WIDTH,
     FREQUENCY_MIN_RATIO,
@@ -649,7 +648,12 @@ def _render_drift_end(
     examples: tuple[CommunityExample, ...],
     concept_words: tuple[tuple[str, float, float], ...] = (),
 ) -> str:
-    overall = {word: share for word, _here, share in concept_words}
+    """One end's card: its typical context words, grouped by concept word, and passages.
+
+    A context word goes under the concept word that carries at least
+    ``DRIFT_MAIN_TARGET`` of its contexts, the rest under "several concept
+    words"; a concept of one word lists its context words flat.
+    """
 
     def listed_word(item: DriftWord) -> str:
         nearby = "/".join(neighbour for neighbour, _count in item.neighbours)
@@ -661,24 +665,39 @@ def _render_drift_end(
             f"; with concept words: {targets}" if targets else ""
         )
         shown = f"{item.word} ({nearby})" if nearby else item.word
-        # The concept word it comes with, when one carries most of its contexts,
-        # well above that word's share of the concept.
-        main = item.targets[0] if item.targets else None
-        if main is not None and item.contexts:
-            share = main[1] / item.contexts
-            if share >= DRIFT_MAIN_TARGET and share >= DRIFT_TARGET_LIFT * overall.get(main[0], 1):
-                shown += f" → {main[0]}"
         return f'<span title="{html_escape(title)}">{html_escape(shown)}</span>'
 
-    listed = ", ".join(listed_word(item) for item in words) or "no word passes the test"
-    shares = ", ".join(
-        f"{html_escape(word)} {here:.0%} ({overall:.0%})"
-        for word, here, overall in concept_words[:DRIFT_CONCEPT_WORDS]
-    )
-    shares_line = (
-        f"<p><strong>Concept words here</strong> (overall in brackets): {shares}</p>"
-        if shares else ""
-    )
+    def main(item: DriftWord) -> str | None:
+        if not item.targets or not item.contexts:
+            return None
+        target, count = item.targets[0]
+        return target if count >= DRIFT_MAIN_TARGET * item.contexts else None
+
+    if not words:
+        listed = "<p>No context word passes the test.</p>"
+    elif not concept_words:
+        listed = f"<p>{', '.join(listed_word(item) for item in words)}</p>"
+    else:
+        groups = [
+            (f"{html_escape(word)} {here:.0%} ({overall:.0%} overall)",
+             [item for item in words if main(item) == word])
+            for word, here, overall in concept_words[:DRIFT_CONCEPT_WORDS]
+        ]
+        shown = {word for word, _here, _overall in concept_words[:DRIFT_CONCEPT_WORDS]}
+        groups += [(f"{html_escape(word)} {here:.0%} ({overall:.0%} overall)",
+                    [item for item in words if main(item) == word])
+                   for word, here, overall in concept_words[DRIFT_CONCEPT_WORDS:]
+                   if any(main(item) == word for item in words)]
+        shown |= {word for word, _here, _overall in concept_words}
+        mixed = [item for item in words if main(item) not in shown]
+        if mixed:
+            groups.append(("with several concept words", mixed))
+        listed = '<ul class="conceptWords">' + "".join(
+            f"<li><strong>{title}</strong>"
+            + (f"<div>{', '.join(listed_word(item) for item in items)}</div>" if items else "")
+            + "</li>"
+            for title, items in groups
+        ) + "</ul>"
     passages = "".join(
         f'<div class="geometryEndpoint"><p>{_render_example(example)}</p></div>'
         for example in examples
@@ -687,10 +706,9 @@ def _render_drift_end(
         '<div class="geometryExampleCard">'
         f'<strong><span class="communityDot" style="background: {color}"></span>'
         f"{html_escape(label)}</strong>"
-        f"{shares_line}"
-        f"<p><strong>Typical context words</strong> (with their usual neighbours; "
-        f"→ the concept word they mostly come with): {listed}</p>"
-        f"{passages}</div>"
+        "<p><strong>Typical context words</strong> (with their usual neighbours)"
+        + (", by the concept word they mostly come with:" if concept_words else ":")
+        + f"</p>{listed}{passages}</div>"
     )
 
 
