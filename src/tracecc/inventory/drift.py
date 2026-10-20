@@ -1,7 +1,7 @@
 """Context drift: how a concept's contexts change over the axis, read from the data.
 
-The occurrences' vectors are the clustering's (each word form centered, so a
-word replacing another is not a change of context). The axis is split into
+The occurrences' vectors are the clustering's (each concept word and each rule
+within it centered, so a word replacing another is not a change of context). The axis is split into
 ``DRIFT_SPANS`` spans of about equal occurrence counts, and the directions
 along which the span averages differ most are the principal axes of their
 weighted between-span covariance. An axis is shown when its variance and its
@@ -49,6 +49,7 @@ from tracecc.inventory.model import (
     DRIFT_SPANS,
     DRIFT_WORDS,
     OTHER_SENSE_COLOR,
+    USAGE_WORD_SAMPLE,
     BinnedCommunitySummary,
     CommunityExample,
     Drift,
@@ -320,6 +321,51 @@ def _drift_axis(
         ),
         examples=(examples(plus, 1.0), examples(minus, -1.0)),
     )
+
+
+def _usage_words(
+    connection: duckdb.DuckDBPyConnection,
+    frame: pd.DataFrame,
+    labels: np.ndarray,
+    communities: Sequence[BinnedCommunitySummary],
+    *,
+    concept_id: str,
+    context_words: int,
+    word_labels: Sequence[str] | None = None,
+    seed: int,
+) -> dict[int, tuple[tuple[DriftWord, ...], tuple[tuple[str, float, float], ...]]]:
+    """The context words typical of each usage against the rest of the concept.
+
+    The contexts come from a random sample of at most ``USAGE_WORD_SAMPLE`` of the
+    concept's occurrences, and a usage's words are those of the drift ends' test, on
+    its occurrences in the sample against the other occurrences there. So they
+    describe the whole usage, not only the passages nearest its centre.
+    ``word_labels`` (each occurrence's concept word) add the concept words each
+    usage, and each of its words, comes with. Keys are the usages' raw labels.
+    """
+    unique = np.flatnonzero(~frame["occurrence_id"].duplicated().to_numpy())
+    rng = np.random.default_rng(seed)
+    rows = np.sort(rng.choice(unique, size=min(USAGE_WORD_SAMPLE, len(unique)), replace=False))
+    contexts = occurrence_context_examples(
+        connection,
+        concept_id=concept_id,
+        occurrence_ids=[str(value) for value in frame["occurrence_id"].iloc[rows]],
+        context_words=context_words,
+    )
+    tokens = _context_tokens(frame, rows, contexts)
+    kept = [(row, _kept(parts)) for row, parts in tokens]
+    named = word_labels if word_labels is not None and len(set(word_labels)) > 1 else None
+    result = {}
+    for community in communities:
+        raw = community.raw_label
+        own = [words for row, words in kept if labels[row] == raw]
+        rest = [words for row, words in kept if labels[row] != raw]
+        words = _end_words(own, rest)[0] if own and rest else ()
+        result[raw] = (
+            _with_neighbours(words, [item for item in tokens if labels[item[0]] == raw], named),
+            () if named is None else _concept_words(named, np.flatnonzero(labels == raw)),
+        )
+    return result
 
 
 def _context_tokens(

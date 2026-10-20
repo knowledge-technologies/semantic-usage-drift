@@ -4,6 +4,7 @@ import pytest
 
 from tracecc.axis import AnalysisAxis
 from tracecc.inventory import drift as drift_module
+from tracecc.inventory.model import BinnedCommunitySummary
 from tracecc.inventory.uncertainty import bootstrap_weights, observation_units
 
 
@@ -106,3 +107,29 @@ def test_each_end_says_which_concept_words_it_comes_with(monkeypatch) -> None:
     assert minus[0][0] == "revščina"
     workers = next(item for item in axis.words[0] if item.word == "delavci")
     assert workers.targets[0][0] == "beda" and workers.targets[0][1] == workers.contexts
+
+
+def test_each_usage_lists_the_words_typical_of_it_against_the_rest(monkeypatch) -> None:
+    frame, contexts = _series([0.3] * 6)
+    monkeypatch.setattr(
+        drift_module, "occurrence_context_examples",
+        lambda _connection, *, occurrence_ids, **_kwargs: {
+            key: contexts[key] for key in occurrence_ids
+        },
+    )
+    labels = frame["workers"].to_numpy()
+    usages = [
+        BinnedCommunitySummary(label=f"U{raw + 1}", raw_label=raw, size=int((labels == raw).sum()),
+                               share=float((labels == raw).mean()), color="#000", examples=[])
+        for raw in (0, 1)
+    ]
+    found = drift_module._usage_words(
+        None, frame, labels, usages, concept_id="poverty", context_words=10,
+        word_labels=[("beda" if workers else "revščina") for workers in labels], seed=13,
+    )
+
+    god, workers = ({item.word for item in found[raw][0]} for raw in (0, 1))
+    assert {"bog", "srce"} <= god and not god & {"delavci", "vlada"}
+    assert {"delavci", "vlada"} <= workers and not workers & {"bog", "srce"}
+    # Each usage's concept words: the "workers" usage is all beda.
+    assert found[1][1][0] == ("beda", 1.0, pytest.approx(float(labels.mean())))

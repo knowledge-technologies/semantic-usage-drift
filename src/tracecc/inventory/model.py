@@ -74,12 +74,18 @@ class GroupComparison:
 
 @dataclass(frozen=True)
 class BinnedCommunitySummary:
+    """A displayed usage. ``words`` are the context words typical of it against the
+    rest of the concept, and ``concept_words`` each concept word's share of its
+    occurrences and of all, as for a drift end."""
+
     label: str
     raw_label: int
     size: int
     share: float
     color: str
     examples: list[CommunityExample]
+    words: tuple[DriftWord, ...] = ()
+    concept_words: tuple[tuple[str, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -384,6 +390,9 @@ DRIFT_NEIGHBOUR_CONTEXTS = 3
 # share of its contexts; each end lists at least this many concept words.
 DRIFT_MAIN_TARGET = 2 / 3
 DRIFT_CONCEPT_WORDS = 4
+# A usage's context words come from a random sample of at most this many of the
+# concept's occurrences, its own against the rest.
+USAGE_WORD_SAMPLE = 6000
 # A sense's drift path skips spans with fewer of its occurrences than this.
 DRIFT_MIN_SENSE_OCCURRENCES = 25
 # A frequency change point must change the rate by at least this factor.
@@ -415,7 +424,9 @@ LEIDEN_INITIAL_RUNS = 8
 LEIDEN_CONSENSUS_RUNS = 5
 LEIDEN_MAX_WORKERS = 8
 CONSENSUS_EDGE_EXPONENT = 2.0
-FORM_CENTERING_MIN_COUNT = 100
+# Centering removes n / (n + CENTERING_PRIOR) of a group's average: almost all of a
+# frequent word's or form's, part of a rare one's, whose average is mostly noise.
+CENTERING_PRIOR = 20
 PARTIAL_WHITENING_POWER = 0.25
 WHITENING_EIGENVALUE_RELATIVE_FLOOR = 1e-6
 MIN_RANKING_EFFECTIVE_DOCS = 500.0

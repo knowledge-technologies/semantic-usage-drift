@@ -12,6 +12,7 @@ from tracecc.inventory.changepoints import CHANGE_EVENT_NEIGHBOURS
 from tracecc.inventory.drift import MINUS_END, PLUS_END
 from tracecc.inventory.model import (
     BOOTSTRAP_RESAMPLES,
+    CENTERING_PRIOR,
     CHANGE_LEVEL,
     CHANGE_MAX_EPISODES,
     CHANGE_MIN_PERIOD_BINS,
@@ -33,6 +34,7 @@ from tracecc.inventory.model import (
     MIN_SHARE_SAMPLES,
     RELATIVE_CPM_RESOLUTION,
     SENSE_MIN_EFFECT,
+    USAGE_WORD_SAMPLE,
 )
 
 
@@ -76,12 +78,20 @@ def methods_html(categorical: bool = False) -> str:
         ]),
         ("usages", "Usages", [
             "Usages are clusters of the occurrences' context vectors: ways the concept is "
-            "used, rather than dictionary senses of its words. Each word form's average "
-            "is removed (so that a word replacing another is not a new usage), the vectors are "
+            "used, rather than dictionary senses of its words. Each concept word's "
+            "average is removed (so that a word replacing another is not a new usage), then "
+            "each rule's remaining average within its word (so that a spelling with a rule of "
+            "its own is not one either); inflected forms are not centered, since their endings "
+            f"carry the construction. Each step removes n / (n + {CENTERING_PRIOR}) of a group's "
+            "average, so that rare words and rules are centered in part. The vectors are "
             "partly whitened, and Leiden (CPM, resolution "
             f"{RELATIVE_CPM_RESOLUTION:g} x the graph's density) clusters their mutual "
             f"nearest-neighbour graph. Up to {MAX_DISPLAY_SENSES} usages are shown, the rest "
-            "as Other. The usage mix gives each usage's share per bin, stacked; usages hidden "
+            "as Other. Each usage lists the context words most typical of it against the rest "
+            f"of the concept, in a random sample of at most {USAGE_WORD_SAMPLE:,} of the "
+            "concept's occurrences and by the test of the drift ends (below), so that they "
+            "describe the whole usage; its passages are those nearest its centre. The usage mix "
+            "gives each usage's share per bin, stacked; usages hidden "
             "with the checkboxes are left out and the shares rescaled to those shown; the "
             "dashed line (right axis) is the number of sampled occurrences per bin. In the "
             f"per-usage charts, shares from fewer than {MIN_SHARE_SAMPLES} occurrences are "

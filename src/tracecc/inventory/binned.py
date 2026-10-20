@@ -18,7 +18,7 @@ from tracecc.axis import AnalysisAxis, ReportFilter
 from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _summarize_binned_communities
-from tracecc.inventory.drift import _context_drift
+from tracecc.inventory.drift import _context_drift, _usage_words
 from tracecc.inventory.frequency import (
     _admitting_rules,
     _frequency,
@@ -224,6 +224,13 @@ def binned_sense_inventory_for_concept(
         comparison_groups = [*comparison.values]
         if (working["comparison_group"] == COMPARISON_OTHER).any():
             comparison_groups.append(COMPARISON_OTHER)
+    admitting = None if evaluator is None else _admitting_rules(working, evaluator, concept_id)
+    word_labels = None if admitting is None else _word_labels(working, admitting)
+    if admitting is not None and word_labels is not None:
+        working["word"] = word_labels
+        working["rule"] = [
+            "" if rule is None else f"{rule.source}:{rule.line_number}" for rule in admitting
+        ]
     cluster_result = _cluster_report_observations(
         working, inputs.analysis_axis,
         mutual_k=DEFAULT_MUTUAL_K,
@@ -258,7 +265,6 @@ def binned_sense_inventory_for_concept(
     )
     units = observation_units(working)
     weights = bootstrap_weights(units, seed=seed)
-    admitting = None if evaluator is None else _admitting_rules(working, evaluator, concept_id)
     word_mix = None if admitting is None else _word_mix(
         working, admitting, inputs.analysis_axis, comparison_groups,
         units=units, weights=weights, seed=seed,
@@ -271,8 +277,12 @@ def binned_sense_inventory_for_concept(
         connection, working, inputs.analysis_axis, units=units, weights=weights,
         concept_id=concept_id, context_words=context_words,
         labels=cluster_result.labels, communities=preliminary_communities[:MAX_DISPLAY_SENSES],
-        word_labels=None if admitting is None else _word_labels(working, admitting),
-        show_fields=show_fields, seed=seed,
+        word_labels=word_labels, show_fields=show_fields, seed=seed,
+    )
+    usage_words = _usage_words(
+        connection, working, cluster_result.labels, preliminary_communities,
+        concept_id=concept_id, context_words=context_words, word_labels=word_labels,
+        seed=seed,
     )
     inventory = _build_clustered_binned_sense_inventory(
         working,
@@ -289,8 +299,13 @@ def binned_sense_inventory_for_concept(
         comparison_groups=comparison_groups,
         sense_changes=sense_changes,
     )
+    communities = [
+        replace(community, words=usage_words[community.raw_label][0],
+                concept_words=usage_words[community.raw_label][1])
+        for community in inventory.communities
+    ]
     return replace(
-        inventory, words=word_mix, frequency=frequency, drift=drift,
+        inventory, communities=communities, words=word_mix, frequency=frequency, drift=drift,
         rule_counts=() if admitting is None else _rule_counts(admitting),
     )
 

@@ -173,6 +173,7 @@ text.chartCount, .chartCount text { fill: #555; }
 .inventoryBar span { display: block; height: 100%; background: var(--baseline); }
 .inventoryBarCurrent { background: var(--current-soft); }
 .inventoryBarCurrent span { background: var(--current); }
+.inventoryWords { font-size: 13px; } .inventoryWords p { margin: 2px 0; }
 .inventoryExamples { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none;
   font-size: 12px; }
 .inventoryExamples li { padding: 3px 8px; border-radius: 6px; background: var(--page); }

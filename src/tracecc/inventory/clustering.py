@@ -9,8 +9,8 @@ import numpy as np
 import pandas as pd
 
 from tracecc.inventory.model import (
+    CENTERING_PRIOR,
     CONSENSUS_EDGE_EXPONENT,
-    FORM_CENTERING_MIN_COUNT,
     LEIDEN_CONSENSUS_RUNS,
     LEIDEN_INITIAL_RUNS,
     LEIDEN_MAX_WORKERS,
@@ -300,7 +300,17 @@ def _normalized_mutual_information(left: np.ndarray, right: np.ndarray) -> float
 
 
 def _framing_vectors(frame: pd.DataFrame) -> np.ndarray:
-    """Remove target-form geometry and mildly whiten vectors for frame clustering."""
+    """Remove word and spelling geometry and mildly whiten vectors for frame clustering.
+
+    Centering is in two steps: each concept word's average (``word``, the rules'
+    word= name), so that a word replacing another is no change of context, then
+    each admitting rule's remaining average within its word (``rule``), so that a
+    spelling variant with a rule of its own (revšin*, ubožtv*) is none either.
+    Inflected forms are not centered: Slovene endings carry the construction
+    (v stiski, blažiti stisko), which is part of a usage. Each step removes
+    n / (n + CENTERING_PRIOR) of a group's average, so rare groups are centered in
+    part. Without ``word`` and ``rule`` (no rules at hand), each form is centered.
+    """
     if "term" not in frame.columns:
         raise ValueError("frame clustering requires a term column")
     if frame.empty:
@@ -311,17 +321,17 @@ def _framing_vectors(frame: pd.DataFrame) -> np.ndarray:
     vectors -= vectors.mean(axis=0, keepdims=True)
 
     forms = frame["term"].fillna("").astype(str).str.casefold().to_numpy()
-    _unique_forms, inverse, counts = np.unique(
-        forms,
-        return_inverse=True,
-        return_counts=True,
-    )
-    for group_index in np.flatnonzero(counts >= FORM_CENTERING_MIN_COUNT):
-        group_mask = inverse == group_index
-        vectors[group_mask] -= vectors[group_mask].mean(axis=0, keepdims=True)
+    if "word" in frame.columns and "rule" in frame.columns:
+        words = frame["word"].astype(str).to_numpy()
+        _center_groups(vectors, words)
+        _center_groups(vectors, np.asarray([
+            f"{word}\x00{rule}" for word, rule in zip(words, frame["rule"].astype(str), strict=True)
+        ]))
+    else:
+        _center_groups(vectors, forms)
 
-    # Rare forms retain a small residual mean, so restore a common origin before
-    # estimating the covariance that defines the whitening transform.
+    # Shrunk centering leaves part of each group's average, so restore a common
+    # origin before estimating the covariance that defines the whitening transform.
     vectors -= vectors.mean(axis=0, keepdims=True)
     if len(vectors) <= 1:
         return normalize_rows(vectors).astype(np.float32, copy=False)
@@ -340,6 +350,15 @@ def _framing_vectors(frame: pd.DataFrame) -> np.ndarray:
     scores = vectors @ active_vectors
     whitened = (scores * np.power(active_values, -PARTIAL_WHITENING_POWER)) @ active_vectors.T
     return normalize_rows(whitened).astype(np.float32, copy=False)
+
+
+def _center_groups(vectors: np.ndarray, groups: np.ndarray) -> None:
+    """Subtract n / (n + CENTERING_PRIOR) of each group's average, in place."""
+    _unique, inverse, counts = np.unique(groups, return_inverse=True, return_counts=True)
+    sums = np.zeros((len(counts), vectors.shape[1]), dtype=np.float64)
+    np.add.at(sums, inverse, vectors)
+    shrunk = sums / (counts + CENTERING_PRIOR)[:, None]
+    vectors -= shrunk[inverse].astype(vectors.dtype, copy=False)
 
 
 def _topk_similar_vectors(vectors: np.ndarray, *, k: int) -> tuple[Any, Any]:

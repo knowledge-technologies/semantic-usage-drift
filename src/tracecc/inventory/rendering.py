@@ -563,7 +563,25 @@ def _render_drift_end(
     examples: tuple[CommunityExample, ...],
     concept_words: tuple[tuple[str, float, float], ...] = (),
 ) -> str:
-    """One end's card: its typical context words, grouped by concept word, and passages.
+    """One end's card: its typical context words, grouped by concept word, and passages."""
+    passages = "".join(
+        f'<div class="geometryEndpoint"><p>{_render_example(example)}</p></div>'
+        for example in examples
+    )
+    return (
+        '<div class="geometryExampleCard">'
+        f'<strong><span class="communityDot" style="background: {color}"></span>'
+        f"{html_escape(label)}</strong>"
+        f"<p><strong>Context words</strong></p>{_render_context_words(words, concept_words)}"
+        f"{passages}</div>"
+    )
+
+
+def _render_context_words(
+    words: tuple[DriftWord, ...],
+    concept_words: tuple[tuple[str, float, float], ...] = (),
+) -> str:
+    """Typical context words of a drift end or a usage, grouped by concept word.
 
     A context word goes under the concept word that carries at least
     ``DRIFT_MAIN_TARGET`` of its contexts, the rest under "several concept
@@ -589,40 +607,29 @@ def _render_drift_end(
         return target if count >= DRIFT_MAIN_TARGET * item.contexts else None
 
     if not words:
-        listed = "<p>No context word passes the test.</p>"
-    elif not concept_words:
-        listed = f"<p>{', '.join(listed_word(item) for item in words)}</p>"
-    else:
-        groups = [
-            (f"with {html_escape(word)} ({here:.0%} here, {overall:.0%} overall)",
-             [item for item in words if main(item) == word])
-            for word, here, overall in concept_words[:DRIFT_CONCEPT_WORDS]
-        ]
-        shown = {word for word, _here, _overall in concept_words[:DRIFT_CONCEPT_WORDS]}
-        groups += [(f"with {html_escape(word)} ({here:.0%} here, {overall:.0%} overall)",
-                    [item for item in words if main(item) == word])
-                   for word, here, overall in concept_words[DRIFT_CONCEPT_WORDS:]
-                   if any(main(item) == word for item in words)]
-        shown |= {word for word, _here, _overall in concept_words}
-        mixed = [item for item in words if main(item) not in shown]
-        if mixed:
-            groups.append(("with several concept words", mixed))
-        listed = '<ul class="conceptWords">' + "".join(
-            f"<li><strong>{title}</strong>"
-            + (f"<div>{', '.join(listed_word(item) for item in items)}</div>" if items else "")
-            + "</li>"
-            for title, items in groups
-        ) + "</ul>"
-    passages = "".join(
-        f'<div class="geometryEndpoint"><p>{_render_example(example)}</p></div>'
-        for example in examples
-    )
-    return (
-        '<div class="geometryExampleCard">'
-        f'<strong><span class="communityDot" style="background: {color}"></span>'
-        f"{html_escape(label)}</strong>"
-        f"<p><strong>Context words</strong></p>{listed}{passages}</div>"
-    )
+        return "<p>No context word passes the test.</p>"
+    if not concept_words:
+        return f"<p>{', '.join(listed_word(item) for item in words)}</p>"
+    groups = [
+        (f"with {html_escape(word)} ({here:.0%} here, {overall:.0%} overall)",
+         [item for item in words if main(item) == word])
+        for word, here, overall in concept_words[:DRIFT_CONCEPT_WORDS]
+    ]
+    shown = {word for word, _here, _overall in concept_words[:DRIFT_CONCEPT_WORDS]}
+    groups += [(f"with {html_escape(word)} ({here:.0%} here, {overall:.0%} overall)",
+                [item for item in words if main(item) == word])
+               for word, here, overall in concept_words[DRIFT_CONCEPT_WORDS:]
+               if any(main(item) == word for item in words)]
+    shown |= {word for word, _here, _overall in concept_words}
+    mixed = [item for item in words if main(item) not in shown]
+    if mixed:
+        groups.append(("with several concept words", mixed))
+    return '<ul class="conceptWords">' + "".join(
+        f"<li><strong>{title}</strong>"
+        + (f"<div>{', '.join(listed_word(item) for item in items)}</div>" if items else "")
+        + "</li>"
+        for title, items in groups
+    ) + "</ul>"
 
 
 def _render_sense_mix(mix: SenseMix, change_points: ChangePoints | None = None) -> str:
@@ -730,6 +737,8 @@ def _render_binned_community_row(
                 f'background: {html_escape(community.color)}"></span></div>'
             ),
             f'<div class="senseTrend" data-sense-trend="{html_escape(community.label)}"></div>',
+            '<div class="inventoryWords"><p><strong>Context words</strong></p>'
+            f"{_render_context_words(community.words, community.concept_words)}</div>",
             f'<ul class="inventoryExamples">{visible_html}</ul>',
             more_block,
             "</div>",

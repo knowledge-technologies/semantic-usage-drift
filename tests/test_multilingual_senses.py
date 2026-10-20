@@ -821,36 +821,76 @@ def test_average_linkage_attaches_outlier_after_first_core_merge_is_blocked() ->
     assert np.array_equal(merged, renamed)
 
 
-def test_framing_vectors_remove_frequent_target_form_offsets() -> None:
+def _offset_rows(groups, rng):
+    """Rows of (word, rule, form, count, offset), each with a two-sided semantic signal and
+    noise in every dimension, as contexts have."""
+    rows = []
+    for word, rule, term, count, offset in groups:
+        for index in range(count):
+            semantic_signal = np.array([0.0, 0.0, 1.0 if index % 2 else -1.0, 0.0])
+            vector = np.asarray(offset) + semantic_signal + 0.3 * rng.normal(size=4)
+            rows.append({"word": word, "rule": rule, "term": term, "vector": vector})
+    return pd.DataFrame(rows)
+
+
+def _gap(vectors, mask_a, mask_b):
+    return np.linalg.norm(vectors[mask_a].mean(axis=0) - vectors[mask_b].mean(axis=0))
+
+
+def test_framing_vectors_remove_words_and_spelling_rules_but_keep_inflection() -> None:
     from tracecc.inventory.clustering import _framing_vectors, normalize_rows
 
-    rng = np.random.default_rng(7)
-    rows = []
-    for term, form_offset in (
-        ("form-a", np.array([3.0, 0.0, 0.0, 0.0])),
-        ("form-b", np.array([0.0, 3.0, 0.0, 0.0])),
-    ):
-        for index in range(120):
-            semantic_signal = np.array([0.0, 0.0, 1.0 if index % 2 else -1.0, 0.2 * rng.normal()])
-            rows.append({"term": term, "vector": form_offset + semantic_signal})
-    frame = pd.DataFrame(rows)
-
-    original = normalize_rows(
-        np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
-    )
+    frame = _offset_rows([
+        # beda with two inflected forms that differ (the construction), revščina with
+        # an older spelling that has a rule of its own.
+        ("beda", "bed*", "beda", 2000, [3.0, 0.0, 0.0, 0.0]),
+        ("beda", "bed*", "bedi", 2000, [3.0, 0.0, 0.0, 1.0]),
+        ("revščina", "revščin*", "revščina", 2000, [0.0, 3.0, 0.0, 0.0]),
+        ("revščina", "revšin*", "revšina", 2000, [0.0, 3.0, 2.0, 0.0]),
+    ], np.random.default_rng(7))
+    original = normalize_rows(np.vstack(frame["vector"].to_numpy()))
     transformed = _framing_vectors(frame)
-    terms = frame["term"].to_numpy()
-    original_form_gap = np.linalg.norm(
-        original[terms == "form-a"].mean(axis=0) - original[terms == "form-b"].mean(axis=0)
-    )
-    transformed_form_gap = np.linalg.norm(
-        transformed[terms == "form-a"].mean(axis=0) - transformed[terms == "form-b"].mean(axis=0)
-    )
+    words, terms = frame["word"].to_numpy(), frame["term"].to_numpy()
+
+    def ratio(mask_a, mask_b):
+        return _gap(transformed, mask_a, mask_b) / _gap(original, mask_a, mask_b)
 
     assert transformed.dtype == np.float32
     assert np.isfinite(transformed).all()
     assert np.allclose(np.linalg.norm(transformed, axis=1), 1.0)
-    assert transformed_form_gap < original_form_gap * 0.05
+    assert ratio(words == "beda", words == "revščina") < 0.1
+    assert ratio(terms == "revšina", terms == "revščina") < 0.2
+    # Inflected forms of one rule keep their difference.
+    assert ratio(terms == "beda", terms == "bedi") > 0.5
+
+
+def test_centering_removes_a_groups_average_in_proportion_to_its_size() -> None:
+    from tracecc.inventory.clustering import _center_groups
+    from tracecc.inventory.model import CENTERING_PRIOR
+
+    sizes = {"frequent": 2000, "rare": 10}
+    groups = np.repeat(list(sizes), list(sizes.values()))
+    vectors = np.where((groups == "frequent")[:, None], [[1.0, 0.0]], [[0.0, 1.0]])
+    _center_groups(vectors, groups)
+
+    for name, size in sizes.items():
+        kept = vectors[groups == name].mean(axis=0).max()
+        assert kept == pytest.approx(CENTERING_PRIOR / (size + CENTERING_PRIOR))
+
+
+def test_framing_vectors_without_rules_center_each_form() -> None:
+    from tracecc.inventory.clustering import _framing_vectors, normalize_rows
+
+    frame = _offset_rows([
+        ("", "", "form-a", 2000, [3.0, 0.0, 0.0, 0.0]),
+        ("", "", "form-b", 2000, [0.0, 3.0, 0.0, 0.0]),
+    ], np.random.default_rng(7)).drop(columns=["word", "rule"])
+    original = normalize_rows(np.vstack(frame["vector"].to_numpy()))
+    transformed = _framing_vectors(frame)
+    terms = frame["term"].to_numpy()
+
+    assert _gap(transformed, terms == "form-a", terms == "form-b") < 0.1 * _gap(
+        original, terms == "form-a", terms == "form-b")
 
 
 def test_framing_vectors_require_target_forms() -> None:

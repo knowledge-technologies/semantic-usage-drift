@@ -79,7 +79,7 @@ The core package lives under `src/tracecc`:
   whatever word they match, using a temporary MinHash sidecar verified with
   RapidFuzz. A group is identified by its oldest member.
 - Reports call the clusters usages: ways a concept is used, found from the
-  contexts of all its words with each word form's average removed, so they are
+  contexts of all its words with each word's and each spelling rule's average removed, so they are
   not dictionary senses of single words. The code still calls them senses.
 - The `inventory` package builds sense inventories over the report's bins: `loading`
   queries vectors and contexts, `clustering`, `communities`, `scoring`,
@@ -330,7 +330,7 @@ stay put. A concept admitted by one rule has no word mix.
 
 Usages are discrete; a meaning can also drift within them. The context-drift
 section finds, from the data alone, the directions along which a concept's
-contexts change: the occurrences' vectors, with each word form centered, are
+contexts change: the occurrences' vectors, with each word and spelling rule centered, are
 averaged over eight spans of about equal counts, and the principal axes of the
 variation between those averages are kept while their variance and spread
 pass a permutation test that moves whole units between spans (at most two).
