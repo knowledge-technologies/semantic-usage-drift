@@ -1019,7 +1019,7 @@ def _materialize_embedding_candidates(
                 array_to_string(
                     list_filter(
                         [left_context, target_text, right_context],
-                        part -> part IS NOT NULL AND part <> ''
+                        lambda part: part IS NOT NULL AND part <> ''
                     ),
                     ' '
                 ) AS context_text,
