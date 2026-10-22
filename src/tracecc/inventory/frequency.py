@@ -73,6 +73,7 @@ def _word_mix(
     units: np.ndarray,
     weights: np.ndarray,
     seed: int,
+    permutations: int,
 ) -> WordMix | None:
     """The words' mix and change points; None when one word carries the concept."""
     words = pd.Series(_word_labels(frame, rules))
@@ -93,7 +94,7 @@ def _word_mix(
     change_points = _change_points(
         frame, labels, mix,
         {community.raw_label: community.label for community in communities[:MAX_DISPLAY_SENSES]},
-        axis, units=units, weights=weights, seed=seed,
+        axis, units=units, weights=weights, seed=seed, permutations=permutations,
     )
     return WordMix(mix, change_points)
 
@@ -107,6 +108,7 @@ def _frequency(
     units: np.ndarray,
     weights: np.ndarray,
     seed: int,
+    permutations: int,
 ) -> Frequency | None:
     """Observations per million words in each bin, with intervals and change points.
 
@@ -152,5 +154,6 @@ def _frequency(
         x_title=f"{axis.title}, {axis.description}",
         change_points=None if axis.is_category else _frequency_change_points(
             bins, scaled, units=units, weights=weights, seed=seed,
+            permutations=permutations,
         ),
     )

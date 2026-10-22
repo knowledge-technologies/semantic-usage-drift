@@ -87,6 +87,7 @@ def _context_drift(
     word_labels: Sequence[str] | None = None,
     show_fields: Sequence[str] = (),
     seed: int,
+    permutations: int = CHANGE_PERMUTATIONS,
 ) -> Drift | None:
     """The drift axes of one concept; None on a category axis or a small sample.
 
@@ -110,7 +111,7 @@ def _context_drift(
     unit_spans[units] = spans
     rng = np.random.default_rng(seed)
     null_values, null_spreads = [], []
-    for _ in range(CHANGE_PERMUTATIONS):
+    for _ in range(permutations):
         permuted = _between_spans(vectors, rng.permutation(unit_spans)[units], len(periods))
         null_values.append(permuted[1][:DRIFT_MAX_AXES])
         null_spreads.append([
@@ -141,7 +142,7 @@ def _context_drift(
             span_means=span_means,
             units=units, weights=weights, concept_id=concept_id,
             context_words=context_words, word_labels=word_labels,
-            show_fields=show_fields, seed=seed,
+            show_fields=show_fields, seed=seed, permutations=permutations,
         ))
     paths = _drift_paths(vectors, spans, len(periods), shown, labels, communities)
     return Drift(tuple(label for label, _keys in periods), tuple(axes), paths)
@@ -259,6 +260,7 @@ def _drift_axis(
     word_labels: Sequence[str] | None,
     show_fields: Sequence[str],
     seed: int,
+    permutations: int,
 ) -> DriftAxis:
     """One axis: its share past the median per bin, change points, words and passages."""
     sides = (positions <= np.median(positions)).astype(np.int64)
@@ -272,7 +274,7 @@ def _drift_axis(
     mix, _caption = _sense_mix(frame, sides, ends, axis, weights=weights)
     change_points = _change_points(
         frame, sides, mix, {0: PLUS_END, 1: MINUS_END}, axis,
-        units=units, weights=weights, seed=seed,
+        units=units, weights=weights, seed=seed, permutations=permutations,
     )
 
     # The ends: farthest along the axis relative to the occurrence's own bin.

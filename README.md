@@ -235,6 +235,7 @@ title = "sPeriodika poverty"
 | `report.axis`, `bins`, `comparison`, `resample_by`, `concept`, `title`, `seed` | CLI defaults | as the `tracecc sense-report` options |
 | `report.show_fields`, `filters`, `categories` | empty | lists; one `--show-field`/`--filter` per element, categories in display order |
 | `report.max_sample`, `context_words`, `null_permutations` | 50000, 10, 100 | as the `tracecc sense-report` options |
+| `report.change_permutations`, `bootstrap_resamples` | 1000, 500 | permutations of each change-point and drift test, and bootstrap resamples of the intervals and support, as `--change-permutations/--bootstrap-resamples`; fewer run faster, but verdicts near the threshold then depend on the seed |
 | `report.resolution` | 0.4 | Leiden CPM resolution as a multiple of the kNN graph's edge density, as `--resolution`; higher splits concepts into more usages |
 
 The file is validated before anything runs: unknown keys (typos) and values of the

@@ -28,6 +28,8 @@ from tracecc.inventory.frequency import (
 )
 from tracecc.inventory.mix import _sense_mix
 from tracecc.inventory.model import (
+    BOOTSTRAP_RESAMPLES,
+    CHANGE_PERMUTATIONS,
     COMPARISON_OTHER,
     DEFAULT_MUTUAL_K,
     MAX_DISPLAY_SENSES,
@@ -62,6 +64,8 @@ def build_binned_sense_inventory(
     null_permutations: int = 100,
     seed: int = 13,
     resolution: float = RELATIVE_CPM_RESOLUTION,
+    change_permutations: int = CHANGE_PERMUTATIONS,
+    bootstrap_resamples: int = BOOTSTRAP_RESAMPLES,
 ) -> BinnedSenseInventory | None:
     """Cluster a frame of observations (with ``bin`` and ``vector``) into an inventory.
 
@@ -90,6 +94,8 @@ def build_binned_sense_inventory(
         null_permutations=null_permutations,
         seed=seed,
         fallback_term=concept_id,
+        change_permutations=change_permutations,
+        bootstrap_resamples=bootstrap_resamples,
     )
 
 
@@ -108,6 +114,8 @@ def _build_clustered_binned_sense_inventory(
     display_labels: Sequence[int] | None = None,
     comparison_groups: Sequence[str] = (),
     sense_changes: tuple[SenseMix, str, ChangePoints | None] | None = None,
+    change_permutations: int = CHANGE_PERMUTATIONS,
+    bootstrap_resamples: int = BOOTSTRAP_RESAMPLES,
 ) -> BinnedSenseInventory:
     communities = _summarize_binned_communities(
         working,
@@ -128,7 +136,8 @@ def _build_clustered_binned_sense_inventory(
     )
     if sense_changes is None:
         sense_changes = _sense_changes(
-            working, cluster_result.labels, communities, axis, comparison_groups, seed=seed
+            working, cluster_result.labels, communities, axis, comparison_groups, seed=seed,
+            permutations=change_permutations, resamples=bootstrap_resamples,
         )
     sense_mix, smoothing_label, change_points = sense_changes
     return BinnedSenseInventory(
@@ -157,10 +166,12 @@ def _sense_changes(
     comparison_groups: Sequence[str],
     *,
     seed: int,
+    permutations: int,
+    resamples: int,
 ) -> tuple[SenseMix, str, ChangePoints | None]:
     """The sense mix with its intervals and caption, and the change points."""
     units = observation_units(working)
-    weights = bootstrap_weights(units, seed=seed)
+    weights = bootstrap_weights(units, seed=seed, resamples=resamples)
     sense_mix, smoothing_label = _sense_mix(
         working, labels, communities, axis, comparison_groups, weights=weights
     )
@@ -173,6 +184,7 @@ def _sense_changes(
         units=units,
         weights=weights,
         seed=seed,
+        permutations=permutations,
     )
     return sense_mix, smoothing_label, change_points
 
@@ -187,6 +199,8 @@ def binned_sense_inventory_for_concept(
     null_permutations: int = 100,
     seed: int = 13,
     resolution: float = RELATIVE_CPM_RESOLUTION,
+    change_permutations: int = CHANGE_PERMUTATIONS,
+    bootstrap_resamples: int = BOOTSTRAP_RESAMPLES,
     show_fields: Sequence[str] = (),
     comparison: ReportFilter | None = None,
     resample_by: str | None = None,
@@ -203,7 +217,9 @@ def binned_sense_inventory_for_concept(
     resample (default: the document). ``evaluator`` (the report's rules) labels
     each occurrence with the rule that admits it, for the word mix, and
     ``words`` (words per bin) gives the frequency; either is skipped without.
-    ``resolution`` is the CPM resolution as a multiple of the graph's edge density.
+    ``resolution`` is the CPM resolution as a multiple of the graph's edge density;
+    ``change_permutations`` and ``bootstrap_resamples`` size the change tests and
+    intervals.
     """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
@@ -256,6 +272,7 @@ def binned_sense_inventory_for_concept(
     sense_changes = _sense_changes(
         working, cluster_result.labels, preliminary_communities, inputs.analysis_axis,
         comparison_groups, seed=seed,
+        permutations=change_permutations, resamples=bootstrap_resamples,
     )
     representative_occurrence_ids = sorted(
         example.occurrence_id
@@ -271,20 +288,21 @@ def binned_sense_inventory_for_concept(
         show_fields=show_fields,
     )
     units = observation_units(working)
-    weights = bootstrap_weights(units, seed=seed)
+    weights = bootstrap_weights(units, seed=seed, resamples=bootstrap_resamples)
     word_mix = None if admitting is None else _word_mix(
         working, admitting, inputs.analysis_axis, comparison_groups,
-        units=units, weights=weights, seed=seed,
+        units=units, weights=weights, seed=seed, permutations=change_permutations,
     )
     frequency = None if words is None else _frequency(
         working, inputs.analysis_axis, words, available_nodes,
-        units=units, weights=weights, seed=seed,
+        units=units, weights=weights, seed=seed, permutations=change_permutations,
     )
     drift = _context_drift(
         connection, working, inputs.analysis_axis, units=units, weights=weights,
         concept_id=concept_id, context_words=context_words,
         labels=cluster_result.labels, communities=preliminary_communities[:MAX_DISPLAY_SENSES],
         word_labels=word_labels, show_fields=show_fields, seed=seed,
+        permutations=change_permutations,
     )
     usage_words = _usage_words(
         connection, working, cluster_result.labels, preliminary_communities,

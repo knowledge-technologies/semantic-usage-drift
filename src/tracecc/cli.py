@@ -481,6 +481,24 @@ def sense_report(
             "in the report's settings.",
         ),
     ] = None,
+    change_permutations: Annotated[
+        int | None,
+        typer.Option(
+            "--change-permutations",
+            help="Permutations of each change-point and drift test. Fewer run faster, but "
+            "verdicts near the threshold then flip between seeds. Default: the built-in "
+            "value, shown in the report's settings.",
+        ),
+    ] = None,
+    bootstrap_resamples: Annotated[
+        int | None,
+        typer.Option(
+            "--bootstrap-resamples",
+            help="Bootstrap resamples of the intervals, effect bounds and support. Fewer "
+            "run faster but make the bounds noisier. Default: the built-in value, shown "
+            "in the report's settings.",
+        ),
+    ] = None,
     title: Annotated[
         str,
         typer.Option("--title", help="Report title."),
@@ -548,6 +566,8 @@ def sense_report(
             context_words=context_words,
             null_permutations=null_permutations,
             resolution=resolution,
+            change_permutations=change_permutations,
+            bootstrap_resamples=bootstrap_resamples,
         )
         report_axis = None if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
@@ -572,6 +592,8 @@ def sense_report(
         null_permutations=null_permutations,
         seed=seed,
         resolution=resolution,
+        change_permutations=change_permutations,
+        bootstrap_resamples=bootstrap_resamples,
         title=title,
         targets=targets,
         show_fields=show_fields or [],
@@ -581,6 +603,7 @@ def sense_report(
 
 def check_report_options(
     *, max_sample: int, context_words: int, null_permutations: int, resolution: float | None,
+    change_permutations: int | None = None, bootstrap_resamples: int | None = None,
 ) -> None:
     """Raise ValueError for report settings out of range."""
     if max_sample <= 0:
@@ -591,6 +614,10 @@ def check_report_options(
         raise ValueError("--null-permutations must be non-negative")
     if resolution is not None and resolution <= 0:
         raise ValueError("--resolution must be positive")
+    if change_permutations is not None and change_permutations < 1:
+        raise ValueError("--change-permutations must be at least 1")
+    if bootstrap_resamples is not None and bootstrap_resamples < 1:
+        raise ValueError("--bootstrap-resamples must be at least 1")
 
 
 def write_sense_report(
@@ -608,6 +635,8 @@ def write_sense_report(
     null_permutations: int = 100,
     seed: int = 13,
     resolution: float | None = None,
+    change_permutations: int | None = None,
+    bootstrap_resamples: int | None = None,
     title: str = "Usage Report",
     targets: Path | None = None,
     show_fields: Sequence[str] = (),
@@ -616,7 +645,12 @@ def write_sense_report(
     """Render the sense-cluster report; ``targets`` resolves concepts with those rules."""
     from tracecc.dedup import GroupingRequiredError
     from tracecc.inventory.binned import binned_sense_inventory_for_concept
-    from tracecc.inventory.model import COMPARISON_OTHER, RELATIVE_CPM_RESOLUTION
+    from tracecc.inventory.model import (
+        BOOTSTRAP_RESAMPLES,
+        CHANGE_PERMUTATIONS,
+        COMPARISON_OTHER,
+        RELATIVE_CPM_RESOLUTION,
+    )
     from tracecc.inventory.rendering import render_binned_sense_inventory_html
     from tracecc.inventory.scoring import score_band
     from tracecc.report_data import (
@@ -639,6 +673,10 @@ def write_sense_report(
 
     if resolution is None:
         resolution = RELATIVE_CPM_RESOLUTION
+    if change_permutations is None:
+        change_permutations = CHANGE_PERMUTATIONS
+    if bootstrap_resamples is None:
+        bootstrap_resamples = BOOTSTRAP_RESAMPLES
 
     connection = connect(db, read_only=True)
     try:
@@ -695,6 +733,8 @@ def write_sense_report(
             null_permutations=null_permutations,
             seed=seed,
             resolution=resolution,
+            change_permutations=change_permutations,
+            bootstrap_resamples=bootstrap_resamples,
         )
         for setting in summary:
             typer.echo(setting.line)
@@ -714,6 +754,8 @@ def write_sense_report(
                 null_permutations=null_permutations,
                 seed=seed,
                 resolution=resolution,
+                change_permutations=change_permutations,
+                bootstrap_resamples=bootstrap_resamples,
                 show_fields=list(show_fields),
                 comparison=comparison,
                 resample_by=resample_by,
@@ -820,6 +862,8 @@ def write_sense_report(
                 overview_rows=overview_rows,
                 sections=sections,
                 resolution=resolution,
+                change_permutations=change_permutations,
+                bootstrap_resamples=bootstrap_resamples,
                 tabs=tabs,
                 shared_rules=shared_rules_html(rule_set.rules),
                 dataset=dataset_counts(connection, inputs, sum(words.values())),
@@ -944,6 +988,8 @@ def _sense_report_html(
     settings: "Sequence[ReportSetting]" = (),
     categorical: bool = False,
     resolution: float,
+    change_permutations: int,
+    bootstrap_resamples: int,
 ) -> str:
     """The report page: an overview tab and one tab per concept (``tabs``: id, label).
 
@@ -1011,7 +1057,7 @@ def _sense_report_html(
             _settings_html(settings),
             overview,
             shared_rules,
-            methods_html(categorical, resolution),
+            methods_html(categorical, resolution, change_permutations, bootstrap_resamples),
             "</section>",
             *body,
             "</main>",
@@ -1048,6 +1094,8 @@ def _with_options(
     null_permutations: int,
     seed: int,
     resolution: float,
+    change_permutations: int,
+    bootstrap_resamples: int,
 ) -> "list[ReportSetting]":
     """The settings with their other options, and the choices the settings omit.
 
@@ -1103,6 +1151,12 @@ def _with_options(
         ReportSetting("Resolution", f"{resolution:g} x the graph's edge density", options=how(
             "--resolution", "report.resolution", "any positive number; higher splits "
             "concepts into more, smaller usages")),
+        ReportSetting("Change tests", f"{change_permutations:,} permutations, "
+                      f"{bootstrap_resamples:,} bootstrap resamples", options=how(
+            "--change-permutations, --bootstrap-resamples",
+            "report.change_permutations, report.bootstrap_resamples",
+            "any positive numbers; fewer run faster, but verdicts near the threshold "
+            "then depend on the seed")),
     ]
     return result + extra
 

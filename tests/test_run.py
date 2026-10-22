@@ -93,6 +93,7 @@ def test_a_valid_run_file_fills_defaults_and_keeps_relative_paths(tmp_path) -> N
     assert run.report.show_fields == ["$.source"]
     assert run.report.filters == []
     assert run.report.resolution is None
+    assert (run.report.change_permutations, run.report.bootstrap_resamples) == (None, None)
 
 
 def test_a_whole_number_resolution_is_read_as_a_number(tmp_path) -> None:
@@ -137,6 +138,10 @@ def test_prepare_substitutes_the_dataset_file(tmp_path) -> None:
         ('bins = "3M"', 'bins = "3M"\nresolution = "0.4"', "report.resolution must be a number"),
         ('bins = "3M"', 'bins = "3M"\nresolution = true', "report.resolution must be a number"),
         ('bins = "3M"', 'bins = "3M"\nresolution = 0', "report.resolution must be positive"),
+        ('bins = "3M"', 'bins = "3M"\nchange_permutations = 0',
+         "report.change_permutations must be at least 1"),
+        ('bins = "3M"', 'bins = "3M"\nbootstrap_resamples = 2.5',
+         "report.bootstrap_resamples must be an integer"),
         ('bins = "3M"', 'bins = "3M"\nresample_by = "source"',
          "report.resample_by must be a JSON path"),
         ('bins = "3M"', 'bins = "3M"\ncomparison = "source=Morning Post"',
@@ -185,6 +190,21 @@ def test_the_run_files_resolution_clusters_the_report_and_is_stated(project) -> 
     assert "Resolution: 0.6 x the graph's edge density" in result.output
     assert "resolution 0.6 x the graph&#x27;s density" in report
     assert "CPM resolution 0.6 x density" in report
+
+
+def test_the_run_files_test_sizes_reach_the_report_and_are_stated(project) -> None:
+    run_file = project / "runs/fixture.toml"
+    run_file.write_text(RUN_TOML.replace(
+        'bins = "3M"', 'bins = "3M"\nchange_permutations = 40\nbootstrap_resamples = 30'
+    ), encoding="utf-8")
+
+    result = _run()
+
+    assert result.exit_code == 0, result.output
+    report = (project / "reports/fixture.html").read_text(encoding="utf-8")
+    assert "Change tests: 40 permutations, 30 bootstrap resamples" in result.output
+    assert "(40 permutations of the bins between resampling units)" in report
+    assert "share of 30 bootstrap resamples of units" in report
 
 
 def test_prepare_runs_only_when_neither_file_nor_database_exists(project) -> None:

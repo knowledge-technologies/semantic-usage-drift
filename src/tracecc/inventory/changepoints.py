@@ -60,7 +60,6 @@ import pandas as pd
 
 from tracecc.axis import AnalysisAxis
 from tracecc.inventory.model import (
-    BOOTSTRAP_RESAMPLES,
     CHANGE_LEVEL,
     CHANGE_MAX_EPISODES,
     CHANGE_MIN_PERIOD_BINS,
@@ -114,12 +113,14 @@ def _change_points(
     units: np.ndarray,
     weights: np.ndarray,
     seed: int,
+    permutations: int = CHANGE_PERMUTATIONS,
 ) -> ChangePoints | None:
     """Periods, breakpoints and event bins of one concept; None on a category axis.
 
     ``sense_labels`` maps raw cluster labels to the sense-mix labels; any
     other label counts as "Other". ``units`` codes each observation's unit,
-    and ``weights`` are its bootstrap weights (resamples x observations).
+    and ``weights`` are its bootstrap weights (resamples x observations);
+    ``permutations`` is the size of the permutation tests.
     """
     if axis.is_category or frame.empty:
         return None
@@ -146,7 +147,7 @@ def _change_points(
     rng = np.random.default_rng(seed)
     gains, sense_gains, runs, sense_runs = [], [], [], []
     unblocked = np.zeros(len(occupied), dtype=bool)
-    for _ in range(CHANGE_PERMUTATIONS):
+    for _ in range(permutations):
         permuted = weighted_tables(
             rng.permutation(unit_rows)[units], senses, np.ones((1, len(rows))), shape
         )[0]
@@ -191,6 +192,7 @@ def _frequency_change_points(
     units: np.ndarray,
     weights: np.ndarray,
     seed: int,
+    permutations: int = CHANGE_PERMUTATIONS,
 ) -> ChangePoints:
     """Periods of a stable rate: occurrences per word over the bins.
 
@@ -217,7 +219,7 @@ def _frequency_change_points(
     rng = np.random.default_rng(seed)
     unblocked = np.zeros(len(occupied), dtype=bool)
     gains, runs = [], []
-    for _ in range(CHANGE_PERMUTATIONS):
+    for _ in range(permutations):
         permuted = table(np.bincount(
             rng.choice(len(occupied), size=len(unit_counts), p=words / words.sum()),
             weights=unit_counts, minlength=len(occupied),
@@ -293,7 +295,7 @@ def _segment(
             shift=measure.effect(before, after),
             shift_low=bound(first, second),
             senses=describe(before, after),
-            support=len(near) / BOOTSTRAP_RESAMPLES,
+            support=len(near) / len(found),
             low=int(occupied[min(near)]) if near else int(occupied[cut]),
             high=int(occupied[max(near)]) if near else int(occupied[cut]),
         ))

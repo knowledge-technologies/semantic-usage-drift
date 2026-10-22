@@ -76,6 +76,8 @@ class Report:
     null_permutations: int = 100
     seed: int = 13
     resolution: float | None = None
+    change_permutations: int | None = None
+    bootstrap_resamples: int | None = None
     title: str = "Sense Report"
 
 
@@ -195,6 +197,9 @@ def load_run_file(path: Path) -> RunFile:
             raise RunFileError(f"{path}: report.{key} must be at least {minimum}")
     if report.resolution is not None and report.resolution <= 0:
         raise RunFileError(f"{path}: report.resolution must be positive")
+    for key in ("change_permutations", "bootstrap_resamples"):
+        if getattr(report, key) is not None and getattr(report, key) < 1:
+            raise RunFileError(f"{path}: report.{key} must be at least 1")
     for key, parse in (("axis", parse_axis), ("bins", parse_bins)):
         try:
             if getattr(report, key) is not None:
@@ -300,6 +305,8 @@ def run_analysis(
         null_permutations=report.null_permutations,
         seed=report.seed,
         resolution=report.resolution,
+        change_permutations=report.change_permutations,
+        bootstrap_resamples=report.bootstrap_resamples,
         title=report.title,
         targets=run.index.rules,
         show_fields=report.show_fields,

@@ -27,14 +27,16 @@ def observation_units(frame: pd.DataFrame) -> np.ndarray:
     return np.unique(units.astype(str).to_numpy(), return_inverse=True)[1]
 
 
-def bootstrap_weights(units: np.ndarray, *, seed: int) -> np.ndarray:
-    """``BOOTSTRAP_RESAMPLES`` x observations: how often each one's unit is drawn."""
+def bootstrap_weights(
+    units: np.ndarray, *, seed: int, resamples: int = BOOTSTRAP_RESAMPLES,
+) -> np.ndarray:
+    """``resamples`` x observations: how often each one's unit is drawn."""
     rng = np.random.default_rng(seed)
     count = int(units.max()) + 1 if len(units) else 0
     draws = np.stack([
         np.bincount(rng.integers(0, count, count), minlength=count)
-        for _ in range(BOOTSTRAP_RESAMPLES)
-    ]) if count else np.zeros((BOOTSTRAP_RESAMPLES, 0), dtype=np.int64)
+        for _ in range(resamples)
+    ]) if count else np.zeros((resamples, 0), dtype=np.int64)
     return draws[:, units].astype(np.float64)
 
 

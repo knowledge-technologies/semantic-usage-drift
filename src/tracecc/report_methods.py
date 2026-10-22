@@ -17,6 +17,7 @@ from tracecc.inventory.model import (
     CHANGE_MAX_EPISODES,
     CHANGE_MIN_PERIOD_BINS,
     CHANGE_MIN_SHIFT,
+    CHANGE_PERMUTATIONS,
     DRIFT_CONCEPT_WORDS,
     DRIFT_EXAMPLES,
     DRIFT_MAIN_TARGET,
@@ -43,10 +44,16 @@ def method_link(key: str) -> str:
     return f' <a class="methodLink" href="#method-{key}">How?</a>'
 
 
-def methods_html(categorical: bool = False, resolution: float = RELATIVE_CPM_RESOLUTION) -> str:
+def methods_html(
+    categorical: bool = False,
+    resolution: float = RELATIVE_CPM_RESOLUTION,
+    permutations: int = CHANGE_PERMUTATIONS,
+    resamples: int = BOOTSTRAP_RESAMPLES,
+) -> str:
     """The overview's "How to read this report": one part per chart or list.
 
-    ``resolution`` is the report's CPM resolution, a multiple of the graph's density.
+    ``resolution`` is the report's CPM resolution, a multiple of the graph's density;
+    ``permutations`` and ``resamples`` size its change tests and bootstrap intervals.
     """
     parts = [
         ("rules", "Rules", [
@@ -115,10 +122,12 @@ def methods_html(categorical: bool = False, resolution: float = RELATIVE_CPM_RES
                 "A breakpoint starts a lasting change: the bins are split into periods of at "
                 f"least {CHANGE_MIN_PERIOD_BINS} bins with one mix each, exactly (dynamic "
                 "programming over a multinomial likelihood). A breakpoint of the whole mix "
-                "must pass a permutation test of the bins between resampling units at "
-                f"{CHANGE_LEVEL:.0%} and shift at least {CHANGE_MIN_SHIFT:.0%} of the "
+                f"must pass a permutation test ({permutations:,} permutations of the bins "
+                f"between resampling units) at {CHANGE_LEVEL:.0%} and shift at least "
+                f"{CHANGE_MIN_SHIFT:.0%} of the "
                 "occurrences (the share whose usage would have to change) at its lower "
-                f"{CHANGE_LEVEL:.0%} bootstrap bound, since the observed shift between small "
+                f"{CHANGE_LEVEL:.0%} bootstrap bound ({resamples:,} resamples of the units), "
+                "since the observed shift between small "
                 "samples is inflated by noise. Each usage or word also gets its own change "
                 "points, by the same method on its share against the rest of the concept: "
                 f"its share must change by Cohen's h of at least {SENSE_MIN_EFFECT:g} "
@@ -138,7 +147,7 @@ def methods_html(categorical: bool = False, resolution: float = RELATIVE_CPM_RES
                 f"{CHANGE_MIN_PERIOD_BINS} bins of each other are one row, as are overlapping "
                 "episodes; each usage's change is its own, or the mix's largest changes where "
                 "no usage has one. Hover a change for its effect and support: the share of "
-                f"{BOOTSTRAP_RESAMPLES} bootstrap resamples of units that find a breakpoint "
+                f"{resamples:,} bootstrap resamples of units that find a breakpoint "
                 f"within {CHANGE_MIN_PERIOD_BINS} bins, or an episode overlapping by half.",
             ]),
             ("drift", "Context drift", [

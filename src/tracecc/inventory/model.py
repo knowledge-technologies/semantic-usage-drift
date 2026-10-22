@@ -368,7 +368,7 @@ MIN_SHARE_SAMPLES = 10
 CHANGE_LEVEL = 0.05
 CHANGE_MIN_SHIFT = 0.15
 CHANGE_MIN_PERIOD_BINS = 3
-CHANGE_PERMUTATIONS = 200
+CHANGE_PERMUTATIONS = 1000
 # At most this many episodes (runs of bins unlike the bins on both sides) per series.
 CHANGE_MAX_EPISODES = 3
 # A single sense's change point must change its share by at least this
@@ -402,7 +402,7 @@ DRIFT_MIN_SENSE_OCCURRENCES = 25
 FREQUENCY_MIN_RATIO = 1.5
 # Bootstrap resamples of units (see tracecc.inventory.uncertainty), and the
 # level of every interval drawn from them.
-BOOTSTRAP_RESAMPLES = 100
+BOOTSTRAP_RESAMPLES = 500
 INTERVAL_LEVEL = 0.95
 VISIBLE_EXAMPLES = 5
 EXAMPLE_POOL = 15
