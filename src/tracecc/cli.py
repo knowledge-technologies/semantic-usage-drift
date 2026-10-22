@@ -472,6 +472,15 @@ def sense_report(
         int,
         typer.Option("--seed", help="Random seed for observation sampling."),
     ] = 13,
+    resolution: Annotated[
+        float | None,
+        typer.Option(
+            "--resolution",
+            help="Leiden CPM resolution as a multiple of the kNN graph's edge density; "
+            "higher splits concepts into more usages. Default: the built-in value, shown "
+            "in the report's settings.",
+        ),
+    ] = None,
     title: Annotated[
         str,
         typer.Option("--title", help="Report title."),
@@ -538,6 +547,7 @@ def sense_report(
             max_sample=max_sample,
             context_words=context_words,
             null_permutations=null_permutations,
+            resolution=resolution,
         )
         report_axis = None if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
@@ -561,6 +571,7 @@ def sense_report(
         context_words=context_words,
         null_permutations=null_permutations,
         seed=seed,
+        resolution=resolution,
         title=title,
         targets=targets,
         show_fields=show_fields or [],
@@ -568,7 +579,9 @@ def sense_report(
     )
 
 
-def check_report_options(*, max_sample: int, context_words: int, null_permutations: int) -> None:
+def check_report_options(
+    *, max_sample: int, context_words: int, null_permutations: int, resolution: float | None,
+) -> None:
     """Raise ValueError for report settings out of range."""
     if max_sample <= 0:
         raise ValueError("--max-sample must be positive")
@@ -576,6 +589,8 @@ def check_report_options(*, max_sample: int, context_words: int, null_permutatio
         raise ValueError("--context-words must be non-negative")
     if null_permutations < 0:
         raise ValueError("--null-permutations must be non-negative")
+    if resolution is not None and resolution <= 0:
+        raise ValueError("--resolution must be positive")
 
 
 def write_sense_report(
@@ -592,6 +607,7 @@ def write_sense_report(
     context_words: int = 10,
     null_permutations: int = 100,
     seed: int = 13,
+    resolution: float | None = None,
     title: str = "Usage Report",
     targets: Path | None = None,
     show_fields: Sequence[str] = (),
@@ -600,7 +616,7 @@ def write_sense_report(
     """Render the sense-cluster report; ``targets`` resolves concepts with those rules."""
     from tracecc.dedup import GroupingRequiredError
     from tracecc.inventory.binned import binned_sense_inventory_for_concept
-    from tracecc.inventory.model import COMPARISON_OTHER
+    from tracecc.inventory.model import COMPARISON_OTHER, RELATIVE_CPM_RESOLUTION
     from tracecc.inventory.rendering import render_binned_sense_inventory_html
     from tracecc.inventory.scoring import score_band
     from tracecc.report_data import (
@@ -620,6 +636,9 @@ def write_sense_report(
         ensure_concept_occurrences,
         load_concept_rules,
     )
+
+    if resolution is None:
+        resolution = RELATIVE_CPM_RESOLUTION
 
     connection = connect(db, read_only=True)
     try:
@@ -675,6 +694,7 @@ def write_sense_report(
             context_words=context_words,
             null_permutations=null_permutations,
             seed=seed,
+            resolution=resolution,
         )
         for setting in summary:
             typer.echo(setting.line)
@@ -693,6 +713,7 @@ def write_sense_report(
                 context_words=context_words,
                 null_permutations=null_permutations,
                 seed=seed,
+                resolution=resolution,
                 show_fields=list(show_fields),
                 comparison=comparison,
                 resample_by=resample_by,
@@ -798,6 +819,7 @@ def write_sense_report(
                 ),
                 overview_rows=overview_rows,
                 sections=sections,
+                resolution=resolution,
                 tabs=tabs,
                 shared_rules=shared_rules_html(rule_set.rules),
                 dataset=dataset_counts(connection, inputs, sum(words.values())),
@@ -921,6 +943,7 @@ def _sense_report_html(
     dataset: Sequence[tuple[str, int, str]] = (),
     settings: "Sequence[ReportSetting]" = (),
     categorical: bool = False,
+    resolution: float,
 ) -> str:
     """The report page: an overview tab and one tab per concept (``tabs``: id, label).
 
@@ -988,7 +1011,7 @@ def _sense_report_html(
             _settings_html(settings),
             overview,
             shared_rules,
-            methods_html(categorical),
+            methods_html(categorical, resolution),
             "</section>",
             *body,
             "</main>",
@@ -1024,6 +1047,7 @@ def _with_options(
     context_words: int,
     null_permutations: int,
     seed: int,
+    resolution: float,
 ) -> "list[ReportSetting]":
     """The settings with their other options, and the choices the settings omit.
 
@@ -1076,6 +1100,9 @@ def _with_options(
                                   "any number; 0 skips the test")),
         ReportSetting("Seed", str(seed), options=how(
             "--seed", "report.seed", "any integer; changes the sample and resamples")),
+        ReportSetting("Resolution", f"{resolution:g} x the graph's edge density", options=how(
+            "--resolution", "report.resolution", "any positive number; higher splits "
+            "concepts into more, smaller usages")),
     ]
     return result + extra
 

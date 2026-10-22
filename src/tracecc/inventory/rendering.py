@@ -17,7 +17,6 @@ from tracecc.inventory.model import (
     MAX_DISPLAY_SENSES,
     MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
-    RELATIVE_CPM_RESOLUTION,
     VISIBLE_EXAMPLES,
     BinnedCommunitySummary,
     BinnedSenseInventory,
@@ -110,7 +109,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
     sampling_detail = (
         f"cap {inventory.max_sample:,}, mutual k={inventory.realized_mutual_k}, "
         f"density {inventory.graph_density:.3f}, CPM resolution "
-        f"{RELATIVE_CPM_RESOLUTION:g} x density, {change_score.bins}; usage metrics use a "
+        f"{inventory.relative_resolution:g} x density, {change_score.bins}; usage metrics use a "
         "Laplace-smoothed (alpha = 0.5) bin x usage table"
     )
     community_rows = "\n".join(

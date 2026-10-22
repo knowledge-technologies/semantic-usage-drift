@@ -98,12 +98,16 @@ The core package lives under `src/tracecc`:
   data and draws every chart in the browser with d3 (vendored in
   `src/tracecc/report_assets` with `report.js`, ISC licence, inlined so reports
   work offline); the usage-mix chart rescales the shares to the usages shown.
-  It prepares framing vectors by removing frequent target-form
-  centroids and applying partial PCA whitening, constructs an unweighted
-  reciprocal nearest-neighbor graph, and runs Leiden with a CPM resolution of
-  0.25 times the graph's edge density, so that the resolution means the same for
-  every sample size and k (`scripts/cluster_sensitivity.py` measures how the
-  usages and change points respond to it). It stabilizes Leiden with edge consensus:
+  It prepares framing vectors by removing each concept word's average and then
+  each rule's within its word (in part for small groups) and applying partial
+  PCA whitening, constructs an unweighted reciprocal nearest-neighbor graph, and
+  runs Leiden with a CPM resolution of 0.4 times the graph's edge density
+  (`report.resolution`), so that the resolution means the same for every sample
+  size and k. `scripts/cluster_sensitivity.py --relative` measures how the
+  usages, their reproducibility across seeds and the change points respond to
+  it; 0.4 is the highest value at which every concept of the poverty and
+  global-warming runs kept at least 82% of its occurrences in usages that recur
+  across seeds. It stabilizes Leiden with edge consensus:
   edges are reweighted by the squared fraction of initial runs that place their
   endpoints together, followed by a multi-run medoid partition. Independent,
   fully converged Leiden seeds run in parallel worker processes. It then computes
@@ -231,6 +235,7 @@ title = "sPeriodika poverty"
 | `report.axis`, `bins`, `comparison`, `resample_by`, `concept`, `title`, `seed` | CLI defaults | as the `tracecc sense-report` options |
 | `report.show_fields`, `filters`, `categories` | empty | lists; one `--show-field`/`--filter` per element, categories in display order |
 | `report.max_sample`, `context_words`, `null_permutations` | 50000, 10, 100 | as the `tracecc sense-report` options |
+| `report.resolution` | 0.4 | Leiden CPM resolution as a multiple of the kNN graph's edge density, as `--resolution`; higher splits concepts into more usages |
 
 The file is validated before anything runs: unknown keys (typos) and values of the
 wrong type are errors naming the key. Relative paths are relative to the current

@@ -319,6 +319,8 @@ class BinnedSenseInventory:
     realized_mutual_k: int
     graph_density: float
     resolution: float
+    # The CPM resolution as a multiple of the graph's edge density, as set.
+    relative_resolution: float
     change_score: ChangeScore
     change_points: ChangePoints | None = None
     metadata_dtype: str | None = None
@@ -337,6 +339,7 @@ class _ClusterResult:
     realized_mutual_k: int
     graph_density: float
     resolution: float
+    relative_resolution: float
 
 
 @dataclass(frozen=True)
@@ -418,7 +421,7 @@ SENSE_PALETTE = [
 ]
 # CPM resolution as a multiple of the kNN graph's edge density (Reichardt-Bornholdt
 # with an Erdos-Renyi null), so that it means the same for every sample size and k.
-RELATIVE_CPM_RESOLUTION = 0.25
+RELATIVE_CPM_RESOLUTION = 0.4
 DEFAULT_MUTUAL_K = 26
 LEIDEN_INITIAL_RUNS = 8
 LEIDEN_CONSENSUS_RUNS = 5

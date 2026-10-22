@@ -43,8 +43,11 @@ def method_link(key: str) -> str:
     return f' <a class="methodLink" href="#method-{key}">How?</a>'
 
 
-def methods_html(categorical: bool = False) -> str:
-    """The overview's "How to read this report": one part per chart or list."""
+def methods_html(categorical: bool = False, resolution: float = RELATIVE_CPM_RESOLUTION) -> str:
+    """The overview's "How to read this report": one part per chart or list.
+
+    ``resolution`` is the report's CPM resolution, a multiple of the graph's density.
+    """
     parts = [
         ("rules", "Rules", [
             "A concept's tab opens with its rules, each as written in the rules file with "
@@ -85,7 +88,7 @@ def methods_html(categorical: bool = False) -> str:
             f"carry the construction. Each step removes n / (n + {CENTERING_PRIOR}) of a group's "
             "average, so that rare words and rules are centered in part. The vectors are "
             "partly whitened, and Leiden (CPM, resolution "
-            f"{RELATIVE_CPM_RESOLUTION:g} x the graph's density) clusters their mutual "
+            f"{resolution:g} x the graph's density) clusters their mutual "
             f"nearest-neighbour graph. Up to {MAX_DISPLAY_SENSES} usages are shown, the rest "
             "as Other. Each usage lists the context words most typical of it against the rest "
             f"of the concept, in a random sample of at most {USAGE_WORD_SAMPLE:,} of the "

@@ -31,6 +31,7 @@ from tracecc.inventory.model import (
     COMPARISON_OTHER,
     DEFAULT_MUTUAL_K,
     MAX_DISPLAY_SENSES,
+    RELATIVE_CPM_RESOLUTION,
     BinnedCommunitySummary,
     BinnedSenseInventory,
     ChangePoints,
@@ -60,6 +61,7 @@ def build_binned_sense_inventory(
     axis: AnalysisAxis | None = None,
     null_permutations: int = 100,
     seed: int = 13,
+    resolution: float = RELATIVE_CPM_RESOLUTION,
 ) -> BinnedSenseInventory | None:
     """Cluster a frame of observations (with ``bin`` and ``vector``) into an inventory.
 
@@ -75,6 +77,7 @@ def build_binned_sense_inventory(
         mutual_k=mutual_k,
         tiny_fraction=tiny_fraction,
         seed=seed,
+        resolution=resolution,
     )
     working["vector"] = list(cluster_result.vectors)
     return _build_clustered_binned_sense_inventory(
@@ -139,6 +142,7 @@ def _build_clustered_binned_sense_inventory(
         realized_mutual_k=cluster_result.realized_mutual_k,
         graph_density=cluster_result.graph_density,
         resolution=cluster_result.resolution,
+        relative_resolution=cluster_result.relative_resolution,
         change_score=change_score,
         change_points=change_points,
         metadata_dtype=axis.metadata_dtype,
@@ -182,6 +186,7 @@ def binned_sense_inventory_for_concept(
     context_words: int = 10,
     null_permutations: int = 100,
     seed: int = 13,
+    resolution: float = RELATIVE_CPM_RESOLUTION,
     show_fields: Sequence[str] = (),
     comparison: ReportFilter | None = None,
     resample_by: str | None = None,
@@ -198,6 +203,7 @@ def binned_sense_inventory_for_concept(
     resample (default: the document). ``evaluator`` (the report's rules) labels
     each occurrence with the rule that admits it, for the word mix, and
     ``words`` (words per bin) gives the frequency; either is skipped without.
+    ``resolution`` is the CPM resolution as a multiple of the graph's edge density.
     """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
@@ -236,6 +242,7 @@ def binned_sense_inventory_for_concept(
         mutual_k=DEFAULT_MUTUAL_K,
         tiny_fraction=0.02,
         seed=seed,
+        resolution=resolution,
     )
     working["vector"] = list(cluster_result.vectors)
     preliminary_communities = _summarize_binned_communities(
@@ -312,17 +319,20 @@ def binned_sense_inventory_for_concept(
 
 def _cluster_report_observations(
     frame: pd.DataFrame, axis: AnalysisAxis, *, mutual_k: int, tiny_fraction: float, seed: int,
+    resolution: float,
 ) -> _ClusterResult:
     """Cluster each fixed vector once, then expand its label across categories."""
     if not axis.is_category:
         return cluster_occurrences(
-            frame, mutual_k=mutual_k, tiny_fraction=tiny_fraction, seed=seed
+            frame, mutual_k=mutual_k, tiny_fraction=tiny_fraction, seed=seed,
+            relative_resolution=resolution,
         )
     if "occurrence_id" not in frame:
         raise ValueError("Category observations require occurrence_id for fixed-vector reuse")
     unique = frame.drop_duplicates("occurrence_id").sort_values("occurrence_id")
     result = cluster_occurrences(
-        unique, mutual_k=mutual_k, tiny_fraction=tiny_fraction, seed=seed
+        unique, mutual_k=mutual_k, tiny_fraction=tiny_fraction, seed=seed,
+        relative_resolution=resolution,
     )
     lookup = {value: index for index, value in enumerate(unique["occurrence_id"])}
     indices = np.asarray([lookup[value] for value in frame["occurrence_id"]])

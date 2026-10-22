@@ -244,7 +244,7 @@ def test_display_and_score_share_top_frames_by_unique_groups(monkeypatch):
 
     def known_clusters(unique, **kwargs):
         labels = unique.frame_label.to_numpy()
-        return _ClusterResult(labels, labels, np.vstack(unique.vector), 1, 0.1, 1.0)
+        return _ClusterResult(labels, labels, np.vstack(unique.vector), 1, 0.1, 1.0, 0.4)
 
     monkeypatch.setattr(binned, "cluster_occurrences", known_clusters)
     scored_labels = []

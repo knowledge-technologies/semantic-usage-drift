@@ -75,6 +75,7 @@ class Report:
     context_words: int = 10
     null_permutations: int = 100
     seed: int = 13
+    resolution: float | None = None
     title: str = "Sense Report"
 
 
@@ -104,11 +105,14 @@ class RunFile:
 
 
 SECTIONS = {"dataset": Dataset, "index": Index, "embed": Embed, "report": Report}
-KIND_NAMES = {str: "a string", Path: "a string", int: "an integer", list: "a list of strings"}
+KIND_NAMES = {
+    str: "a string", Path: "a string", int: "an integer", float: "a number",
+    list: "a list of strings",
+}
 
 
 def _kind(annotation: Any) -> type:
-    """The value kind of a field: str, Path, int or list (of strings)."""
+    """The value kind of a field: str, Path, int, float or list (of strings)."""
     union = isinstance(annotation, types.UnionType)
     for arg in typing.get_args(annotation) if union else (annotation,):
         origin = typing.get_origin(arg) or arg
@@ -122,6 +126,8 @@ def _valid(value: object, kind: type) -> bool:
         return isinstance(value, list) and all(isinstance(item, str) for item in value)
     if kind is int:
         return isinstance(value, int) and not isinstance(value, bool)
+    if kind is float:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
     return isinstance(value, str)
 
 
@@ -134,7 +140,7 @@ def _section(path: Path, name: str, table: dict[str, Any], cls: type) -> Any:
         kind = _kind(fields[key].type)
         if not _valid(value, kind):
             raise RunFileError(f"{path}: {name}.{key} must be {KIND_NAMES[kind]}")
-        values[key] = Path(value) if kind is Path else value
+        values[key] = Path(value) if kind is Path else float(value) if kind is float else value
     for key, item in fields.items():
         required = item.default is MISSING and item.default_factory is MISSING
         if required and key not in values:
@@ -187,6 +193,8 @@ def load_run_file(path: Path) -> RunFile:
     for key, minimum in (("max_sample", 1), ("context_words", 0), ("null_permutations", 0)):
         if getattr(report, key) < minimum:
             raise RunFileError(f"{path}: report.{key} must be at least {minimum}")
+    if report.resolution is not None and report.resolution <= 0:
+        raise RunFileError(f"{path}: report.resolution must be positive")
     for key, parse in (("axis", parse_axis), ("bins", parse_bins)):
         try:
             if getattr(report, key) is not None:
@@ -291,6 +299,7 @@ def run_analysis(
         context_words=report.context_words,
         null_permutations=report.null_permutations,
         seed=report.seed,
+        resolution=report.resolution,
         title=report.title,
         targets=run.index.rules,
         show_fields=report.show_fields,

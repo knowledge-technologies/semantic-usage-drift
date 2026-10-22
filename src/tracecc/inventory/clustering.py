@@ -68,6 +68,7 @@ def cluster_occurrences(
             realized_mutual_k=0,
             graph_density=0.0,
             resolution=0.0,
+            relative_resolution=relative_resolution,
         )
 
     realized_k = min(mutual_k, len(frame) - 1)
@@ -80,6 +81,7 @@ def cluster_occurrences(
             realized_mutual_k=0,
             graph_density=0.0,
             resolution=0.0,
+            relative_resolution=relative_resolution,
         )
 
     _topk_values, topk_indices = _topk_similar_vectors(vectors, k=realized_k)
@@ -99,6 +101,7 @@ def cluster_occurrences(
             realized_mutual_k=realized_k,
             graph_density=graph_density,
             resolution=0.0,
+            relative_resolution=relative_resolution,
         )
 
     import igraph as ig
@@ -122,6 +125,7 @@ def cluster_occurrences(
         realized_mutual_k=realized_k,
         graph_density=graph_density,
         resolution=selected_resolution,
+        relative_resolution=relative_resolution,
     )
 
 

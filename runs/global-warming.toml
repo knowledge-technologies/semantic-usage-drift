@@ -1,0 +1,28 @@
+# Global warming in the multilingual keyword-match news (Slovene and BCMS, 2005-2025).
+# The documents were selected by keyword (rules/kwmatch.txt), so the rate per
+# million words is relative to the news about all the keywords, not all news.
+# Run with: tracecc run runs/global-warming.toml [--machine machines/single-gpu.toml]
+database = "data/global-warming.duckdb"
+
+[dataset]
+prepare = ["python", "scripts/prepare_kwmatch.py", "--output", "{file}"]
+file = "data/kwmatch.parquet"
+id_col = "uuid"
+title_col = "title"
+text_col = "body"
+
+[index]
+rules = "rules/global_warming.txt"
+
+[embed]
+model = "model/focus-v3-pyramid-06-08-s16-nopsl"
+dtype = "bfloat16"
+context_radius = 64
+
+[report]
+out = "reports/global-warming/global_warming.html"
+axis = "$.canonical_date:date"
+bins = "1Y"
+show_fields = ["$.media_name", "$.language"]
+comparison = "$.language=sl,hr,bs,sr,mk"
+title = "Global warming"

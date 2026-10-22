@@ -1,0 +1,27 @@
+# Global warming in the multilingual keyword-match news (Slovene and BCMS, 2005-2025).
+# Use with: tracecc index --targets rules/global_warming.txt
+# Grammar: see rules/kwmatch.txt and the README "Target rules" section.
+#
+# word= names the term, so that each language's term counts as one word in the
+# word mix and its average is removed before clustering: a usage is then a way
+# of talking about global warming, not a language. Latin and Cyrillic spellings
+# of one term are separate rules of the same word.
+#
+# The corpus was selected by keyword (rules/kwmatch.txt), so the other
+# keywords' documents (zda, nato, tesla, ikea, volkswagen) are the background
+# for the rate per million words.
+
+-*
+
+# Slovene
++globaln* segrevanj*:concept=global_warming,word=segrevanje
+# Croatian and Bosnian
++globaln* zagrijavanj*:concept=global_warming,word=zagrijavanje
+# Croatian and Serbian
++globaln* zatopljenj*:concept=global_warming,word=zatopljenje
++глобалн* затопљењ*:concept=global_warming,word=zatopljenje
+# Serbian
++globaln* zagrevanj*:concept=global_warming,word=zagrevanje
++глобалн* загревањ*:concept=global_warming,word=zagrevanje
+# Macedonian
++глобалн* затоплувањ*:concept=global_warming,word=zatopluvanje
