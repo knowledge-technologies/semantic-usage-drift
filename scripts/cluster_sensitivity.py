@@ -10,6 +10,7 @@ the baseline on its labels (ARI, NMI, best-match Jaccard per displayed sense)
 and on its change points.
 
 Run with: python scripts/cluster_sensitivity.py --db data/speriodika.duckdb --out DIR
+  [--relative --rules rules/poverty_sl.txt --resample-by '$.issue_id']
 """
 
 from __future__ import annotations
@@ -33,7 +34,8 @@ from tracecc.inventory.clustering import (
     _topk_similar_vectors,
 )
 from tracecc.inventory.communities import _summarize_binned_communities
-from tracecc.inventory.geometry import _sense_mix
+from tracecc.inventory.frequency import _admitting_rules, _word_labels
+from tracecc.inventory.mix import _sense_mix
 from tracecc.inventory.model import (
     DEFAULT_MUTUAL_K,
     MAX_DISPLAY_SENSES,
@@ -48,6 +50,8 @@ from tracecc.report_data import (
     prepare_report_inputs,
     sampled_observations,
 )
+from tracecc.resolution import FormEvaluator
+from tracecc.rules import load_target_rules
 
 SEED = 13
 TINY = 0.02
@@ -56,7 +60,7 @@ RESOLUTION_FACTORS = (0.25, 0.5, 1.0, 2.0, 4.0)
 KS = (13, 18, 26, 39, 52)
 TINIES = (0.005, 0.01, 0.02, 0.04, 0.08)
 NEAR_BINS = 2
-RELATIVE_FACTORS = (0.1, 0.15, 0.25, 0.4, 0.6)
+RELATIVE_FACTORS = (0.25, 0.4, 0.6, 0.8, 1.0)
 
 
 def adjusted_rand(left: np.ndarray, right: np.ndarray) -> float:
@@ -215,10 +219,30 @@ def analyse(connection, inputs, concept: str, resample_by: str) -> tuple[list, l
     return rows, sense_rows
 
 
-def relative_sweep(connection, inputs, concept: str, resample_by: str) -> list[dict]:
+def reproducible_share(labelled: list[np.ndarray], *, threshold: float = 0.5) -> float:
+    """Share of occurrences in usages that reappear under the other seeds.
+
+    A usage reappears when its median best Jaccard against the other seeds'
+    labellings is at least ``threshold``; the share is averaged over seeds.
+    """
+    shares = []
+    for i, labels in enumerate(labelled):
+        others = [other for j, other in enumerate(labelled) if j != i]
+        kept = 0
+        for label in np.unique(labels):
+            jaccards = [best_jaccard(labels, label, other)[0] for other in others]
+            if np.median(jaccards) >= threshold:
+                kept += int((labels == label).sum())
+        shares.append(kept / len(labels))
+    return float(np.mean(shares))
+
+
+def relative_sweep(connection, inputs, concept: str, resample_by: str | None,
+                   evaluator: FormEvaluator | None) -> list[dict]:
     """Resolution as a multiple r of the graph's edge density, over seeds.
 
-    Agreement is between seeds at the same r, not with the baseline.
+    Agreement is between seeds at the same r, not with the baseline: ARI over
+    whole labellings, and the share of occurrences in usages that reappear.
     """
     axis = inputs.analysis_axis
     total = observation_count(connection, inputs, concept_id=concept)
@@ -227,6 +251,12 @@ def relative_sweep(connection, inputs, concept: str, resample_by: str) -> list[d
         sample_indices=observation_sample_indices(total, max_sample=50000, seed=SEED),
         unit_path=resample_by,
     )
+    if evaluator is not None:
+        admitting = _admitting_rules(frame, evaluator, concept)
+        frame["word"] = _word_labels(frame, admitting)
+        frame["rule"] = [
+            "" if rule is None else f"{rule.source}:{rule.line_number}" for rule in admitting
+        ]
     vectors = _framing_vectors(frame)
     frame = frame.assign(vector=list(vectors))
     units = observation_units(frame)
@@ -241,6 +271,7 @@ def relative_sweep(connection, inputs, concept: str, resample_by: str) -> list[d
     for factor in RELATIVE_FACTORS:
         labelled = []
         for seed in SEEDS:
+            started = time.time()
             raw_labels = _consensus_leiden_membership(
                 graph, resolution=factor * density, seed=seed
             )[0]
@@ -249,23 +280,29 @@ def relative_sweep(connection, inputs, concept: str, resample_by: str) -> list[d
             )
             communities, points, score = downstream(frame, labels, axis, units, weights, concept)
             shown = {c.raw_label for c in communities[:MAX_DISPLAY_SENSES]}
+            shares = np.unique(labels, return_counts=True)[1] / len(labels)
             labelled.append(labels)
             rows.append({
                 "concept": concept, "n": len(frame), "density": density, "r": factor,
-                "seed": seed, "senses": len(np.unique(labels)),
+                "seed": seed, "usages": len(shares), "largest": float(shares.max()),
+                "entropy": float(-(shares * np.log(shares)).sum()),
                 "other_share": float(1 - np.isin(labels, list(shown)).mean()),
                 "score": score.score,
                 "breakpoints": " ".join(map(str, years(
                     axis, [p.bin_index for p in points.breakpoints]))) if points else "",
                 "events": " ".join(map(str, years(
                     axis, [e.bin_index for e in points.events]))) if points else "",
+                "seconds": round(time.time() - started, 1),
             })
         pairs = [adjusted_rand(a, b) for i, a in enumerate(labelled) for b in labelled[i + 1:]]
+        reproducible = reproducible_share(labelled)
         for row in rows[-len(SEEDS):]:
             row["seed_ari_median"] = float(np.median(pairs))
             row["seed_ari_min"] = float(np.min(pairs))
-        print(f"  r {factor:<5} senses {[r['senses'] for r in rows[-len(SEEDS):]]} "
-              f"seed ARI {np.median(pairs):.2f} (min {np.min(pairs):.2f}) breaks "
+            row["reproducible_share"] = reproducible
+        print(f"  r {factor:<5} usages {[r['usages'] for r in rows[-len(SEEDS):]]} "
+              f"seed ARI {np.median(pairs):.2f} (min {np.min(pairs):.2f}) "
+              f"reproducible {reproducible:.0%} breaks "
               f"{[r['breakpoints'] or '-' for r in rows[-len(SEEDS):]]}", flush=True)
     return rows
 
@@ -276,7 +313,10 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--axis", default="$.date:date")
     parser.add_argument("--bins", default="1Y")
-    parser.add_argument("--resample-by", default="$.issue_id")
+    parser.add_argument("--resample-by", default=None,
+                        help="metadata path of the resampling unit (default: the document)")
+    parser.add_argument("--rules", type=Path, default=None,
+                        help="the report's rules, to center by concept word and rule as it does")
     parser.add_argument("--concept", action="append")
     parser.add_argument("--relative", action="store_true",
                         help="sweep the resolution relative to the graph's edge density")
@@ -288,11 +328,12 @@ def main() -> None:
         connection, axis=parse_axis(args.axis), concepts=args.concept,
         bins=parse_bins(args.bins), filters=[], categories=[],
     )
+    evaluator = None if args.rules is None else FormEvaluator(load_target_rules(args.rules).rules)
     all_rows, all_senses = [], []
     for concept in observed_concepts(connection, inputs):
         print(concept, flush=True)
         if args.relative:
-            all_rows += relative_sweep(connection, inputs, concept, args.resample_by)
+            all_rows += relative_sweep(connection, inputs, concept, args.resample_by, evaluator)
             pd.DataFrame(all_rows).to_csv(args.out / "relative.csv", index=False)
             continue
         rows, senses = analyse(connection, inputs, concept, args.resample_by)
