@@ -79,3 +79,34 @@ def test_term_spans_remain_source_spans_after_multiple_expansions() -> None:
     for term, source in [("strasse", "Stra\u00dfe"), ("ffi", "\ufb03"), ("tesla", "Tesla")]:
         start = text.index(source)
         assert list(iter_term_spans(text, term)) == [TextSpan(start, start + len(source))]
+
+
+def test_context_slices_equal_those_from_tokenizing_the_whole_text() -> None:
+    import random
+
+    rng = random.Random(11)
+    pieces = ["a", "bb", "žeton", "x-y", " ", "  ", "\n", chr(0x2003), chr(0xA0), "\t", "."]
+    for _ in range(3000):
+        body = "".join(rng.choice(pieces) for _ in range(rng.choice([1, 3, 20, 200, 3000])))
+        start = rng.randrange(len(body))
+        span = text_helpers.TextSpan(start, rng.randrange(start + 1, len(body) + 1))
+        radius = rng.choice([1, 2, 10, 64])
+        assert text_helpers.context_slice(body, span, token_radius=radius) == _whole_text_slice(
+            body, span, radius
+        )
+
+
+def _whole_text_slice(body: str, span, radius: int):
+    tokens = list(text_helpers.WORD_PATTERN.finditer(body))
+    if not tokens:
+        return text_helpers.ContextSlice(text=body, target_span=span)
+    overlapping = [i for i, t in enumerate(tokens) if t.start() < span.end and t.end() > span.start]
+    if not overlapping:
+        start, end = max(span.start - 256, 0), min(span.end + 256, len(body))
+    else:
+        start = tokens[max(overlapping[0] - radius, 0)].start()
+        end = tokens[min(overlapping[-1] + radius + 1, len(tokens)) - 1].end()
+    return text_helpers.ContextSlice(
+        text=body[start:end],
+        target_span=text_helpers.TextSpan(span.start - start, span.end - start),
+    )

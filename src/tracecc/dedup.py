@@ -23,7 +23,7 @@ from scipy.sparse.csgraph import connected_components
 
 from tracecc.db import one_row
 from tracecc.pipeline_state import load_step_state, record_step_state
-from tracecc.text import WORD_PATTERN, TextSpan, context_slice
+from tracecc.text import TextSpan, context_bounds, context_slice
 
 CONTEXT_WORDS = 10
 HASHES_PER_FEATURE = 6
@@ -133,62 +133,9 @@ def _document_contexts(documents: Iterable[tuple]) -> Iterator[OccurrenceForDedu
             )
 
 
-_NON_SPACE = re.compile(r"\S")
-_LAST_NON_SPACE = re.compile(r"\S(?=\s*\Z)")
-_FIRST_RADIUS = 512
-
-
 def context_window(body: str, char_start: int, char_end: int) -> tuple[int, int]:
-    """The dedup context of a span: CONTEXT_WORDS whitespace tokens on each side.
-
-    Equivalent to tokenizing the whole body, but scans only the neighbourhood
-    of the span, widening it until enough complete tokens are found. A span
-    covering no token gets 256 characters on each side, and a body without
-    tokens is its own context.
-    """
-    if _NON_SPACE.search(body, char_start, char_end) is None:
-        if _NON_SPACE.search(body) is None:
-            return 0, len(body)
-        return max(char_start - 256, 0), min(char_end + 256, len(body))
-    radius = _FIRST_RADIUS
-    while True:
-        start = max(0, char_start - radius)
-        before = [match.span() for match in WORD_PATTERN.finditer(body, start, char_start)]
-        # A token running into the span is not before it; one cut by the
-        # search start is incomplete.
-        if before and before[-1][1] == char_start and _NON_SPACE.match(body, char_start):
-            before.pop()
-        if before and start > 0 and before[0][0] == start and _NON_SPACE.match(body, start - 1):
-            before.pop(0)
-        if len(before) >= CONTEXT_WORDS or start == 0:
-            break
-        radius *= 4
-    if len(before) >= CONTEXT_WORDS:
-        window_start = before[-CONTEXT_WORDS][0]
-    elif before:
-        window_start = before[0][0]
-    else:
-        window_start = _NON_SPACE.search(body).start()
-    radius = _FIRST_RADIUS
-    while True:
-        end = min(len(body), char_end + radius)
-        after = [match.span() for match in WORD_PATTERN.finditer(body, char_end, end)]
-        if after and after[0][0] == char_end and char_end > 0 and _NON_SPACE.match(
-            body, char_end - 1
-        ):
-            after.pop(0)
-        if after and end < len(body) and after[-1][1] == end and _NON_SPACE.match(body, end):
-            after.pop()
-        if len(after) >= CONTEXT_WORDS or end == len(body):
-            break
-        radius *= 4
-    if len(after) >= CONTEXT_WORDS:
-        window_end = after[CONTEXT_WORDS - 1][1]
-    elif after:
-        window_end = after[-1][1]
-    else:
-        window_end = _LAST_NON_SPACE.search(body).end()
-    return window_start, window_end
+    """The dedup context of a span: CONTEXT_WORDS whitespace tokens on each side."""
+    return context_bounds(body, char_start, char_end, token_radius=CONTEXT_WORDS)
 
 
 class GroupingRequiredError(RuntimeError):

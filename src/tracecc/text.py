@@ -471,8 +471,73 @@ def context_window(text: str, span: TextSpan, *, token_radius: int = 64) -> str:
     return context_slice(text, span, token_radius=token_radius).text
 
 
+_NON_SPACE = re.compile(r"\S")
+_LAST_NON_SPACE = re.compile(r"\S(?=\s*\Z)")
+_FIRST_RADIUS = 512
+
+
+def context_bounds(
+    body: str, char_start: int, char_end: int, *, token_radius: int,
+) -> tuple[int, int]:
+    """The bounds of ``context_slice``: ``token_radius`` (at least 1) tokens on each side.
+
+    Equivalent to tokenizing the whole body, but scans only the neighbourhood
+    of the span, widening it until enough complete tokens are found. A span
+    covering no token gets 256 characters on each side, and a body without
+    tokens is its own context.
+    """
+    if _NON_SPACE.search(body, char_start, char_end) is None:
+        if _NON_SPACE.search(body) is None:
+            return 0, len(body)
+        return max(char_start - 256, 0), min(char_end + 256, len(body))
+    radius = _FIRST_RADIUS
+    while True:
+        start = max(0, char_start - radius)
+        before = [match.span() for match in WORD_PATTERN.finditer(body, start, char_start)]
+        # A token running into the span is not before it; one cut by the
+        # search start is incomplete.
+        if before and before[-1][1] == char_start and _NON_SPACE.match(body, char_start):
+            before.pop()
+        if before and start > 0 and before[0][0] == start and _NON_SPACE.match(body, start - 1):
+            before.pop(0)
+        if len(before) >= token_radius or start == 0:
+            break
+        radius *= 4
+    if len(before) >= token_radius:
+        window_start = before[-token_radius][0]
+    elif before:
+        window_start = before[0][0]
+    else:
+        window_start = _NON_SPACE.search(body).start()
+    radius = _FIRST_RADIUS
+    while True:
+        end = min(len(body), char_end + radius)
+        after = [match.span() for match in WORD_PATTERN.finditer(body, char_end, end)]
+        if after and after[0][0] == char_end and char_end > 0 and _NON_SPACE.match(
+            body, char_end - 1
+        ):
+            after.pop(0)
+        if after and end < len(body) and after[-1][1] == end and _NON_SPACE.match(body, end):
+            after.pop()
+        if len(after) >= token_radius or end == len(body):
+            break
+        radius *= 4
+    if len(after) >= token_radius:
+        window_end = after[token_radius - 1][1]
+    elif after:
+        window_end = after[-1][1]
+    else:
+        window_end = _LAST_NON_SPACE.search(body).end()
+    return window_start, window_end
+
+
 def context_slice(text: str, span: TextSpan, *, token_radius: int = 64) -> ContextSlice:
     """Return a token-radius context slice with a span relative to the slice."""
+    if token_radius > 0:
+        start, end = context_bounds(text, span.start, span.end, token_radius=token_radius)
+        return ContextSlice(
+            text=text[start:end], target_span=TextSpan(span.start - start, span.end - start),
+        )
     tokens = list(WORD_PATTERN.finditer(text))
     if not tokens:
         return ContextSlice(text=text, target_span=span)
