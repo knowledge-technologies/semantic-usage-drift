@@ -472,6 +472,16 @@ def sense_report(
         int,
         typer.Option("--seed", help="Random seed for observation sampling."),
     ] = 13,
+    seeds: Annotated[
+        int,
+        typer.Option(
+            "--seeds",
+            help="Runs with different seeds (seed, seed + 100, ...). With more than one, "
+            "each usage and change says in how many runs it recurs, and changes most "
+            "runs find but the first does not are listed; each extra run repeats the "
+            "sampling, clustering and change points.",
+        ),
+    ] = 1,
     resolution: Annotated[
         float | None,
         typer.Option(
@@ -568,6 +578,7 @@ def sense_report(
             resolution=resolution,
             change_permutations=change_permutations,
             bootstrap_resamples=bootstrap_resamples,
+            seeds=seeds,
         )
         report_axis = None if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
@@ -591,6 +602,7 @@ def sense_report(
         context_words=context_words,
         null_permutations=null_permutations,
         seed=seed,
+        seeds=seeds,
         resolution=resolution,
         change_permutations=change_permutations,
         bootstrap_resamples=bootstrap_resamples,
@@ -604,6 +616,7 @@ def sense_report(
 def check_report_options(
     *, max_sample: int, context_words: int, null_permutations: int, resolution: float | None,
     change_permutations: int | None = None, bootstrap_resamples: int | None = None,
+    seeds: int = 1,
 ) -> None:
     """Raise ValueError for report settings out of range."""
     if max_sample <= 0:
@@ -618,6 +631,8 @@ def check_report_options(
         raise ValueError("--change-permutations must be at least 1")
     if bootstrap_resamples is not None and bootstrap_resamples < 1:
         raise ValueError("--bootstrap-resamples must be at least 1")
+    if seeds < 1:
+        raise ValueError("--seeds must be at least 1")
 
 
 def write_sense_report(
@@ -634,6 +649,7 @@ def write_sense_report(
     context_words: int = 10,
     null_permutations: int = 100,
     seed: int = 13,
+    seeds: int = 1,
     resolution: float | None = None,
     change_permutations: int | None = None,
     bootstrap_resamples: int | None = None,
@@ -732,6 +748,7 @@ def write_sense_report(
             context_words=context_words,
             null_permutations=null_permutations,
             seed=seed,
+            seeds=seeds,
             resolution=resolution,
             change_permutations=change_permutations,
             bootstrap_resamples=bootstrap_resamples,
@@ -756,6 +773,7 @@ def write_sense_report(
                 resolution=resolution,
                 change_permutations=change_permutations,
                 bootstrap_resamples=bootstrap_resamples,
+                seeds=seeds,
                 show_fields=list(show_fields),
                 comparison=comparison,
                 resample_by=resample_by,
@@ -1093,6 +1111,7 @@ def _with_options(
     context_words: int,
     null_permutations: int,
     seed: int,
+    seeds: int,
     resolution: float,
     change_permutations: int,
     bootstrap_resamples: int,
@@ -1148,6 +1167,13 @@ def _with_options(
                                   "any number; 0 skips the test")),
         ReportSetting("Seed", str(seed), options=how(
             "--seed", "report.seed", "any integer; changes the sample and resamples")),
+        ReportSetting("Runs", (
+            f"{seeds}, with seeds {', '.join(str(seed + 100 * run) for run in range(seeds))}"
+            if seeds > 1 else "one"
+        ), options=how(
+            "--seeds", "report.seeds", "a number of runs with different seeds; each usage "
+            "and change then says in how many it recurs, and each run adds the time of "
+            "sampling, clustering and change points")),
         ReportSetting("Resolution", f"{resolution:g} x the graph's edge density", options=how(
             "--resolution", "report.resolution", "any positive number; higher splits "
             "concepts into more, smaller usages")),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 
+from tracecc.inventory.agreement import agreement_label
 from tracecc.inventory.changepoints import CHANGE_EVENT_NEIGHBOURS
 from tracecc.inventory.drift import END_COLORS, MINUS_END, PLUS_END
 from tracecc.inventory.model import (
@@ -113,7 +114,9 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
         "Laplace-smoothed (alpha = 0.5) bin x usage table"
     )
     community_rows = "\n".join(
-        _render_binned_community_row(community, categorical=inventory.metadata_dtype == "category")
+        _render_binned_community_row(
+            community, categorical=inventory.metadata_dtype == "category", runs=inventory.runs,
+        )
         for community in inventory.communities[:MAX_DISPLAY_SENSES]
     )
     return "\n".join(
@@ -198,6 +201,34 @@ def _render_comparison(mix: SenseMix) -> str:
     ])
 
 
+def _agreement(runs: int, total: int) -> str:
+    """How many runs with other seeds find a change, as a labelled badge; empty for one run."""
+    label = agreement_label(runs, total)
+    if not label:
+        return ""
+    return (
+        f' <span class="agreement {label}" title="found in {runs} of {total} runs with '
+        f'different seeds">{runs}/{total} {label}</span>'
+    )
+
+
+def _missed(found: ChangePoints, span: object, item: str) -> str:
+    """The changes most runs with other seeds find but this run does not."""
+    if not found.missed:
+        return ""
+    kinds = {"breakpoint": "a breakpoint", "event": "a one-bin event", "episode": "an episode"}
+    lines = "".join(
+        f"<li>{html_escape(span(change.first, change.last))}: {kinds[change.kind]} of "
+        f"{html_escape(change.sense) if change.sense else f'the whole {item} mix'}"
+        f"{_agreement(change.runs, found.runs)}</li>"
+        for change in found.missed
+    )
+    return (
+        f"<p><strong>Found by most runs with other seeds, not by this one:</strong></p>"
+        f'<ul class="eventList missedList">{lines}</ul>'
+    )
+
+
 def _render_change_points(
     found: ChangePoints | None, mix: SenseMix, item: str = "usage"
 ) -> str:
@@ -251,12 +282,14 @@ def _render_change_points(
             change(shift, f"{bins[point.bin_index]}; h {point.shift:.2f} (at least "
                           f"{point.shift_low:.2f}); range {span(point.low, point.high)}, "
                           f"support {point.support:.0%}")
+            + _agreement(point.runs, found.runs)
             for point in own for shift in point.senses
         ] or [change(shift) for point in whole for shift in point.senses]
         mixed = "; ".join(
             f'<span title="range {html_escape(span(point.low, point.high))}, support '
             f'{point.support:.0%}">{html_escape(bins[point.bin_index])}: shifts '
             f"{point.shift:.0%} (at least {point.shift_low:.0%})</span>"
+            + _agreement(point.runs, found.runs)
             for point in whole
         ) or "no breakpoint"
         rows.append((years[0], (
@@ -288,12 +321,14 @@ def _render_change_points(
             change(shift, f"{span(episode.first, episode.last)} against the same number of "
                           f"bins on each side; h {episode.shift:.2f} (at least "
                           f"{episode.shift_low:.2f}); support {episode.support:.0%}")
+            + _agreement(episode.runs, found.runs)
             for episode in own for shift in episode.senses
         ] or [change(shift) for episode in whole for shift in episode.senses]
         mixed = "; ".join(
             f'<span title="support {episode.support:.0%}">'
             f"{html_escape(span(episode.first, episode.last))}: shifts {episode.shift:.0%} "
             f"(at least {episode.shift_low:.0%})</span>"
+            + _agreement(episode.runs, found.runs)
             for episode in whole
         ) or "no episode"
         rows.append((first, (
@@ -317,10 +352,13 @@ def _render_change_points(
         changed = [
             change(shift, f"h {event.shift:.2f} (at least {event.shift_low:.2f}) against the "
                           f"{CHANGE_EVENT_NEIGHBOURS} bins on each side")
+            + _agreement(event.runs, found.runs)
             for event in own for shift in event.senses
         ] or [change(shift) for event in whole for shift in event.senses]
         note = "".join(
-            f'; <span class="chartN">whole mix shifts {event.shift:.0%}</span>' for event in whole
+            f'; <span class="chartN">whole mix shifts {event.shift:.0%}</span>'
+            + _agreement(event.runs, found.runs)
+            for event in whole
         )
         listed.append(
             f"<li><strong>{html_escape(bins[bin_index])}</strong>: {', '.join(changed)}{note}</li>"
@@ -342,6 +380,7 @@ def _render_change_points(
             + "".join(listed) + "</ul>"
             if listed else ""
         ),
+        _missed(found, span, item),
         f'<p class="plotCaption"><strong>Mix periods:</strong> {periods}'
         f'{method_link("changes")}</p>',
         "</div>",
@@ -406,7 +445,8 @@ def _render_frequency(frequency: Frequency | None) -> str:
         rows = [
             "<tr>"
             f"<td>{html_escape(bins[point.bin_index])}</td>"
-            f"<td>{html_escape(span(point.low, point.high))}, {point.support:.0%}</td>"
+            f"<td>{html_escape(span(point.low, point.high))}, {point.support:.0%}"
+            f"{_agreement(point.runs, found.runs)}</td>"
             f"<td>x{math.exp(point.shift):.2f} (at least x{math.exp(point.shift_low):.2f})</td>"
             f"<td>{rates(point.senses)}</td>"
             "</tr>"
@@ -415,12 +455,14 @@ def _render_frequency(frequency: Frequency | None) -> str:
         events = [
             f"{html_escape(bins[event.bin_index])} (x{math.exp(event.shift):.2f}, at least "
             f"x{math.exp(event.shift_low):.2f}): {rates(event.senses)} per million words"
+            f"{_agreement(event.runs, found.runs)}"
             for event in found.events
         ]
         episodes = [
             f"{html_escape(span(episode.first, episode.last))}, then back "
             f"(x{math.exp(episode.shift):.2f}, at least x{math.exp(episode.shift_low):.2f}): "
             f"{rates(episode.senses)} per million words"
+            f"{_agreement(episode.runs, found.runs)}"
             for episode in found.episodes
         ]
         periods = " | ".join(html_escape(span(first, last)) for first, last in found.periods)
@@ -442,6 +484,7 @@ def _render_frequency(frequency: Frequency | None) -> str:
                 + "".join(f"<li>{event}</li>" for event in events) + "</ul>"
                 if events else ""
             ),
+            _missed(found, span, "frequency"),
             f'<p class="plotCaption"><strong>Periods:</strong> {periods}'
             f'{method_link("frequency")}</p>',
             "</div>",
@@ -693,7 +736,7 @@ def _metric_chip(label: str, value: str, tooltip: str) -> str:
 
 
 def _render_binned_community_row(
-    community: BinnedCommunitySummary, *, categorical: bool = False,
+    community: BinnedCommunitySummary, *, categorical: bool = False, runs: int = 1,
 ) -> str:
     visible_examples = community.examples[:VISIBLE_EXAMPLES]
     hidden_examples = community.examples[VISIBLE_EXAMPLES:]
@@ -729,6 +772,13 @@ def _render_binned_community_row(
             f'<span class="inventoryCommunitySize">{community.size:,} '
             f'{"groups" if categorical else "samples"}</span>',
             f'<span class="inventoryShare">{community.share * 100:.1f}%</span>',
+            (
+                f'<span class="agreement {agreement_label(community.recurs, runs)}" '
+                f'title="a usage sharing at least half its occurrences recurs in '
+                f'{community.recurs} of {runs} runs with different seeds">recurs in '
+                f"{community.recurs} of {runs} runs</span>"
+                if runs > 1 else ""
+            ),
             "</div>",
             (
                 '<div class="inventoryBar inventoryBarCurrent">'

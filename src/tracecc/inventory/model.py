@@ -86,6 +86,8 @@ class BinnedCommunitySummary:
     examples: list[CommunityExample]
     words: tuple[DriftWord, ...] = ()
     concept_words: tuple[tuple[str, float, float], ...] = ()
+    # Runs, this one included, in which the usage recurs (0: one run only).
+    recurs: int = 0
 
 
 @dataclass(frozen=True)
@@ -135,6 +137,8 @@ class Breakpoint:
     support: float
     low: int
     high: int
+    # Runs with other seeds, this one included, that find it (0: one run only).
+    runs: int = 0
 
 
 @dataclass(frozen=True)
@@ -146,6 +150,7 @@ class EventBin:
     shift_low: float
     senses: tuple[SenseShift, ...]
     samples: int
+    runs: int = 0
 
 
 @dataclass(frozen=True)
@@ -166,6 +171,7 @@ class Episode:
     senses: tuple[SenseShift, ...]
     support: float
     samples: int
+    runs: int = 0
 
 
 @dataclass(frozen=True)
@@ -181,6 +187,22 @@ class SenseChangePoints:
     breakpoints: tuple[Breakpoint, ...]
     events: tuple[EventBin, ...]
     episodes: tuple[Episode, ...] = ()
+
+
+@dataclass(frozen=True)
+class MissedChange:
+    """A change that most runs with other seeds find but the main run does not.
+
+    ``kind`` is "breakpoint", "event" or "episode"; ``first`` and ``last`` are
+    bin indices from the first run that finds it; ``sense`` is the main run's
+    usage or word (None for the whole mix); ``runs`` counts the runs that find it.
+    """
+
+    kind: str
+    first: int
+    last: int
+    sense: str | None
+    runs: int
 
 
 @dataclass(frozen=True)
@@ -200,6 +222,10 @@ class ChangePoints:
     senses: tuple[SenseChangePoints, ...] = ()
     sense_penalty: float = 0.0
     episodes: tuple[Episode, ...] = ()
+    # Runs compared (1: no other seeds) and the changes most of them find but
+    # this run does not.
+    runs: int = 1
+    missed: tuple[MissedChange, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -329,6 +355,8 @@ class BinnedSenseInventory:
     drift: Drift | None = None
     # Sampled occurrences per admitting allow rule line: (source, line, count).
     rule_counts: tuple[tuple[str, int, int], ...] = ()
+    # Runs with other seeds compared with this one, this one included.
+    runs: int = 1
 
 
 @dataclass(frozen=True)

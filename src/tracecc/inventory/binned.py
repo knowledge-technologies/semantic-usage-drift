@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from tracecc.axis import AnalysisAxis, ReportFilter
+from tracecc.inventory.agreement import annotate, match_usages, rename_senses
 from tracecc.inventory.changepoints import _change_points
 from tracecc.inventory.clustering import cluster_occurrences
 from tracecc.inventory.communities import _summarize_binned_communities
@@ -201,6 +202,7 @@ def binned_sense_inventory_for_concept(
     resolution: float = RELATIVE_CPM_RESOLUTION,
     change_permutations: int = CHANGE_PERMUTATIONS,
     bootstrap_resamples: int = BOOTSTRAP_RESAMPLES,
+    seeds: int = 1,
     show_fields: Sequence[str] = (),
     comparison: ReportFilter | None = None,
     resample_by: str | None = None,
@@ -219,7 +221,9 @@ def binned_sense_inventory_for_concept(
     ``words`` (words per bin) gives the frequency; either is skipped without.
     ``resolution`` is the CPM resolution as a multiple of the graph's edge density;
     ``change_permutations`` and ``bootstrap_resamples`` size the change tests and
-    intervals.
+    intervals. With ``seeds`` > 1, the sample, clustering and change points are
+    repeated with ``seed + 100``, ``seed + 200``, ..., and each usage and change
+    of this run says how many runs find it (``tracecc.inventory.agreement``).
     """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
@@ -329,9 +333,115 @@ def binned_sense_inventory_for_concept(
                 concept_words=usage_words[community.raw_label][1])
         for community in inventory.communities
     ]
+    change_points = inventory.change_points
+    if seeds > 1 and not inputs.analysis_axis.is_category:
+        shown = {community.raw_label: community.label
+                 for community in preliminary_communities[:MAX_DISPLAY_SENSES]}
+        ids = working["occurrence_id"].to_numpy()
+        replicas = [
+            _replicate(
+                connection, inputs, concept_id=concept_id, available_nodes=available_nodes,
+                max_sample=max_sample, seed=seed + 100 * run, resolution=resolution,
+                permutations=change_permutations, resamples=bootstrap_resamples,
+                resample_by=resample_by, evaluator=evaluator, words=words,
+            )
+            for run in range(1, seeds)
+        ]
+        names = [
+            match_usages(ids, cluster_result.labels, shown, *replica[:3]) for replica in replicas
+        ]
+        change_points = annotate(change_points, [
+            rename_senses(replica[3], matched)
+            for replica, matched in zip(replicas, names, strict=True)
+        ])
+        if word_mix is not None:
+            word_mix = replace(word_mix, change_points=annotate(
+                word_mix.change_points, [replica[4] for replica in replicas]
+            ))
+        if frequency is not None:
+            frequency = replace(frequency, change_points=annotate(
+                frequency.change_points, [replica[5] for replica in replicas]
+            ))
+        communities = [
+            replace(community, recurs=1 + sum(
+                matched.get(community.label) is not None for matched in names
+            ))
+            for community in communities
+        ]
     return replace(
         inventory, communities=communities, words=word_mix, frequency=frequency, drift=drift,
-        rule_counts=() if admitting is None else _rule_counts(admitting),
+        change_points=change_points, runs=max(1, seeds) if not inputs.analysis_axis.is_category
+        else 1, rule_counts=() if admitting is None else _rule_counts(admitting),
+    )
+
+
+def _replicate(
+    connection: duckdb.DuckDBPyConnection,
+    inputs: ReportInputs,
+    *,
+    concept_id: str,
+    available_nodes: int,
+    max_sample: int,
+    seed: int,
+    resolution: float,
+    permutations: int,
+    resamples: int,
+    resample_by: str | None,
+    evaluator: FormEvaluator | None,
+    words: Mapping[int, int] | None,
+) -> tuple[
+    np.ndarray, np.ndarray, dict[int, str], ChangePoints | None, ChangePoints | None,
+    ChangePoints | None,
+]:
+    """Another run of one concept with ``seed``: what agreement needs, nothing more.
+
+    Returns the occurrences' IDs, their usage labels, the displayed usages'
+    names by label, and the change points of the usages, the words and the
+    frequency.
+    """
+    axis = inputs.analysis_axis
+    working = sampled_observations(
+        connection, inputs, concept_id=concept_id,
+        sample_indices=observation_sample_indices(
+            available_nodes, max_sample=max_sample, seed=seed
+        ),
+        unit_path=resample_by,
+    ).copy()
+    admitting = None if evaluator is None else _admitting_rules(working, evaluator, concept_id)
+    if admitting is not None:
+        working["word"] = _word_labels(working, admitting)
+        working["rule"] = [
+            "" if rule is None else f"{rule.source}:{rule.line_number}" for rule in admitting
+        ]
+    clustered = _cluster_report_observations(
+        working, axis, mutual_k=DEFAULT_MUTUAL_K, tiny_fraction=0.02, seed=seed,
+        resolution=resolution,
+    )
+    working["vector"] = list(clustered.vectors)
+    communities = _summarize_binned_communities(
+        working, clustered.labels, fallback_term=concept_id, categorical=axis.is_category,
+    )
+    _mix, _label, usage_changes = _sense_changes(
+        working, clustered.labels, communities, axis, (), seed=seed,
+        permutations=permutations, resamples=resamples,
+    )
+    units = observation_units(working)
+    weights = bootstrap_weights(units, seed=seed, resamples=resamples)
+    word_mix = None if admitting is None else _word_mix(
+        working, admitting, axis, (), units=units, weights=weights, seed=seed,
+        permutations=permutations,
+    )
+    frequency = None if words is None else _frequency(
+        working, axis, words, available_nodes, units=units, weights=weights, seed=seed,
+        permutations=permutations,
+    )
+    return (
+        working["occurrence_id"].to_numpy(),
+        clustered.labels,
+        {community.raw_label: community.label for community in communities[:MAX_DISPLAY_SENSES]},
+        usage_changes,
+        None if word_mix is None else word_mix.change_points,
+        None if frequency is None else frequency.change_points,
     )
 
 

@@ -75,6 +75,7 @@ class Report:
     context_words: int = 10
     null_permutations: int = 100
     seed: int = 13
+    seeds: int = 1
     resolution: float | None = None
     change_permutations: int | None = None
     bootstrap_resamples: int | None = None
@@ -192,7 +193,9 @@ def load_run_file(path: Path) -> RunFile:
         raise RunFileError(f"{path}: embed.dtype must be one of {', '.join(EMBEDDING_DTYPES)}")
     # Check the report settings now rather than after a long embedding run.
     report = run.report
-    for key, minimum in (("max_sample", 1), ("context_words", 0), ("null_permutations", 0)):
+    for key, minimum in (
+        ("max_sample", 1), ("context_words", 0), ("null_permutations", 0), ("seeds", 1),
+    ):
         if getattr(report, key) < minimum:
             raise RunFileError(f"{path}: report.{key} must be at least {minimum}")
     if report.resolution is not None and report.resolution <= 0:
@@ -304,6 +307,7 @@ def run_analysis(
         context_words=report.context_words,
         null_permutations=report.null_permutations,
         seed=report.seed,
+        seeds=report.seeds,
         resolution=report.resolution,
         change_permutations=report.change_permutations,
         bootstrap_resamples=report.bootstrap_resamples,

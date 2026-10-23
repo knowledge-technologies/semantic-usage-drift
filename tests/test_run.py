@@ -1,4 +1,5 @@
 import hashlib
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -205,6 +206,21 @@ def test_the_run_files_test_sizes_reach_the_report_and_are_stated(project) -> No
     assert "Change tests: 40 permutations, 30 bootstrap resamples" in result.output
     assert "(40 permutations of the bins between resampling units)" in report
     assert "share of 30 bootstrap resamples of units" in report
+
+
+def test_a_run_with_two_seeds_says_where_each_usage_recurs(project) -> None:
+    run_file = project / "runs/fixture.toml"
+    run_file.write_text(
+        RUN_TOML.replace('bins = "3M"', 'bins = "3M"\nseeds = 2'), encoding="utf-8"
+    )
+
+    result = _run()
+
+    assert result.exit_code == 0, result.output
+    report = (project / "reports/fixture.html").read_text(encoding="utf-8")
+    assert "Runs: 2, with seeds 13, 113" in result.output
+    assert re.search(r"recurs in [12] of 2 runs", report)
+    assert "Agreement between runs" in report
 
 
 def test_prepare_runs_only_when_neither_file_nor_database_exists(project) -> None:

@@ -134,6 +134,12 @@ text.chartCount, .chartCount text { fill: #555; }
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); font-size: 12px; line-height: 1.5;
   pointer-events: none; }
 .chartN { color: var(--muted); font-variant-numeric: tabular-nums; }
+.agreement { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 8px;
+  font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.agreement.robust { background: var(--ok-soft); color: var(--ok); }
+.agreement.likely { background: var(--current-soft); color: var(--current); }
+.agreement.borderline { background: var(--baseline-soft); color: var(--baseline); }
+.agreement.single { background: var(--page); color: var(--muted); }
 .senseToggles { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap;
   align-items: center; gap: 6px 14px; margin: 12px 0; padding: 8px 12px;
   border: 1px solid var(--line); border-radius: 6px; background: white;
