@@ -82,6 +82,10 @@ from tracecc.inventory.uncertainty import weighted_tables
 LISTED_SENSES = 2
 # Bins on each side that an event bin is compared with.
 CHANGE_EVENT_NEIGHBOURS = 2
+# Tables evaluated together by the batched searches: enough to amortise numpy's
+# per-call cost, few enough that the (tables x starts x ends x senses) arrays
+# stay small.
+BATCH = 64
 
 # The lower bound of the shift between two groups of rows, from their row masks.
 ShiftBound = Callable[[np.ndarray, np.ndarray], float]
@@ -145,23 +149,21 @@ def _change_points(
     unit_rows = np.zeros(int(units.max()) + 1, dtype=np.int64)
     unit_rows[units] = rows
     rng = np.random.default_rng(seed)
-    gains, sense_gains, runs, sense_runs = [], [], [], []
-    unblocked = np.zeros(len(occupied), dtype=bool)
-    for _ in range(permutations):
-        permuted = weighted_tables(
+    permuted = np.stack([
+        weighted_tables(
             rng.permutation(unit_rows)[units], senses, np.ones((1, len(rows))), shape
         )[0]
-        gains.append(_best_single_split_gain(permuted))
-        runs.append(_best_run(permuted, unblocked, _MIX_SHIFT)[0])
-        sense_gains.append(max(
-            (_best_single_split_gain(_sense_table(permuted, column)) for column in columns),
-            default=0.0,
-        ))
-        sense_runs.append(max(
-            (_best_run(_sense_table(permuted, column), unblocked, _SENSE_EFFECT)[0]
-             for column in columns),
-            default=0.0,
-        ))
+        for _ in range(permutations)
+    ])
+    unblocked = np.zeros(len(occupied), dtype=bool)
+    gains = _best_single_split_gains(permuted)
+    runs = _best_runs(permuted, unblocked, _MIX_SHIFT)[0]
+    sense_gains = np.zeros(permutations)
+    sense_runs = np.zeros(permutations)
+    for column in columns:
+        by_sense = _sense_table(permuted, column)
+        sense_gains = np.maximum(sense_gains, _best_single_split_gains(by_sense))
+        sense_runs = np.maximum(sense_runs, _best_runs(by_sense, unblocked, _SENSE_EFFECT)[0])
     penalty = float(np.quantile(gains, 1.0 - CHANGE_LEVEL))
     sense_penalty = float(np.quantile(sense_gains, 1.0 - CHANGE_LEVEL))
     run_penalty = float(np.quantile(runs, 1.0 - CHANGE_LEVEL))
@@ -218,14 +220,15 @@ def _frequency_change_points(
     unit_counts = np.bincount(units)
     rng = np.random.default_rng(seed)
     unblocked = np.zeros(len(occupied), dtype=bool)
-    gains, runs = [], []
-    for _ in range(permutations):
-        permuted = table(np.bincount(
+    permuted = table(np.stack([
+        np.bincount(
             rng.choice(len(occupied), size=len(unit_counts), p=words / words.sum()),
             weights=unit_counts, minlength=len(occupied),
-        ))
-        gains.append(_best_single_split_gain(permuted))
-        runs.append(_best_run(permuted, unblocked, _RATE_RATIO)[0])
+        )
+        for _ in range(permutations)
+    ]))
+    gains = _best_single_split_gains(permuted)
+    runs = _best_runs(permuted, unblocked, _RATE_RATIO)[0]
     penalty = float(np.quantile(gains, 1.0 - CHANGE_LEVEL))
     run_penalty = float(np.quantile(runs, 1.0 - CHANGE_LEVEL))
 
@@ -274,9 +277,7 @@ def _segment(
     bounds = _bounds(_detect(observed, keep, penalty, measure, bound), keep)
     # Support: breakpoints of each resample, with the observed shift alone,
     # since a bootstrap within each resample would cost a hundredfold.
-    found = [
-        _bounds(_detect(table, keep, penalty, measure, None), keep)[1:-1] for table in resampled
-    ]
+    found = [_bounds(cuts, keep)[1:-1] for cuts in _detect_many(resampled, keep, penalty, measure)]
 
     breakpoints = []
     for start, cut, end in zip(bounds, bounds[1:], bounds[2:], strict=False):
@@ -371,18 +372,16 @@ def _episodes(
         low = bound(rest, run)
         if low < measure.threshold:
             break
-        overlaps = []
-        for table in resampled:
-            _gain, other_start, other_end = _best_run(table, blocked, measure)
-            shared = max(0, min(end, other_end) - max(start, other_start))
-            overlaps.append(shared / (max(end, other_end) - min(start, other_start)))
+        _gains, other_start, other_end = _best_runs(resampled, blocked, measure)
+        shared = np.maximum(0, np.minimum(end, other_end) - np.maximum(start, other_start))
+        overlaps = shared / (np.maximum(end, other_end) - np.minimum(start, other_start))
         before, after = _mix(observed[rest]), _mix(observed[run])
         found.append((start, end, Episode(
             first=start, last=end - 1,
             shift=measure.effect(before, after),
             shift_low=low,
             senses=describe(before, after),
-            support=float(np.mean(np.asarray(overlaps) >= 0.5)),
+            support=float(np.mean(overlaps >= 0.5)),
             samples=int(observed[run].sum()),
         )))
         blocked |= run
@@ -425,9 +424,15 @@ def _best_run(
     staircase does not. The gain is in log-likelihood of the run and its sides against
     one mix; (0, 0, 0) when no run qualifies.
     """
-    rows = len(table)
-    used = np.where(blocked[:, None], 0.0, table)
-    prefix = np.vstack([np.zeros(table.shape[1]), np.cumsum(used, axis=0)])
+    gains, starts, ends = _best_runs(table[None], blocked, measure)
+    return float(gains[0]), int(starts[0]), int(ends[0])
+
+
+def _best_runs(
+    tables: np.ndarray, blocked: np.ndarray, measure: _Measure,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """``_best_run`` of each of a stack of tables (tables x rows x columns), in batches."""
+    rows = tables.shape[1]
     starts, ends = np.meshgrid(np.arange(rows + 1), np.arange(rows + 1), indexing="ij")
     length = ends - starts
     # Sides as long as the run, shorter only where the series ends.
@@ -435,28 +440,48 @@ def _best_run(
     held = np.concatenate([[0], np.cumsum(blocked)])
     # A side cut short by the series end keeps at least half the run's length.
     least = np.maximum(CHANGE_MIN_PERIOD_BINS, (length + 1) // 2)
-    valid = (
+    shape_valid = (
         (length >= CHANGE_MIN_PERIOD_BINS) & (starts - first >= least) & (last - ends >= least)
     )
-    valid &= held[ends] == held[starts]
-    inside = prefix[ends] - prefix[starts]
-    before = prefix[starts] - prefix[first]
-    after = prefix[last] - prefix[ends]
-    valid &= (inside.sum(axis=-1) > 0) & (before.sum(axis=-1) > 0) & (after.sum(axis=-1) > 0)
-    if not valid.any():
-        return 0.0, 0, 0
-    run_mix, before_mix, after_mix = _mixes(inside), _mixes(before), _mixes(after)
-    away = np.minimum(measure.effects(before_mix, run_mix), measure.effects(after_mix, run_mix))
-    # It returns: the sides are closer to each other than either is to the run,
-    # which a staircase (before > run > after) is not.
-    valid &= (away >= measure.threshold) & (measure.effects(before_mix, after_mix) < away)
-    sides = before + after
-    gain = _costs(sides + inside) - _costs(inside) - _costs(sides)
-    gain = np.where(valid, gain, -np.inf)
-    start, end = np.unravel_index(np.argmax(gain), gain.shape)
-    if not np.isfinite(gain[start, end]):
-        return 0.0, 0, 0
-    return float(gain[start, end]), int(start), int(end)
+    shape_valid &= held[ends] == held[starts]
+    # Only the (start, end) pairs a run can have; the rest stay invalid.
+    pairs = np.flatnonzero(shape_valid)
+    found = np.zeros(len(tables)), np.zeros(len(tables), dtype=np.int64), np.zeros(
+        len(tables), dtype=np.int64)
+    if not len(pairs):
+        return found
+    run_starts, run_ends = starts.ravel()[pairs], ends.ravel()[pairs]
+    run_first, run_last = first.ravel()[pairs], last.ravel()[pairs]
+    used = np.where(blocked[None, :, None], 0.0, tables)
+    for offset in range(0, len(tables), BATCH):
+        chunk = used[offset:offset + BATCH]
+        prefix = np.concatenate(
+            [np.zeros((len(chunk), 1, chunk.shape[2])), np.cumsum(chunk, axis=1)], axis=1
+        )
+        inside = prefix[:, run_ends] - prefix[:, run_starts]
+        before = prefix[:, run_starts] - prefix[:, run_first]
+        after = prefix[:, run_last] - prefix[:, run_ends]
+        valid = (
+            (inside.sum(axis=-1) > 0) & (before.sum(axis=-1) > 0) & (after.sum(axis=-1) > 0)
+        )
+        run_mix, before_mix, after_mix = _mixes(inside), _mixes(before), _mixes(after)
+        away = np.minimum(
+            measure.effects(before_mix, run_mix), measure.effects(after_mix, run_mix)
+        )
+        # It returns: the sides are closer to each other than either is to the run,
+        # which a staircase (before > run > after) is not.
+        valid &= (away >= measure.threshold) & (measure.effects(before_mix, after_mix) < away)
+        sides = before + after
+        gain = _costs(sides + inside) - _costs(inside) - _costs(sides)
+        gain = np.where(valid, gain, -np.inf)
+        best = np.argmax(gain, axis=1)
+        top = gain[np.arange(len(chunk)), best]
+        ok = np.isfinite(top)
+        window = slice(offset, offset + len(chunk))
+        found[0][window] = np.where(ok, top, 0.0)
+        found[1][window] = np.where(ok, run_starts[best], 0)
+        found[2][window] = np.where(ok, run_ends[best], 0)
+    return found
 
 
 def _event_bins(
@@ -515,7 +540,6 @@ def _detect(
     kept = np.flatnonzero(keep)
     used = table[kept]
     costs = _segment_costs(used)
-    cuts = _optimal_cuts(costs, penalty)
 
     def shift(start: int, cut: int, end: int) -> float:
         if bound is None:
@@ -526,6 +550,33 @@ def _detect(
         second[kept[cut:end]] = True
         return bound(first, second)
 
+    return _prune(_optimal_cuts(costs, penalty), costs, used, penalty, measure, shift)
+
+
+def _detect_many(
+    tables: np.ndarray, keep: np.ndarray, penalty: float, measure: _Measure,
+) -> list[list[int]]:
+    """``_detect`` without a bound for each of a stack of tables, segmented together."""
+    kept = np.flatnonzero(keep)
+    found = []
+    for offset in range(0, len(tables), BATCH):
+        used = tables[offset:offset + BATCH][:, kept]
+        costs = _segment_costs(used)
+        for table_used, table_costs, cuts in zip(
+            used, costs, _optimal_cuts_many(costs, penalty), strict=True
+        ):
+            def shift(start: int, cut: int, end: int, table_used: np.ndarray = table_used):
+                return measure.effect(_mix(table_used[start:cut]), _mix(table_used[cut:end]))
+
+            found.append(_prune(cuts, table_costs, table_used, penalty, measure, shift))
+    return found
+
+
+def _prune(
+    cuts: list[int], costs: np.ndarray, used: np.ndarray, penalty: float, measure: _Measure,
+    shift: Callable[[int, int, int], float],
+) -> list[int]:
+    """Merge away breakpoints that fail a test, the smallest change first."""
     while cuts:
         bounds = [0, *cuts, len(used)]
         weak = []
@@ -568,21 +619,54 @@ def _optimal_cuts(costs: np.ndarray, penalty: float) -> list[int]:
     return sorted(cuts)
 
 
+def _optimal_cuts_many(costs: np.ndarray, penalty: float) -> list[list[int]]:
+    """``_optimal_cuts`` of each of a stack of cost matrices, by one dynamic programme."""
+    count, rows = costs.shape[0], costs.shape[1] - 1
+    if rows < CHANGE_MIN_PERIOD_BINS:
+        return [[] for _ in range(count)]
+    best = np.full((count, rows + 1), np.inf)
+    best[:, 0] = -penalty
+    previous = np.zeros((count, rows + 1), dtype=np.int64)
+    every = np.arange(count)
+    for end in range(CHANGE_MIN_PERIOD_BINS, rows + 1):
+        starts = np.arange(end - CHANGE_MIN_PERIOD_BINS + 1)
+        candidates = best[:, starts] + costs[:, starts, end] + penalty
+        previous[:, end] = np.argmin(candidates, axis=1)
+        best[:, end] = candidates[every, previous[:, end]]
+    found = []
+    for back in previous:
+        cuts, end = [], rows
+        while end > 0:
+            end = int(back[end])
+            if end > 0:
+                cuts.append(end)
+        found.append(sorted(cuts))
+    return found
+
+
 def _segment_costs(table: np.ndarray) -> np.ndarray:
-    """``costs[i, j]``: negative log-likelihood of rows i..j-1 under their pooled mix."""
-    prefix = np.vstack([np.zeros(table.shape[1]), np.cumsum(table, axis=0)])
-    segments = prefix[None, :, :] - prefix[:, None, :]
-    totals = segments.sum(axis=2, keepdims=True)
+    """``costs[i, j]``: negative log-likelihood of rows i..j-1 under their pooled mix.
+
+    A stack of tables (tables x rows x columns) gives a stack of cost matrices.
+    """
+    zeros = np.zeros((*table.shape[:-2], 1, table.shape[-1]))
+    prefix = np.concatenate([zeros, np.cumsum(table, axis=-2)], axis=-2)
+    segments = prefix[..., None, :, :] - prefix[..., :, None, :]
+    totals = segments.sum(axis=-1, keepdims=True)
     with np.errstate(divide="ignore", invalid="ignore"):
         terms = np.where(segments > 0, segments * np.log(segments / totals), 0.0)
-    return -terms.sum(axis=2)
+    return -terms.sum(axis=-1)
 
 
-def _best_single_split_gain(table: np.ndarray) -> float:
-    costs = _segment_costs(table)
-    rows = len(table)
-    splits = range(CHANGE_MIN_PERIOD_BINS, rows - CHANGE_MIN_PERIOD_BINS + 1)
-    return float(costs[0, rows] - min(costs[0, cut] + costs[cut, rows] for cut in splits))
+def _best_single_split_gains(tables: np.ndarray) -> np.ndarray:
+    """The best single split's log-likelihood gain of each of a stack of tables."""
+    rows = tables.shape[1]
+    prefix = np.cumsum(tables, axis=1)
+    total = prefix[:, -1]
+    cuts = np.arange(CHANGE_MIN_PERIOD_BINS, rows - CHANGE_MIN_PERIOD_BINS + 1)
+    left = prefix[:, cuts - 1]
+    right = total[:, None] - left
+    return _costs(total) - (_costs(left) + _costs(right)).min(axis=1)
 
 
 def _cost(counts: np.ndarray) -> float:
