@@ -14,6 +14,7 @@ from tracecc.inventory.model import (
     LEIDEN_CONSENSUS_RUNS,
     LEIDEN_INITIAL_RUNS,
     LEIDEN_MAX_WORKERS,
+    LEIDEN_POOL_MIN_EDGES,
     PARTIAL_WHITENING_POWER,
     RELATIVE_CPM_RESOLUTION,
     WHITENING_EIGENVALUE_RELATIVE_FLOOR,
@@ -176,10 +177,15 @@ def _leiden_partitions(
 
     # Fully converged Leiden runs are independent for a fixed graph. igraph holds
     # the Python GIL, so threads do not help; forkserver workers reduce report
-    # latency while retaining exactly the same seeded partitions.
+    # latency while retaining exactly the same seeded partitions. Starting them
+    # takes about half a second, more than the runs themselves on a small graph.
     from multiprocessing import current_process, get_all_start_methods, get_context
 
-    can_parallelize = "forkserver" in get_all_start_methods() and not current_process().daemon
+    can_parallelize = (
+        graph.ecount() >= LEIDEN_POOL_MIN_EDGES
+        and "forkserver" in get_all_start_methods()
+        and not current_process().daemon
+    )
     worker_count = min(LEIDEN_MAX_WORKERS, len(candidate_seeds))
     if can_parallelize and worker_count > 1:
         try:

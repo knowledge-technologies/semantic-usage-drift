@@ -31,9 +31,10 @@ from collections.abc import Sequence
 import duckdb
 import numpy as np
 import pandas as pd
+from scipy import sparse
 
 from tracecc.axis import AnalysisAxis
-from tracecc.inventory.changepoints import _change_points
+from tracecc.inventory.changepoints import BATCH, _change_points
 from tracecc.inventory.communities import _community_examples
 from tracecc.inventory.mix import _sense_mix
 from tracecc.inventory.model import (
@@ -110,15 +111,15 @@ def _context_drift(
     unit_spans = np.zeros(int(units.max()) + 1, dtype=np.int64)
     unit_spans[units] = spans
     rng = np.random.default_rng(seed)
-    null_values, null_spreads = [], []
-    for _ in range(permutations):
-        permuted = _between_spans(vectors, rng.permutation(unit_spans)[units], len(periods))
-        null_values.append(permuted[1][:DRIFT_MAX_AXES])
-        null_spreads.append([
-            _spread(vectors, permuted[0], permuted[2][:, k])[0] for k in range(DRIFT_MAX_AXES)
-        ])
-    null_values = np.asarray(null_values)
-    null_spreads = np.asarray(null_spreads)
+    covariance = vectors.T @ vectors / len(vectors)
+    nulls = [
+        _null_axes(vectors, covariance, np.stack([
+            rng.permutation(unit_spans)[units] for _ in range(min(BATCH, permutations - offset))
+        ]), len(periods))
+        for offset in range(0, permutations, BATCH)
+    ]
+    null_values = np.concatenate([values for values, _spreads in nulls])
+    null_spreads = np.concatenate([spreads for _values, spreads in nulls])
 
     means, values, directions = observed
     total = float(values.sum())
@@ -229,6 +230,35 @@ def _between_spans(
     values, directions = np.linalg.eigh(covariance)
     order = np.argsort(values)[::-1]
     return means, values[order], directions[:, order]
+
+
+def _null_axes(
+    vectors: np.ndarray, covariance: np.ndarray, spans: np.ndarray, count: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The leading ``DRIFT_MAX_AXES`` eigenvalues and spreads of a stack of span assignments.
+
+    As ``_between_spans`` and ``_spread`` for each row of ``spans``, from the
+    span-by-span matrix the between-span covariance shares its nonzero
+    eigenvalues with; ``covariance`` is that of the (centered) occurrences.
+    """
+    stack, size = spans.shape
+    rows = (np.arange(stack)[:, None] * count + spans).ravel()
+    onehot = sparse.csr_matrix(
+        (np.ones(stack * size), (rows, np.tile(np.arange(size), stack))),
+        shape=(stack * count, size),
+    )
+    sizes = np.bincount(rows, minlength=stack * count).reshape(stack, count).astype(float)
+    means = np.asarray(onehot @ vectors).reshape(stack, count, -1)
+    means /= np.maximum(sizes, 1.0)[..., None]
+    weighted = means * np.sqrt(sizes / size)[..., None]
+    values, small = np.linalg.eigh(weighted @ weighted.transpose(0, 2, 1))
+    values = values[:, ::-1][:, :DRIFT_MAX_AXES]
+    small = small[:, :, ::-1][:, :, :DRIFT_MAX_AXES]
+    directions = weighted.transpose(0, 2, 1) @ small
+    directions /= np.sqrt(np.maximum(values, np.finfo(float).tiny))[:, None, :]
+    deviation = np.sqrt(np.einsum("sda,de,sea->sa", directions, covariance, directions))
+    spread = np.ptp(means @ directions, axis=1)
+    return values, np.divide(spread, deviation, out=np.zeros_like(spread), where=deviation > 0)
 
 
 def _spread(
@@ -424,7 +454,7 @@ def _with_neighbours(
                 contexts += 1
                 if word_labels is not None:
                     targets[word_labels[row]] += 1
-            neighbours.update(found)
+            neighbours.update(sorted(found))
         result.append(DriftWord(word, z, contexts, tuple(
             (neighbour, count) for neighbour, count in neighbours.most_common(DRIFT_NEIGHBOURS)
             if count >= DRIFT_NEIGHBOUR_CONTEXTS

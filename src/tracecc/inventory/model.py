@@ -454,6 +454,8 @@ DEFAULT_MUTUAL_K = 26
 LEIDEN_INITIAL_RUNS = 8
 LEIDEN_CONSENSUS_RUNS = 5
 LEIDEN_MAX_WORKERS = 8
+# Fewest graph edges for which the Leiden runs go to worker processes.
+LEIDEN_POOL_MIN_EDGES = 50_000
 CONSENSUS_EDGE_EXPONENT = 2.0
 # Centering removes n / (n + CENTERING_PRIOR) of a group's average: almost all of a
 # frequent word's or form's, part of a rare one's, whose average is mostly noise.
