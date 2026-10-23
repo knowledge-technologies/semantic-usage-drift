@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from tracecc.axis import parse_axis
-from tracecc.db import ensure_schema
+from tracecc.db import ensure_schema, one_row
 from tracecc.dedup import ensure_grouped
 from tracecc.embeddings import DEFAULT_MAX_LENGTH, OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
@@ -395,9 +395,9 @@ def test_occurrence_embedding_encodes_each_occupied_window_once(tmp_path: Path) 
 
     assert embedded_count == 2
     assert len(embedder.encoded_window_ids) == 1
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT count(*) FROM occurrence_embeddings"
-    ).fetchone() == (2,)
+    )) == (2,)
 
 
 def _ingest_small_corpus(connection: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
@@ -525,7 +525,7 @@ def test_schema_setup_preserves_unrelated_legacy_tables() -> None:
     ensure_schema(connection)
     ensure_schema(connection)
 
-    assert connection.execute("SELECT value FROM drift_scores").fetchone() == (7,)
+    assert one_row(connection.execute("SELECT value FROM drift_scores")) == (7,)
 
 
 def test_embedding_stores_one_normalized_vector_per_occurrence(tmp_path: Path) -> None:
@@ -706,9 +706,9 @@ def test_occurrence_embedding_small_corpus_generates_contexts(tmp_path: Path) ->
         end="2020-02-01",
         limit=20,
     )
-    representatives = connection.execute(
+    representatives = one_row(connection.execute(
         f"SELECT count(DISTINCT occurrence_id) FROM {CONCEPT_OCCURRENCES} WHERE representative"
-    ).fetchone()[0]
+    ))[0]
 
     assert occurrence_count == 14
     assert embedded_count == representatives
@@ -894,10 +894,10 @@ def test_reindex_preserves_ids_and_a_later_ingested_reprint_joins_the_group(
     )
     rules = rules_from_lines(["-*", "+alpha:concept=alpha"])
     _index(connection, rules)
-    later_id = int(connection.execute("SELECT occurrence_id FROM occurrence_spans").fetchone()[0])
+    later_id = int(one_row(connection.execute("SELECT occurrence_id FROM occurrence_spans"))[0])
     embed_word_occurrences(connection, FakeOccurrenceEmbedder(), model_name="fake")
     _index(connection, rules)
-    assert connection.execute("SELECT occurrence_id FROM occurrence_spans").fetchone() == (
+    assert one_row(connection.execute("SELECT occurrence_id FROM occurrence_spans")) == (
         later_id,
     )
 
@@ -995,7 +995,7 @@ def test_shared_indexing_pipeline_keeps_exact_duplicates_and_reconciles(
         ("d2", "d1"),
         ("d3", "d3"),
     ]
-    assert connection.execute("SELECT count(*) FROM occurrence_spans").fetchone() == (2,)
+    assert one_row(connection.execute("SELECT count(*) FROM occurrence_spans")) == (2,)
     repeated = run_occurrence_indexing_pipeline(connection, rules)
     assert repeated.indexed_occurrences == 0
 
@@ -1087,7 +1087,7 @@ def test_occurrence_embedding_indexes_target_rule_slovene_lemma_only(tmp_path: P
             "SELECT column_name FROM duckdb_columns() WHERE table_name = 'occurrence_spans'"
         ).fetchdf()["column_name"]
     )
-    assert connection.execute("SELECT count(*) FROM occurrence_embeddings").fetchone() == (2,)
+    assert one_row(connection.execute("SELECT count(*) FROM occurrence_embeddings")) == (2,)
 
 
 def test_ordered_rules_allow_exact_slovene_override(tmp_path: Path) -> None:
@@ -1190,7 +1190,7 @@ def test_mwe_occurrences_are_phrase_lemmas_and_embed_to_occurrences(tmp_path: Pa
         "Socialno varstvo ima star opis.",
         "Novo socialno varstvo ima new opis.",
     }
-    assert connection.execute("SELECT count(*) FROM occurrence_embeddings").fetchone() == (2,)
+    assert one_row(connection.execute("SELECT count(*) FROM occurrence_embeddings")) == (2,)
 
 
 def test_mwe_occurrences_can_be_filtered_with_target_rules(
@@ -1295,9 +1295,9 @@ def test_denying_a_groups_earliest_copy_embeds_the_next_included_copy(
     early_id, late_id = [row[0] for row in connection.execute(
         "SELECT occurrence_id FROM occurrence_spans ORDER BY document_id"
     ).fetchall()]
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT near_duplicate_id FROM occurrence_spans WHERE occurrence_id = ?", [late_id]
-    ).fetchone() == (early_id,)
+    )) == (early_id,)
     embedder = CountingWindowEmbedder() if prepared_windows else CountingOccurrenceEmbedder()
     assert embed_word_occurrences(connection, embedder, model_name="fake", context_tokens=4) == 1
 

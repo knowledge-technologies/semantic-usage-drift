@@ -5,7 +5,7 @@ import duckdb
 import pandas as pd
 import pytest
 
-from tracecc.db import ensure_schema
+from tracecc.db import ensure_schema, one_row
 from tracecc.ingest import ingest_corpus
 from tracecc.matcher import compile_matcher
 from tracecc.occurrences import index_occurrences, is_context_rule
@@ -261,7 +261,7 @@ def test_language_change_rebuilds_the_index() -> None:
     result = index_occurrences(connection, rules, language="sl")
 
     assert result.scanned_documents == len(DOCUMENTS)
-    assert connection.execute("SELECT count(*) FROM occurrence_embeddings").fetchone()[0] == 0
+    assert one_row(connection.execute("SELECT count(*) FROM occurrence_embeddings"))[0] == 0
     with pytest.raises(ResolutionError):
         resolve_concepts(connection, rules)
     assert _resolved(connection, rules, language="sl") == _matcher(DOCUMENTS, rules)
@@ -292,10 +292,10 @@ def test_each_concept_is_represented_by_its_earliest_included_reprint() -> None:
     index_occurrences(connection, rules)
     resolve_concepts(connection, rules)
 
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT count(DISTINCT near_duplicate_id) FROM occurrence_spans WHERE char_start = ?",
         [position],
-    ).fetchone()[0] == 1
+    ))[0] == 1
     representatives = connection.execute(
         """
         SELECT concept_id, document_id FROM concept_occurrences
@@ -412,7 +412,7 @@ def test_a_dot_in_a_context_word_does_not_end_the_sentence() -> None:
     # "Rus." is the context word, so its dot is no sentence end; "Mi." is not
     # matched, so the dot after it still ends the sentence before "Invalid".
     assert _forms(connection, rules) == {("disability", "a1:Invalid")}
-    body = connection.execute("SELECT body FROM documents").fetchone()[0]
+    body = one_row(connection.execute("SELECT body FROM documents"))[0]
     kept = connection.execute("SELECT char_start FROM concept_occurrences").fetchall()
     assert kept == [(body.rindex("Invalid"),)]
 

@@ -9,7 +9,7 @@ import pytest
 from refactor_fixture import build_fixture_database
 
 from tracecc.axis import ReportAxisError, parse_axis, parse_filter
-from tracecc.db import ensure_schema
+from tracecc.db import ensure_schema, one_row
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
 from tracecc.inventory.communities import _example_label
@@ -225,9 +225,9 @@ def test_samples_and_their_order_do_not_depend_on_the_bins(tmp_path: Path) -> No
 def test_examples_show_only_requested_metadata_fields(tmp_path: Path) -> None:
     connection = _reprint_connection(tmp_path)
     occurrence = str(
-        connection.execute(
+        one_row(connection.execute(
             "SELECT occurrence_id FROM occurrence_spans WHERE document_id = 'original'"
-        ).fetchone()[0]
+        ))[0]
     )
 
     def fields(show_fields: list[str]) -> list[str]:
@@ -430,7 +430,7 @@ def test_corpus_order_bins_do_not_depend_on_the_included_concepts(tmp_path: Path
 
     edges = (1, 4, 7, 10)
     assert everything.axis_values.position_edges == other.axis_values.position_edges == edges
-    assert connection.execute("SELECT count(*) FROM report_observations").fetchone() == (0,)
+    assert one_row(connection.execute("SELECT count(*) FROM report_observations")) == (0,)
     prepare_report_inputs(connection, bins="3")
     assert connection.execute(
         "SELECT axis_position, bin, bin_label, bin_start FROM report_observations"

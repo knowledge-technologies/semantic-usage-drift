@@ -30,6 +30,7 @@ from tracecc.db import (
     EXACT_KEY_SQL,
     forget_document_occurrences,
     invalidate_concept_occurrences,
+    one_row,
     update_exact_membership,
 )
 
@@ -152,12 +153,12 @@ def _open_import(
     config = json.loads(json.dumps(spec.config))
     connection.execute("BEGIN TRANSACTION")
     try:
-        latest = connection.execute(
+        latest = one_row(connection.execute(
             """
             SELECT import_id, sources, config, status, checkpoint_source, checkpoint_row
             FROM imports ORDER BY import_id DESC LIMIT 1
             """
-        ).fetchone()
+        ))
         if latest is not None:
             import_id, stored_sources, stored_config, status = latest[:4]
             same = (
@@ -184,7 +185,7 @@ def _open_import(
             elif same:
                 connection.execute("COMMIT")
                 return int(import_id), (len(sources), 1), False, True
-        import_id = int(connection.execute("SELECT nextval('import_id_sequence')").fetchone()[0])
+        import_id = int(one_row(connection.execute("SELECT nextval('import_id_sequence')"))[0])
         connection.execute(
             """
             INSERT INTO imports (import_id, sources, config, status)
@@ -255,9 +256,9 @@ def _ingest_batch(
             connection, "SELECT exact_key FROM _tracecc_affected_keys"
         )
         connection.execute("DROP TABLE _tracecc_affected_keys")
-        source_rows = connection.execute(
+        source_rows = one_row(connection.execute(
             f"SELECT count(*), max(input_row) FROM {STAGING_TABLE}"
-        ).fetchone()
+        ))
         count = int(source_rows[0])
         if count:
             connection.execute(
@@ -301,7 +302,7 @@ def _upsert_staged(connection: duckdb.DuckDBPyConnection, import_id: int) -> Non
         """
     )
     new_rows = int(
-        connection.execute("SELECT count(*) FROM _tracecc_new_documents").fetchone()[0]
+        one_row(connection.execute("SELECT count(*) FROM _tracecc_new_documents"))[0]
     )
     if new_rows:
         connection.execute(
@@ -439,7 +440,7 @@ def query_batches(
     connection while the result streams. Rows before ``first_row`` are read and
     dropped.
     """
-    stream = reader.execute(query).to_arrow_reader(rows_per_batch)
+    stream = reader.sql(query).to_arrow_reader(rows_per_batch)
     row = 1
     for batch in stream:
         start = row

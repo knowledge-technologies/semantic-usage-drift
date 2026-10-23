@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 import tracecc.dedup as dedup_module
 import tracecc.ingest as ingest_module
 from tracecc.cli import app
-from tracecc.db import ensure_schema
+from tracecc.db import ensure_schema, one_row
 from tracecc.ingest import (
     ImportSource,
     ImportSpec,
@@ -145,10 +145,10 @@ def test_ingest_corpus_upserts_documents(tmp_path: Path) -> None:
     result = _ingest(connection, corpus, metadata_cols=["source"])
 
     assert result.documents == 2
-    assert connection.execute("SELECT count(*) FROM documents").fetchone() == (2,)
-    source_file = connection.execute(
+    assert one_row(connection.execute("SELECT count(*) FROM documents")) == (2,)
+    source_file = one_row(connection.execute(
         "SELECT source_file, import_id FROM documents WHERE document_id = 'a'"
-    ).fetchone()
+    ))
     assert source_file == (str(corpus), result.import_id)
     assert _imports(connection) == [(result.import_id, "complete", 0, 2)]
 
@@ -191,7 +191,7 @@ def test_reingesting_changed_text_invalidates_derived_rows(tmp_path: Path) -> No
     _ingest(connection, corpus)
 
     for table in ("occurrence_spans", "occurrence_embeddings", "scanned_documents"):
-        assert connection.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+        assert one_row(connection.execute(f"SELECT count(*) FROM {table}")) == (0,)
     assert index_occurrences(connection, rules).scanned_documents == 1
 
 
@@ -265,7 +265,7 @@ def test_a_later_import_may_update_an_id(tmp_path: Path) -> None:
     result = _ingest(connection, second)
 
     assert _documents(connection) == [("x", "new", str(second))]
-    assert connection.execute("SELECT import_id FROM documents").fetchone() == (
+    assert one_row(connection.execute("SELECT import_id FROM documents")) == (
         result.import_id,
     )
 
@@ -300,9 +300,9 @@ def test_positions_follow_input_order_across_batches_files_and_reopening(
     ingest_batches(connection, _spec("c"), later)
 
     assert _positions(connection) == [("z", 1), ("m", 2), ("a", 3), ("k", 4), ("b", 5), ("y", 6)]
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT body, source_file FROM documents WHERE document_id = 'b'"
-    ).fetchone() == ("body of b", "c")
+    )) == ("body of b", "c")
     connection.close()
 
 
@@ -469,7 +469,7 @@ def test_cli_ingest_restart_and_errors(tmp_path: Path) -> None:
     failed = runner.invoke(app, ["ingest", str(bad), "--db", str(db)])
     # The batch with a null ID is rejected before any document is written.
     with duckdb.connect(str(db)) as check:
-        assert check.execute("SELECT count(*) FROM documents").fetchone() == (0,)
+        assert one_row(check.execute("SELECT count(*) FROM documents")) == (0,)
     refused = runner.invoke(app, ["ingest", str(good), "--db", str(db)])
     restarted = runner.invoke(app, ["ingest", str(good), "--db", str(db), "--restart"])
     replayed = runner.invoke(app, ["ingest", str(good), "--db", str(db)])
@@ -494,9 +494,9 @@ def test_default_metadata_keeps_every_other_column_exactly_as_written(tmp_path: 
 
     _ingest(connection, corpus)
 
-    document_id, metadata = connection.execute(
+    document_id, metadata = one_row(connection.execute(
         "SELECT document_id, metadata FROM documents"
-    ).fetchone()
+    ))
     assert document_id == "001"
     assert json.loads(metadata) == {
         "timestamp": "2020-01-01",
@@ -505,9 +505,9 @@ def test_default_metadata_keeps_every_other_column_exactly_as_written(tmp_path: 
         "page": "1.50",
         "author's name": "yes",
     }
-    assert connection.execute(
+    assert one_row(connection.execute(
         """SELECT metadata->>'$."pub.date"', metadata->>'$."publication date"' FROM documents"""
-    ).fetchone() == ("01.01.2020", None)
+    )) == ("01.01.2020", None)
 
 
 def test_parquet_and_json_metadata_keep_native_types(tmp_path: Path) -> None:
@@ -610,9 +610,9 @@ def test_metadata_only_update_keeps_spans_and_vectors(tmp_path: Path) -> None:
     _update(connection, tmp_path, "a", "climate here", "2020-01-01", source="corrected")
 
     assert _spans(connection) == before
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT metadata->>'source' FROM documents WHERE document_id = 'a'"
-    ).fetchone() == ("corrected",)
+    )) == ("corrected",)
     result = index_occurrences(connection, CLIMATE_RULES)
     assert (result.scanned_documents, result.new_occurrences) == (0, 0)
 
@@ -627,9 +627,9 @@ def test_date_update_is_an_ordinary_metadata_edit(tmp_path: Path, monkeypatch) -
     # Spans, groups, vectors and positions stay; only the raw date changes.
     assert _spans(connection) == before
     assert _positions(connection) == positions
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT metadata->>'timestamp' FROM documents WHERE document_id = 'b'"
-    ).fetchone() == ("2019-12-31",)
+    )) == ("2019-12-31",)
     calls: list[int] = []
     real_group = dedup_module.group_occurrences
 

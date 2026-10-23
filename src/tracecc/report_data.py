@@ -44,7 +44,7 @@ from tracecc.axis import (
     _filter_sql,
     resolve_axis_values,
 )
-from tracecc.db import warn_if_import_incomplete
+from tracecc.db import one_row, warn_if_import_incomplete
 from tracecc.resolution import (
     CONCEPT_MEMBERS,
     CONCEPT_OCCURRENCES,
@@ -336,7 +336,7 @@ def prepare_report_inputs(
             **filter_parameters,
         },
     )
-    groups, filtered, without_value = connection.execute(
+    groups, filtered, without_value = one_row(connection.execute(
         f"""
         SELECT count(*), count(*) FILTER (WHERE NOT passes_filters),
                count(*) FILTER (WHERE passes_filters AND NOT usable)
@@ -346,7 +346,7 @@ def prepare_report_inputs(
             FROM {REPORT_OBSERVATIONS} GROUP BY ALL
         )
         """
-    ).fetchone()
+    ))
     # The excluded groups by concept and raw value, with a few documents each.
     unusable = connection.execute(
         f"""
@@ -377,9 +377,9 @@ def prepare_report_inputs(
     if axis_values.metadata_dtype == "date":
         # Show only the calendar bins the included concepts reach; the bins
         # themselves stay fixed, and every concept shares the clipped axis.
-        first, last = connection.execute(
+        first, last = one_row(connection.execute(
             f"SELECT min(bin), max(bin) FROM {REPORT_OBSERVATIONS}"
-        ).fetchone()
+        ))
         if first is not None:
             axis_values = replace(
                 axis_values, analysis_axis=axis_values.analysis_axis.clipped(int(first), int(last))
@@ -496,11 +496,11 @@ def observation_count(
         else "count(*)"
     )
     return int(
-        connection.execute(
+        one_row(connection.execute(
             f"SELECT {count} "
             f"FROM {inputs.observations} WHERE concept_id = ?",
             [concept_id],
-        ).fetchone()[0]
+        ))[0]
     )
 
 
@@ -611,15 +611,15 @@ def dataset_counts(
 
     ``words`` counts the words of the report's documents (``bin_word_counts``).
     """
-    documents, unique = connection.execute(
+    documents, unique = one_row(connection.execute(
         "SELECT count(*), count(DISTINCT exact_duplicate_id) FROM documents"
-    ).fetchone() or (0, 0)
-    spans, groups = connection.execute(
+    )) or (0, 0)
+    spans, groups = one_row(connection.execute(
         "SELECT count(*), count(DISTINCT near_duplicate_id) FROM occurrence_spans"
-    ).fetchone() or (0, 0)
-    (embedded,) = connection.execute(
+    )) or (0, 0)
+    (embedded,) = one_row(connection.execute(
         "SELECT count(*) FROM occurrence_embeddings"
-    ).fetchone() or (0,)
+    )) or (0,)
     values = inputs.axis_values
 
     def share(part: int, whole: int) -> str:

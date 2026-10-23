@@ -22,6 +22,7 @@ import pyarrow as pa
 
 from tracecc.db import (
     invalidate_concept_occurrences,
+    one_row,
     update_exact_membership,
     warn_if_import_incomplete,
 )
@@ -481,8 +482,8 @@ def index_occurrences(
             """,
             [bool(new_keys)],
         )
-        count = int(connection.execute("SELECT count(*) FROM _tracecc_scan_ids").fetchone()[0])
-        before = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
+        count = int(one_row(connection.execute("SELECT count(*) FROM _tracecc_scan_ids"))[0])
+        before = int(one_row(connection.execute("SELECT count(*) FROM occurrence_spans"))[0])
         connection.execute(
             """
             CREATE OR REPLACE TEMP TABLE _tracecc_scanned_spans AS
@@ -537,7 +538,7 @@ def index_occurrences(
             """
         )
         _merge_scanned_spans(connection)
-        after = int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
+        after = int(one_row(connection.execute("SELECT count(*) FROM occurrence_spans"))[0])
         record_step_state(
             connection,
             step_name=INDEX_STEP,

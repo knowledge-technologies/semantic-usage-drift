@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Annotated
 import typer
 
 from tracecc.clean import clean_corpus_file
-from tracecc.db import connect
+from tracecc.db import connect, one_row
 from tracecc.ingest import IngestError, ingest_corpus
 
 if TYPE_CHECKING:
@@ -356,7 +356,7 @@ def embed_database(
     devices = embedding_device_names(embedding_devices)
     connection = connect(db)
     try:
-        occurrences = connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0]
+        occurrences = one_row(connection.execute("SELECT count(*) FROM occurrence_spans"))[0]
         if not occurrences:
             raise StepError("no occurrences are indexed; run tracecc index first")
         try:

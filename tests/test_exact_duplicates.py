@@ -11,7 +11,7 @@ from refactor_fixture import HashEmbedder
 
 import tracecc.dedup as dedup_module
 from tracecc.axis import parse_axis
-from tracecc.db import ensure_schema
+from tracecc.db import ensure_schema, one_row
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
 from tracecc.occurrence_pipeline import embed_word_occurrences
@@ -90,9 +90,9 @@ def test_exact_copies_are_kept_and_scanned_once(tmp_path: Path) -> None:
         ("a", "energy", True),
         ("d", "climate", True),
     ]
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT count(*) FROM scanned_documents WHERE document_id IN ('b', 'c')"
-    ).fetchone() == (0,)
+    )) == (0,)
     # Each member keeps its own metadata and dates the group: the earliest
     # copy is the axis source, the representative supplies the vector.
     prepare_report_inputs(connection, axis=DATE, bins="1M")
@@ -176,18 +176,18 @@ def test_editing_the_last_copy_keeps_the_record_and_settles(
 
     _ingest(connection, tmp_path / "edit.csv", [{**rows[3], "text": "Nothing relevant."}])
 
-    assert connection.execute("SELECT count(*) FROM documents").fetchone() == (4,)
+    assert one_row(connection.execute("SELECT count(*) FROM documents")) == (4,)
     assert {row[0] for row in _spans(connection)} == {"a"}
     # The edited copy's derived rows are gone; its source record stays.
     assert d_occurrences
     for table in ("context_matches", "scanned_documents"):
-        assert connection.execute(
+        assert one_row(connection.execute(
             f"SELECT count(*) FROM {table} WHERE document_id = 'd'"
-        ).fetchone() == (0,)
-    assert connection.execute(
+        )) == (0,)
+    assert one_row(connection.execute(
         "SELECT count(*) FROM occurrence_embeddings WHERE list_contains(?, occurrence_id)",
         [d_occurrences],
-    ).fetchone() == (0,)
+    )) == (0,)
     calls: list[int] = []
     real_group = dedup_module.group_occurrences
 
@@ -249,9 +249,9 @@ def test_metadata_never_qualifies_a_concept(tmp_path: Path) -> None:
         ("climate", "d", "d", "2020-02-01"),
         ("energy", "a", "c", "2020-01-01"),
     ]
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT bool_and(embedding_passes_filters) FROM report_observations"
-    ).fetchone() == (True,)
+    )) == (True,)
 
 
 def test_copy_filters_use_metadata_and_keep_the_embedded_passage(tmp_path: Path) -> None:
@@ -283,10 +283,10 @@ def test_copy_filters_use_metadata_and_keep_the_embedded_passage(tmp_path: Path)
             connection, axis=DATE, bins="1M",
             filters=[parse_filter(value) for value in filters],
         )
-        assert connection.execute(
+        assert one_row(connection.execute(
             "SELECT embedding_document_id, axis_document_id, embedding_passes_filters "
             "FROM report_observations WHERE concept_id = 'energy'"
-        ).fetchone() == ("a", axis_source, passes)
+        )) == ("a", axis_source, passes)
         label = _example_label(
             sampled_observations(connection, inputs, concept_id="energy", sample_indices=[0])
             .iloc[0]
@@ -334,11 +334,11 @@ def test_corpus_order_axis_source_is_the_first_imported_member_passing_the_filte
             connection, filters=[parse_filter(value) for value in filters]
         )
         assert inputs.axis is None and inputs.metadata_dtype is None
-        assert connection.execute(
+        assert one_row(connection.execute(
             "SELECT embedding_document_id, axis_document_id, axis_position, "
             "embedding_passes_filters, metadata_dtype "
             "FROM report_observations WHERE concept_id = 'energy'"
-        ).fetchone() == ("a", axis_source, position, passes, None)
+        )) == ("a", axis_source, position, passes, None)
         label = _example_label(
             sampled_observations(connection, inputs, concept_id="energy", sample_indices=[0])
             .iloc[0]

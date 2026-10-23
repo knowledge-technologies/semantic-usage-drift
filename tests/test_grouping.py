@@ -13,7 +13,7 @@ from rapidfuzz import fuzz
 from refactor_fixture import CORPUS, TARGETS, HashEmbedder, fixture_rows
 
 import tracecc.dedup as dedup
-from tracecc.db import ensure_schema
+from tracecc.db import ensure_schema, one_row
 from tracecc.dedup import GroupingRequiredError, ensure_grouped, normalize_ocr_side
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
@@ -58,7 +58,7 @@ def _partition(connection) -> set[frozenset[tuple[str, int, int]]]:
 
 def _earliest_labels(connection) -> bool:
     """Each group is labelled with its earliest span by position, offsets and ID."""
-    return connection.execute(
+    return one_row(connection.execute(
         """
         SELECT bool_and(near_duplicate_id = earliest) FROM (
             SELECT o.near_duplicate_id,
@@ -69,7 +69,7 @@ def _earliest_labels(connection) -> bool:
             FROM occurrence_spans o JOIN documents d USING (document_id)
         )
         """
-    ).fetchone()[0]
+    ))[0]
 
 
 def test_increments_equal_a_full_regroup(tmp_path: Path) -> None:
@@ -82,9 +82,9 @@ def test_increments_equal_a_full_regroup(tmp_path: Path) -> None:
 
     _ingest_and_index(connection, _write(tmp_path / "second.csv", rows[19:]))
     # Indexing only scans; the new spans wait, ungrouped, for the next use.
-    new_spans = connection.execute(
+    new_spans = one_row(connection.execute(
         "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
-    ).fetchone()[0]
+    ))[0]
     assert new_spans > 0
     appended = ensure_grouped(connection)
 
@@ -208,7 +208,7 @@ def test_grouping_reads_text_only_for_candidate_spans(
 ) -> None:
     connection = _connection()
     _ingest_and_index(connection, CORPUS)
-    total = connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0]
+    total = one_row(connection.execute("SELECT count(*) FROM occurrence_spans"))[0]
     read: list[int] = []
     real = dedup.document_rows
 
@@ -234,14 +234,14 @@ def test_a_failed_grouping_leaves_spans_ungrouped_and_is_retried(
         broken.setattr(dedup, "cpdist", lambda *args, **kwargs: 1 / 0)
         with pytest.raises(ZeroDivisionError):
             ensure_grouped(connection)
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NOT NULL"
-    ).fetchone() == (0,)
+    )) == (0,)
 
     assert ensure_grouped(connection) is not None
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
-    ).fetchone() == (0,)
+    )) == (0,)
 
 
 @pytest.mark.parametrize("commit", [True, False])
@@ -255,9 +255,9 @@ def test_grouping_in_a_caller_owned_transaction(tmp_path: Path, commit: bool) ->
     result = ensure_grouped(connection, caller_owns_transaction=True)
 
     assert result is not None
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
-    ).fetchone() == (0,)
+    )) == (0,)
     assert connection.execute("SELECT * FROM caller_writes").fetchall() == [(1,)]
     connection.execute("COMMIT" if commit else "ROLLBACK")
     assert connection.execute("SELECT * FROM caller_writes").fetchall() == (

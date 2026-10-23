@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from tracecc.axis import parse_axis, resolve_axis_values
-from tracecc.db import ensure_schema
+from tracecc.db import ensure_schema, one_row
 from tracecc.embeddings import OccurrenceContext
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ImportResult, ingest_corpus
@@ -304,13 +304,13 @@ def test_duckdb_native_ingestion_preserves_text_and_raw_metadata(tmp_path: Path)
     ensure_schema(connection)
 
     assert _ingest_keyword(connection, shard).documents == 1
-    row = connection.execute(
+    row = one_row(connection.execute(
         """
         SELECT document_id, title, body,
                metadata->>'media_name', metadata->>'categories'
         FROM documents
         """
-    ).fetchone()
+    ))
 
     assert row == (
         "d1",
@@ -319,7 +319,7 @@ def test_duckdb_native_ingestion_preserves_text_and_raw_metadata(tmp_path: Path)
         "Delo",
         "['volkswagen']",
     )
-    metadata = json.loads(connection.execute("SELECT metadata FROM documents").fetchone()[0])
+    metadata = json.loads(one_row(connection.execute("SELECT metadata FROM documents"))[0])
     # Every source field except the ID and the model input stays, as written.
     assert metadata == {
         "created": "2024-05-22T05:17:33.877Z",
@@ -370,15 +370,15 @@ def test_duckdb_native_reingestion_invalidates_only_changed_model_input(
     _keyword_frame([{**source_row, **change}]).to_csv(shard, index=False)
     _ingest_keyword(connection, shard)
 
-    assert connection.execute("SELECT title, body FROM documents").fetchone() == (
+    assert one_row(connection.execute("SELECT title, body FROM documents")) == (
         change.get("title", "Climate"),
         change.get("body", "Old body"),
     )
     remaining = 0 if forgets else 1
-    assert connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0] == remaining
-    assert connection.execute(
+    assert one_row(connection.execute("SELECT count(*) FROM occurrence_spans"))[0] == remaining
+    assert one_row(connection.execute(
         "SELECT count(*) FROM occurrence_embeddings"
-    ).fetchone()[0] == remaining
+    ))[0] == remaining
 
 
 def test_keyword_import_rejects_ids_repeated_across_shards(tmp_path: Path) -> None:
@@ -418,7 +418,7 @@ def test_duckdb_native_ingestion_accepts_parquet(tmp_path: Path) -> None:
     ensure_schema(connection)
 
     assert _ingest_keyword(connection, shard).documents == 1
-    assert connection.execute("SELECT title, body FROM documents").fetchone() == (
+    assert one_row(connection.execute("SELECT title, body FROM documents")) == (
         "Prihaja Carlos Ghosn",
         "Renault-Nissan v ZDA.",
     )
@@ -497,7 +497,7 @@ def test_multilingual_report_contexts_use_source_phrase_not_concept_id() -> None
         rules_from_lines(["-*", "+globalno segrevanje:concept=global_warming"]),
     )
     occurrence_id = str(
-        connection.execute("SELECT occurrence_id FROM occurrence_spans").fetchone()[0]
+        one_row(connection.execute("SELECT occurrence_id FROM occurrence_spans"))[0]
     )
 
     connection.execute(

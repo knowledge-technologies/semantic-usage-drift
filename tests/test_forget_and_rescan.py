@@ -10,7 +10,7 @@ import pandas as pd
 from refactor_fixture import HashEmbedder
 
 import tracecc.dedup as dedup_module
-from tracecc.db import ensure_schema
+from tracecc.db import ensure_schema, one_row
 from tracecc.indexing import run_occurrence_indexing_pipeline
 from tracecc.ingest import ingest_corpus
 from tracecc.occurrence_pipeline import embed_word_occurrences
@@ -77,7 +77,7 @@ def test_editing_a_group_anchor_forgets_its_rows_and_regroups_once(
     rules = [*CLIMATE, "-polar:concept=other,scope=document"]
     _index_and_embed(connection, rules)
     assert _representatives(connection) == ["first"]
-    assert connection.execute("SELECT count(*) FROM context_matches").fetchone() == (2,)
+    assert one_row(connection.execute("SELECT count(*) FROM context_matches")) == (2,)
 
     result = _ingest(
         connection, tmp_path / "update.csv", [{**rows[0], "text": "A new climate story."}]
@@ -90,9 +90,9 @@ def test_editing_a_group_anchor_forgets_its_rows_and_regroups_once(
         "FROM scanned_documents ORDER BY 1"
     ).fetchall() == [("second",), ("second",)]
     # The remaining member lost its anchor and is regrouped by the next run.
-    assert connection.execute(
+    assert one_row(connection.execute(
         "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
-    ).fetchone() == (1,)
+    )) == (1,)
     calls: list[int] = []
     real_group = dedup_module.group_occurrences
 
@@ -122,7 +122,7 @@ def test_text_edit_forgets_and_metadata_edit_keeps_derived_rows(tmp_path: Path) 
         "SELECT occurrence_id FROM occurrence_embeddings"
     ).fetchall() == before
     assert json.loads(
-        connection.execute("SELECT metadata FROM documents").fetchone()[0]
+        one_row(connection.execute("SELECT metadata FROM documents"))[0]
     )["outlet"] == "B"
 
     assert _ingest(connection, tmp_path / "text.csv", [{**row, "text": NEAR_COPY}]).forgotten == 1

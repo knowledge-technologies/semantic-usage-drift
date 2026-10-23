@@ -23,6 +23,7 @@ from refactor_fixture import (
     vector_rows,
 )
 
+from tracecc.db import one_row
 from tracecc.occurrences import index_occurrences
 from tracecc.resolution import CONCEPT_OCCURRENCES, ensure_concept_occurrences
 from tracecc.rules import load_target_rules
@@ -161,9 +162,9 @@ def test_update_file_forgets_only_edited_text(fixture_db) -> None:
     assert after == {
         document: rows for document, rows in before.items() if document != "d14"
     }
-    assert fixture_db.execute(
+    assert one_row(fixture_db.execute(
         "SELECT metadata->>'timestamp' FROM documents WHERE document_id = 'd16'"
-    ).fetchone() == ("2020-03-18",)
+    )) == ("2020-03-18",)
     # Updated IDs keep their positions; the new d31 comes after every other.
     updated = dict(fixture_db.execute("SELECT document_id, position FROM documents").fetchall())
     assert {document: updated[document] for document in positions if document in updated} == {

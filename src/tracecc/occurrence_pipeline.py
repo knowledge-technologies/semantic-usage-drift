@@ -18,7 +18,7 @@ import duckdb
 import numpy as np
 import pandas as pd
 
-from tracecc.db import warn_if_import_incomplete
+from tracecc.db import one_row, warn_if_import_incomplete
 from tracecc.embeddings import (
     DEFAULT_MAX_LENGTH,
     OccurrenceContext,
@@ -517,9 +517,9 @@ def _materialize_token_window_candidates(
         """
     )
     total_occurrences = int(
-        connection.execute(
+        one_row(connection.execute(
             f"SELECT count(*) FROM occurrence_spans WHERE true{selection_filter}"
-        ).fetchone()[0]
+        ))[0]
     )
     if total_occurrences == 0:
         return 0, 0
@@ -537,7 +537,7 @@ def _materialize_token_window_candidates(
         """
     )
     document_count = int(
-        connection.execute("SELECT count(*) FROM _tracecc_embedding_document_ids").fetchone()[0]
+        one_row(connection.execute("SELECT count(*) FROM _tracecc_embedding_document_ids"))[0]
     )
     pending_rows: list[tuple[object, ...]] = []
     current_document: str | None = None
@@ -1039,7 +1039,7 @@ def _materialize_embedding_candidates(
         FROM contexts
         """
     )
-    return int(connection.execute(f"SELECT count(*) FROM {table_name}").fetchone()[0])
+    return int(one_row(connection.execute(f"SELECT count(*) FROM {table_name}"))[0])
 
 
 def _candidate_contexts_from_rows(
@@ -1320,12 +1320,12 @@ def _replace_occurrence_embeddings(
     retain_existing: bool = False,
     cache_config: Mapping[str, Any] | None = None,
 ) -> None:
-    row = connection.execute(
+    row = one_row(connection.execute(
         f"""
         SELECT count(*), count(DISTINCT model_name), count(DISTINCT dimension)
         FROM {_EMBEDDING_STAGING_TABLE}
         """
-    ).fetchone()
+    ))
     if row is None or tuple(int(value) for value in row) != (
         expected_count,
         int(expected_count > 0),
@@ -1333,12 +1333,12 @@ def _replace_occurrence_embeddings(
     ):
         raise RuntimeError("occurrence embedding staging validation failed")
     if expected_count:
-        metadata = connection.execute(
+        metadata = one_row(connection.execute(
             f"""
             SELECT min(model_name), min(dimension)
             FROM {_EMBEDDING_STAGING_TABLE}
             """
-        ).fetchone()
+        ))
         if metadata != (model_name, dimension):
             raise RuntimeError("occurrence embedding staging metadata does not match the run")
 

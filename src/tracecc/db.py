@@ -6,6 +6,15 @@ from pathlib import Path
 import duckdb
 
 
+def one_row(result: duckdb.DuckDBPyConnection) -> tuple | None:
+    """The first row of a single-row query, or None, reading the result to the end.
+
+    DuckDB refuses to register a table while an earlier result is unfinished.
+    """
+    rows = result.fetchall()
+    return rows[0] if rows else None
+
+
 def connect(db_path: Path | str, *, read_only: bool = False) -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection and ensure the phase-one schema exists.
 
@@ -37,12 +46,12 @@ def forget_document_occurrences(
     of the documents had been scanned.
     """
     scanned = int(
-        connection.execute(
+        one_row(connection.execute(
             f"""
             SELECT count(*) FROM scanned_documents
             WHERE document_id IN ({document_ids_query})
             """
-        ).fetchone()[0]
+        ))[0]
     )
     connection.execute(
         f"""
@@ -131,13 +140,13 @@ def invalidate_concept_occurrences(connection: duckdb.DuckDBPyConnection) -> Non
 
 def import_status(connection: duckdb.DuckDBPyConnection) -> tuple[int, str] | None:
     """The latest import's id and status, if any import was recorded."""
-    if not connection.execute(
+    if not one_row(connection.execute(
         "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'imports'"
-    ).fetchone()[0]:
+    ))[0]:
         return None
-    row = connection.execute(
+    row = one_row(connection.execute(
         "SELECT import_id, status FROM imports ORDER BY import_id DESC LIMIT 1"
-    ).fetchone()
+    ))
     return None if row is None else (int(row[0]), str(row[1]))
 
 
@@ -192,31 +201,31 @@ def ensure_schema(connection: duckdb.DuckDBPyConnection) -> None:
     connection.execute("BEGIN TRANSACTION")
     try:
         next_span_id = 1
-        if connection.execute(
+        if one_row(connection.execute(
             "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'occurrence_spans'"
-        ).fetchone()[0]:
-            next_span_id = int(connection.execute(
+        ))[0]:
+            next_span_id = int(one_row(connection.execute(
                 "SELECT coalesce(max(occurrence_id), 0) + 1 FROM occurrence_spans"
-            ).fetchone()[0])
+            ))[0])
         connection.execute(
             f"CREATE SEQUENCE IF NOT EXISTS occurrence_id_sequence START {next_span_id}"
         )
         next_import_id = 1
-        if connection.execute(
+        if one_row(connection.execute(
             "SELECT count(*) FROM duckdb_tables() WHERE table_name = 'imports'"
-        ).fetchone()[0]:
-            next_import_id = int(connection.execute(
+        ))[0]:
+            next_import_id = int(one_row(connection.execute(
                 "SELECT coalesce(max(import_id), 0) + 1 FROM imports"
-            ).fetchone()[0])
+            ))[0])
         # Import IDs are never reused, even after a restart deletes an import.
         connection.execute(
             f"CREATE SEQUENCE IF NOT EXISTS import_id_sequence START {next_import_id}"
         )
         next_position = 1
         if document_columns:
-            next_position = int(connection.execute(
+            next_position = int(one_row(connection.execute(
                 "SELECT coalesce(max(position), 0) + 1 FROM documents"
-            ).fetchone()[0])
+            ))[0])
         connection.execute(
             f"CREATE SEQUENCE IF NOT EXISTS document_position_sequence START {next_position}"
         )

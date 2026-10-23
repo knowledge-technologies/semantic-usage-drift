@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import duckdb
 import pandas as pd
 
-from tracecc.db import invalidate_concept_occurrences
+from tracecc.db import invalidate_concept_occurrences, one_row
 from tracecc.dedup import ensure_grouped
 from tracecc.matcher import WORD_TOKEN_PATTERN, _matches, _surface_target_regex
 from tracecc.occurrences import (
@@ -445,7 +445,7 @@ def resolve_concepts(
         """
     )
     connection.execute("DROP TABLE _tracecc_candidates")
-    return int(connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+    return int(one_row(connection.execute(f"SELECT count(*) FROM {table}"))[0])
 
 
 def store_concept_rules(
@@ -489,13 +489,13 @@ def ensure_concept_occurrences(
 
     Passing ``rule_set`` always re-resolves, with the stored language.
     """
-    exists = connection.execute(
+    exists = one_row(connection.execute(
         "SELECT count(*) FROM duckdb_tables() WHERE table_name = ? AND temporary",
         [CONCEPT_OCCURRENCES],
-    ).fetchone()[0]
+    ))[0]
     if exists and rule_set is None:
         return int(
-            connection.execute(f"SELECT count(*) FROM {CONCEPT_OCCURRENCES}").fetchone()[0]
+            one_row(connection.execute(f"SELECT count(*) FROM {CONCEPT_OCCURRENCES}"))[0]
         )
     stored_rules, language = load_concept_rules(connection)
     return resolve_concepts(

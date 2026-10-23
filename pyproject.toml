@@ -5,7 +5,7 @@ description = "Multilingual contextual-sense analysis pipeline"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "duckdb>=1.5.2",
+    "duckdb>=2.0.0",
     "igraph>=0.11",
     "lemmagen3>=3.5",
     "numpy>=2.0",

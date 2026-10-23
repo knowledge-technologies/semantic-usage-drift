@@ -32,6 +32,8 @@ from dataclasses import dataclass, field, replace
 
 import duckdb
 
+from tracecc.db import one_row
+
 METADATA_DTYPES = ("date", "category")
 DEFAULT_DATE_BINS = "3M"
 DEFAULT_CORPUS_ORDER_BINS = "20"
@@ -304,13 +306,13 @@ def resolve_axis_values(
     filters = tuple(filters)
     where, parameters = _filter_sql(filters)
     filtered = f"SELECT document_id, position, source_file, metadata FROM documents d {where}"
-    documents, first, last, source_files = connection.execute(
+    documents, first, last, source_files = one_row(connection.execute(
         f"""
         SELECT count(*), min(position), max(position), count(DISTINCT source_file)
         FROM ({filtered})
         """,
         parameters,
-    ).fetchone()
+    ))
     if not documents:
         raise ReportAxisError("No document passes the report filters")
     if axis is None:
@@ -390,7 +392,7 @@ def _corpus_order_values(
         """,
         {**parameters, "first": first, "bins": count, "span": span},
     )
-    usable = int(connection.execute(f"SELECT count(*) FROM {AXIS_VALUES}").fetchone()[0])
+    usable = int(one_row(connection.execute(f"SELECT count(*) FROM {AXIS_VALUES}"))[0])
     return AxisValues(
         axis=None,
         metadata_dtype=None,
@@ -496,10 +498,10 @@ def _resolve_metadata_dtype(
     A ``:date`` or ``:category`` suffix forces the dtype; otherwise the field is
     a date when more than half of its non-empty values parse as dates.
     """
-    non_empty, parsed = connection.execute(
+    non_empty, parsed = one_row(connection.execute(
         f"SELECT count(raw), count(precision) FROM ({_DATE_SQL.format(filtered=filtered)})",
         {**parameters, "path": axis.path, "months": 1},
-    ).fetchone()
+    ))
     if not non_empty:
         raise ReportAxisError(
             f"No document passing the report filters has a value at {axis.path}"
@@ -547,9 +549,9 @@ def _date_values(
         raise ReportAxisError(
             f"No document has a value usable in {bins.spec} bins at {axis.path} ({detail})"
         )
-    first, last = connection.execute(
+    first, last = one_row(connection.execute(
         f"SELECT min(bin), max(bin) FROM {AXIS_VALUES}"
-    ).fetchone()
+    ))
     keys = list(range(int(first), int(last) + 1))
     labels = [date_bin_label(key, months) for key in keys]
     _create_bins_table(connection, keys, labels, months)
@@ -649,9 +651,9 @@ def _category_values(
         FROM {AXIS_VALUES} c LEFT JOIN {REPORT_BINS} b ON b.bin_label = c.raw
         """
     )
-    usable = connection.execute(
+    usable = one_row(connection.execute(
         f"SELECT count(DISTINCT document_id) FROM {AXIS_VALUES} WHERE status = 'usable'"
-    ).fetchone()[0]
+    ))[0]
     excluded = tuple(ExcludedValues(status, int(count), _examples(connection, status))
         for status, count in connection.execute(
             f"SELECT status, count(*) FROM {AXIS_VALUES} "

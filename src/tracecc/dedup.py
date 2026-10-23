@@ -21,6 +21,7 @@ from rapidfuzz.process import cpdist
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from tracecc.db import one_row
 from tracecc.pipeline_state import load_step_state, record_step_state
 from tracecc.text import WORD_PATTERN, TextSpan, context_slice
 
@@ -286,9 +287,9 @@ def ensure_grouped(
     signatures_changed = signed is not None and signed.config != DEDUP_CONFIG
     recipe_changed = stored is None or stored.config != DEDUP_CONFIG or signatures_changed
     ungrouped = int(
-        connection.execute(
+        one_row(connection.execute(
             "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
-        ).fetchone()[0]
+        ))[0]
     )
     if not ungrouped and not (recipe_changed and _span_count(connection)):
         if recipe_changed and _writable(connection):
@@ -336,13 +337,13 @@ def ensure_grouped(
 
 
 def _span_count(connection: duckdb.DuckDBPyConnection) -> int:
-    return int(connection.execute("SELECT count(*) FROM occurrence_spans").fetchone()[0])
+    return int(one_row(connection.execute("SELECT count(*) FROM occurrence_spans"))[0])
 
 
 def _writable(connection: duckdb.DuckDBPyConnection) -> bool:
-    row = connection.execute(
+    row = one_row(connection.execute(
         "SELECT readonly FROM duckdb_databases() WHERE database_name = current_database()"
-    ).fetchone()
+    ))
     return row is None or not bool(row[0])
 
 
@@ -368,14 +369,14 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> GroupingResult:
     """
     _store_missing_signatures(connection)
     incremental = bool(
-        connection.execute(
+        one_row(connection.execute(
             "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NOT NULL"
-        ).fetchone()[0]
+        ))[0]
     )
     grouped = int(
-        connection.execute(
+        one_row(connection.execute(
             "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id IS NULL"
-        ).fetchone()[0]
+        ))[0]
     )
     candidates = _candidate_pairs(connection)
     verified = _verify_pairs(connection)
@@ -386,9 +387,9 @@ def group_occurrences(connection: duckdb.DuckDBPyConnection) -> GroupingResult:
     ):
         connection.execute(f"DROP TABLE IF EXISTS {table}")
     groups = int(
-        connection.execute(
+        one_row(connection.execute(
             "SELECT count(*) FROM occurrence_spans WHERE near_duplicate_id = occurrence_id"
-        ).fetchone()[0]
+        ))[0]
     )
     largest = tuple(
         int(row[0])
@@ -556,7 +557,7 @@ def _candidate_pairs(connection: duckdb.DuckDBPyConnection) -> int:
     connection.execute("DROP TABLE _tracecc_both_side_pairs")
     connection.execute("DROP TABLE _tracecc_strict_pairs")
     return int(
-        connection.execute("SELECT count(*) FROM _tracecc_candidate_pairs").fetchone()[0]
+        one_row(connection.execute("SELECT count(*) FROM _tracecc_candidate_pairs"))[0]
     )
 
 
@@ -569,7 +570,7 @@ def _verify_pairs(connection: duckdb.DuckDBPyConnection) -> int:
         "CREATE OR REPLACE TEMP TABLE _tracecc_verified_pairs (a BIGINT, b BIGINT)"
     )
     total = int(
-        connection.execute("SELECT count(*) FROM _tracecc_candidate_pairs").fetchone()[0]
+        one_row(connection.execute("SELECT count(*) FROM _tracecc_candidate_pairs"))[0]
     )
     if not total:
         return 0
@@ -633,7 +634,7 @@ def _verify_pairs(connection: duckdb.DuckDBPyConnection) -> int:
     connection.execute("DROP TABLE _tracecc_pair_spans")
     connection.execute("DROP TABLE _tracecc_pair_contexts")
     return int(
-        connection.execute("SELECT count(*) FROM _tracecc_verified_pairs").fetchone()[0]
+        one_row(connection.execute("SELECT count(*) FROM _tracecc_verified_pairs"))[0]
     )
 
 
@@ -798,7 +799,7 @@ def _map_documents(
         """
     )
     spans = int(
-        connection.execute("SELECT count(*) FROM _tracecc_chunked_spans").fetchone()[0]
+        one_row(connection.execute("SELECT count(*) FROM _tracecc_chunked_spans"))[0]
     )
     bounds = connection.execute(
         """

@@ -10,6 +10,8 @@ from typing import Any
 
 import duckdb
 
+from tracecc.db import one_row
+
 
 @dataclass(frozen=True)
 class PipelineStepState:
@@ -36,14 +38,14 @@ def load_step_state(
     step_name: str,
 ) -> PipelineStepState | None:
     """Load stored config state for one step."""
-    row = connection.execute(
+    row = one_row(connection.execute(
         """
         SELECT step_name, config_hash, config_json
         FROM pipeline_step_state
         WHERE step_name = ?
         """,
         [step_name],
-    ).fetchone()
+    ))
     if row is None:
         return None
     stored_step, config_hash, config_json = row
