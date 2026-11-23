@@ -357,6 +357,9 @@ class BinnedSenseInventory:
     rule_counts: tuple[tuple[str, int, int], ...] = ()
     # Runs with other seeds compared with this one, this one included.
     runs: int = 1
+    # Each sampled occurrence's usage ("Other" beyond the displayed ones) and
+    # concept word: (occurrence ID, usage, word), in occurrence-ID order.
+    assigned: tuple[tuple[int, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -385,6 +388,8 @@ class _NullDiagnostics:
 MAX_DISPLAY_COMMUNITY_THRESHOLD = 5
 MAX_DISPLAY_SENSES = 10
 OTHER_SENSE_COLOR = "#94a3b8"
+# The usage of occurrences beyond the displayed ones.
+OTHER_USAGE = "Other"
 # The comparison group of documents matching none of the compared values.
 COMPARISON_OTHER = "All others"
 # Fewest sampled occurrences in a bin from which a per-sense chart draws a

@@ -679,6 +679,39 @@ would need to group stops with a message instead of using stale groups.
 The project is pre-release and does not maintain schema compatibility. Rebuild an
 older database when the schema changes; unrelated durable tables are not dropped.
 
+### Exporting occurrences
+
+Each report writes `<page>.assignments.parquet` next to its page: every sampled
+occurrence's concept, usage and concept word, which the database cannot
+reconstruct, with the report's settings, rule-file hashes and a digest of the
+occurrences' spans in its metadata. Exports join it with the database, so bins,
+metadata and passages come out as the report had them; an export refuses rules
+or a database that changed since the report.
+
+```bash
+tracecc serve reports/speriodika/poverty.html   # then open the printed address
+tracecc export selection.json --out charity.csv
+```
+
+In a report, the Export button above each usage mix, or a drag across the mix,
+opens a dialog that narrows the concept's sampled occurrences to a range of bins,
+usages, concept words and values of the shown metadata fields, and picks CSV,
+JSON (with the selection and the report's settings), JSON Lines or Parquet.
+Served by `tracecc serve` (on 127.0.0.1 only), the page downloads the export
+directly; opened as a file, it saves the selection for `tracecc export`:
+
+```json
+{"assignments": "poverty.assignments.parquet", "concepts": ["charity"],
+ "bins": ["1900", "1910"], "usages": ["U1", "U3"], "words": ["revež"],
+ "fields": {"$.periodical": ["Slovenec (1873)"]}, "columns": ["$.periodical"],
+ "context_words": 30, "format": "csv"}
+```
+
+Every key but `assignments` is optional; `exclude_words` leaves words out
+instead. Rows hold the concept, usage, word, bin, axis value, document and
+occurrence IDs, the `columns` fields, and the passage as `left`, `match` and
+`right`. Only sampled occurrences have a usage, so an export is of the sample.
+
 ## Slovene 1997/2018 demo
 
 The tracked demo uses RapidFuzz to resolve inflected forms, then runs the same

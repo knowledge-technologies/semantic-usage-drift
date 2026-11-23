@@ -34,6 +34,7 @@ from tracecc.inventory.model import (
     COMPARISON_OTHER,
     DEFAULT_MUTUAL_K,
     MAX_DISPLAY_SENSES,
+    OTHER_USAGE,
     RELATIVE_CPM_RESOLUTION,
     BinnedCommunitySummary,
     BinnedSenseInventory,
@@ -372,7 +373,26 @@ def binned_sense_inventory_for_concept(
         inventory, communities=communities, words=word_mix, frequency=frequency, drift=drift,
         change_points=change_points, runs=max(1, seeds) if not inputs.analysis_axis.is_category
         else 1, rule_counts=() if admitting is None else _rule_counts(admitting),
+        assigned=_assigned(working, cluster_result.labels, preliminary_communities, word_labels),
     )
+
+
+def _assigned(
+    working: pd.DataFrame,
+    labels: np.ndarray,
+    communities: Sequence[BinnedCommunitySummary],
+    word_labels: Sequence[str] | None,
+) -> tuple[tuple[int, str, str], ...]:
+    """Each sampled occurrence's usage and concept word, once per occurrence."""
+    shown = {community.raw_label: community.label
+             for community in communities[:MAX_DISPLAY_SENSES]}
+    found: dict[int, tuple[str, str]] = {}
+    for row, occurrence_id in enumerate(working["occurrence_id"].tolist()):
+        found.setdefault(int(occurrence_id), (
+            shown.get(int(labels[row]), OTHER_USAGE),
+            "" if word_labels is None else str(word_labels[row]),
+        ))
+    return tuple((key, *found[key]) for key in sorted(found))
 
 
 def _replicate(

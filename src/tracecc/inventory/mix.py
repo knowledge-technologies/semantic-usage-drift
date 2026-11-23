@@ -18,6 +18,7 @@ from tracecc.inventory.model import (
     MAX_DISPLAY_SENSES,
     MIN_SHARE_SAMPLES,
     OTHER_SENSE_COLOR,
+    OTHER_USAGE,
     BinnedCommunitySummary,
     GroupComparison,
     SenseMix,
@@ -64,7 +65,7 @@ def _sense_mix(
     colors = [community.color for community in display]
     other = counts.sum(axis=1) - shown.sum(axis=1)
     if other.any():
-        shown["Other"] = other
+        shown[OTHER_USAGE] = other
         colors.append(OTHER_SENSE_COLOR)
     caption = (
         f"each usage's share of the sampled occurrences per bin ({axis.description}), "
@@ -79,8 +80,8 @@ def _sense_mix(
             subset = _bin_counts(frame[mask], senses[mask], axis).reindex(
                 columns=[community.label for community in display], fill_value=0
             )
-            if "Other" in shown:
-                subset["Other"] = _bin_totals(frame[mask], axis) - subset.sum(axis=1)
+            if OTHER_USAGE in shown:
+                subset[OTHER_USAGE] = _bin_totals(frame[mask], axis) - subset.sum(axis=1)
             group_counts.append(_count_rows(subset))
         caption += f"; the selector shows the mix within one of {', '.join(groups)}"
     if not axis.is_category:
@@ -91,7 +92,7 @@ def _sense_mix(
     names = [str(label) for label in shown.columns]
     column = {name: position for position, name in enumerate(names)}
     observation_senses = np.asarray(
-        [column.get(label, column.get("Other", 0)) for label in senses], dtype=np.int64
+        [column.get(label, column.get(OTHER_USAGE, 0)) for label in senses], dtype=np.int64
     )
     key_index = {key: position for position, key in enumerate(axis.keys)}
     observation_bins = np.asarray([key_index[int(key)] for key in frame["bin"]], dtype=np.int64)
