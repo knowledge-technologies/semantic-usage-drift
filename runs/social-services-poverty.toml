@@ -27,3 +27,4 @@ bins = "1Y"
 show_fields = ["$.media", "$.page"]
 filters = []
 title = "Social services poverty"
+seeds = 5

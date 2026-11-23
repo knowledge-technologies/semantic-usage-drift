@@ -26,3 +26,4 @@ filters = []
 comparison = "$.periodical=Slovenec (1873),Slovenski narod"
 resample_by = "$.issue_id"
 title = "sPeriodika poverty"
+seeds = 5
