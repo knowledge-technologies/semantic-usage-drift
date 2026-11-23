@@ -1,6 +1,12 @@
 import numpy as np
 
-from tracecc.inventory.agreement import agreement_label, annotate, match_usages, rename_senses
+from tracecc.inventory.agreement import (
+    agreement_label,
+    annotate,
+    match_axis,
+    match_usages,
+    rename_senses,
+)
 from tracecc.inventory.model import (
     Breakpoint,
     ChangePoints,
@@ -92,3 +98,28 @@ def test_another_runs_usages_take_the_main_runs_names_or_drop_out():
     renamed = rename_senses(other, {"U1": "U3", "U2": None})
 
     assert [sense.sense for sense in renamed.senses] == ["U1"]
+
+
+def test_a_drift_axis_recurs_where_another_run_has_one_pointing_nearly_the_same_way():
+    direction = np.array([1.0, 0.0, 0.0])
+    near = np.array([0.95, 0.3, 0.0])
+    other = np.array([0.3, 1.0, 0.0])
+    changes = _points(breakpoints=[_break(12)])
+
+    assert match_axis(direction, [(other, changes)], ("+", "-")) == (False, None)
+    found, matched = match_axis(direction, [(other, None), (near, changes)], ("+", "-"))
+    assert found and matched is changes
+    assert match_axis(direction, [], ("+", "-")) == (False, None)
+
+
+def test_an_axis_pointing_the_other_way_swaps_the_ends_of_its_changes():
+    direction = np.array([1.0, 0.0])
+    changes = _points(senses=[SenseChangePoints("+", ((0, 30),), (_break(5),), ()),
+                              SenseChangePoints("-", ((0, 30),), (_break(9),), ())])
+
+    found, matched = match_axis(direction, [(-direction, changes)], ("+", "-"))
+
+    assert found
+    assert {sense.sense: sense.breakpoints[0].bin_index for sense in matched.senses} == {
+        "-": 5, "+": 9,
+    }

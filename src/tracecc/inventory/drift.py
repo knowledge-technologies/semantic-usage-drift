@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import duckdb
 import numpy as np
@@ -52,11 +53,13 @@ from tracecc.inventory.model import (
     OTHER_SENSE_COLOR,
     USAGE_WORD_SAMPLE,
     BinnedCommunitySummary,
+    ChangePoints,
     CommunityExample,
     Drift,
     DriftAxis,
     DriftPath,
     DriftWord,
+    SenseMix,
 )
 from tracecc.matcher import WORD_TOKEN_PATTERN
 from tracecc.report_data import occurrence_context_examples
@@ -97,6 +100,70 @@ def _context_drift(
     (each occurrence's concept word, as in the word mix) tell which concept words
     each end and each typical context word come with.
     """
+    fitted = _fit_axes(frame, axis, units=units, seed=seed, permutations=permutations)
+    if fitted is None:
+        return None
+    vectors, periods, spans, found = fitted
+    axes = tuple(
+        _drift_axis(
+            connection, frame, axis, vectors @ item.direction, item.direction,
+            spread=item.spread, null_spread=item.null_spread, share=item.share,
+            span_means=item.span_means, units=units, weights=weights, concept_id=concept_id,
+            context_words=context_words, word_labels=word_labels,
+            show_fields=show_fields, seed=seed, permutations=permutations,
+        )
+        for item in found
+    )
+    shown = [item.direction / float((vectors @ item.direction).std()) for item in found]
+    paths = _drift_paths(vectors, spans, len(periods), shown, labels, communities)
+    return Drift(tuple(label for label, _keys in periods), axes, paths)
+
+
+def drift_axis_changes(
+    frame: pd.DataFrame,
+    axis: AnalysisAxis,
+    *,
+    units: np.ndarray,
+    weights: np.ndarray,
+    seed: int,
+    permutations: int,
+) -> tuple[tuple[np.ndarray, ChangePoints | None], ...]:
+    """Each drift axis's direction and change points, without words or passages.
+
+    What another run with another seed needs to tell whether it finds the same
+    axes and their changes (``tracecc.inventory.agreement``).
+    """
+    fitted = _fit_axes(frame, axis, units=units, seed=seed, permutations=permutations)
+    if fitted is None:
+        return ()
+    vectors, _periods, _spans, found = fitted
+    return tuple(
+        (item.direction, _axis_changes(
+            frame, vectors @ item.direction, axis, units=units, weights=weights, seed=seed,
+            permutations=permutations,
+        )[1])
+        for item in found
+    )
+
+
+@dataclass(frozen=True)
+class _FittedAxis:
+    """An axis that passes the permutation test, oriented so that later spans lie "+"."""
+
+    direction: np.ndarray
+    spread: float
+    null_spread: float
+    share: float
+    span_means: np.ndarray
+
+
+def _fit_axes(
+    frame: pd.DataFrame, axis: AnalysisAxis, *, units: np.ndarray, seed: int, permutations: int,
+) -> tuple[np.ndarray, list[tuple[str, tuple[int, ...]]], np.ndarray, list[_FittedAxis]] | None:
+    """The centered vectors, the spans, each occurrence's span and the axes that pass.
+
+    None on a category axis, a small sample or fewer than three spans.
+    """
     if axis.is_category or len(frame) < MIN_DRIFT_OCCURRENCES:
         return None
     vectors = np.vstack([np.asarray(vector, dtype=float) for vector in frame["vector"]])
@@ -123,7 +190,7 @@ def _context_drift(
 
     means, values, directions = observed
     total = float(values.sum())
-    axes, shown = [], []
+    found = []
     for k in range(min(DRIFT_MAX_AXES, len(values))):
         if values[k] <= np.quantile(null_values[:, k], 1.0 - CHANGE_LEVEL):
             break
@@ -134,19 +201,11 @@ def _context_drift(
             break
         if np.corrcoef(span_means, np.arange(len(span_means)))[0, 1] < 0:
             direction, span_means = -direction, -span_means
-        shown.append(direction / float((vectors @ direction).std()))
-        axes.append(_drift_axis(
-            connection, frame, axis, vectors @ direction, direction,
-            spread=spread,
-            null_spread=null_spread,
-            share=float(values[k]) / total if total else 0.0,
-            span_means=span_means,
-            units=units, weights=weights, concept_id=concept_id,
-            context_words=context_words, word_labels=word_labels,
-            show_fields=show_fields, seed=seed, permutations=permutations,
+        found.append(_FittedAxis(
+            direction, spread, null_spread, float(values[k]) / total if total else 0.0,
+            span_means,
         ))
-    paths = _drift_paths(vectors, spans, len(periods), shown, labels, communities)
-    return Drift(tuple(label for label, _keys in periods), tuple(axes), paths)
+    return vectors, periods, spans, found
 
 
 def _equal_spans(
@@ -272,6 +331,32 @@ def _spread(
     return float(np.ptp(span_means)) / deviation, span_means / deviation
 
 
+def _axis_changes(
+    frame: pd.DataFrame,
+    positions: np.ndarray,
+    axis: AnalysisAxis,
+    *,
+    units: np.ndarray,
+    weights: np.ndarray,
+    seed: int,
+    permutations: int,
+) -> tuple[SenseMix, ChangePoints | None]:
+    """The share of each bin's occurrences on each side of the median, and its changes."""
+    sides = (positions <= np.median(positions)).astype(np.int64)
+    ends = [
+        BinnedCommunitySummary(
+            label=label, raw_label=raw, size=int((sides == raw).sum()),
+            share=float((sides == raw).mean()), color=color, examples=[],
+        )
+        for raw, (label, color) in enumerate(zip((PLUS_END, MINUS_END), END_COLORS, strict=True))
+    ]
+    mix, _caption = _sense_mix(frame, sides, ends, axis, weights=weights)
+    return mix, _change_points(
+        frame, sides, mix, {0: PLUS_END, 1: MINUS_END}, axis,
+        units=units, weights=weights, seed=seed, permutations=permutations,
+    )
+
+
 def _drift_axis(
     connection: duckdb.DuckDBPyConnection,
     frame: pd.DataFrame,
@@ -293,18 +378,9 @@ def _drift_axis(
     permutations: int,
 ) -> DriftAxis:
     """One axis: its share past the median per bin, change points, words and passages."""
-    sides = (positions <= np.median(positions)).astype(np.int64)
-    ends = [
-        BinnedCommunitySummary(
-            label=label, raw_label=raw, size=int((sides == raw).sum()),
-            share=float((sides == raw).mean()), color=color, examples=[],
-        )
-        for raw, (label, color) in enumerate(zip((PLUS_END, MINUS_END), END_COLORS, strict=True))
-    ]
-    mix, _caption = _sense_mix(frame, sides, ends, axis, weights=weights)
-    change_points = _change_points(
-        frame, sides, mix, {0: PLUS_END, 1: MINUS_END}, axis,
-        units=units, weights=weights, seed=seed, permutations=permutations,
+    mix, change_points = _axis_changes(
+        frame, positions, axis, units=units, weights=weights, seed=seed,
+        permutations=permutations,
     )
 
     # The ends: farthest along the axis relative to the occurrence's own bin.
@@ -340,6 +416,7 @@ def _drift_axis(
         ))
 
     return DriftAxis(
+        direction=direction,
         spread=spread,
         null_spread=null_spread,
         share=share,

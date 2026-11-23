@@ -225,6 +225,30 @@ def test_a_run_with_two_seeds_says_where_each_usage_recurs(project) -> None:
     assert "Agreement between runs" in report
 
 
+def test_a_run_compares_only_the_parts_its_agreement_names(project) -> None:
+    run_file = project / "runs/fixture.toml"
+    run_file.write_text(RUN_TOML.replace(
+        'bins = "3M"', 'bins = "3M"\nseeds = 2\nagreement = ["frequency"]'
+    ), encoding="utf-8")
+
+    result = _run()
+
+    assert result.exit_code == 0, result.output
+    report = (project / "reports/fixture.html").read_text(encoding="utf-8")
+    assert "Agreement: frequency" in result.output
+    assert not re.search(r"recurs in \d of 2 runs", report)
+
+
+def test_an_unknown_agreement_part_is_named(tmp_path) -> None:
+    path = _write_run(tmp_path, RUN_TOML.replace(
+        'bins = "3M"', 'bins = "3M"\nagreement = ["usages", "senses"]'
+    ))
+
+    with pytest.raises(RunFileError, match=r"report\.agreement takes usages, words, "
+                       r"frequency, drift, not senses"):
+        load_run_file(path)
+
+
 def test_prepare_runs_only_when_neither_file_nor_database_exists(project) -> None:
     corpus = project / "data/corpus.csv"
     source = project / "source.csv"

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 
+from tracecc.inventory.agreement import AXIS_MATCH
 from tracecc.inventory.changepoints import CHANGE_EVENT_NEIGHBOURS
 from tracecc.inventory.drift import MINUS_END, PLUS_END
 from tracecc.inventory.model import (
@@ -152,8 +153,10 @@ def methods_html(
             ]),
             ("agreement", "Agreement between runs", [
                 "A report can be run with several seeds (report.seeds). Each extra run "
-                "draws its own sample and repeats the clustering and the change points of "
-                "the usages, words and frequency, so that what depends on chance shows. A "
+                "draws its own sample and repeats the parts report.agreement names (by "
+                "default all): the clustering and the usages' change points, the words', "
+                "the frequency's, and the drift axes with their change points, so that what "
+                "depends on chance shows. A "
                 "usage recurs in another run when a usage there shares at least half of "
                 "their occurrences (Jaccard, over the occurrences both runs sampled). A "
                 "change recurs when the other run has one of the same kind in the same "
@@ -161,8 +164,10 @@ def methods_html(
                 "within one bin, or an episode overlapping by half; a usage's change counts "
                 "only where the usage recurs. Robust: found in every run; likely: in at "
                 "least 80%; borderline: in two or more; single: in this run only. Changes "
-                "that most runs find but this one does not are listed under the table. "
-                "Drift is not repeated.",
+                "that most runs find but this one does not are listed under the table. A "
+                "drift axis recurs in another run when one of its axes points nearly the "
+                f"same way (absolute cosine at least {AXIS_MATCH}), and its changes count "
+                "there, with the ends swapped for an axis that points the other way.",
             ]),
             ("drift", "Context drift", [
                 "Directions along which the concept's contexts change, found from the data, "

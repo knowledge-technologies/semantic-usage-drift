@@ -483,6 +483,15 @@ def sense_report(
             "sampling, clustering and change points.",
         ),
     ] = 1,
+    agreement: Annotated[
+        str | None,
+        typer.Option(
+            "--agreement",
+            help="What the runs with other seeds compare, comma-separated: usages, words, "
+            "frequency, drift (default: all). The other runs compute only these; without "
+            "usages they skip the clustering, the slowest part.",
+        ),
+    ] = None,
     resolution: Annotated[
         float | None,
         typer.Option(
@@ -580,6 +589,7 @@ def sense_report(
             change_permutations=change_permutations,
             bootstrap_resamples=bootstrap_resamples,
             seeds=seeds,
+            agreement=None if agreement is None else agreement.split(","),
         )
         report_axis = None if axis is None else parse_axis(axis)
         report_filters = [parse_filter(value) for value in filters or []]
@@ -604,6 +614,7 @@ def sense_report(
         null_permutations=null_permutations,
         seed=seed,
         seeds=seeds,
+        agreement=None if agreement is None else [part.strip() for part in agreement.split(",")],
         resolution=resolution,
         change_permutations=change_permutations,
         bootstrap_resamples=bootstrap_resamples,
@@ -618,6 +629,7 @@ def check_report_options(
     *, max_sample: int, context_words: int, null_permutations: int, resolution: float | None,
     change_permutations: int | None = None, bootstrap_resamples: int | None = None,
     seeds: int = 1,
+    agreement: Sequence[str] | None = None,
 ) -> None:
     """Raise ValueError for report settings out of range."""
     if max_sample <= 0:
@@ -634,6 +646,15 @@ def check_report_options(
         raise ValueError("--bootstrap-resamples must be at least 1")
     if seeds < 1:
         raise ValueError("--seeds must be at least 1")
+    if agreement is not None:
+        from tracecc.inventory.agreement import AGREEMENT_PARTS
+
+        unknown = [part for part in agreement if part.strip() not in AGREEMENT_PARTS]
+        if unknown or not agreement:
+            raise ValueError(
+                f"--agreement takes {', '.join(AGREEMENT_PARTS)}, not {', '.join(unknown)}"
+                if unknown else "--agreement needs at least one part"
+            )
 
 
 def write_sense_report(
@@ -651,6 +672,7 @@ def write_sense_report(
     null_permutations: int = 100,
     seed: int = 13,
     seeds: int = 1,
+    agreement: Sequence[str] | None = None,
     resolution: float | None = None,
     change_permutations: int | None = None,
     bootstrap_resamples: int | None = None,
@@ -662,6 +684,7 @@ def write_sense_report(
     """Render the sense-cluster report; ``targets`` resolves concepts with those rules."""
     from tracecc.dedup import GroupingRequiredError
     from tracecc.export import assignments_path, write_assignments
+    from tracecc.inventory.agreement import AGREEMENT_PARTS
     from tracecc.inventory.binned import binned_sense_inventory_for_concept
     from tracecc.inventory.model import (
         BOOTSTRAP_RESAMPLES,
@@ -695,6 +718,9 @@ def write_sense_report(
         change_permutations = CHANGE_PERMUTATIONS
     if bootstrap_resamples is None:
         bootstrap_resamples = BOOTSTRAP_RESAMPLES
+    if agreement is None:
+        agreement = AGREEMENT_PARTS
+    agreement = [part for part in AGREEMENT_PARTS if part in agreement]
 
     connection = connect(db, read_only=True)
     try:
@@ -751,6 +777,7 @@ def write_sense_report(
             null_permutations=null_permutations,
             seed=seed,
             seeds=seeds,
+            agreement=agreement,
             resolution=resolution,
             change_permutations=change_permutations,
             bootstrap_resamples=bootstrap_resamples,
@@ -776,6 +803,7 @@ def write_sense_report(
                 change_permutations=change_permutations,
                 bootstrap_resamples=bootstrap_resamples,
                 seeds=seeds,
+                agreement=agreement,
                 show_fields=list(show_fields),
                 comparison=comparison,
                 resample_by=resample_by,
@@ -908,7 +936,8 @@ def write_sense_report(
                     "targets": None if targets is None else str(targets.resolve()),
                     "rule_hashes": dict(rule_set.file_hashes) if targets is not None else {},
                     "show_fields": list(show_fields), "max_sample": max_sample,
-                    "seed": seed, "seeds": seeds, "resolution": resolution,
+                    "seed": seed, "seeds": seeds, "agreement": list(agreement),
+                    "resolution": resolution,
                     "change_permutations": change_permutations,
                     "bootstrap_resamples": bootstrap_resamples,
                 },
@@ -1201,6 +1230,7 @@ def _with_options(
     null_permutations: int,
     seed: int,
     seeds: int,
+    agreement: Sequence[str],
     resolution: float,
     change_permutations: int,
     bootstrap_resamples: int,
@@ -1263,6 +1293,11 @@ def _with_options(
             "--seeds", "report.seeds", "a number of runs with different seeds; each usage "
             "and change then says in how many it recurs, and each run adds the time of "
             "sampling, clustering and change points")),
+        ReportSetting("Agreement", (
+            ", ".join(agreement) if seeds > 1 else "none (one run)"
+        ), options=how(
+            "--agreement", "report.agreement", "any of usages, words, frequency, drift; "
+            "the other runs compute only these, and without usages skip the clustering")),
         ReportSetting("Resolution", f"{resolution:g} x the graph's edge density", options=how(
             "--resolution", "report.resolution", "any positive number; higher splits "
             "concepts into more, smaller usages")),

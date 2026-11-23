@@ -7,8 +7,12 @@ occurrences (Jaccard, over the occurrences both runs sampled). A change recurs
 when the other run has a change of the same kind in the same series: a
 breakpoint within ``CHANGE_MIN_PERIOD_BINS`` bins, an event bin within one bin,
 or an episode overlapping by at least half. A single usage's change counts
-only in a run where that usage recurs. Changes that most other runs find but
-the main run does not are listed as missed.
+only in a run where that usage recurs. A drift axis recurs in another run
+when one of its axes points nearly the same way (``AXIS_MATCH``, the absolute
+cosine of the directions), and its changes count there, with the ends swapped
+when that axis points the other way. Changes that most other runs find but
+the main run does not are listed as missed. ``AGREEMENT_PARTS`` names what the
+other runs compare: usages, words, frequency and drift.
 """
 
 from __future__ import annotations
@@ -27,6 +31,10 @@ from tracecc.inventory.model import (
 
 # Jaccard of two usages' occurrences at which a usage counts as recurring.
 USAGE_MATCH = 0.5
+# Absolute cosine of two drift axes' directions at which an axis counts as recurring.
+AXIS_MATCH = 0.8
+# What runs with other seeds can compare, in the report's order.
+AGREEMENT_PARTS = ("usages", "words", "frequency", "drift")
 
 
 @dataclass(frozen=True)
@@ -97,6 +105,32 @@ def rename_senses(found: ChangePoints | None, names: dict[str, str | None]) -> C
     return replace(found, senses=tuple(
         replace(sense, sense=back[sense.sense]) for sense in found.senses if sense.sense in back
     ))
+
+
+def match_axis(
+    direction: np.ndarray,
+    others: Sequence[tuple[np.ndarray, ChangePoints | None]],
+    ends: tuple[str, str],
+) -> tuple[bool, ChangePoints | None]:
+    """Whether another run has the axis along ``direction``, and that axis's changes.
+
+    ``others`` are that run's axes (direction, change points); ``ends`` the
+    names of the "+" and "-" ends, swapped in the changes of an axis that
+    points the other way.
+    """
+    if not others:
+        return False, None
+    unit = direction / (np.linalg.norm(direction) or 1.0)
+    cosines = [
+        float(unit @ other) / (float(np.linalg.norm(other)) or 1.0) for other, _found in others
+    ]
+    best = int(np.argmax(np.abs(cosines)))
+    if abs(cosines[best]) < AXIS_MATCH:
+        return False, None
+    found = others[best][1]
+    if cosines[best] < 0:
+        found = rename_senses(found, {ends[0]: ends[1], ends[1]: ends[0]})
+    return True, found
 
 
 def annotate(

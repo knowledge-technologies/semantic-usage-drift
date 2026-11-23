@@ -31,6 +31,7 @@ from tracecc.cli import (
     ingest_files,
     write_sense_report,
 )
+from tracecc.inventory.agreement import AGREEMENT_PARTS
 
 
 class RunFileError(StepError):
@@ -76,6 +77,7 @@ class Report:
     null_permutations: int = 100
     seed: int = 13
     seeds: int = 1
+    agreement: list[str] = field(default_factory=lambda: list(AGREEMENT_PARTS))
     resolution: float | None = None
     change_permutations: int | None = None
     bootstrap_resamples: int | None = None
@@ -200,6 +202,12 @@ def load_run_file(path: Path) -> RunFile:
             raise RunFileError(f"{path}: report.{key} must be at least {minimum}")
     if report.resolution is not None and report.resolution <= 0:
         raise RunFileError(f"{path}: report.resolution must be positive")
+    unknown = [part for part in report.agreement if part not in AGREEMENT_PARTS]
+    if unknown or not report.agreement:
+        raise RunFileError(
+            f"{path}: report.agreement takes {', '.join(AGREEMENT_PARTS)}"
+            + (f", not {', '.join(unknown)}" if unknown else "; it must name at least one")
+        )
     for key in ("change_permutations", "bootstrap_resamples"):
         if getattr(report, key) is not None and getattr(report, key) < 1:
             raise RunFileError(f"{path}: report.{key} must be at least 1")
@@ -308,6 +316,7 @@ def run_analysis(
         null_permutations=report.null_permutations,
         seed=report.seed,
         seeds=report.seeds,
+        agreement=report.agreement,
         resolution=report.resolution,
         change_permutations=report.change_permutations,
         bootstrap_resamples=report.bootstrap_resamples,

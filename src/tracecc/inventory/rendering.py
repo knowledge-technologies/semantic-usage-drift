@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 
-from tracecc.inventory.agreement import agreement_label
+from tracecc.inventory.agreement import AXIS_MATCH, agreement_label
 from tracecc.inventory.changepoints import CHANGE_EVENT_NEIGHBOURS
 from tracecc.inventory.drift import END_COLORS, MINUS_END, PLUS_END
 from tracecc.inventory.model import (
@@ -142,7 +142,7 @@ def render_binned_sense_inventory_html(inventory: BinnedSenseInventory | None) -
             _render_change_points(inventory.change_points, inventory.sense_mix),
             _render_comparison(inventory.sense_mix),
             # Below the sense toggles, which also filter its sense paths.
-            _render_drift(inventory.drift),
+            _render_drift(inventory.drift, inventory.runs),
             '<div class="binnedSenseClusters">',
             community_rows or '<p class="inventoryEmpty">No communities were detected.</p>',
             "</div>",
@@ -492,8 +492,12 @@ def _render_frequency(frequency: Frequency | None) -> str:
     return "\n".join(parts)
 
 
-def _render_drift(drift: Drift | None) -> str:
-    """Each drift axis: its chart, change points, and the words and passages of its ends."""
+def _render_drift(drift: Drift | None, runs: int = 1) -> str:
+    """Each drift axis: its chart, change points, and the words and passages of its ends.
+
+    With ``runs`` > 1, each axis says how many runs find it, and each of its
+    changes how many find that change.
+    """
     if drift is None:
         return ""
     spans = " | ".join(html_escape(label) for label in drift.spans)
@@ -516,20 +520,36 @@ def _render_drift(drift: Drift | None) -> str:
             f"{html_escape(label)}: {value:+.2f}"
             for label, value in zip(drift.spans, axis.span_means, strict=True)
         )
+        total = 1 if found is None else found.runs
         breaks = (
             "; ".join(
                 f"{html_escape(bins[point.bin_index])} "
                 f"({_end_share(point.senses):s}, support {point.support:.0%})"
+                f"{_agreement(point.runs, total)}"
                 for point in found.breakpoints
             ) or "none"
         ) if found is not None else "none"
         spells = "; ".join(
             f"{html_escape(bins[episode.first])} to {html_escape(bins[episode.last])}, then "
             f"back ({_end_share(episode.senses):s}, support {episode.support:.0%})"
+            f"{_agreement(episode.runs, total)}"
             for episode in (() if found is None else found.episodes)
         )
+        missed = "; ".join(
+            f"{html_escape(bins[change.first])}"
+            + ("" if change.first == change.last else f" to {html_escape(bins[change.last])}")
+            + f" (a {change.kind}){_agreement(change.runs, total)}"
+            for change in (() if found is None else found.missed) if change.sense is None
+        )
+        recurs = (
+            f' <span class="agreement {agreement_label(axis.recurs, runs)}" '
+            f'title="an axis within {math.degrees(math.acos(AXIS_MATCH)):.0f} degrees of this '
+            f'one recurs in {axis.recurs} of {runs} runs with different seeds">recurs in '
+            f"{axis.recurs} of {runs} runs</span>"
+            if runs > 1 and axis.recurs else ""
+        )
         parts += [
-            f"<h5>Axis {number}</h5>",
+            f"<h5>Axis {number}{recurs}</h5>",
             '<div class="chipGrid">',
             _metric_chip("spread", f"{axis.spread:.2f} SD (noise {axis.null_spread:.2f})",
                          "Range of the span averages along the axis, in standard deviations "
@@ -542,6 +562,8 @@ def _render_drift(drift: Drift | None) -> str:
             _chart_data("driftTrend", "data-drift", data),
             f"<p><strong>Breakpoints:</strong> {breaks}</p>",
             f"<p><strong>Episodes:</strong> {spells}</p>" if spells else "",
+            f"<p><strong>Found by most runs with other seeds, not by this one:</strong> "
+            f"{missed}</p>" if missed else "",
             '<div class="geometryExamplesGrid">',
             # The earlier (-) end first, so the cards read in axis order.
             *(
@@ -777,7 +799,7 @@ def _render_binned_community_row(
                 f'title="a usage sharing at least half its occurrences recurs in '
                 f'{community.recurs} of {runs} runs with different seeds">recurs in '
                 f"{community.recurs} of {runs} runs</span>"
-                if runs > 1 else ""
+                if runs > 1 and community.recurs else ""
             ),
             "</div>",
             (

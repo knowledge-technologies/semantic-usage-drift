@@ -86,7 +86,7 @@ class BinnedCommunitySummary:
     examples: list[CommunityExample]
     words: tuple[DriftWord, ...] = ()
     concept_words: tuple[tuple[str, float, float], ...] = ()
-    # Runs, this one included, in which the usage recurs (0: one run only).
+    # Runs, this one included, in which the usage recurs (0: not compared).
     recurs: int = 0
 
 
@@ -137,7 +137,7 @@ class Breakpoint:
     support: float
     low: int
     high: int
-    # Runs with other seeds, this one included, that find it (0: one run only).
+    # Runs with other seeds, this one included, that find it (0: not compared).
     runs: int = 0
 
 
@@ -276,6 +276,8 @@ class DriftAxis:
     ``examples`` passages from each end.
     """
 
+    # The unit direction in the clustering's vector space, "+" end positive.
+    direction: np.ndarray
     spread: float
     null_spread: float
     share: float
@@ -287,6 +289,9 @@ class DriftAxis:
     # Per end ("+" first): each concept word's share there and overall; empty
     # for a concept of one word.
     concept_words: tuple[tuple[tuple[str, float, float], ...], ...] = ()
+    # Runs, this one included, that find an axis of nearly the same direction
+    # (0: not compared).
+    recurs: int = 0
 
 
 @dataclass(frozen=True)

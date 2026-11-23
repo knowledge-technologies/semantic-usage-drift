@@ -7,19 +7,31 @@ category axes and corpus order alike.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 
 import duckdb
 import numpy as np
 import pandas as pd
 
 from tracecc.axis import AnalysisAxis, ReportFilter
-from tracecc.inventory.agreement import annotate, match_usages, rename_senses
+from tracecc.inventory.agreement import (
+    AGREEMENT_PARTS,
+    annotate,
+    match_axis,
+    match_usages,
+    rename_senses,
+)
 from tracecc.inventory.changepoints import _change_points
-from tracecc.inventory.clustering import cluster_occurrences
+from tracecc.inventory.clustering import _framing_vectors, cluster_occurrences
 from tracecc.inventory.communities import _summarize_binned_communities
-from tracecc.inventory.drift import _context_drift, _usage_words
+from tracecc.inventory.drift import (
+    MINUS_END,
+    PLUS_END,
+    _context_drift,
+    _usage_words,
+    drift_axis_changes,
+)
 from tracecc.inventory.frequency import (
     _admitting_rules,
     _frequency,
@@ -39,6 +51,7 @@ from tracecc.inventory.model import (
     BinnedCommunitySummary,
     BinnedSenseInventory,
     ChangePoints,
+    DriftAxis,
     SenseMix,
     _ClusterResult,
 )
@@ -204,6 +217,7 @@ def binned_sense_inventory_for_concept(
     change_permutations: int = CHANGE_PERMUTATIONS,
     bootstrap_resamples: int = BOOTSTRAP_RESAMPLES,
     seeds: int = 1,
+    agreement: Collection[str] = AGREEMENT_PARTS,
     show_fields: Sequence[str] = (),
     comparison: ReportFilter | None = None,
     resample_by: str | None = None,
@@ -223,8 +237,9 @@ def binned_sense_inventory_for_concept(
     ``resolution`` is the CPM resolution as a multiple of the graph's edge density;
     ``change_permutations`` and ``bootstrap_resamples`` size the change tests and
     intervals. With ``seeds`` > 1, the sample, clustering and change points are
-    repeated with ``seed + 100``, ``seed + 200``, ..., and each usage and change
-    of this run says how many runs find it (``tracecc.inventory.agreement``).
+    repeated with ``seed + 100``, ``seed + 200``, ..., and each usage, change and
+    drift axis of this run says how many runs find it (``tracecc.inventory.agreement``);
+    ``agreement`` names the parts compared, and the other runs compute only those.
     """
     available_nodes = observation_count(connection, inputs, concept_id=concept_id)
     if available_nodes == 0:
@@ -336,39 +351,47 @@ def binned_sense_inventory_for_concept(
     ]
     change_points = inventory.change_points
     if seeds > 1 and not inputs.analysis_axis.is_category:
-        shown = {community.raw_label: community.label
-                 for community in preliminary_communities[:MAX_DISPLAY_SENSES]}
-        ids = working["occurrence_id"].to_numpy()
         replicas = [
             _replicate(
                 connection, inputs, concept_id=concept_id, available_nodes=available_nodes,
                 max_sample=max_sample, seed=seed + 100 * run, resolution=resolution,
                 permutations=change_permutations, resamples=bootstrap_resamples,
-                resample_by=resample_by, evaluator=evaluator, words=words,
+                resample_by=resample_by, evaluator=evaluator, words=words, agreement=agreement,
             )
             for run in range(1, seeds)
         ]
-        names = [
-            match_usages(ids, cluster_result.labels, shown, *replica[:3]) for replica in replicas
-        ]
-        change_points = annotate(change_points, [
-            rename_senses(replica[3], matched)
-            for replica, matched in zip(replicas, names, strict=True)
-        ])
-        if word_mix is not None:
+        if "usages" in agreement:
+            shown = {community.raw_label: community.label
+                     for community in preliminary_communities[:MAX_DISPLAY_SENSES]}
+            ids = working["occurrence_id"].to_numpy()
+            names = [
+                match_usages(ids, cluster_result.labels, shown, replica.occurrence_ids,
+                             replica.labels, replica.shown)
+                for replica in replicas
+            ]
+            change_points = annotate(change_points, [
+                rename_senses(replica.usage_changes, matched)
+                for replica, matched in zip(replicas, names, strict=True)
+            ])
+            communities = [
+                replace(community, recurs=1 + sum(
+                    matched.get(community.label) is not None for matched in names
+                ))
+                for community in communities
+            ]
+        if "words" in agreement and word_mix is not None:
             word_mix = replace(word_mix, change_points=annotate(
-                word_mix.change_points, [replica[4] for replica in replicas]
+                word_mix.change_points, [replica.word_changes for replica in replicas]
             ))
-        if frequency is not None:
+        if "frequency" in agreement and frequency is not None:
             frequency = replace(frequency, change_points=annotate(
-                frequency.change_points, [replica[5] for replica in replicas]
+                frequency.change_points, [replica.frequency_changes for replica in replicas]
             ))
-        communities = [
-            replace(community, recurs=1 + sum(
-                matched.get(community.label) is not None for matched in names
+        if "drift" in agreement and drift is not None:
+            drift = replace(drift, axes=tuple(
+                _drift_agreement(item, [replica.drift for replica in replicas])
+                for item in drift.axes
             ))
-            for community in communities
-        ]
     return replace(
         inventory, communities=communities, words=word_mix, frequency=frequency, drift=drift,
         change_points=change_points, runs=max(1, seeds) if not inputs.analysis_axis.is_category
@@ -395,6 +418,25 @@ def _assigned(
     return tuple((key, *found[key]) for key in sorted(found))
 
 
+@dataclass(frozen=True)
+class _Replica:
+    """What agreement needs from another run of one concept, nothing more.
+
+    The occurrences' IDs, their usage labels and the displayed usages' names
+    by label; the change points of the usages, the words and the frequency;
+    and each drift axis's direction and change points. Parts the agreement
+    does not compare are empty.
+    """
+
+    occurrence_ids: np.ndarray
+    labels: np.ndarray | None = None
+    shown: dict[int, str] = field(default_factory=dict)
+    usage_changes: ChangePoints | None = None
+    word_changes: ChangePoints | None = None
+    frequency_changes: ChangePoints | None = None
+    drift: tuple[tuple[np.ndarray, ChangePoints | None], ...] = ()
+
+
 def _replicate(
     connection: duckdb.DuckDBPyConnection,
     inputs: ReportInputs,
@@ -409,15 +451,12 @@ def _replicate(
     resample_by: str | None,
     evaluator: FormEvaluator | None,
     words: Mapping[int, int] | None,
-) -> tuple[
-    np.ndarray, np.ndarray, dict[int, str], ChangePoints | None, ChangePoints | None,
-    ChangePoints | None,
-]:
-    """Another run of one concept with ``seed``: what agreement needs, nothing more.
+    agreement: Collection[str],
+) -> _Replica:
+    """Another run of one concept with ``seed``, of the parts in ``agreement`` only.
 
-    Returns the occurrences' IDs, their usage labels, the displayed usages'
-    names by label, and the change points of the usages, the words and the
-    frequency.
+    Without usages, the run skips the clustering and takes the framing vectors
+    alone, which drift needs.
     """
     axis = inputs.analysis_axis
     working = sampled_observations(
@@ -433,35 +472,58 @@ def _replicate(
         working["rule"] = [
             "" if rule is None else f"{rule.source}:{rule.line_number}" for rule in admitting
         ]
-    clustered = _cluster_report_observations(
-        working, axis, mutual_k=DEFAULT_MUTUAL_K, tiny_fraction=0.02, seed=seed,
-        resolution=resolution,
-    )
-    working["vector"] = list(clustered.vectors)
-    communities = _summarize_binned_communities(
-        working, clustered.labels, fallback_term=concept_id, categorical=axis.is_category,
-    )
-    _mix, _label, usage_changes = _sense_changes(
-        working, clustered.labels, communities, axis, (), seed=seed,
-        permutations=permutations, resamples=resamples,
-    )
+    found = _Replica(working["occurrence_id"].to_numpy())
+    if "usages" in agreement:
+        clustered = _cluster_report_observations(
+            working, axis, mutual_k=DEFAULT_MUTUAL_K, tiny_fraction=0.02, seed=seed,
+            resolution=resolution,
+        )
+        working["vector"] = list(clustered.vectors)
+        communities = _summarize_binned_communities(
+            working, clustered.labels, fallback_term=concept_id, categorical=axis.is_category,
+        )
+        _mix, _label, usage_changes = _sense_changes(
+            working, clustered.labels, communities, axis, (), seed=seed,
+            permutations=permutations, resamples=resamples,
+        )
+        found = replace(
+            found, labels=clustered.labels, usage_changes=usage_changes,
+            shown={community.raw_label: community.label
+                   for community in communities[:MAX_DISPLAY_SENSES]},
+        )
+    elif "drift" in agreement:
+        working["vector"] = list(_framing_vectors(working))
     units = observation_units(working)
     weights = bootstrap_weights(units, seed=seed, resamples=resamples)
-    word_mix = None if admitting is None else _word_mix(
-        working, admitting, axis, (), units=units, weights=weights, seed=seed,
-        permutations=permutations,
-    )
-    frequency = None if words is None else _frequency(
-        working, axis, words, available_nodes, units=units, weights=weights, seed=seed,
-        permutations=permutations,
-    )
-    return (
-        working["occurrence_id"].to_numpy(),
-        clustered.labels,
-        {community.raw_label: community.label for community in communities[:MAX_DISPLAY_SENSES]},
-        usage_changes,
-        None if word_mix is None else word_mix.change_points,
-        None if frequency is None else frequency.change_points,
+    if "words" in agreement and admitting is not None:
+        word_mix = _word_mix(
+            working, admitting, axis, (), units=units, weights=weights, seed=seed,
+            permutations=permutations,
+        )
+        found = replace(found, word_changes=None if word_mix is None else word_mix.change_points)
+    if "frequency" in agreement and words is not None:
+        frequency = _frequency(
+            working, axis, words, available_nodes, units=units, weights=weights, seed=seed,
+            permutations=permutations,
+        )
+        found = replace(
+            found, frequency_changes=None if frequency is None else frequency.change_points,
+        )
+    if "drift" in agreement:
+        found = replace(found, drift=drift_axis_changes(
+            working, axis, units=units, weights=weights, seed=seed, permutations=permutations,
+        ))
+    return found
+
+
+def _drift_agreement(
+    axis: DriftAxis, others: Sequence[tuple[tuple[np.ndarray, ChangePoints | None], ...]],
+) -> DriftAxis:
+    """A drift axis with the runs that find it and each of its changes."""
+    matched = [match_axis(axis.direction, other, (PLUS_END, MINUS_END)) for other in others]
+    return replace(
+        axis, recurs=1 + sum(found for found, _changes in matched),
+        change_points=annotate(axis.change_points, [changes for _found, changes in matched]),
     )
 
 

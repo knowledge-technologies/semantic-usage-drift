@@ -237,6 +237,7 @@ title = "sPeriodika poverty"
 | `report.max_sample`, `context_words`, `null_permutations` | 50000, 10, 100 | as the `tracecc sense-report` options |
 | `report.change_permutations`, `bootstrap_resamples` | 1000, 500 | permutations of each change-point and drift test, and bootstrap resamples of the intervals and support, as `--change-permutations/--bootstrap-resamples`; fewer run faster, but verdicts near the threshold then depend on the seed |
 | `report.seeds` | 1 | runs with different seeds (`seed`, `seed + 100`, ...), as `--seeds`; with more than one, each usage and change says in how many runs it recurs (robust in all, likely in at least 80%, borderline in two or more), and changes most runs find but the first does not are listed |
+| `report.agreement` | all four | what the runs with other seeds compare, as `--agreement`: any of `"usages"`, `"words"`, `"frequency"`, `"drift"`; the other runs compute only these, and without usages they skip the clustering, the slowest part. A drift axis recurs where another run has one within an absolute cosine of 0.8 |
 | `report.resolution` | 0.4 | Leiden CPM resolution as a multiple of the kNN graph's edge density, as `--resolution`; higher splits concepts into more usages |
 
 The file is validated before anything runs: unknown keys (typos) and values of the
