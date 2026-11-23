@@ -1,9 +1,11 @@
 import hashlib
+import json
 import re
 import shutil
 import sys
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from refactor_fixture import CORPUS, TARGETS
 from typer.testing import CliRunner
@@ -390,3 +392,91 @@ def test_machine_settings_reach_index_and_embed(project, monkeypatch) -> None:
 
     assert os.environ["TRACECC_DUCKDB_THREADS"] == "4"
     monkeypatch.delenv("TRACECC_DUCKDB_THREADS")
+
+
+def _exported(project, selection: dict, *args: str):
+    spec = project / "reports/selection.json"
+    spec.write_text(json.dumps({"assignments": "fixture.assignments.parquet", **selection}),
+                    encoding="utf-8")
+    return CliRunner().invoke(app, ["export", str(spec), "--out", "out.csv", *args])
+
+
+def test_a_report_writes_the_usage_of_each_sampled_occurrence_next_to_its_page(project) -> None:
+    from tracecc.export import read_assignments
+
+    assert _run().exit_code == 0
+    report = (project / "reports/fixture.html").read_text(encoding="utf-8")
+    assigned, metadata = read_assignments(project / "reports/fixture.assignments.parquet")
+
+    assert 'data-assignments="fixture.assignments.parquet"' in report
+    assert list(assigned.columns) == ["concept_id", "occurrence_id", "usage", "word"]
+    assert not assigned.duplicated(["concept_id", "occurrence_id"]).any()
+    assert metadata["report"]["bins"] == "3M"
+    for concept, usages in metadata["usages"].items():
+        sizes = assigned[assigned["concept_id"] == concept]["usage"].value_counts()
+        assert {usage["label"]: usage["size"] for usage in usages}.items() <= dict(sizes).items()
+
+
+def test_an_export_selects_usages_and_bins_and_adds_passages(project) -> None:
+    from tracecc.export import read_assignments
+
+    assert _run().exit_code == 0
+    assigned, _metadata = read_assignments(project / "reports/fixture.assignments.parquet")
+    concept = assigned["concept_id"].iloc[0]
+    usage = assigned[assigned["concept_id"] == concept]["usage"].iloc[0]
+
+    everything = _exported(project, {"concepts": [concept]})
+    assert everything.exit_code == 0, everything.output
+    rows = pd.read_csv(project / "out.csv", encoding="utf-8-sig")
+    assert len(rows) == (assigned["concept_id"] == concept).sum()
+    assert rows["match"].notna().all() and (rows["left"].fillna("") != "").any()
+
+    bins = sorted(rows["bin"].unique())
+    narrow = _exported(project, {"concepts": [concept], "usages": [usage],
+                                 "bins": [bins[0], bins[0]], "columns": ["$.source"]})
+    assert narrow.exit_code == 0, narrow.output
+    selected = pd.read_csv(project / "out.csv", encoding="utf-8-sig")
+    assert set(selected["usage"]) <= {usage} and set(selected["bin"]) <= {bins[0]}
+    assert "source" in selected.columns
+    assert len(selected) == ((rows["usage"] == usage) & (rows["bin"] == bins[0])).sum()
+
+
+def test_an_export_refuses_rules_that_changed_since_the_report(project) -> None:
+    assert _run().exit_code == 0
+    rules = project / "rules/targets.txt"
+    rules.write_text(rules.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
+
+    result = _exported(project, {})
+
+    assert result.exit_code != 0
+    assert "changed since the report" in result.output
+
+
+def test_the_served_report_exports_a_selection_as_a_download(project) -> None:
+    import threading
+    import urllib.request
+
+    from tracecc.serve import report_server
+
+    assert _run().exit_code == 0
+    server = report_server(project / "reports/fixture.html", port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert json.load(urllib.request.urlopen(f"{base}/export")) == {"export": True}
+        request = urllib.request.Request(f"{base}/export", data=json.dumps({
+            "assignments": "fixture.assignments.parquet", "format": "jsonl",
+        }).encode(), method="POST")
+        with urllib.request.urlopen(request) as response:
+            lines = response.read().decode("utf-8").splitlines()
+            assert "attachment" in response.headers["Content-Disposition"]
+        assert len(lines) == int(response.headers["X-Export-Rows"]) > 0
+        assert {"concept_id", "usage", "bin", "match"} <= json.loads(lines[0]).keys()
+        outside = urllib.request.Request(f"{base}/export", data=json.dumps({
+            "assignments": "../fixture.assignments.parquet"}).encode(), method="POST")
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(outside)
+        assert refused.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()

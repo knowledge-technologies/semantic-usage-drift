@@ -60,20 +60,55 @@
     : data.xTitle.startsWith("Position") ? "in corpus order" : "in chronological order";
 
   // A vertical rule and a readout box that follow the pointer from bin to bin.
-  const hover = (svg, container, scale, height, margin, describe) => {
+  // With ``select``, dragging across the plot selects a range of bins, which
+  // ``select(first, last)`` receives.
+  const hover = (svg, container, scale, height, margin, describe, select = null) => {
     const rule = svg.append("line").attr("class", "chartRule")
       .attr("y1", margin.top).attr("y2", height - margin.bottom).style("display", "none");
+    const band = svg.append("rect").attr("class", "chartSelection").attr("y", margin.top)
+      .attr("height", height - margin.top - margin.bottom).style("display", "none");
     const tooltip = document.createElement("div");
     tooltip.className = "chartTooltip";
     tooltip.hidden = true;
     container.append(tooltip);
-    svg.append("rect").attr("class", "chartHover")
+    const clamp = (i) => Math.max(0, Math.min(scale.bins.length - 1, i));
+    const span = (a, b) => {
+      const [first, last] = a < b ? [a, b] : [b, a];
+      const half = (scale.center(1) - scale.center(0)) / 2 || 0;
+      const left = scale.x.bandwidth ? scale.x(first) : scale.center(first) - half;
+      const right = scale.x.bandwidth ? scale.x(last) + scale.x.bandwidth()
+        : scale.center(last) + half;
+      band.attr("x", left).attr("width", right - left).style("display", null);
+      return [first, last];
+    };
+    let start = null;
+    let startPx = 0;
+    svg.append("rect").attr("class", select ? "chartHover chartSelectable" : "chartHover")
       .attr("x", margin.left).attr("y", margin.top)
       .attr("width", width - margin.left - margin.right)
       .attr("height", height - margin.top - margin.bottom)
       .on("pointerleave", () => { rule.style("display", "none"); tooltip.hidden = true; })
+      .on("pointerdown", (event) => {
+        if (!select || event.button !== 0) return;
+        startPx = d3.pointer(event, svg.node())[0];
+        start = clamp(scale.index(startPx));
+        event.currentTarget.setPointerCapture(event.pointerId);
+      })
+      .on("pointerup", (event) => {
+        if (start === null) return;
+        const px = d3.pointer(event, svg.node())[0];
+        const range = span(start, clamp(scale.index(px)));
+        start = null;
+        // A click is not a selection; a drag of a few pixels is.
+        if (Math.abs(px - startPx) / svg.node().getBoundingClientRect().width * width < 6) {
+          band.style("display", "none");
+          return;
+        }
+        select(...range, () => band.style("display", "none"));
+      })
       .on("pointermove", (event) => {
         const [px] = d3.pointer(event, svg.node());
+        if (start !== null) span(start, clamp(scale.index(px)));
         const i = scale.index(px);
         if (i < 0 || i >= scale.bins.length) return;
         rule.attr("x1", scale.center(i)).attr("x2", scale.center(i)).style("display", null);
@@ -122,7 +157,7 @@
   // word mix draws the same chart over words, all always shown.
   // ``bars`` draws one stacked bar per bin instead of areas, faint where a bin
   // has fewer than data.minShareSamples sampled occurrences.
-  const senseMixChart = (container, data, title = "Usage mix", bars = false) => {
+  const senseMixChart = (container, data, title = "Usage mix", bars = false, select = null) => {
     const height = 380;
     const margin = {top: 30, right: 70, bottom: 70, left: 62};
     const scale = binScale(data, margin);
@@ -179,7 +214,7 @@
         + rows.map((row) => `<div>${dot(row.sense.color)}${row.sense.label} ${
           current.totals[i] ? percent(row.share) : "-"} <span class="chartN">(${
           row.n})</span></div>`).join("") + changeNote(data, i);
-    });
+    }, select);
     container.append(svg.node());
 
     const draw = (visible) => {
@@ -587,6 +622,131 @@
     };
   };
 
+  // Export: a dialog narrows a concept's sampled occurrences to a range of bins,
+  // usages, concept words and metadata values, and picks a format. Served by
+  // `tracecc serve`, the page downloads the export directly; opened as a file,
+  // it saves the selection for `tracecc export`.
+  const assignments = document.body.dataset.assignments || "";
+  const showFields = JSON.parse(document.body.dataset.showFields || "[]");
+  const served = location.protocol.startsWith("http")
+    ? fetch("export").then((response) => response.ok).catch(() => false)
+    : Promise.resolve(false);
+  const element = (tag, attributes = {}, ...children) => {
+    const node = document.createElement(tag);
+    Object.entries(attributes).forEach(([key, value]) => { node[key] = value; });
+    node.append(...children);
+    return node;
+  };
+  const download = (blob, filename) => {
+    const link = element("a", {href: URL.createObjectURL(blob), download: filename});
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  const checkboxes = (legend, labels, checked) => {
+    const boxes = labels.map((label) => element("input",
+      {type: "checkbox", value: label, checked: checked(label)}));
+    const set = element("fieldset", {className: "exportChoices"}, element("legend", {}, legend),
+      ...boxes.map((box) => element("label", {}, box, ` ${box.value}`)));
+    // Every box checked selects everything, so the selection names none.
+    const chosen = () => boxes.every((box) => box.checked) ? []
+      : boxes.filter((box) => box.checked).map((box) => box.value);
+    return {set, chosen, labels};
+  };
+  const openExport = (section, data, first, last, done) => {
+    const concept = section.closest("section.tab")?.id || "";
+    const visible = visibleSenses(section);
+    const bins = (selected) => element("select", {},
+      ...data.bins.map((label, i) => element("option", {value: label, selected: i === selected},
+        label)));
+    const from = bins(first);
+    const to = bins(last);
+    const usages = checkboxes("Usages", data.senses.map((sense) => sense.label),
+      (label) => visible.has(label));
+    const wordMix = section.querySelector(".wordMix");
+    const words = wordMix ? checkboxes("Concept words",
+      JSON.parse(wordMix.dataset.wordMix).senses.map((word) => word.label), () => true) : null;
+    const fields = showFields.map((path) => [path, element("input",
+      {type: "text", placeholder: "all values; or values separated by commas"})]);
+    const contextWords = element("input", {type: "number", min: 1, max: 500, value: 30});
+    const format = element("select", {},
+      ...["csv", "json", "jsonl", "parquet"].map((name) => element("option", {value: name}, name)));
+    const status = element("p", {className: "exportStatus"});
+    const submit = element("button", {type: "submit", className: "exportSubmit"}, "Download");
+    const cancel = element("button", {type: "button"}, "Cancel");
+    const form = element("form", {method: "dialog"},
+      element("h3", {}, `Export ${concept}`),
+      element("p", {className: "exportNote"}, "The report's sampled occurrences, with the "
+        + "usage the report gives each and a passage around it."),
+      element("div", {className: "exportRange"}, element("label", {}, "From ", from),
+        element("label", {}, " to ", to)),
+      usages.set, ...(words ? [words.set] : []),
+      ...fields.map(([path, input]) => element("label", {className: "exportField"},
+        `${path.replace(/^\$\./, "")} `, input)),
+      element("div", {className: "exportRange"},
+        element("label", {}, "Passage words on each side ", contextWords),
+        element("label", {}, " Format ", format)),
+      status, element("div", {className: "exportButtons"}, cancel, submit));
+    const dialog = element("dialog", {className: "exportDialog"}, form);
+    document.body.append(dialog);
+    const close = () => { dialog.close(); dialog.remove(); done(); };
+    cancel.addEventListener("click", close);
+    dialog.addEventListener("cancel", close);
+    const spec = () => {
+      const selection = {assignments, concepts: [concept], bins: [from.value, to.value],
+        context_words: Number(contextWords.value) || 30, format: format.value,
+        columns: showFields};
+      if (usages.chosen().length) selection.usages = usages.chosen();
+      // The word mix's "Other" stands for the words beyond those it lists, so
+      // with it checked the unchecked words are excluded instead.
+      const chosenWords = words?.chosen() || [];
+      if (chosenWords.includes("Other")) {
+        selection.exclude_words = words.labels.filter((label) => !chosenWords.includes(label));
+      } else if (chosenWords.length) {
+        selection.words = chosenWords;
+      }
+      const values = fields.map(([path, input]) => [path, input.value.split(",")
+        .map((value) => value.trim()).filter(Boolean)]).filter(([, list]) => list.length);
+      if (values.length) selection.fields = Object.fromEntries(values);
+      return selection;
+    };
+    served.then((ok) => {
+      if (ok) return;
+      submit.textContent = "Save selection";
+      status.textContent = "Opened as a file, this page cannot read the database: it saves "
+        + "the selection, which `tracecc export selection.json` (run next to this report) "
+        + "turns into the export.";
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const selection = spec();
+      if (!(await served)) {
+        download(new Blob([JSON.stringify(selection, null, 1)], {type: "application/json"}),
+          "selection.json");
+        close();
+        return;
+      }
+      submit.disabled = true;
+      status.textContent = "Exporting…";
+      try {
+        const response = await fetch("export", {method: "POST", body: JSON.stringify(selection),
+          headers: {"Content-Type": "application/json"}});
+        if (!response.ok) throw new Error(await response.text());
+        const header = response.headers.get("Content-Disposition") || "";
+        const name = decodeURIComponent(header.split("''")[1] || `export.${selection.format}`);
+        download(await response.blob(), name);
+        status.textContent = `Exported ${response.headers.get("X-Export-Rows")} occurrences.`;
+        setTimeout(close, 1200);
+      } catch (error) {
+        status.textContent = `Export failed: ${error.message}`;
+      } finally {
+        submit.disabled = false;
+      }
+    });
+    dialog.showModal();
+  };
+
   const apply = (section, sense, shown) => {
     section.querySelectorAll("[data-sense]").forEach((element) => {
       if (element.dataset.sense === sense) element.classList.toggle("senseHidden", !shown);
@@ -612,7 +772,19 @@
         new Set(wordData.senses.map((word) => word.label)));
     }
     const keyOf = new Map(data.senses.map((sense, index) => [sense.label, index]));
-    const redrawMix = senseMixChart(mix, data);
+    const exporting = (first, last, done) => openExport(section, data, first, last, done);
+    const redrawMix = senseMixChart(mix, data, "Usage mix", false,
+      assignments ? exporting : null);
+    if (assignments) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "exportButton";
+      button.textContent = "Export…";
+      button.title = "Export this concept's occurrences; or drag across the usage mix "
+        + "to export a range of bins";
+      button.addEventListener("click", () => exporting(0, data.bins.length - 1, () => {}));
+      mix.before(button);
+    }
     const comparison = section.querySelector(".senseComparison");
     const redrawComparison = comparison && data.groups.length
       ? comparisonChart(comparison, data) : () => {};

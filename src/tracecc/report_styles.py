@@ -129,6 +129,26 @@ text.chartCount, .chartCount text { fill: #555; }
 .chartCountLine { fill: none; stroke: #555; stroke-width: 1.2; stroke-dasharray: 5 3; }
 .chartRule { stroke: #111; stroke-width: 1; stroke-opacity: 0.5; }
 .chartHover { fill: transparent; }
+.chartSelectable { cursor: col-resize; }
+.chartSelection { fill: #2563eb; fill-opacity: 0.12; stroke: #2563eb; stroke-opacity: 0.5;
+  pointer-events: none; }
+.exportButton { float: right; margin: 4px 0; padding: 4px 12px; font: inherit; font-size: 13px;
+  border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; cursor: pointer; }
+.exportButton:hover { background: #f1f5f9; }
+.exportDialog { max-width: 640px; width: calc(100% - 32px); border: 1px solid #cbd5e1;
+  border-radius: 10px; padding: 18px 22px; font-size: 14px; }
+.exportDialog::backdrop { background: rgb(15 23 42 / 0.35); }
+.exportDialog h3 { margin: 0 0 6px; }
+.exportNote, .exportStatus { color: #475569; margin: 4px 0 10px; }
+.exportRange { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0; }
+.exportChoices { border: 1px solid #e2e8f0; border-radius: 6px; margin: 8px 0;
+  display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.exportField { display: block; margin: 6px 0; }
+.exportField input { width: 60%; }
+.exportButtons { display: flex; justify-content: flex-end; gap: 8px; }
+.exportButtons button { font: inherit; padding: 5px 14px; border-radius: 6px;
+  border: 1px solid #cbd5e1; background: #fff; cursor: pointer; }
+.exportButtons .exportSubmit { background: #2563eb; border-color: #2563eb; color: #fff; }
 .chartTooltip { position: absolute; top: 34px; z-index: 3; min-width: 150px; padding: 8px 10px;
   border: 1px solid var(--line); border-radius: 6px; background: rgba(255, 255, 255, 0.96);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); font-size: 12px; line-height: 1.5;

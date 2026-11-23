@@ -1,5 +1,6 @@
 """Command line interface for tracecc."""
 
+import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
@@ -660,6 +661,7 @@ def write_sense_report(
 ) -> None:
     """Render the sense-cluster report; ``targets`` resolves concepts with those rules."""
     from tracecc.dedup import GroupingRequiredError
+    from tracecc.export import assignments_path, write_assignments
     from tracecc.inventory.binned import binned_sense_inventory_for_concept
     from tracecc.inventory.model import (
         BOOTSTRAP_RESAMPLES,
@@ -887,12 +889,93 @@ def write_sense_report(
                 dataset=dataset_counts(connection, inputs, sum(words.values())),
                 settings=summary,
                 categorical=inputs.metadata_dtype == "category",
+                assignments=assignments_path(out).name,
+                show_fields=show_fields,
             ),
             encoding="utf-8",
         )
+        write_assignments(
+            assignments_path(out), connection,
+            [(inventory.concept_id, *row) for inventory in inventories
+             for row in inventory.assigned],
+            {
+                "report": {
+                    "db": str(db.resolve()), "title": title,
+                    "axis": None if axis is None else axis.spec,
+                    "bins": None if bins is None else bins.spec,
+                    "filters": [item.spec for item in filters],
+                    "categories": list(categories),
+                    "targets": None if targets is None else str(targets.resolve()),
+                    "rule_hashes": dict(rule_set.file_hashes) if targets is not None else {},
+                    "show_fields": list(show_fields), "max_sample": max_sample,
+                    "seed": seed, "seeds": seeds, "resolution": resolution,
+                    "change_permutations": change_permutations,
+                    "bootstrap_resamples": bootstrap_resamples,
+                },
+                "usages": {
+                    inventory.concept_id: [
+                        {"label": community.label, "size": community.size,
+                         "recurs": community.recurs or inventory.runs}
+                        for community in inventory.communities
+                    ]
+                    for inventory in inventories
+                },
+            },
+        )
     finally:
         connection.close()
-    typer.echo(f"Wrote {out}")
+    typer.echo(f"Wrote {out} and {assignments_path(out).name}")
+
+
+@app.command()
+def export(
+    spec: Annotated[Path, typer.Argument(help="Selection JSON, as the report's Export dialog "
+                                         "saves it.")],
+    out: Annotated[Path | None, typer.Option(
+        "--out", help="Output file (default: the selection's name, in the current directory)."
+    )] = None,
+    db: Annotated[Path | None, typer.Option(
+        "--db", help="Database to export from (default: the report's)."
+    )] = None,
+) -> None:
+    """Export the occurrences a selection names, with passages, from the report's database."""
+
+    from tracecc.export import ExportError, export_selection
+
+    try:
+        selection = json.loads(spec.read_text(encoding="utf-8"))
+        result = export_selection(selection, base=spec.resolve().parent, db=db)
+    except (ExportError, OSError, ValueError) as error:
+        raise typer.BadParameter(str(error)) from error
+    target = out or Path(result.filename)
+    target.write_bytes(result.content)
+    typer.echo(f"Wrote {result.rows:,} occurrences to {target}")
+
+
+@app.command()
+def serve(
+    report: Annotated[Path, typer.Argument(help="Report page to serve.")],
+    port: Annotated[int, typer.Option("--port", help="Port on 127.0.0.1.")] = 8765,
+    db: Annotated[Path | None, typer.Option(
+        "--db", help="Database to export from (default: the report's)."
+    )] = None,
+) -> None:
+    """Serve a report locally, so that its Export dialog downloads selections directly."""
+    from urllib.parse import quote
+
+    from tracecc.serve import report_server
+
+    if not report.exists():
+        raise typer.BadParameter(f"{report} does not exist")
+    server = report_server(report, port=port, db=db)
+    typer.echo(f"Open http://127.0.0.1:{server.server_address[1]}/{quote(report.name)}"
+               " (Ctrl+C stops)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
 
 
 @app.command()
@@ -1008,8 +1091,13 @@ def _sense_report_html(
     resolution: float,
     change_permutations: int,
     bootstrap_resamples: int,
+    assignments: str = "",
+    show_fields: Sequence[str] = (),
 ) -> str:
     """The report page: an overview tab and one tab per concept (``tabs``: id, label).
+
+    ``assignments`` names the report's assignments file, which exports select from,
+    and ``show_fields`` the metadata paths an export can select by.
 
     The report script shows the tab named by the URL's fragment, so each tab has
     its own link; without a script every tab shows, one after another.
@@ -1056,7 +1144,8 @@ def _sense_report_html(
             REPORT_CSS,
             "</style>",
             "</head>",
-            "<body>",
+            f'<body data-assignments="{_html_escape(assignments)}" '
+            f'data-show-fields="{_html_escape(json.dumps(list(show_fields)))}">',
             '<main class="page">',
             '<header class="hero">',
             f"<h1>{_html_escape(title)}</h1>",
