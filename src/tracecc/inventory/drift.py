@@ -415,8 +415,10 @@ def _drift_axis(
             fallback_term=concept_id,
         ))
 
+    deviation = float(positions.std())
     return DriftAxis(
         direction=direction,
+        positions=positions / deviation if deviation > 0 else positions,
         spread=spread,
         null_spread=null_spread,
         share=share,

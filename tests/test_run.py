@@ -441,6 +441,21 @@ def test_a_report_writes_the_usage_of_each_sampled_occurrence_next_to_its_page(p
         assert {usage["label"]: usage["size"] for usage in usages}.items() <= dict(sizes).items()
 
 
+def test_the_assignments_keep_each_occurrences_drift_positions(tmp_path, monkeypatch) -> None:
+    from tracecc import export
+
+    monkeypatch.setattr(export, "spans_digest", lambda _connection, _ids: "digest")
+    path = tmp_path / "r.assignments.parquet"
+    export.write_assignments(path, None, [
+        ("a", 1, "U1", "w", (0.5, -1.25)), ("b", 2, "U1", "w", (2.0,)), ("c", 3, "U1", "w", ()),
+    ], {"report": {}})
+    assigned, _metadata = export.read_assignments(path)
+
+    assert list(assigned.columns[-2:]) == ["drift_axis_1", "drift_axis_2"]
+    assert assigned["drift_axis_1"].tolist()[:2] == [0.5, 2.0]
+    assert assigned["drift_axis_2"].isna().tolist() == [False, True, True]
+
+
 def test_an_export_selects_usages_and_bins_and_adds_passages(project) -> None:
     from tracecc.export import read_assignments
 

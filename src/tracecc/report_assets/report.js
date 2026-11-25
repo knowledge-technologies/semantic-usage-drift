@@ -654,7 +654,8 @@
       : boxes.filter((box) => box.checked).map((box) => box.value);
     return {set, chosen, labels};
   };
-  const openExport = (section, data, first, last, done) => {
+  // ``only`` names the one usage to preselect, from that usage's panel.
+  const openExport = (section, data, first, last, done, only = null) => {
     const concept = section.closest("section.tab")?.id || "";
     const visible = visibleSenses(section);
     const bins = (selected) => element("select", {},
@@ -663,7 +664,7 @@
     const from = bins(first);
     const to = bins(last);
     const usages = checkboxes("Usages", data.senses.map((sense) => sense.label),
-      (label) => visible.has(label));
+      (label) => (only ? label === only : visible.has(label)));
     const wordMix = section.querySelector(".wordMix");
     const words = wordMix ? checkboxes("Concept words",
       JSON.parse(wordMix.dataset.wordMix).senses.map((word) => word.label), () => true) : null;
@@ -672,13 +673,20 @@
     const contextWords = element("input", {type: "number", min: 1, max: 500, value: 30});
     const format = element("select", {},
       ...["csv", "json", "jsonl", "parquet"].map((name) => element("option", {value: name}, name)));
+    // "All concepts" exports every concept of the report; usages and words are
+    // a concept's own, so that choice leaves them out.
+    const scope = element("select", {},
+      element("option", {value: concept}, concept),
+      element("option", {value: ""}, "All concepts"));
     const status = element("p", {className: "exportStatus"});
     const submit = element("button", {type: "submit", className: "exportSubmit"}, "Download");
     const cancel = element("button", {type: "button"}, "Cancel");
     const form = element("form", {method: "dialog"},
-      element("h3", {}, `Export ${concept}`),
+      element("h3", {}, "Export occurrences"),
       element("p", {className: "exportNote"}, "The report's sampled occurrences, with the "
-        + "usage the report gives each and a passage around it."),
+        + "usage the report gives each, their position on each drift axis and a passage "
+        + "around each. Everything is selected; narrow it below."),
+      element("div", {className: "exportRange"}, element("label", {}, "Concepts ", scope)),
       element("div", {className: "exportRange"}, element("label", {}, "From ", from),
         element("label", {}, " to ", to)),
       usages.set, ...(words ? [words.set] : []),
@@ -693,10 +701,19 @@
     const close = () => { dialog.close(); dialog.remove(); done(); };
     cancel.addEventListener("click", close);
     dialog.addEventListener("cancel", close);
+    scope.addEventListener("change", () => {
+      usages.set.disabled = !scope.value;
+      if (words) words.set.disabled = !scope.value;
+    });
     const spec = () => {
-      const selection = {assignments, concepts: [concept], bins: [from.value, to.value],
+      const selection = {assignments, bins: [from.value, to.value],
         context_words: Number(contextWords.value) || 30, format: format.value,
         columns: showFields};
+      const values = fields.map(([path, input]) => [path, input.value.split(",")
+        .map((value) => value.trim()).filter(Boolean)]).filter(([, list]) => list.length);
+      if (values.length) selection.fields = Object.fromEntries(values);
+      if (!scope.value) return selection;
+      selection.concepts = [concept];
       if (usages.chosen().length) selection.usages = usages.chosen();
       // The word mix's "Other" stands for the words beyond those it lists, so
       // with it checked the unchecked words are excluded instead.
@@ -706,9 +723,6 @@
       } else if (chosenWords.length) {
         selection.words = chosenWords;
       }
-      const values = fields.map(([path, input]) => [path, input.value.split(",")
-        .map((value) => value.trim()).filter(Boolean)]).filter(([, list]) => list.length);
-      if (values.length) selection.fields = Object.fromEntries(values);
       return selection;
     };
     served.then((ok) => {
@@ -779,11 +793,21 @@
       const button = document.createElement("button");
       button.type = "button";
       button.className = "exportButton";
-      button.textContent = "Export…";
-      button.title = "Export this concept's occurrences; or drag across the usage mix "
-        + "to export a range of bins";
+      button.textContent = "Export occurrences…";
+      button.title = "Export the occurrences of this concept or of all concepts; dragging "
+        + "across the usage mix exports a range of bins";
       button.addEventListener("click", () => exporting(0, data.bins.length - 1, () => {}));
       mix.before(button);
+      section.querySelectorAll(".binnedSenseCluster[data-sense]").forEach((panel) => {
+        const usage = panel.dataset.sense;
+        if (!keyOf.has(usage)) return;
+        const header = panel.querySelector(".inventoryCommunityHeader");
+        const export_ = element("button", {type: "button", className: "exportButton usageExport",
+          title: `Export the occurrences of ${usage}`}, "Export…");
+        export_.addEventListener("click",
+          () => openExport(section, data, 0, data.bins.length - 1, () => {}, usage));
+        header?.append(export_);
+      });
     }
     const comparison = section.querySelector(".senseComparison");
     const redrawComparison = comparison && data.groups.length

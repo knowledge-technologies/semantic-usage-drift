@@ -278,6 +278,9 @@ class DriftAxis:
 
     # The unit direction in the clustering's vector space, "+" end positive.
     direction: np.ndarray
+    # Each sampled occurrence's position on the axis, in standard deviations
+    # from the concept's mean, in the order of the concept's working sample.
+    positions: np.ndarray
     spread: float
     null_spread: float
     share: float
@@ -364,7 +367,9 @@ class BinnedSenseInventory:
     runs: int = 1
     # Each sampled occurrence's usage ("Other" beyond the displayed ones) and
     # concept word: (occurrence ID, usage, word), in occurrence-ID order.
-    assigned: tuple[tuple[int, str, str], ...] = ()
+    # Each sampled occurrence's ID, usage, concept word and position on each
+    # drift axis.
+    assigned: tuple[tuple[int, str, str, tuple[float, ...]], ...] = ()
 
 
 @dataclass(frozen=True)

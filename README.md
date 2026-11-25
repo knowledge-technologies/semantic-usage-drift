@@ -683,8 +683,8 @@ older database when the schema changes; unrelated durable tables are not dropped
 ### Exporting occurrences
 
 Each report writes `<page>.assignments.parquet` next to its page: every sampled
-occurrence's concept, usage and concept word, which the database cannot
-reconstruct, with the report's settings, rule-file hashes and a digest of the
+occurrence's concept, usage, concept word and position on each drift axis,
+which the database cannot reconstruct, with the report's settings, rule-file hashes and a digest of the
 occurrences' spans in its metadata. Exports join it with the database, so bins,
 metadata and passages come out as the report had them; an export refuses rules
 or a database that changed since the report.
@@ -694,9 +694,11 @@ tracecc serve reports/speriodika/poverty.html   # then open the printed address
 tracecc export selection.json --out charity.csv
 ```
 
-In a report, the Export button above each usage mix, or a drag across the mix,
-opens a dialog that narrows the concept's sampled occurrences to a range of bins,
-usages, concept words and values of the shown metadata fields, and picks CSV,
+In a report, the "Export occurrences" button above each usage mix opens a dialog
+with everything selected: that concept, or all concepts, over all bins. A drag
+across the mix opens it on that range of bins. The dialog narrows the sampled
+occurrences to a range of bins, usages and concept words (for one concept) and
+values of the shown metadata fields, and picks CSV,
 JSON (with the selection and the report's settings), JSON Lines or Parquet.
 Served by `tracecc serve` (on 127.0.0.1 only), the page downloads the export
 directly; opened as a file, it saves the selection for `tracecc export`:
@@ -709,8 +711,10 @@ directly; opened as a file, it saves the selection for `tracecc export`:
 ```
 
 Every key but `assignments` is optional; `exclude_words` leaves words out
-instead. Rows hold the concept, usage, word, bin, axis value, document and
-occurrence IDs, the `columns` fields, and the passage as `left`, `match` and
+instead. Rows hold the concept, usage, word, bin, axis value, the position on each
+drift axis (`drift_axis_1`, `drift_axis_2`: standard deviations from the
+concept's mean, "+" towards the later contexts, empty where the concept has no
+such axis), document and occurrence IDs, the `columns` fields, and the passage as `left`, `match` and
 `right`. Only sampled occurrences have a usage, so an export is of the sample.
 
 ## Slovene 1997/2018 demo

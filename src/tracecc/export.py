@@ -1,11 +1,12 @@
 """Export of a report's occurrences: the assignments file and selections from it.
 
 A report run writes, next to its page, ``<page>.assignments.parquet``: each
-sampled occurrence's concept, usage and concept word, the only things the
-database cannot reconstruct. Its metadata holds the report's settings, the
-usages with how many runs find them, the hashes of the rule files and a digest
-of the assigned occurrences' spans, so that an export refuses rules or a
-database that changed since the report.
+sampled occurrence's concept, usage, concept word and position on each drift
+axis (``drift_axis_1``, ...; in standard deviations, "+" towards the later
+contexts), the only things the database cannot reconstruct. Its metadata holds
+the report's settings, the usages with how many runs find them, the hashes of
+the rule files and a digest of the assigned occurrences' spans, so that an export
+refuses rules or a database that changed since the report.
 
 A selection (``spec``) names the assignments file and narrows it to concepts,
 a range of bins, usages, concept words (``words`` kept, or ``exclude_words``
@@ -62,15 +63,25 @@ def assignments_path(report: Path) -> Path:
 def write_assignments(
     path: Path,
     connection: duckdb.DuckDBPyConnection,
-    rows: Sequence[tuple[str, int, str, str]],
+    rows: Sequence[tuple[str, int, str, str, Sequence[float]]],
     metadata: Mapping[str, Any],
 ) -> None:
-    """Write (concept, occurrence ID, usage, word) rows with the report's ``metadata``."""
+    """Write (concept, occurrence ID, usage, word, drift positions) rows with ``metadata``.
+
+    A concept with fewer drift axes than the most of any has nulls for the rest.
+    """
+    axes = max((len(row[4]) for row in rows), default=0)
     table = pa.table({
         "concept_id": pa.array([row[0] for row in rows], pa.string()).dictionary_encode(),
         "occurrence_id": pa.array([row[1] for row in rows], pa.int64()),
         "usage": pa.array([row[2] for row in rows], pa.string()).dictionary_encode(),
         "word": pa.array([row[3] for row in rows], pa.string()).dictionary_encode(),
+        **{
+            f"drift_axis_{k + 1}": pa.array(
+                [row[4][k] if k < len(row[4]) else None for row in rows], pa.float64(),
+            )
+            for k in range(axes)
+        },
     })
     digest = spans_digest(connection, table.column("occurrence_id").to_pylist())
     table = table.replace_schema_metadata({
@@ -193,7 +204,8 @@ def _selected(
     concepts: Sequence[str],
     spec: Mapping[str, Any],
 ) -> pd.DataFrame:
-    """The selected observations with usage, word, bin, axis value and metadata fields."""
+    """The selected observations with usage, word, bin, axis value, drift positions and
+    metadata fields."""
     usages = spec.get("usages") or {}
     if not isinstance(usages, Mapping):
         usages = {concept: usages for concept in concepts}
@@ -228,7 +240,9 @@ def _selected(
         frame = connection.execute(
             f"""
             SELECT o.concept_id, a.usage, a.word, o.bin_label AS bin,
-                   o.axis_raw AS axis_value, o.embedding_document_id AS document_id,
+                   o.axis_raw AS axis_value,
+                   a.* EXCLUDE (concept_id, occurrence_id, usage, word),
+                   o.embedding_document_id AS document_id,
                    o.embedding_occurrence_id AS occurrence_id,
                    [json_extract_string(d.metadata, path) FOR path IN $paths::TEXT[]]
                        AS field_values

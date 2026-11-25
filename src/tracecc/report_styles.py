@@ -132,15 +132,18 @@ text.chartCount, .chartCount text { fill: #555; }
 .chartSelectable { cursor: col-resize; }
 .chartSelection { fill: #2563eb; fill-opacity: 0.12; stroke: #2563eb; stroke-opacity: 0.5;
   pointer-events: none; }
-.exportButton { float: right; margin: 4px 0; padding: 4px 12px; font: inherit; font-size: 13px;
-  border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; cursor: pointer; }
-.exportButton:hover { background: #f1f5f9; }
+.exportButton { float: right; margin: 4px 0; padding: 5px 14px; font: inherit; font-size: 13px;
+  font-weight: 600; border: 1px solid #2563eb; border-radius: 6px; background: #2563eb;
+  color: #fff; cursor: pointer; }
+.exportButton:hover { background: #1d4ed8; }
+.usageExport { float: none; margin: 0 0 0 auto; padding: 2px 10px; font-size: 12px; }
 .exportDialog { max-width: 640px; width: calc(100% - 32px); border: 1px solid #cbd5e1;
   border-radius: 10px; padding: 18px 22px; font-size: 14px; }
 .exportDialog::backdrop { background: rgb(15 23 42 / 0.35); }
 .exportDialog h3 { margin: 0 0 6px; }
 .exportNote, .exportStatus { color: #475569; margin: 4px 0 10px; }
 .exportRange { display: flex; flex-wrap: wrap; gap: 12px; margin: 8px 0; }
+.exportChoices:disabled { opacity: 0.45; }
 .exportChoices { border: 1px solid #e2e8f0; border-radius: 6px; margin: 8px 0;
   display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .exportField { display: block; margin: 6px 0; }
