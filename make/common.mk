@@ -10,7 +10,7 @@ APPTAINER_BUILD_FLAGS ?= --force --fakeroot
 GPU_FLAGS ?= --nv
 
 DIR := $(notdir $(CURDIR))
-REMOTE_HOST ?= gpu-server.invalid
+REMOTE_HOST ?=
 REMOTE_DIR ?= $(DIR)
 REMOTE_CUDA_VISIBLE_DEVICES ?= 0
 
@@ -26,6 +26,7 @@ RSYNC_EXCLUDES := \
     --include=/rules/*** \
     --include=/runs/*** \
     --exclude=/data/ \
+    --exclude=/.config.mk \
     --exclude=.git \
     --exclude=.claude/ \
     --exclude=.cache/ \
@@ -50,8 +51,7 @@ RSYNC_EXCLUDES := \
     --exclude=model/ \
     --exclude=tests/ \
     --exclude=docs/ \
-    --exclude=.github/ \
-    --exclude=slovene-demo/
+    --exclude=.github/
 
 # Check RUN while reading the Makefile, before any prerequisite is made.
 ifneq ($(filter remote-run tmux-run,$(MAKECMDGOALS)),)
@@ -60,6 +60,12 @@ ifneq ($(filter remote-run tmux-run,$(MAKECMDGOALS)),)
   endif
   ifeq ($(wildcard $(RUN)),)
     $(error Missing run file: $(RUN))
+  endif
+endif
+
+ifneq ($(filter remote-sync remote-run,$(MAKECMDGOALS)),)
+  ifeq ($(strip $(REMOTE_HOST)),)
+    $(error Set REMOTE_HOST to an SSH host on the command line or in .config.mk)
   endif
 endif
 

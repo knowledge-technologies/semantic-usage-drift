@@ -24,8 +24,8 @@ help:
 >   '' \
 >   'Main targets:' \
 >   '  make                          show this help' \
->   '  make remote-run RUN=runs/x.toml   sync, then start the run on the GPU server in tmux' \
->   '  make remote-sync              sync code, rules/ and runs/ to the GPU server' \
+>   '  make remote-run REMOTE_HOST=HOST RUN=runs/x.toml   sync and start a run in tmux' \
+>   '  make remote-sync REMOTE_HOST=HOST   sync code, rules/ and runs/ to the GPU server' \
 >   '  make tmux-run RUN=runs/x.toml     server side: build the container, run in tmux' \
 >   '  make container                build the Apptainer image' \
 >   '  make shell                    open a shell in the container' \

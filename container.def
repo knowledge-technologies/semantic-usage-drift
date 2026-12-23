@@ -13,10 +13,6 @@ From: python:3.12
     src /opt/tracecc/src
 
 %post
-    export https_proxy=http://proxy.invalid:8080
-    export http_proxy=http://proxy.invalid:8080
-    export no_proxy=127.0.0.0/8,0.0.0.0,localhost
-
     curl -LsSf https://astral.sh/uv/install.sh | sh
     export PATH="$HOME/.local/bin:$PATH"
 
@@ -27,9 +23,6 @@ From: python:3.12
 %environment
     export PATH="/opt/venv/bin:/root/.local/bin:/usr/local/bin:$PATH"
     export PYTHONPATH="/work/src:/opt/tracecc/src:${PYTHONPATH:-}"
-    export https_proxy=http://proxy.invalid:8080
-    export http_proxy=http://proxy.invalid:8080
-    export no_proxy=127.0.0.0/8,0.0.0.0,localhost
 
 %runscript
     cd /work

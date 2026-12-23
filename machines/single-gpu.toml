@@ -1,4 +1,4 @@
-# GPU server settings for tracecc run --machine: speed only, never results.
+# Example throughput settings for a single GPU. Adjust to fit the server.
 # Device ordinals count the GPUs left visible by CUDA_VISIBLE_DEVICES.
 devices = "0"
 batch_size = 2048

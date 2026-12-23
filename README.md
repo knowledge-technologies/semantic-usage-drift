@@ -134,8 +134,7 @@ The core package lives under `src/tracecc`:
   vector-bearing representative plus the member that supplies the group's bin),
   exposes all members in `report_group_members`, and stops when a
   representative has no vector instead of silently leaving it out.
-- `inventory/manual.py` implements balanced baseline/current period comparisons,
-  used by the Slovene demo.
+- `inventory/manual.py` compares balanced samples from two selected periods.
 - `pipeline_state.py` records stable hashes of input and model configuration so a
   run can report whether an indexing or embedding stage is current.
 - `cli.py` provides the installed `tracecc` commands, the only pipeline entry
@@ -149,10 +148,7 @@ The core package lives under `src/tracecc`:
 
 Supporting Python programs under `scripts/` prepare datasets
 (`prepare_kwmatch.py`, the high-throughput DuckDB keyword-match cleaner, and
-`prepare_speriodika.py`) and provide cleaning audits and output comparisons. The
-`slovene-demo/trace_word_usage_report.py` program fuzzy-matches inflected forms in
-the 1997/2018 Slovene word-usage dataset, runs the same occurrence pipeline, and
-writes an HTML comparison report.
+`prepare_speriodika.py`) and provide cleaning audits and output comparisons.
 
 ## Setup
 
@@ -555,7 +551,7 @@ with the same targets, then `tracecc embed` to fill newly required vectors while
 reusing compatible existing ones. The steps commit independently.
 `tracecc.occurrences.index_occurrences` indexes without storing
 the rules. The convenience helpers `index_word_occurrences` and
-`index_mwe_occurrences`, and the Slovene demo, use the shared workflow. Importing
+`index_mwe_occurrences` use the shared workflow. Importing
 `tracecc.indexing` does not load the embedding models or their Torch/Transformers
 dependencies.
 
@@ -717,20 +713,6 @@ concept's mean, "+" towards the later contexts, empty where the concept has no
 such axis), document and occurrence IDs, the `columns` fields, and the passage as `left`, `match` and
 `right`. Only sampled occurrences have a usage, so an export is of the sample.
 
-## Slovene 1997/2018 demo
-
-The tracked demo uses RapidFuzz to resolve inflected forms, then runs the same
-occurrence embedding and sense-comparison path. Each sentence is dated only by
-its year (`source_year`), so the comparison orders by `$.source_year:date` with
-`1Y` bins:
-
-```bash
-python slovene-demo/trace_word_usage_report.py --local-files-only
-```
-
-Use `--prepare-only` to generate the resolved corpus, target rules, and matching
-audit without loading a model.
-
 ## Containers and remote runs
 
 ### Docker Compose on one NVIDIA GPU
@@ -805,11 +787,12 @@ apptainer build out/trace.sif container.def
 apptainer run --nv --bind /path/to/TRACE:/work out/trace.sif tracecc run runs/kwmatch.toml --devices 0
 ```
 
-Make has no dataset-specific rules; it only moves run files to the GPU server and
-starts them there:
+Configure any required HTTP or HTTPS proxy in the build or runtime environment.
+For remote runs, set `REMOTE_HOST` to your server's SSH alias or `user@host`.
+For example, with an SSH alias named `gpu-server`, run
 
 ```bash
-make remote-run RUN=runs/speriodika-poverty.toml
+make remote-run REMOTE_HOST=gpu-server RUN=runs/speriodika-poverty.toml
 ```
 
 - `make remote-sync` sends the code, `rules/` and `runs/` to
@@ -827,7 +810,8 @@ Variables: `REMOTE_HOST`, `REMOTE_DIR`, `REMOTE_CUDA_VISIBLE_DEVICES` (the GPUs
 visible in the container, default `0`) and `MACHINE` (the machine file, default
 `machines/single-gpu.toml`; its `devices` count the GPUs left visible). `make help`
 lists them.
-Persistent local overrides belong in the untracked `.config.mk` file.
+For a persistent default, put `REMOTE_HOST = gpu-server` in `.config.mk` at
+the repository root. Git and `make remote-sync` both ignore this file.
 
 ## Development checks
 

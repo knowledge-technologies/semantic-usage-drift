@@ -6,6 +6,7 @@ __pycache__/
 .ruff_cache/
 .pyrefly/
 .make/
+/.config.mk
 dist/
 build/
 *.egg-info/

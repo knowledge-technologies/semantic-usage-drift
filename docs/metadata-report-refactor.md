@@ -333,7 +333,7 @@ Work in `occurrences.py`, `dedup.py`, `resolution.py`, and
 
 ## 3. Report preparation
 
-Add a small report-resolution module, shared by HTML reports and the demo.
+Add a small report-resolution module for HTML reports and manual comparisons.
 Keep concept matching in `resolution.py`; put interpretation of corpus metadata
 in the new module.
 
@@ -357,7 +357,7 @@ Decisions:
   later maintenance command that reorders positions by a field, after which
   corpus order follows it.
 - The axis is a report setting only: ingestion stores no default. Callers that
-  want a date axis (run files, the Slovene demo) pass an axis. Record the effective
+  want a date axis pass it explicitly. Record the effective
   axis in the report summary. Never infer an axis from available metadata
   keys.
 - When a date needs extra rules (for example multilingual "published, else
@@ -476,8 +476,8 @@ Work in the `inventory` package and `cli.py`.
   operate on calendar years or order bins without synthetic timestamps.
 - Keep occurrence sampling, framing vectors, Leiden clustering, and change
   diagnostics unchanged apart from their resolved axis inputs.
-- Manual period comparison (`analyze_manual_selection`, used by the Slovene
-  demo) uses the same axis resolver. Position selections must not pass
+- Manual period comparison (`analyze_manual_selection`) uses the same axis
+  resolver. Position selections must not pass
   through datetime conversion.
 - Distinguish a group's axis source from the embedded passage's source when they
   differ (decisions 3 and 4). Show both, the embedded passage's own axis value
@@ -505,7 +505,7 @@ Work in the `inventory` package and `cli.py`.
   created, as today); the run file sets `axis = "$.canonical_date:date"` for
   reports. Different rules mean
   re-running the cleaner and re-importing. The core has no date-quality rule.
-- Run files, the Slovene demo, and documentation pass report settings (axis,
+- Run files and documentation pass report settings (axis,
   filters, show fields) explicitly.
 - No schema conversion. Existing databases are rebuilt from source with the new
   code, which re-embeds them. Porting a specific database, for example the
@@ -634,11 +634,11 @@ These can be reviewed separately while the current workflow still works:
    `explorer_data.py`, and their tests). It is tied to daily timestamps and
    datetime brushing and would need a rewrite for axes anyway; a future UI
    should plug into the finished report data layer. Move
-   `analyze_manual_selection`, which the Slovene demo uses, into the analysis
+   `analyze_manual_selection` into the analysis
    package. The explorer remains available in git history.
 6. Build the report data layer: gather every report query (from the inventory
-   loading module, `explorer_data.py`, `cli.py`,
-   `occurrence_pipeline.sample_occurrence_contexts`, and the Slovene demo) into
+   loading module, `explorer_data.py`, `cli.py`, and
+   `occurrence_pipeline.sample_occurrence_contexts`) into
    one module. Queries take time from two inputs instead of reading
    `timestamp`: document coordinates (`document_id -> coordinate, precision,
    path`) and observations keyed by `(concept_id, group_id)` (renamed
