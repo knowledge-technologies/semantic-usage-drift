@@ -13,6 +13,7 @@ build/
 *.duckdb.wal
 reports/
 model/**/*.safetensors
+data/social_services-2.0.csv
 data/*.cleaned.csv
 data/cleaned/
 data/cleaned-duckdb-fast/
