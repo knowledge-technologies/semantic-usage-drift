@@ -11,7 +11,9 @@ and compares their usage across years and languages.
 
 ## Run on your own corpus
 
-For a GPU server, see [Docker Compose on one NVIDIA GPU](docs/containers.md#docker-compose-on-one-nvidia-gpu).
+For the historical Slovene newspaper corpus, follow the
+[sPeriodika quick start](docs/speriodika.md). For other corpora on a GPU server,
+see [Docker Compose on one NVIDIA GPU](docs/containers.md#docker-compose-on-one-nvidia-gpu).
 For a local run, activate a Python 3.12+ virtual environment and run these
 commands from the repository root.
 

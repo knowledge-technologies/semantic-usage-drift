@@ -4,6 +4,9 @@
 
 ## Docker Compose on one NVIDIA GPU
 
+For sPeriodika, follow the [sPeriodika quick start](speriodika.md) to use an
+existing XML file on the server and generate the poverty report.
+
 Run these commands from the TRACE repository root **on the GPU server**.
 The server needs Docker with Compose, the NVIDIA Container Toolkit configured
 for Docker, and a driver compatible with the CUDA 13.0 runtime in `uv.lock`.
