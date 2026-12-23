@@ -733,7 +733,67 @@ audit without loading a model.
 
 ## Containers and remote runs
 
-`container.def` is the single image for every step. It holds the
+### Docker Compose on one NVIDIA GPU
+
+Run these commands from the TRACE repository root **on the GPU server**.
+The server needs Docker with Compose, the NVIDIA Container Toolkit configured
+for Docker, and a driver compatible with the CUDA 13.0 runtime in `uv.lock`.
+TRACE runs one analysis per container and exits when the report is ready.
+
+1. Put the model weights in the directory described under [Setup](#setup).
+   Put the corpus, prepared file or existing DuckDB database in `data/` as
+   specified by the run file. For the social services example below, use
+   `data/social-services.parquet` or `data/social-services.duckdb`. Its raw
+   EMMA source directory is outside the project and isn't mounted.
+2. Create the output directories and check the configuration. For a standard
+   rootful Docker daemon, set `TRACE_USER` to keep outputs owned by your account.
+   With rootless Docker, omit the `export` line and use the default `0:0`.
+
+   ```bash
+   mkdir -p data reports
+   export TRACE_USER="$(id -u):$(id -g)"
+   docker compose config --quiet
+   ```
+
+3. When ready, build the image and check GPU access before running the analysis.
+
+   ```bash
+   docker compose build tracecc
+   docker compose run --rm --entrypoint python tracecc -c \
+     'import torch; print(torch.cuda.get_device_name(0))'
+   docker compose run --rm tracecc run runs/social-services-poverty.toml --devices 0
+   ```
+
+Compose exposes host GPU 0 by default. To choose another, set `TRACE_GPU`
+in the shell before running Compose. The single visible GPU is still device 0
+inside the container. To use the GPU server's throughput settings, replace
+`--devices 0` with `--machine machines/single-gpu.toml` if they suit your hardware.
+
+For a long job that should survive an SSH disconnect, start it detached and
+follow the logs. Choose a unique container name for each job and run only one
+writer per database.
+
+```bash
+docker compose run -d --name trace-poverty tracecc run runs/speriodika-poverty.toml --devices 0
+docker logs -f trace-poverty
+docker wait trace-poverty  # prints the exit code
+```
+
+The database and reports persist in `data/` and `reports/`. Open the HTML
+directly or use `docker compose run --rm tracecc export` with a selection
+file and an explicit `--out` under `reports/`. The mounts preserve absolute
+paths so the host and container can use the same report assignments.
+
+The image contains Python and the locked dependencies. Compose mounts the
+server's `src/` read-only and starts `python -m tracecc` from that checkout.
+The model, rules, run files, machine settings and preparation scripts are also
+mounted read-only. Update the checkout between jobs and start a fresh run to
+use new code. Rebuild only when the Dockerfile, `pyproject.toml` or `uv.lock`
+changes.
+
+### Apptainer and remote runs
+
+`container.def` defines the Apptainer image for every step. It holds the
 dependencies at the versions pinned in `uv.lock`; the code comes from the
 project directory mounted at `/work`, so synced code changes need no rebuild
 (Make rebuilds the image when `pyproject.toml` or `uv.lock` changes). Upgrade

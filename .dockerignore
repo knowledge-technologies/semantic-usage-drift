@@ -1,0 +1,6 @@
+# Only send dependency manifests and Docker build instructions.
+**
+!Dockerfile
+!.dockerignore
+!pyproject.toml
+!uv.lock

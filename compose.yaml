@@ -1,0 +1,24 @@
+services:
+  tracecc:
+    build: .
+    init: true
+    user: "${TRACE_USER:-0:0}"
+    shm_size: 2gb
+    # Report exports reuse absolute database and rule paths on the host.
+    working_dir: "${PWD:?Run Compose from the TRACE directory}"
+    volumes:
+      - "./src:/opt/tracecc/src:ro"
+      - "./data:${PWD}/data"
+      - "./reports:${PWD}/reports"
+      - "./model:${PWD}/model:ro"
+      - "./rules:${PWD}/rules:ro"
+      - "./runs:${PWD}/runs:ro"
+      - "./machines:${PWD}/machines:ro"
+      - "./scripts:${PWD}/scripts:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${TRACE_GPU:-0}"]
+              capabilities: [gpu]
