@@ -3,6 +3,7 @@ name = "tracecc"
 version = "0.1.0"
 description = "Multilingual contextual-sense analysis pipeline"
 readme = "README.md"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "duckdb>=2.0.0",

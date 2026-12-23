@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: "If you use this software in your research, please cite it using the metadata below."
+type: software
+title: "Semantic Usage Drift (TRACE)"
+authors:
+  - family-names: "Pranjić"
+    given-names: "Marko"
+version: "0.1.0"
+repository-code: "https://github.com/knowledge-technologies/semantic-usage-drift"
+license: MIT
