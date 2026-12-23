@@ -13,5 +13,5 @@ build/
 *.duckdb
 *.duckdb.wal
 reports/
-model/**/*.safetensors
+/model/
 data/*

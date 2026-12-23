@@ -12,10 +12,11 @@ Install TRACE and its dependencies in a Python 3.12+ virtual environment.
 python -m pip install -e .
 ```
 
-The example runs use `model/focus-v3-pyramid-06-08-s16-nopsl/`. The repository
-includes the tokenizer, configuration and training metadata. Supply the matching
-`.safetensors` weights in that directory, or set `embed.model` to another local
-encoder directory with its own weights, tokenizer and configuration.
+TRACE loads models offline. Git ignores the entire `model/` directory.
+For the example runs, place the complete encoder (weights, tokenizer and
+configuration) in `model/focus-v3-pyramid-06-08-s16-nopsl/`. To use another
+encoder, set `embed.model` in the run file to its local directory. For Docker
+Compose, keep the encoder under `model/` so the container can read it.
 
 ## Choosing a run
 
